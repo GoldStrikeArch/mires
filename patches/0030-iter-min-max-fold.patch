@@ -1,0 +1,98 @@
+mires: lower Iterator::{min,max,min_by,max_by} via a single fold instead of next + fold.
+
+Upstream `Iterator::{max,min,max_by,min_by}` delegate to `Iterator::reduce`, which calls
+`self.next()?; Some(self.fold(first, f))`. For adapters that override `fold` (such as
+`Filter`, `Map`, `FlatMap`, `Chain`, `Zip`, and slice/Vec iterators), calling `next()` before
+`fold()` duplicates the iterator state machine and prevents single-loop specialization.
+
+Implement `max`, `min`, `max_by`, and `min_by` directly through a single `self.fold(None, ...)`
+pass while preserving exact Rust tie-breaking (`min`/`min_by` return the first minimum,
+`max`/`max_by` return the last maximum), zero comparisons on 0- and 1-element iterators,
+exact drop semantics, and `const_iter` bounds.
+
+--- a/library/core/src/iter/traits/iterator.rs
++++ b/library/core/src/iter/traits/iterator.rs
+@@ -3272,7 +3272,17 @@
+         Self: Sized + [const] Destruct,
+         Self::Item: [const] Ord + [const] Destruct,
+     {
+-        self.reduce(Ord::max)
++        #[inline]
++        #[rustc_const_unstable(feature = "const_iter", issue = "92476")]
++        const fn step<T: [const] Ord + [const] Destruct>(acc: Option<T>, item: T) -> Option<T> {
++            Some(match acc {
++                Some(a) => Ord::max(a, item),
++                None => item,
++            })
++        }
++
++        // Single `fold` preserves `Ord::max` tie-breaking (last maximum) without duplicating `next`.
++        self.fold(None, step)
+     }
+ 
+     /// Returns the minimum element of an iterator.
+@@ -3308,7 +3318,17 @@
+         Self: Sized + [const] Destruct,
+         Self::Item: [const] Ord + [const] Destruct,
+     {
+-        self.reduce(Ord::min)
++        #[inline]
++        #[rustc_const_unstable(feature = "const_iter", issue = "92476")]
++        const fn step<T: [const] Ord + [const] Destruct>(acc: Option<T>, item: T) -> Option<T> {
++            Some(match acc {
++                Some(a) => Ord::min(a, item),
++                None => item,
++            })
++        }
++
++        // Single `fold` preserves `Ord::min` tie-breaking (first minimum) without duplicating `next`.
++        self.fold(None, step)
+     }
+ 
+     /// Returns the element that gives the maximum value from the
+@@ -3365,14 +3385,19 @@
+         #[rustc_const_unstable(feature = "const_iter", issue = "92476")]
+         const fn fold<T>(
+             mut compare: impl [const] FnMut(&T, &T) -> Ordering + [const] Destruct,
+-        ) -> impl [const] FnMut(T, T) -> T + [const] Destruct
++        ) -> impl [const] FnMut(Option<T>, T) -> Option<T> + [const] Destruct
+         where
+             T: [const] Destruct,
+         {
+-            const move |x, y| cmp::max_by(x, y, &mut compare)
++            const move |acc, y| {
++                Some(match acc {
++                    Some(x) => cmp::max_by(x, y, &mut compare),
++                    None => y,
++                })
++            }
+         }
+ 
+-        self.reduce(fold(compare))
++        self.fold(None, fold(compare))
+     }
+ 
+     /// Returns the element that gives the minimum value from the
+@@ -3429,14 +3454,19 @@
+         #[rustc_const_unstable(feature = "const_iter", issue = "92476")]
+         const fn fold<T>(
+             mut compare: impl [const] FnMut(&T, &T) -> Ordering + [const] Destruct,
+-        ) -> impl [const] FnMut(T, T) -> T + [const] Destruct
++        ) -> impl [const] FnMut(Option<T>, T) -> Option<T> + [const] Destruct
+         where
+             T: [const] Destruct,
+         {
+-            const move |x, y| cmp::min_by(x, y, &mut compare)
++            const move |acc, y| {
++                Some(match acc {
++                    Some(x) => cmp::min_by(x, y, &mut compare),
++                    None => y,
++                })
++            }
+         }
+ 
+-        self.reduce(fold(compare))
++        self.fold(None, fold(compare))
+     }
+ 
+     /// Reverses an iterator's direction.

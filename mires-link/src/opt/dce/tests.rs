@@ -9040,3 +9040,404 @@ fn unused_pure_standard_ops_are_swept_while_mutating_or_panicking_stay() {
         assert_eq!(func.blocks[RBlockId(0)].plain_ops.len(), 2);
     }
 }
+
+#[test]
+fn threads_two_level_tag_switches_and_eliminates_loop_invariant_phi_with_witnesses() {
+    const BOOL: TypeId = TypeId(2);
+    let mut tbl = table();
+    tbl.insert(TypeDescriptor {
+        id: BOOL,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+        js: JsFacts::plain(BOOL),
+    });
+
+    // 1. Positive (`prosemirror` `$y` `ContentMatch::match_nodes` shape):
+    //    Outer loop carries `(c, d)` where `c` is initialized to `init_c` (entry param).
+    //    Inner search exits to `merge_k(k, l)` passing `(0, 0)` on miss or `(1, next_d)` on hit.
+    //    `merge_k` switches on `k` to `k_miss` -> `merge_m(0, 0, 0)` or `k_hit` -> `merge_m(1, c, l)`.
+    //    `merge_m` switches on `m` to `exit_miss` (`return 0`) or `loop_back` -> `hdr(n, o)`.
+    //    2-level constant-param jump-threading MUST bypass both `merge_k` and `merge_m`, record
+    //    valid `BranchFold` witnesses, and collapse `c` to `init_c`!
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 9910,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![I32, I32, I32],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let init_c = b.param(I32, NO_ORIGIN);
+        let init_d = b.param(I32, NO_ORIGIN);
+        let limit = b.param(I32, NO_ORIGIN);
+
+        let hdr = b.block();
+        let inner = b.block();
+        let merge_k = b.block();
+        let k_miss = b.block();
+        let k_hit = b.block();
+        let merge_m = b.block();
+        let exit_done = b.block();
+        let exit_miss = b.block();
+        let loop_back = b.block();
+
+        let c0 = b.op(entry, constant(0), I32, NO_ORIGIN);
+        let c1 = b.op(entry, constant(1), I32, NO_ORIGIN);
+        let p_c = b.block_param(hdr, I32, NO_ORIGIN);
+        let p_d = b.block_param(hdr, I32, NO_ORIGIN);
+        let p_k = b.block_param(merge_k, I32, NO_ORIGIN);
+        let p_l = b.block_param(merge_k, I32, NO_ORIGIN);
+        let p_m = b.block_param(merge_m, I32, NO_ORIGIN);
+        let p_n = b.block_param(merge_m, I32, NO_ORIGIN);
+        let p_o = b.block_param(merge_m, I32, NO_ORIGIN);
+
+        b.terminate(
+            entry,
+            RTerm::Goto(BlockTarget::new(hdr, vec![init_c, init_d])),
+        );
+
+        let done = b.op(
+            hdr,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: p_d,
+                r: limit,
+                ty: I32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: done,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, exit_done)],
+                default: BlockTarget::bare(inner),
+            },
+        );
+
+        let next_d = b.op(
+            inner,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: p_d,
+                r: c1,
+                ty: I32,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        let hit = b.op(
+            inner,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: next_d,
+                r: p_c,
+                ty: I32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            inner,
+            RTerm::Switch {
+                scrut: hit,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::new(
+                    1,
+                    BlockTarget::new(merge_k, vec![c1, next_d]),
+                )],
+                default: BlockTarget::new(merge_k, vec![c0, c0]),
+            },
+        );
+
+        b.terminate(
+            merge_k,
+            RTerm::Switch {
+                scrut: p_k,
+                scrut_ty: I32,
+                cases: vec![SwitchCase::bare(0, k_miss)],
+                default: BlockTarget::bare(k_hit),
+            },
+        );
+        b.terminate(
+            k_miss,
+            RTerm::Goto(BlockTarget::new(merge_m, vec![c0, c0, c0])),
+        );
+        b.terminate(
+            k_hit,
+            RTerm::Goto(BlockTarget::new(merge_m, vec![c1, p_c, p_l])),
+        );
+        b.terminate(
+            merge_m,
+            RTerm::Switch {
+                scrut: p_m,
+                scrut_ty: I32,
+                cases: vec![SwitchCase::bare(0, exit_miss)],
+                default: BlockTarget::bare(loop_back),
+            },
+        );
+        b.terminate(
+            loop_back,
+            RTerm::Goto(BlockTarget::new(hdr, vec![p_n, p_o])),
+        );
+        let res_done = b.op(
+            exit_done,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: p_c,
+                r: p_d,
+                ty: I32,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        b.terminate(exit_done, RTerm::Return(Some(res_done)));
+        b.terminate(exit_miss, RTerm::Return(Some(c0)));
+
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre-dce 2-level tag verifies");
+        let mut witnesses = Vec::new();
+        assert!(run_with(
+            &mut func,
+            &tbl,
+            &Options::default(),
+            &mut witnesses
+        ));
+        func.verify(&tbl).expect("post-dce 2-level tag verifies");
+        assert!(
+            !witnesses.is_empty(),
+            "constant-param jump-threading must emit ClosedWitness::BranchFold"
+        );
+        for w in &witnesses {
+            w.check(&tbl)
+                .expect("BranchFold witness must check cleanly");
+        }
+        // `hdr` (block 1) must have only 1 remaining param (`p_d`); `p_c` collapsed to `init_c`!
+        assert_eq!(
+            func.blocks[RBlockId(1)].params.len(),
+            1,
+            "loop-invariant `c` phi must be eliminated after 2-level tag threading"
+        );
+    }
+
+    // 2. Positive: mutual 2-phi loop-invariant cycle (`p1 <- {init, p2}`, `p2 <- {p1, p2}`)
+    //    collapses both `p1` and `p2` to `init` in one `remove_trivial_params` pass!
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 9911,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![I32, I32],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let init_c = b.param(I32, NO_ORIGIN);
+        let n = b.param(I32, NO_ORIGIN);
+        let h1 = b.block();
+        let h2 = b.block();
+        let exit = b.block();
+        let c1 = b.op(entry, constant(1), I32, NO_ORIGIN);
+        let p1 = b.block_param(h1, I32, NO_ORIGIN);
+        let cnt1 = b.block_param(h1, I32, NO_ORIGIN);
+        let p2 = b.block_param(h2, I32, NO_ORIGIN);
+        let cnt2 = b.block_param(h2, I32, NO_ORIGIN);
+
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(h1, vec![init_c, n])));
+        let done1 = b.op(
+            h1,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: cnt1,
+                r: p1,
+                ty: I32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            h1,
+            RTerm::Switch {
+                scrut: done1,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, exit)],
+                default: BlockTarget::new(h2, vec![p1, cnt1]),
+            },
+        );
+        let next_cnt = b.op(
+            h2,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: cnt2,
+                r: c1,
+                ty: I32,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        let stay = b.op(
+            h2,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: next_cnt,
+                r: p2,
+                ty: I32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            h2,
+            RTerm::Switch {
+                scrut: stay,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::new(1, BlockTarget::new(h2, vec![p2, next_cnt]))],
+                default: BlockTarget::new(h1, vec![p2, next_cnt]),
+            },
+        );
+        b.terminate(exit, RTerm::Return(Some(p1)));
+
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre-dce mutual phi verifies");
+        assert!(run(&mut func, &tbl));
+        func.verify(&tbl).expect("post-dce mutual phi verifies");
+        assert_eq!(
+            func.blocks[h1].params.len(),
+            1,
+            "h1 invariant p1 must collapse"
+        );
+        assert_eq!(
+            func.blocks[h2].params.len(),
+            1,
+            "h2 invariant p2 must collapse"
+        );
+    }
+
+    // 3. Negative (fail-closed): merge block with a side-effecting op MUST NOT jump-thread!
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 9912,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![I32, I32],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let x = b.param(I32, NO_ORIGIN);
+        let sel = b.param(I32, NO_ORIGIN);
+        let merge = b.block();
+        let arm0 = b.block();
+        let arm1 = b.block();
+        let c10 = b.op(entry, constant(10), I32, NO_ORIGIN);
+        let c20 = b.op(entry, constant(20), I32, NO_ORIGIN);
+        let tag = b.block_param(merge, I32, NO_ORIGIN);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: sel,
+                scrut_ty: I32,
+                cases: vec![
+                    SwitchCase::new(0, BlockTarget::new(merge, vec![c10])),
+                    SwitchCase::new(1, BlockTarget::new(merge, vec![c20])),
+                ],
+                default: BlockTarget::new(merge, vec![x]),
+            },
+        );
+        // Side-effecting call inside `merge` blocks jump-threading!
+        b.effect(
+            merge,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 9913,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: StrId(9913),
+                },
+                args: vec![x],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(
+            merge,
+            RTerm::Switch {
+                scrut: tag,
+                scrut_ty: I32,
+                cases: vec![SwitchCase::bare(10, arm0)],
+                default: BlockTarget::bare(arm1),
+            },
+        );
+        b.terminate(arm0, RTerm::Return(Some(c10)));
+        b.terminate(arm1, RTerm::Return(Some(x)));
+
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre-dce neg merge verifies");
+        let mut witnesses = Vec::new();
+        let threaded_direct = FuncMut::track(&mut func, |fm| {
+            super::jump_thread::thread_constant_param_switches(
+                fm,
+                &tbl,
+                &mut witnesses,
+                &mut CfgCache::new(),
+                &mut RoundCache::new(),
+            )
+        })
+        .0;
+        assert!(
+            !threaded_direct && witnesses.is_empty(),
+            "thread_constant_param_switches must directly refuse non-empty side-effecting merge"
+        );
+        assert!(
+            !run_with(&mut func, &tbl, &Options::default(), &mut witnesses),
+            "non-empty merge block with side-effecting call must fail closed"
+        );
+        assert!(witnesses.is_empty(), "fail-closed merge emits no witnesses");
+        func.verify(&tbl).expect("post-dce neg merge verifies");
+        assert!(
+            func.blocks[merge]
+                .plain_ops
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Call { .. }))
+                && matches!(func.blocks[merge].term, RTerm::Switch { .. }),
+            "non-empty merge block with side-effecting call must preserve its Call and Switch"
+        );
+    }
+}

@@ -10953,3 +10953,361 @@ fn marshaled_js_export_option_selects_null_niche_and_fails_closed_with_thinlto_p
         "SOUNDNESS: ItemKind::Import Option<f64> must stay Tag"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end #[js(nullable)] NullNiche positive + fail-closed negative + ThinLTO parity test"
+)]
+fn js_nullable_extern_option_selects_null_niche_and_fails_closed() {
+    use mires_marker_abi::descriptor::{BindingRoot, Descriptor, JsOp, ReturnKind};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::semantic::{
+        AbiSignature, BasicBlock, Body, BodySemantic, Call, CallSemantic, Callee, FnBody,
+        HostPayload, ItemId, Local, LocalId, LocalRole, Place, Signature, Terminator, Unwind,
+    };
+    use mires_object::jir::types::{
+        AdtKind, EnumBoundaryKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth,
+        JsFacts, LayoutFacts, NominalAbi, PinnedBoundary, StructBoundaryKind, StructMeta,
+        TypeDescriptor, TypeKind, VariantDescriptor, VariantIdx, WireEnumRepr,
+    };
+    use std::num::NonZeroU64;
+
+    let mut interns = Interns::new();
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+    let s_opt = interns.intern_str("Option");
+    let s_wrap = interns.intern_str("OuterStruct");
+    let s_jsval = interns.intern_str("JsValue");
+    let s_ext = interns.intern_str("js_extern_fn");
+
+    let mk_desc_bytes = |interns: &mut Interns, rk: ReturnKind, name: &str| {
+        let encoded = Descriptor {
+            op: JsOp::Call {
+                root: BindingRoot::Global,
+                return_kind: rk,
+                variadic: false,
+            },
+            name: name.to_owned(),
+            slots: BTreeMap::new(),
+        }
+        .encode();
+        let body = encoded
+            .strip_prefix(mires_marker_abi::descriptor::PREFIX)
+            .expect("descriptor prefix");
+        interns.intern_bytes(body.as_bytes())
+    };
+    let b_nullable = mk_desc_bytes(&mut interns, ReturnKind::Nullable, "getNullable");
+    let b_plain = mk_desc_bytes(&mut interns, ReturnKind::Plain, "getPlain");
+    let b_bad = interns.intern_bytes(b"not-a-valid-descriptor");
+
+    let t_unit = TypeId(1);
+    let t_u32 = TypeId(2);
+    let t_i32 = TypeId(3);
+    let t_u16 = TypeId(4);
+    let t_u8 = TypeId(5);
+    let t_i16 = TypeId(6);
+    let t_jsval = TypeId(7);
+    let t_opt_u32 = TypeId(10); // Positive: #[js(nullable)] -> Option<u32> => NullNiche
+    let t_opt_i32 = TypeId(11); // Positive: #[js(nullable)] -> Option<i32> => NullNiche
+    let t_opt_plain = TypeId(12); // Negative: ReturnKind::Plain -> Option<u16> => Tag
+    let t_opt_bad = TypeId(13); // Negative: malformed descriptor -> Option<u8> => Tag
+    let t_opt_inner = TypeId(14); // Negative: inner Option<i16> inside #[js(nullable)] Option<OuterStruct> => Tag
+    let t_outer_struct = TypeId(15);
+    let t_opt_outer_struct = TypeId(16); // Positive: outer Option<OuterStruct> => NullNiche, inner pinned!
+    let t_opt_jsval = TypeId(17); // Negative: #[js(nullable)] Option<JsValue> => Tag (JsValue may be null)
+
+    let nz1 = NonZeroU64::new(1).unwrap();
+    let nz2 = NonZeroU64::new(2).unwrap();
+    let nz4 = NonZeroU64::new(4).unwrap();
+    interns.intern_type(TypeDescriptor {
+        id: t_unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(t_unit),
+    });
+    for (id, signed, width, sz, al) in [
+        (t_u32, false, IntWidth::W32, 4, nz4),
+        (t_i32, true, IntWidth::W32, 4, nz4),
+        (t_u16, false, IntWidth::W16, 2, nz2),
+        (t_u8, false, IntWidth::W8, 1, nz1),
+        (t_i16, true, IntWidth::W16, 2, nz2),
+    ] {
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer { signed, width },
+            layout: LayoutFacts::sized(sz, al),
+            js: JsFacts::plain(id),
+        });
+    }
+    interns.intern_type(TypeDescriptor {
+        id: t_jsval,
+        name: Some(s_jsval),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 500,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::Host,
+            kind: AdtKind::Struct {
+                name: s_jsval,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::HostAny,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(t_jsval),
+    });
+    let mk_opt = |id: TypeId, inner: TypeId| TypeDescriptor {
+        id,
+        name: Some(s_opt),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 1,
+            },
+            args: vec![inner],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        logical_discr: 0,
+                        fields: IndexVec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        logical_discr: 1,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: inner,
+                            offset: 4,
+                        }]),
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta {
+                    boundary_kind: EnumBoundaryKind::Option,
+                    ..EnumMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+            ..JsFacts::plain(id)
+        },
+    };
+    interns.intern_type(mk_opt(t_opt_u32, t_u32));
+    interns.intern_type(mk_opt(t_opt_i32, t_i32));
+    interns.intern_type(mk_opt(t_opt_plain, t_u16));
+    interns.intern_type(mk_opt(t_opt_bad, t_u8));
+    interns.intern_type(mk_opt(t_opt_inner, t_i16));
+    interns.intern_type(TypeDescriptor {
+        id: t_outer_struct,
+        name: Some(s_wrap),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 3,
+                local_hash: 77,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_wrap,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_f0),
+                    ty: t_opt_inner,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            ..JsFacts::plain(t_outer_struct)
+        },
+    });
+    interns.intern_type(mk_opt(t_opt_outer_struct, t_outer_struct));
+    interns.intern_type(mk_opt(t_opt_jsval, t_jsval));
+
+    let shared = Arc::new(interns);
+    let mk_extern_caller = |name: &str, hash: u64, dest_ty: TypeId, bytes_id| {
+        let jname = JsName::from(name);
+        let id = ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: hash,
+            },
+            instantiation: 0,
+        };
+        let body = Body::Function(FnBody {
+            item: id,
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: t_unit,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: dest_ty,
+                },
+            ]),
+            blocks: IndexVec::from(vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 999,
+                            },
+                            symbol: s_ext,
+                        },
+                        arguments: Vec::new(),
+                        destination: Place {
+                            local: LocalId(1),
+                            projection: Vec::new(),
+                            ty: dest_ty,
+                        },
+                        target: Some(mires_object::jir::semantic::BlockId(1)),
+                        unwind: Unwind::Continue,
+                        semantic: CallSemantic::Host(HostPayload::Extern(bytes_id)),
+                        track_caller: Default::default(),
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: Vec::new(),
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+        });
+        let item = LinkItem {
+            name: jname.clone(),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: name.to_owned(),
+            crate_name: "test".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: LinkJir::from_decoded(
+                mires_object::jir::summary::ItemSummary::synthetic_available(
+                    jname.clone(),
+                    Some(id),
+                ),
+                body,
+                mires_object::jir::origin::OriginTable::empty(StrId(0)),
+                Arc::clone(&shared),
+            ),
+        };
+        (jname, item)
+    };
+
+    let items = vec![
+        mk_extern_caller("call_nullable_u32", 1, t_opt_u32, b_nullable),
+        mk_extern_caller("call_nullable_i32", 2, t_opt_i32, b_nullable),
+        mk_extern_caller("call_plain_u16", 3, t_opt_plain, b_plain),
+        mk_extern_caller("call_bad_u8", 4, t_opt_bad, b_bad),
+        mk_extern_caller("call_nullable_struct", 5, t_opt_outer_struct, b_nullable),
+        mk_extern_caller("call_nullable_jsval", 6, t_opt_jsval, b_nullable),
+    ];
+    let mut table = BTreeMap::new();
+    let mut reachable = Vec::new();
+    for (name, item) in items {
+        reachable.push(name.clone());
+        table.insert(name, item);
+    }
+    let opts = Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
+
+    let offered_set: BTreeSet<&str> = reachable.iter().map(JsName::as_str).collect();
+    let items_by_id = super::scan::build_items_by_id(&table);
+    let drop_glue_by_ty: BTreeMap<TypeId, &str> = BTreeMap::new();
+    let part = super::partition_facts::scan_partition_repr_facts(
+        &table,
+        &reachable,
+        &offered_set,
+        &items_by_id,
+        &drop_glue_by_ty,
+        &opts,
+    );
+    let rt = super::partition_facts::PartitionReprFacts::from_wire_bytes(&part.to_wire_bytes())
+        .expect("wire round-trip");
+    let (thin_plan, _) = super::partition_facts::solve_repr_plans_from_partition_facts(
+        &[&rt],
+        &BTreeSet::new(),
+        &opts,
+    );
+    let plan = specialize_table(&mut table, &reachable, &reachable, &BTreeSet::new(), &opts);
+    assert_eq!(
+        thin_plan, plan,
+        "ThinLTO partition facts must agree identically with whole-program enum_repr for #[js(nullable)]"
+    );
+
+    let expected_null_niche = Some(&SpecializedEnumRepr::NullNiche {
+        none_variant: VariantIdx(0),
+        some_variant: VariantIdx(1),
+    });
+    assert_eq!(
+        plan.decisions.get(&t_opt_u32),
+        expected_null_niche,
+        "#[js(nullable)] Option<u32> must select NullNiche"
+    );
+    assert_eq!(
+        plan.decisions.get(&t_opt_i32),
+        expected_null_niche,
+        "#[js(nullable)] Option<i32> must select NullNiche"
+    );
+    assert_eq!(
+        plan.decisions.get(&t_opt_outer_struct),
+        expected_null_niche,
+        "#[js(nullable)] outer Option<OuterStruct> must select NullNiche"
+    );
+    assert!(
+        !plan.decisions.contains_key(&t_opt_plain),
+        "SOUNDNESS: ReturnKind::Plain Option<u16> must fail closed to Tag"
+    );
+    assert!(
+        !plan.decisions.contains_key(&t_opt_bad),
+        "SOUNDNESS: malformed extern descriptor Option<u8> must fail closed to Tag"
+    );
+    assert!(
+        !plan.decisions.contains_key(&t_opt_inner),
+        "SOUNDNESS: inner Option<i16> inside #[js(nullable)] Option<OuterStruct> must stay pinned to Tag"
+    );
+    assert!(
+        !plan.decisions.contains_key(&t_opt_jsval),
+        "SOUNDNESS: #[js(nullable)] Option<JsValue> must stay Tag because JsValue may be null"
+    );
+}

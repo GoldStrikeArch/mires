@@ -581,6 +581,388 @@ pub(in super::super) fn fold_identical_key_member_access(
     true
 }
 
+// =================================================================================================
+// Straight-line same-index array load CSE (`f = e[v]; if (f !== null) { ... e[v].$v ... }`)
+// =================================================================================================
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum IndexWrap {
+    None,
+    I32,
+    U32,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum PureIndexKind {
+    Ident(String),
+    Int(i32),
+    IdentPlusInt(String, i32),
+    IntPlusIdent(i32, String),
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct PureIndexKey {
+    kind: PureIndexKind,
+    wrap: IndexWrap,
+}
+
+impl PureIndexKey {
+    fn from_expr(expr: &Expr, trackable: &HashSet<String>) -> Option<Self> {
+        let (wrap, unwrapped) = match expr {
+            Expr::Binary(BinOp::BitOr, l, r) if matches!(r.as_ref(), Expr::Num(n) if *n == 0.0) => {
+                (IndexWrap::I32, l.as_ref())
+            }
+            Expr::Binary(BinOp::UShr, l, r) if matches!(r.as_ref(), Expr::Num(n) if *n == 0.0) => {
+                (IndexWrap::U32, l.as_ref())
+            }
+            other => (IndexWrap::None, other),
+        };
+        let is_exact_i32 = |n: f64| {
+            n.is_finite()
+                && n.fract() == 0.0
+                && !(n == 0.0 && n.is_sign_negative())
+                && n >= f64::from(i32::MIN)
+                && n <= f64::from(i32::MAX)
+        };
+        let kind = match unwrapped {
+            Expr::Ident(id) if trackable.contains(id) => PureIndexKind::Ident(id.clone()),
+            Expr::Num(n) if is_exact_i32(*n) => PureIndexKind::Int(*n as i32),
+            Expr::Binary(BinOp::Add, l, r) => match (l.as_ref(), r.as_ref()) {
+                (Expr::Ident(id), Expr::Num(n)) if trackable.contains(id) && is_exact_i32(*n) => {
+                    PureIndexKind::IdentPlusInt(id.clone(), *n as i32)
+                }
+                (Expr::Num(n), Expr::Ident(id)) if trackable.contains(id) && is_exact_i32(*n) => {
+                    PureIndexKind::IntPlusIdent(*n as i32, id.clone())
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(Self { kind, wrap })
+    }
+
+    fn mentions(&self, ident: &str) -> bool {
+        match &self.kind {
+            PureIndexKind::Ident(id)
+            | PureIndexKind::IdentPlusInt(id, _)
+            | PureIndexKind::IntPlusIdent(_, id) => id == ident,
+            PureIndexKind::Int(_) => false,
+        }
+    }
+}
+
+type IndexLoadMap = HashMap<(String, PureIndexKey), String>;
+
+fn invalidate_index_ident(active: &mut IndexLoadMap, ident: &str) {
+    active.retain(|(arr, key), dst| dst != ident && arr != ident && !key.mentions(ident));
+}
+
+fn intersect_index_maps(a: &IndexLoadMap, b: &IndexLoadMap) -> IndexLoadMap {
+    let mut out = IndexLoadMap::new();
+    for (k, v) in a {
+        if b.get(k) == Some(v) {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+struct IndexLoadCse<'a> {
+    trackable: &'a HashSet<String>,
+    changed: bool,
+}
+
+impl IndexLoadCse<'_> {
+    fn match_pure_load(&self, expr: &Expr) -> Option<(String, PureIndexKey)> {
+        let Expr::Index(obj, idx) = expr else {
+            return None;
+        };
+        let Expr::Ident(arr) = obj.as_ref() else {
+            return None;
+        };
+        if !self.trackable.contains(arr) {
+            return None;
+        }
+        let key = PureIndexKey::from_expr(idx, self.trackable)?;
+        Some((arr.clone(), key))
+    }
+
+    fn record_def(&mut self, lhs: &str, rhs: &mut Expr, active: &mut IndexLoadMap) {
+        self.rewrite_expr(rhs, active);
+        invalidate_index_ident(active, lhs);
+        if self.trackable.contains(lhs) {
+            if let Some((arr, key)) = self.match_pure_load(rhs) {
+                if arr != lhs && !key.mentions(lhs) {
+                    active.insert((arr, key), lhs.to_owned());
+                }
+            }
+        }
+    }
+
+    fn rewrite_expr(&mut self, expr: &mut Expr, active: &mut IndexLoadMap) {
+        match expr {
+            Expr::Ident(_)
+            | Expr::Num(_)
+            | Expr::Str(_)
+            | Expr::Bool(_)
+            | Expr::Null
+            | Expr::Undefined
+            | Expr::BigInt(_)
+            | Expr::Arrow(..) => {}
+            Expr::Raw(_) => {
+                active.clear();
+            }
+            Expr::Unary(_, inner) => self.rewrite_expr(inner, active),
+            Expr::Member(obj, _) => self.rewrite_expr(obj, active),
+            Expr::Index(obj, idx) => {
+                self.rewrite_expr(obj, active);
+                self.rewrite_expr(idx, active);
+                if let Some(pair) = self.match_pure_load(expr) {
+                    if let Some(cached) = active.get(&pair) {
+                        *expr = jsast::id(cached);
+                        self.changed = true;
+                    }
+                }
+            }
+            Expr::Binary(BinOp::And | BinOp::Or, l, r) => {
+                self.rewrite_expr(l, active);
+                let mut r_active = active.clone();
+                self.rewrite_expr(r, &mut r_active);
+                *active = intersect_index_maps(active, &r_active);
+            }
+            Expr::Binary(_, l, r) => {
+                self.rewrite_expr(l, active);
+                self.rewrite_expr(r, active);
+            }
+            Expr::Cond(c, t, e) => {
+                self.rewrite_expr(c, active);
+                let mut t_active = active.clone();
+                let mut e_active = active.clone();
+                self.rewrite_expr(t, &mut t_active);
+                self.rewrite_expr(e, &mut e_active);
+                *active = intersect_index_maps(&t_active, &e_active);
+            }
+            Expr::Assign(lhs, rhs) => match lhs {
+                AssignTarget::Ident(dst) => {
+                    self.record_def(dst.as_str(), rhs, active);
+                }
+                AssignTarget::Member { object, .. } => {
+                    self.rewrite_expr(object, active);
+                    self.rewrite_expr(rhs, active);
+                    active.clear();
+                }
+                AssignTarget::Index(obj, idx) => {
+                    self.rewrite_expr(obj, active);
+                    self.rewrite_expr(idx, active);
+                    self.rewrite_expr(rhs, active);
+                    active.clear();
+                }
+            },
+            Expr::CompoundAssign(_, lhs, rhs) => match lhs {
+                AssignTarget::Ident(dst) => {
+                    self.rewrite_expr(rhs, active);
+                    invalidate_index_ident(active, dst);
+                }
+                AssignTarget::Member { object, .. } => {
+                    self.rewrite_expr(object, active);
+                    self.rewrite_expr(rhs, active);
+                    active.clear();
+                }
+                AssignTarget::Index(obj, idx) => {
+                    self.rewrite_expr(obj, active);
+                    self.rewrite_expr(idx, active);
+                    self.rewrite_expr(rhs, active);
+                    active.clear();
+                }
+            },
+            Expr::Seq(items) => {
+                for it in items {
+                    self.rewrite_expr(it, active);
+                }
+            }
+            Expr::Call(callee, args) => {
+                // Calling `e[v](args)` binds `this = e`, whereas `f(args)` binds `this = undefined`.
+                // Recurse into index subexpressions without substituting the direct call target.
+                if let Expr::Index(obj, idx) = callee.as_mut() {
+                    self.rewrite_expr(obj, active);
+                    self.rewrite_expr(idx, active);
+                } else {
+                    self.rewrite_expr(callee, active);
+                }
+                for arg in args {
+                    match arg {
+                        ArgOrElem::Value(e) => self.rewrite_expr(e, active),
+                        ArgOrElem::Spread(e) => {
+                            self.rewrite_expr(e, active);
+                            active.clear();
+                        }
+                    }
+                }
+                active.clear();
+            }
+            Expr::New(callee, args) => {
+                self.rewrite_expr(callee, active);
+                for arg in args {
+                    match arg {
+                        ArgOrElem::Value(e) => self.rewrite_expr(e, active),
+                        ArgOrElem::Spread(e) => {
+                            self.rewrite_expr(e, active);
+                            active.clear();
+                        }
+                    }
+                }
+                active.clear();
+            }
+            Expr::Array(items) => {
+                for it in items {
+                    match it {
+                        ArgOrElem::Value(e) => self.rewrite_expr(e, active),
+                        ArgOrElem::Spread(e) => {
+                            self.rewrite_expr(e, active);
+                            active.clear();
+                        }
+                    }
+                }
+            }
+            Expr::Object(entries) => {
+                for (_, v) in entries {
+                    self.rewrite_expr(v, active);
+                }
+            }
+        }
+    }
+
+    fn rewrite_stmts(&mut self, stmts: &mut [Stmt], active: &mut IndexLoadMap) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::FunctionDecl { .. }
+                | Stmt::Import { .. }
+                | Stmt::Comment(_)
+                | Stmt::Loc(_) => {}
+                Stmt::ExprStmt(e) => self.rewrite_expr(e, active),
+                Stmt::Return(opt) => {
+                    if let Some(e) = opt {
+                        self.rewrite_expr(e, active);
+                    }
+                    active.clear();
+                }
+                Stmt::Throw(e) => {
+                    self.rewrite_expr(e, active);
+                    active.clear();
+                }
+                Stmt::Break(_) | Stmt::Continue(_) => {
+                    active.clear();
+                }
+                Stmt::Let(n, Some(rhs)) | Stmt::Const(n, rhs) => {
+                    self.record_def(n.as_str(), rhs, active);
+                }
+                Stmt::Let(n, None) => {
+                    invalidate_index_ident(active, n);
+                }
+                Stmt::Lets(decls) => {
+                    for (n, init) in decls {
+                        if let Some(rhs) = init {
+                            self.record_def(n.as_str(), rhs, active);
+                        } else {
+                            invalidate_index_ident(active, n);
+                        }
+                    }
+                }
+                Stmt::Block(b) => self.rewrite_stmts(b, active),
+                Stmt::If(cond, tb, eb) => {
+                    self.rewrite_expr(cond, active);
+                    let mut t_active = active.clone();
+                    let mut e_active = active.clone();
+                    self.rewrite_stmts(tb, &mut t_active);
+                    if let Some(e) = eb {
+                        self.rewrite_stmts(e, &mut e_active);
+                    }
+                    let t_exits = stmt_list_always_exits(tb);
+                    let e_exits = eb.as_deref().is_some_and(stmt_list_always_exits);
+                    *active = match (t_exits, e_exits) {
+                        (true, true) => IndexLoadMap::new(),
+                        (true, false) => e_active,
+                        (false, true) => t_active,
+                        (false, false) => intersect_index_maps(&t_active, &e_active),
+                    };
+                }
+                Stmt::While(cond, b) => {
+                    active.clear();
+                    let mut cond_active = IndexLoadMap::new();
+                    self.rewrite_expr(cond, &mut cond_active);
+                    let mut body_active = IndexLoadMap::new();
+                    self.rewrite_stmts(b, &mut body_active);
+                    active.clear();
+                }
+                Stmt::LoopForever(b) => {
+                    active.clear();
+                    let mut body_active = IndexLoadMap::new();
+                    self.rewrite_stmts(b, &mut body_active);
+                    active.clear();
+                }
+                Stmt::Labeled(_, inner) => {
+                    active.clear();
+                    let mut inner_active = IndexLoadMap::new();
+                    self.rewrite_stmts(std::slice::from_mut(inner.as_mut()), &mut inner_active);
+                    active.clear();
+                }
+                Stmt::Switch(disc, cases) => {
+                    self.rewrite_expr(disc, active);
+                    for case in cases {
+                        let mut case_active = IndexLoadMap::new();
+                        self.rewrite_stmts(case.body_mut(), &mut case_active);
+                    }
+                    active.clear();
+                }
+                Stmt::TryCatch { body, handler, .. } => {
+                    active.clear();
+                    let mut b_active = IndexLoadMap::new();
+                    self.rewrite_stmts(body, &mut b_active);
+                    let mut h_active = IndexLoadMap::new();
+                    self.rewrite_stmts(handler, &mut h_active);
+                    active.clear();
+                }
+            }
+        }
+    }
+}
+
+/// Eliminates redundant straight-line and `if`-guarded same-index array loads
+/// (`f = e[v]; if (f !== null) { ... e[v].$v ... }` -> `f.$v`), invalidating strictly on any
+/// write to `f`/`e`/`v`, any heap write (`AssignTarget::Index`/`Member`), any call/`new`/`raw`,
+/// or loop/`switch`/`try` boundary.
+pub(in super::super) fn cse_straight_line_index_loads(
+    body: &mut [Stmt],
+    local_names: &HashSet<String>,
+) -> bool {
+    if local_names.is_empty() || !any_local_expr_in_stmts(body, |e| matches!(e, Expr::Index(..))) {
+        return false;
+    }
+    let rw = scan_local_rw_usage(body, Some(local_names));
+    if rw.has_raw {
+        return false;
+    }
+    let trackable: HashSet<String> = local_names
+        .iter()
+        .filter(|name| {
+            rw.usage
+                .get(*name)
+                .is_none_or(|u| !u.in_closure && !u.shadowed)
+        })
+        .cloned()
+        .collect();
+    if trackable.is_empty() {
+        return false;
+    }
+    let mut cse = IndexLoadCse {
+        trackable: &trackable,
+        changed: false,
+    };
+    let mut active = IndexLoadMap::new();
+    cse.rewrite_stmts(body, &mut active);
+    cse.changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -742,6 +1124,180 @@ mod tests {
         assert!(
             js.contains("while (cond)") && js.contains("a = n[s];"),
             "loop-mutated key must NOT fold to pre-loop value:\n{js}"
+        );
+    }
+
+    #[test]
+    fn cse_straight_line_index_loads_reuses_cached_elem_and_fails_closed() {
+        let run_cse = |params: &[&str], body: Vec<Stmt>| -> String {
+            let mut decl = Stmt::FunctionDecl {
+                name: "f".to_owned(),
+                params: params.iter().map(|s| (*s).to_owned()).collect(),
+                body,
+            };
+            if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
+                let (locals, _) = collect_fn_locals(params, body);
+                cse_straight_line_index_loads(body, &locals);
+            }
+            jsast::stmt_to_string(&decl)
+        };
+
+        // 1. Positive: `f = e[v]; if (f !== null) { return e[v].$v; }` -> `return f.$v;`.
+        let js_ok = run_cse(
+            &["e", "v"],
+            vec![
+                jsast::lets(vec![("f".to_owned(), None)]),
+                jsast::assign_stmt(
+                    AssignTarget::ident("f"),
+                    jsast::index(jsast::id("e"), jsast::id("v")),
+                ),
+                Stmt::If(
+                    jsast::binary(BinOp::StrictNe, jsast::id("f"), Expr::Null),
+                    vec![Stmt::Return(Some(jsast::member(
+                        jsast::index(jsast::id("e"), jsast::id("v")),
+                        "$v",
+                    )))],
+                    None,
+                ),
+                Stmt::Return(Some(Expr::Null)),
+            ],
+        );
+        assert!(
+            js_ok.contains("return f.$v;") && js_ok.matches("e[v]").count() == 1,
+            "expected redundant e[v] inside `if (f !== null)` to reuse `f`:\n{js_ok}"
+        );
+
+        // 2. Negative: intervening call invalidates cached `e[v]`.
+        let js_call = run_cse(
+            &["e", "v"],
+            vec![
+                jsast::lets(vec![("f".to_owned(), None)]),
+                jsast::assign_stmt(
+                    AssignTarget::ident("f"),
+                    jsast::index(jsast::id("e"), jsast::id("v")),
+                ),
+                Stmt::If(
+                    jsast::binary(BinOp::StrictNe, jsast::id("f"), Expr::Null),
+                    vec![
+                        jsast::expr_stmt(jsast::call(jsast::id("mutate"), vec![])),
+                        Stmt::Return(Some(jsast::member(
+                            jsast::index(jsast::id("e"), jsast::id("v")),
+                            "$v",
+                        ))),
+                    ],
+                    None,
+                ),
+            ],
+        );
+        assert!(
+            js_call.contains("e[v].$v"),
+            "intervening call must invalidate cached array load:\n{js_call}"
+        );
+
+        // 3. Negative: intervening heap write invalidates cached `e[v]`.
+        let js_write = run_cse(
+            &["e", "other", "v"],
+            vec![
+                jsast::lets(vec![("f".to_owned(), None)]),
+                jsast::assign_stmt(
+                    AssignTarget::ident("f"),
+                    jsast::index(jsast::id("e"), jsast::id("v")),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::index(jsast::id("other"), jsast::id("v")),
+                    Expr::Null,
+                ),
+                Stmt::Return(Some(jsast::index(jsast::id("e"), jsast::id("v")))),
+            ],
+        );
+        assert!(
+            js_write.contains("return e[v];"),
+            "intervening index store must invalidate cached array load:\n{js_write}"
+        );
+
+        // 4. Negative: modifying index `v` invalidates cached `e[v]`.
+        let js_idx = run_cse(
+            &["e", "v"],
+            vec![
+                jsast::lets(vec![("f".to_owned(), None)]),
+                jsast::assign_stmt(
+                    AssignTarget::ident("f"),
+                    jsast::index(jsast::id("e"), jsast::id("v")),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("v"),
+                    jsast::binary(BinOp::Add, jsast::id("v"), jsast::num(1.0)),
+                ),
+                Stmt::Return(Some(jsast::index(jsast::id("e"), jsast::id("v")))),
+            ],
+        );
+        assert!(
+            js_idx.contains("return e[v];"),
+            "reassigned index `v` must invalidate cached `e[v]`:\n{js_idx}"
+        );
+
+        // 5. Negative: `e[v | 0]` and `e[v >>> 0]` differ for negative `v` and must not alias.
+        let js_wrap = run_cse(
+            &["e", "v"],
+            vec![
+                jsast::lets(vec![("f".to_owned(), None)]),
+                jsast::assign_stmt(
+                    AssignTarget::ident("f"),
+                    jsast::index(
+                        jsast::id("e"),
+                        jsast::binary(BinOp::BitOr, jsast::id("v"), jsast::num(0.0)),
+                    ),
+                ),
+                Stmt::Return(Some(jsast::index(
+                    jsast::id("e"),
+                    jsast::binary(BinOp::UShr, jsast::id("v"), jsast::num(0.0)),
+                ))),
+            ],
+        );
+        assert!(
+            js_wrap.contains("e[v >>> 0]"),
+            "`e[v | 0]` must not alias `e[v >>> 0]`:\n{js_wrap}"
+        );
+
+        // 6. Negative: method call `e[v](1)` binds `this = e` and must not become `f(1)`.
+        let js_method = run_cse(
+            &["e", "v"],
+            vec![
+                jsast::lets(vec![("f".to_owned(), None)]),
+                jsast::assign_stmt(
+                    AssignTarget::ident("f"),
+                    jsast::index(jsast::id("e"), jsast::id("v")),
+                ),
+                Stmt::Return(Some(jsast::call(
+                    jsast::index(jsast::id("e"), jsast::id("v")),
+                    vec![jsast::num(1.0)],
+                ))),
+            ],
+        );
+        assert!(
+            js_method.contains("e[v](1)"),
+            "method call `e[v](1)` must preserve receiver `e`:\n{js_method}"
+        );
+
+        // 7. Negative: array spread `[...iter]` can invoke `Symbol.iterator` and mutate `e[v]`.
+        let js_spread = run_cse(
+            &["e", "v", "iter"],
+            vec![
+                jsast::lets(vec![("f".to_owned(), None), ("a".to_owned(), None)]),
+                jsast::assign_stmt(
+                    AssignTarget::ident("f"),
+                    jsast::index(jsast::id("e"), jsast::id("v")),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("a"),
+                    Expr::Array(vec![ArgOrElem::Spread(jsast::id("iter"))]),
+                ),
+                Stmt::Return(Some(jsast::index(jsast::id("e"), jsast::id("v")))),
+            ],
+        );
+        assert!(
+            js_spread.contains("return e[v];"),
+            "array spread must invalidate cached `e[v]`:\n{js_spread}"
         );
     }
 }

@@ -31,7 +31,7 @@ pub(super) use field_refs::{
     apply_pending_field_slot_borrows, canonicalize_field_ref_deps, compute_safe_field_ref_params,
     extract_func_field_ref_param_summaries, solve_safe_field_ref_params_from_summaries,
     FieldRefCallDep, FieldRefParamSummary, FieldRefUse, FieldSlotKey, FnRefUses,
-    PendingFieldSlotBorrow,
+    PendingFieldSlotBorrow, SlotArgKey,
 };
 #[cfg(test)]
 pub(super) use scanner::scan_func_for_boxes;

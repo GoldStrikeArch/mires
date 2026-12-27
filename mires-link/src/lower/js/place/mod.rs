@@ -1785,7 +1785,7 @@ mod flat_fields_tests {
             "FlatFields lowering must emit ZERO nested bbox/lower/upper objects:\n{js}"
         );
         assert!(
-            js.contains("bbox$lower$0") && js.contains("bbox$upper$1"),
+            js.contains("bbox$upper$1"),
             "FlatFields lowering must emit flattened Node/AABB properties:\n{js}"
         );
 

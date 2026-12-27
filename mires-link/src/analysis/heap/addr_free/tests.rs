@@ -5711,3 +5711,275 @@ fn opkind_host_subtype_wrapped_agg_and_boxref_closure_oracle() {
         "needs_drop() HostBox::with_ref closure MUST fail closed"
     );
 }
+
+#[test]
+fn host_erase_and_value_copied_host_args_addr_free_for_primitives_and_str() {
+    use mires_jir_ssa::repr::FuncBuilder;
+    use mires_marker_abi::descriptor::{BindingRoot, Descriptor, JsOp, ReturnKind};
+    use mires_marker_abi::host::HostIntrinsic as H;
+    use mires_object::jir::semantic::{AbiSignature, HostPayload, ItemId, Signature};
+    use mires_object::jir::types::{
+        FloatWidth, IntWidth, JsFacts, JsShape, LayoutFacts, PointerForm, TypeDescriptor, TypeKind,
+    };
+    use std::num::NonZeroU64;
+
+    struct FailClosedOracle;
+    impl LocalAddrFreeOracle for FailClosedOracle {
+        fn pre_abi_arg_index(&self, _item: ItemId, arg_idx: usize) -> Option<usize> {
+            Some(arg_idx)
+        }
+        fn lookup_direct(&self, _: ItemId, _: StrId, _: usize) -> StdOpArgAddrMode {
+            StdOpArgAddrMode::MayObserveOrEscape
+        }
+        fn lookup_name(&self, _: &str, _: usize) -> StdOpArgAddrMode {
+            StdOpArgAddrMode::MayObserveOrEscape
+        }
+        fn lookup_unsize(&self, _: TypeId, _: TypeId, _: DefinitionId, _: bool) -> bool {
+            false
+        }
+        fn is_committed_fmt_kernel_arg_call(&self, _: &Op, _: ValueId) -> bool {
+            false
+        }
+    }
+
+    let mut interns = Interns::new();
+    let o0 = OriginId(0);
+    let nz1 = NonZeroU64::new(1).unwrap();
+    let nz4 = NonZeroU64::new(4).unwrap();
+    let nz8 = NonZeroU64::new(8).unwrap();
+
+    let s_erase = interns.intern_str(H::Erase.section_name());
+    let s_raw_to_js = interns.intern_str(H::RawToJs.section_name());
+    let extern_desc = Descriptor {
+        op: JsOp::Call {
+            root: BindingRoot::Global,
+            return_kind: ReturnKind::Plain,
+            variadic: false,
+        },
+        name: "console.log".to_owned(),
+        slots: BTreeMap::new(),
+    }
+    .encode();
+    let extern_body = extern_desc
+        .strip_prefix(mires_marker_abi::descriptor::PREFIX)
+        .expect("descriptor prefix");
+    let b_extern = interns.intern_bytes(extern_body.as_bytes());
+
+    let t_unit = TypeId(1);
+    let t_bool = TypeId(2);
+    let t_char = TypeId(3);
+    let t_u32 = TypeId(4);
+    let t_f64 = TypeId(5);
+    let t_str = TypeId(6);
+    let t_ref_str = TypeId(7);
+    let t_mut_ref_str = TypeId(8);
+    let t_ref_u32 = TypeId(9);
+    let t_jsval = TypeId(10);
+
+    interns.intern_type(TypeDescriptor {
+        id: t_unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(t_unit),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_bool,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, nz1),
+        js: JsFacts::plain(t_bool),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_char,
+        name: None,
+        kind: TypeKind::Char,
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(t_char),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(t_u32),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_f64,
+        name: None,
+        kind: TypeKind::Float(FloatWidth::F64),
+        layout: LayoutFacts::sized(8, nz8),
+        js: JsFacts::plain(t_f64),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_str,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, nz1),
+        js: JsFacts::plain(t_str),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_str,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::FatSlice),
+            ..JsFacts::plain(t_ref_str)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_mut_ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_str,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::FatSlice),
+            ..JsFacts::plain(t_mut_ref_str)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_ref_u32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_u32,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Slot),
+            ..JsFacts::plain(t_ref_u32)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_jsval,
+        name: None,
+        kind: TypeKind::Opaque,
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(t_jsval),
+    });
+
+    // 1. Direct classifier unit checks: type-aware `Erase` / `ObjLit` / `PropSet` pass on
+    //    `bool | char | Integer | Float | &str`, fail closed on `&u32`, `&mut str`, and `RawToJs`/`OpaqueToJs`.
+    for ty in [t_bool, t_char, t_u32, t_f64, t_ref_str] {
+        assert_eq!(
+            host_intrinsic_addr_free_arg_mode_for_ty(&interns.types, H::Erase, 0, Some(ty)),
+            StdOpArgAddrMode::NoAddrNoRet,
+            "HostIntrinsic::Erase on value-copied type {ty:?} must be NoAddrNoRet"
+        );
+        assert_eq!(
+            host_intrinsic_addr_free_arg_mode_for_ty(&interns.types, H::ObjLit, 0, Some(ty)),
+            StdOpArgAddrMode::NoAddrNoRet,
+            "HostIntrinsic::ObjLit on value-copied type {ty:?} must be NoAddrNoRet"
+        );
+    }
+    for ty in [t_ref_u32, t_mut_ref_str] {
+        assert_eq!(
+            host_intrinsic_addr_free_arg_mode_for_ty(&interns.types, H::Erase, 0, Some(ty)),
+            StdOpArgAddrMode::MayObserveOrEscape,
+            "HostIntrinsic::Erase on pointer/mut-ref type {ty:?} MUST fail closed"
+        );
+    }
+    for raw_intr in [H::RawToJs, H::OpaqueToJs, H::BoxNew] {
+        assert_eq!(
+            host_intrinsic_addr_free_arg_mode_for_ty(&interns.types, raw_intr, 0, Some(t_ref_str),),
+            StdOpArgAddrMode::MayObserveOrEscape,
+            "{raw_intr:?} MUST fail closed even on &str"
+        );
+    }
+    assert_eq!(
+        host_intrinsic_addr_free_arg_mode_for_ty(&interns.types, H::Erase, 0, None),
+        StdOpArgAddrMode::MayObserveOrEscape,
+        "HostIntrinsic::Erase with unknown arg type MUST fail closed"
+    );
+
+    // 2. End-to-end `local_view_is_addr_free` through `OpKind::Host` (`Erase`, `Extern`, `RawToJs`).
+    let run_host = |arg_ty: TypeId, payload: HostPayload| {
+        let mut fb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 960,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![arg_ty],
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+        );
+        let p = fb.param(arg_ty, o0);
+        let _ = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Host {
+                payload,
+                args: vec![p],
+            },
+            t_jsval,
+            o0,
+        );
+        fb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let func = fb.finish();
+        local_view_is_addr_free(
+            &func,
+            &interns.types,
+            &interns,
+            &BTreeSet::new(),
+            &FailClosedOracle,
+            p,
+        )
+    };
+
+    let erase_payload = HostPayload::Marker {
+        section: s_erase,
+        def: DefinitionId {
+            crate_id: 7,
+            local_hash: 961,
+        },
+        helpers: Vec::new(),
+    };
+    let raw_to_js_payload = HostPayload::Marker {
+        section: s_raw_to_js,
+        def: DefinitionId {
+            crate_id: 7,
+            local_hash: 962,
+        },
+        helpers: Vec::new(),
+    };
+    let extern_payload = HostPayload::Extern(b_extern);
+
+    assert!(
+        run_host(t_ref_str, erase_payload.clone()),
+        "HostIntrinsic::Erase(&str) must prove local_view_is_addr_free"
+    );
+    assert!(
+        run_host(t_ref_str, extern_payload.clone()),
+        "HostPayload::Extern(&str) must prove local_view_is_addr_free"
+    );
+    assert!(
+        !run_host(t_ref_u32, erase_payload),
+        "HostIntrinsic::Erase(&u32) MUST fail closed"
+    );
+    assert!(
+        !run_host(t_mut_ref_str, extern_payload.clone()),
+        "HostPayload::Extern(&mut str) MUST fail closed"
+    );
+    assert!(
+        !run_host(t_ref_u32, extern_payload),
+        "HostPayload::Extern(&u32) MUST fail closed"
+    );
+    assert!(
+        !run_host(t_ref_str, raw_to_js_payload),
+        "HostIntrinsic::RawToJs(&str) MUST fail closed"
+    );
+}

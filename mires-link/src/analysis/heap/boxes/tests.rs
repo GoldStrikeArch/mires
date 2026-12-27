@@ -4886,9 +4886,10 @@ fn field_slot_key_splits_ptr_by_pointee_and_ptr_opaque_fails_closed() {
     // 3. Fail-closed: `slot_ptr_edges` containing `(PtrOpaque, PtrAdt(def_a))` with `PtrAdt(def_a)`
     //    observed propagates backward to `PtrOpaque` and wildcard-boxes `BoxB` and `BoxU32`.
     let mut acc_edge = base;
-    acc_edge
-        .slot_ptr_edges
-        .insert((FieldSlotKey::PtrOpaque, FieldSlotKey::PtrAdt(def_a)));
+    acc_edge.slot_ptr_edges.insert((
+        FieldSlotKey::PtrOpaque,
+        FieldSlotKey::PtrAdt(def_a, super::SlotArgKey::None),
+    ));
     let plan_edge = acc_edge.finalize(mk_ctx());
     assert!(
         plan_edge.boxed_defs.contains(&def_box_b) && plan_edge.boxed_defs.contains(&def_box_u32),
@@ -5274,5 +5275,327 @@ fn identity_only_raw_parts_native_map_and_narrowed_sole_adt_only() {
     assert!(
         plan_wm.boxed_defs.contains(&schema_def),
         "Schema in needs_weakmap_box MUST force Schema into boxed_defs"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "builds generic PtrAdt wrapper TypeTable fixture and verifies 2-level isolation + PtrOpaque fail-closed"
+)]
+fn ptr_adt_generic_wrapper_slot_keys_isolate_distinct_payload_types() {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+        PinnedBoundary, PointerForm, StructMeta, TypeDescriptor, TypeKind,
+    };
+    use std::num::NonZeroU64;
+
+    let mut interns = Interns::new();
+    let nz4 = NonZeroU64::new(4).unwrap();
+    let nz8 = NonZeroU64::new(8).unwrap();
+    let s_rc_inner = interns.intern_str("RcInner");
+    let s_refcell = interns.intern_str("RefCell");
+    let s_cell = interns.intern_str("Cell");
+    let s_node_a = interns.intern_str("NodeA");
+    let s_node_b = interns.intern_str("NodeB");
+    let s_holder_a = interns.intern_str("HolderA");
+    let s_holder_b = interns.intern_str("HolderB");
+    let s_holder_cell_a = interns.intern_str("HolderCellA");
+    let s_holder_cell_b = interns.intern_str("HolderCellB");
+
+    let def_rc_inner = DefinitionId {
+        crate_id: 2,
+        local_hash: 10,
+    };
+    let def_refcell = DefinitionId {
+        crate_id: 2,
+        local_hash: 11,
+    };
+    let def_cell = DefinitionId {
+        crate_id: 2,
+        local_hash: 12,
+    };
+    let def_a = DefinitionId {
+        crate_id: 9,
+        local_hash: 1,
+    };
+    let def_b = DefinitionId {
+        crate_id: 9,
+        local_hash: 2,
+    };
+    let def_holder_a = DefinitionId {
+        crate_id: 9,
+        local_hash: 101,
+    };
+    let def_holder_b = DefinitionId {
+        crate_id: 9,
+        local_hash: 102,
+    };
+    let def_holder_cell_a = DefinitionId {
+        crate_id: 9,
+        local_hash: 103,
+    };
+    let def_holder_cell_b = DefinitionId {
+        crate_id: 9,
+        local_hash: 104,
+    };
+
+    let t_u32 = TypeId(1);
+    let t_i32 = TypeId(2);
+    let t_a = TypeId(3);
+    let t_b = TypeId(4);
+    let t_rc_a = TypeId(5);
+    let t_rc_b = TypeId(6);
+    let t_refcell_a = TypeId(7);
+    let t_refcell_b = TypeId(8);
+    let t_rc_refcell_a = TypeId(9);
+    let t_rc_refcell_b = TypeId(10);
+    let t_cell_u32 = TypeId(11);
+    let t_cell_i32 = TypeId(12);
+    let t_ptr_rc_a = TypeId(20);
+    let t_ptr_rc_b = TypeId(21);
+    let t_ptr_rc_refcell_a = TypeId(22);
+    let t_ptr_rc_refcell_b = TypeId(23);
+    let t_ptr_cell_u32 = TypeId(24);
+    let t_ptr_cell_i32 = TypeId(25);
+    let t_holder_a = TypeId(30);
+    let t_holder_b = TypeId(31);
+    let t_holder_cell_a = TypeId(32);
+    let t_holder_cell_b = TypeId(33);
+
+    let mk_struct = |id: TypeId,
+                     def: DefinitionId,
+                     name: mires_object::jir::interns::StrId,
+                     args: Vec<TypeId>,
+                     fields: Vec<TypeId>| TypeDescriptor {
+        id,
+        name: Some(name),
+        kind: TypeKind::Adt {
+            def,
+            args,
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name,
+                fields: IndexVec::from(
+                    fields
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, ty)| FieldDescriptor {
+                            key: FieldKey::Index(i as u32),
+                            ty,
+                            offset: (i as u64) * 4,
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, nz8),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            ..JsFacts::plain(id)
+        },
+    };
+    let mk_ptr = |id: TypeId, pointee: TypeId| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Slot),
+            ..JsFacts::plain(id)
+        },
+    };
+
+    interns.intern_type(TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(t_u32),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_i32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(t_i32),
+    });
+    interns.intern_type(mk_struct(t_a, def_a, s_node_a, vec![], vec![t_u32]));
+    interns.intern_type(mk_struct(t_b, def_b, s_node_b, vec![], vec![t_u32]));
+    interns.intern_type(mk_struct(
+        t_rc_a,
+        def_rc_inner,
+        s_rc_inner,
+        vec![t_a],
+        vec![t_a],
+    ));
+    interns.intern_type(mk_struct(
+        t_rc_b,
+        def_rc_inner,
+        s_rc_inner,
+        vec![t_b],
+        vec![t_b],
+    ));
+    interns.intern_type(mk_struct(
+        t_refcell_a,
+        def_refcell,
+        s_refcell,
+        vec![t_a],
+        vec![t_a],
+    ));
+    interns.intern_type(mk_struct(
+        t_refcell_b,
+        def_refcell,
+        s_refcell,
+        vec![t_b],
+        vec![t_b],
+    ));
+    interns.intern_type(mk_struct(
+        t_rc_refcell_a,
+        def_rc_inner,
+        s_rc_inner,
+        vec![t_refcell_a],
+        vec![t_refcell_a],
+    ));
+    interns.intern_type(mk_struct(
+        t_rc_refcell_b,
+        def_rc_inner,
+        s_rc_inner,
+        vec![t_refcell_b],
+        vec![t_refcell_b],
+    ));
+    interns.intern_type(mk_struct(
+        t_cell_u32,
+        def_cell,
+        s_cell,
+        vec![t_u32],
+        vec![t_u32],
+    ));
+    interns.intern_type(mk_struct(
+        t_cell_i32,
+        def_cell,
+        s_cell,
+        vec![t_i32],
+        vec![t_i32],
+    ));
+    interns.intern_type(mk_ptr(t_ptr_rc_a, t_rc_a));
+    interns.intern_type(mk_ptr(t_ptr_rc_b, t_rc_b));
+    interns.intern_type(mk_ptr(t_ptr_rc_refcell_a, t_rc_refcell_a));
+    interns.intern_type(mk_ptr(t_ptr_rc_refcell_b, t_rc_refcell_b));
+    interns.intern_type(mk_ptr(t_ptr_cell_u32, t_cell_u32));
+    interns.intern_type(mk_ptr(t_ptr_cell_i32, t_cell_i32));
+    interns.intern_type(mk_struct(
+        t_holder_a,
+        def_holder_a,
+        s_holder_a,
+        vec![],
+        vec![t_ptr_rc_a],
+    ));
+    interns.intern_type(mk_struct(
+        t_holder_b,
+        def_holder_b,
+        s_holder_b,
+        vec![],
+        vec![t_ptr_rc_b],
+    ));
+    interns.intern_type(mk_struct(
+        t_holder_cell_a,
+        def_holder_cell_a,
+        s_holder_cell_a,
+        vec![],
+        vec![t_ptr_rc_refcell_a],
+    ));
+    interns.intern_type(mk_struct(
+        t_holder_cell_b,
+        def_holder_cell_b,
+        s_holder_cell_b,
+        vec![],
+        vec![t_ptr_rc_refcell_b],
+    ));
+
+    let k_rc_a = super::field_refs::field_slot_key_of(&interns.types, t_ptr_rc_a);
+    let k_rc_b = super::field_refs::field_slot_key_of(&interns.types, t_ptr_rc_b);
+    let k_rc_refcell_a = super::field_refs::field_slot_key_of(&interns.types, t_ptr_rc_refcell_a);
+    let k_rc_refcell_b = super::field_refs::field_slot_key_of(&interns.types, t_ptr_rc_refcell_b);
+    let k_cell_u32 = super::field_refs::field_slot_key_of(&interns.types, t_ptr_cell_u32);
+    let k_cell_i32 = super::field_refs::field_slot_key_of(&interns.types, t_ptr_cell_i32);
+
+    assert_ne!(
+        k_rc_a, k_rc_b,
+        "*const RcInner<NodeA> and *const RcInner<NodeB> must have disjoint FieldSlotKeys"
+    );
+    assert_ne!(
+        k_rc_refcell_a, k_rc_refcell_b,
+        "2-level *const RcInner<RefCell<NodeA>> vs *const RcInner<RefCell<NodeB>> must have disjoint FieldSlotKeys"
+    );
+    assert_ne!(
+        k_cell_u32, k_cell_i32,
+        "*const Cell<u32> and *const Cell<i32> must have disjoint FieldSlotKeys"
+    );
+    assert!(k_rc_a.is_ptr() && k_rc_refcell_a.is_ptr() && k_cell_u32.is_ptr());
+
+    // End-to-end `BoxScanAcc::finalize`: observing `*const RcInner<NodeA>` and
+    // `*const RcInner<RefCell<NodeA>>` boxes ONLY `HolderA` and `HolderCellA`, leaving `HolderB`
+    // and `HolderCellB` unboxed, while `PtrOpaque` still fails closed and boxes all 4.
+    let mut base = BoxScanAcc::default();
+    for (k, holder_ty) in [
+        (k_rc_a, t_holder_a),
+        (k_rc_b, t_holder_b),
+        (k_rc_refcell_a, t_holder_cell_a),
+        (k_rc_refcell_b, t_holder_cell_b),
+    ] {
+        base.field_slot_containers.entry(k).or_default().record(
+            &interns.types,
+            None,
+            holder_ty,
+            &mut base.adt_inline_embeds,
+        );
+        base.ref_to_raw_slot_ptrs.insert(k);
+    }
+    base.observed_slot_ptrs.insert(k_rc_a);
+    base.observed_slot_ptrs.insert(k_rc_refcell_a);
+    let mk_ctx = || BoxFinalizeCtx {
+        typed_heap_enabled: true,
+        raw_alloc_reach: RawAllocReach::None,
+        byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+        has_fallback_fn: false,
+    };
+
+    let plan_iso = base.clone().finalize(mk_ctx());
+    assert!(
+        plan_iso.boxed_defs.contains(&def_holder_a)
+            && plan_iso.boxed_defs.contains(&def_holder_cell_a),
+        "HolderA and HolderCellA MUST be boxed when their PtrAdt keys are observed"
+    );
+    assert!(
+        !plan_iso.boxed_defs.contains(&def_holder_b)
+            && !plan_iso.boxed_defs.contains(&def_holder_cell_b),
+        "HolderB and HolderCellB MUST stay unboxed when only NodeA PtrAdt keys are observed"
+    );
+
+    let mut acc_opaque = base;
+    acc_opaque
+        .observed_slot_ptrs
+        .insert(FieldSlotKey::PtrOpaque);
+    let plan_opaque = acc_opaque.finalize(mk_ctx());
+    assert!(
+        plan_opaque.boxed_defs.contains(&def_holder_a)
+            && plan_opaque.boxed_defs.contains(&def_holder_b)
+            && plan_opaque.boxed_defs.contains(&def_holder_cell_a)
+            && plan_opaque.boxed_defs.contains(&def_holder_cell_b),
+        "PtrOpaque MUST fail closed and box all generic PtrAdt containers"
     );
 }

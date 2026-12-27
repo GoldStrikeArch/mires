@@ -21,7 +21,7 @@ use super::{
     PARTITION_HEAP_FACTS_SCHEMA,
 };
 use crate::analysis::heap::addr_free::AddrFreeUnsizeDep;
-use crate::analysis::heap::boxes::FieldSlotKey;
+use crate::analysis::heap::boxes::{FieldSlotKey, SlotArgKey};
 use crate::analysis::heap::containers::{DynDropFuncFacts, DynDropVtableFact, VtableDropDeps};
 use crate::analysis::heap::native_rc::RcFamilyEntry;
 use crate::analysis::heap::{NonAdtBoxKey, NonAdtElemKey, ZstKey};
@@ -33,7 +33,8 @@ use crate::analysis::heap::{NonAdtBoxKey, NonAdtElemKey, ZstKey};
 type WireNonAdtElemKey = (u8, u32, u64);
 type WireNonAdtBoxKey = (u8, u32, Vec<WireNonAdtElemKey>);
 type WireZstKey = (u8, u32);
-type WireFieldSlotKey = (u8, u32, u64);
+type WireSlotArgKey = (u8, u32, u32, u64);
+type WireFieldSlotKey = (u8, u32, u64, Option<WireSlotArgKey>);
 type WireBoxedSet = (
     Vec<u32>,
     Vec<WireNonAdtBoxKey>,
@@ -375,34 +376,97 @@ fn decode_zst_key(raw: WireZstKey, resolver: &WirePoolsResolver<'_>) -> Option<Z
     }
 }
 
+fn encode_slot_arg_key(arg: SlotArgKey, pools: &mut WirePoolsBuilder) -> WireSlotArgKey {
+    match arg {
+        SlotArgKey::None => (0, 0, 0, 0),
+        SlotArgKey::Int(w, false) => (1, encode_int_width(w), 0, 0),
+        SlotArgKey::Int(w, true) => (2, encode_int_width(w), 0, 0),
+        SlotArgKey::Float(w) => (3, encode_float_width(w), 0, 0),
+        SlotArgKey::Bool => (4, 0, 0, 0),
+        SlotArgKey::Char => (5, 0, 0, 0),
+        SlotArgKey::Str => (6, 0, 0, 0),
+        SlotArgKey::Slice => (7, 0, 0, 0),
+        SlotArgKey::Dyn(None) => (8, 0, 0, 0),
+        SlotArgKey::Dyn(Some(d)) => (9, pools.intern_def(d), 0, 0),
+        SlotArgKey::Adt(d, None) => (10, pools.intern_def(d), 0, 0),
+        SlotArgKey::Adt(d, Some(inner)) => (11, pools.intern_def(d), pools.intern_def(inner), 0),
+        SlotArgKey::Ptr => (12, 0, 0, 0),
+        SlotArgKey::Fn => (13, 0, 0, 0),
+        SlotArgKey::Tuple(n) => (14, 0, 0, n as u64),
+        SlotArgKey::Array(len) => (15, 0, 0, len),
+        SlotArgKey::Closure(d) => (16, pools.intern_def(d), 0, 0),
+        SlotArgKey::Foreign(d) => (17, pools.intern_def(d), 0, 0),
+        SlotArgKey::Opaque => (18, 0, 0, 0),
+    }
+}
+
+fn decode_slot_arg_key(
+    raw: WireSlotArgKey,
+    resolver: &WirePoolsResolver<'_>,
+) -> Option<SlotArgKey> {
+    let (tag, a, b, c) = raw;
+    match tag {
+        0 => Some(SlotArgKey::None),
+        1 => Some(SlotArgKey::Int(decode_int_width(a)?, false)),
+        2 => Some(SlotArgKey::Int(decode_int_width(a)?, true)),
+        3 => Some(SlotArgKey::Float(decode_float_width(a)?)),
+        4 => Some(SlotArgKey::Bool),
+        5 => Some(SlotArgKey::Char),
+        6 => Some(SlotArgKey::Str),
+        7 => Some(SlotArgKey::Slice),
+        8 => Some(SlotArgKey::Dyn(None)),
+        9 => Some(SlotArgKey::Dyn(Some(resolver.def(a)?))),
+        10 => Some(SlotArgKey::Adt(resolver.def(a)?, None)),
+        11 => Some(SlotArgKey::Adt(resolver.def(a)?, Some(resolver.def(b)?))),
+        12 => Some(SlotArgKey::Ptr),
+        13 => Some(SlotArgKey::Fn),
+        14 => Some(SlotArgKey::Tuple(usize::try_from(c).ok()?)),
+        15 => Some(SlotArgKey::Array(c)),
+        16 => Some(SlotArgKey::Closure(resolver.def(a)?)),
+        17 => Some(SlotArgKey::Foreign(resolver.def(a)?)),
+        18 => Some(SlotArgKey::Opaque),
+        _ => None,
+    }
+}
+
 fn encode_field_slot_key(key: FieldSlotKey, pools: &mut WirePoolsBuilder) -> WireFieldSlotKey {
     match key {
-        FieldSlotKey::Int(w, false) => (0, encode_int_width(w), 0),
-        FieldSlotKey::Int(w, true) => (1, encode_int_width(w), 0),
-        FieldSlotKey::Float(w) => (2, encode_float_width(w), 0),
-        FieldSlotKey::Bool => (3, 0, 0),
-        FieldSlotKey::Char => (4, 0, 0),
-        FieldSlotKey::Adt(d) => (5, pools.intern_def(d), 0),
-        FieldSlotKey::PtrStr => (6, 0, 0),
-        FieldSlotKey::PtrSlice => (7, 0, 0),
-        FieldSlotKey::PtrDyn => (8, 0, 0),
-        FieldSlotKey::PtrAdt(d) => (9, pools.intern_def(d), 0),
-        FieldSlotKey::FnPtr => (10, 0, 0),
-        FieldSlotKey::Tuple(n) => (11, 0, n as u64),
-        FieldSlotKey::Array(len) => (12, 0, len),
-        FieldSlotKey::Other => (13, 0, 0),
-        FieldSlotKey::PtrInt(w, false) => (14, encode_int_width(w), 0),
-        FieldSlotKey::PtrInt(w, true) => (15, encode_int_width(w), 0),
-        FieldSlotKey::PtrFloat(w) => (16, encode_float_width(w), 0),
-        FieldSlotKey::PtrBool => (17, 0, 0),
-        FieldSlotKey::PtrChar => (18, 0, 0),
-        FieldSlotKey::PtrFn => (19, 0, 0),
-        FieldSlotKey::PtrTuple(n) => (20, 0, n as u64),
-        FieldSlotKey::PtrArray(len) => (21, 0, len),
-        FieldSlotKey::PtrPtr => (22, 0, 0),
-        FieldSlotKey::PtrClosure(d) => (23, pools.intern_def(d), 0),
-        FieldSlotKey::PtrForeign(d) => (24, pools.intern_def(d), 0),
-        FieldSlotKey::PtrOpaque => (25, 0, 0),
+        FieldSlotKey::Int(w, false) => (0, encode_int_width(w), 0, None),
+        FieldSlotKey::Int(w, true) => (1, encode_int_width(w), 0, None),
+        FieldSlotKey::Float(w) => (2, encode_float_width(w), 0, None),
+        FieldSlotKey::Bool => (3, 0, 0, None),
+        FieldSlotKey::Char => (4, 0, 0, None),
+        FieldSlotKey::Adt(d, arg) => (
+            5,
+            pools.intern_def(d),
+            0,
+            Some(encode_slot_arg_key(arg, pools)),
+        ),
+        FieldSlotKey::PtrStr => (6, 0, 0, None),
+        FieldSlotKey::PtrSlice => (7, 0, 0, None),
+        FieldSlotKey::PtrDyn => (8, 0, 0, None),
+        FieldSlotKey::PtrAdt(d, arg) => (
+            9,
+            pools.intern_def(d),
+            0,
+            Some(encode_slot_arg_key(arg, pools)),
+        ),
+        FieldSlotKey::FnPtr => (10, 0, 0, None),
+        FieldSlotKey::Tuple(n) => (11, 0, n as u64, None),
+        FieldSlotKey::Array(len) => (12, 0, len, None),
+        FieldSlotKey::Other => (13, 0, 0, None),
+        FieldSlotKey::PtrInt(w, false) => (14, encode_int_width(w), 0, None),
+        FieldSlotKey::PtrInt(w, true) => (15, encode_int_width(w), 0, None),
+        FieldSlotKey::PtrFloat(w) => (16, encode_float_width(w), 0, None),
+        FieldSlotKey::PtrBool => (17, 0, 0, None),
+        FieldSlotKey::PtrChar => (18, 0, 0, None),
+        FieldSlotKey::PtrFn => (19, 0, 0, None),
+        FieldSlotKey::PtrTuple(n) => (20, 0, n as u64, None),
+        FieldSlotKey::PtrArray(len) => (21, 0, len, None),
+        FieldSlotKey::PtrPtr => (22, 0, 0, None),
+        FieldSlotKey::PtrClosure(d) => (23, pools.intern_def(d), 0, None),
+        FieldSlotKey::PtrForeign(d) => (24, pools.intern_def(d), 0, None),
+        FieldSlotKey::PtrOpaque => (25, 0, 0, None),
     }
 }
 
@@ -410,18 +474,24 @@ fn decode_field_slot_key(
     raw: WireFieldSlotKey,
     resolver: &WirePoolsResolver<'_>,
 ) -> Option<FieldSlotKey> {
-    let (tag, a, b) = raw;
+    let (tag, a, b, arg) = raw;
     match tag {
         0 => Some(FieldSlotKey::Int(decode_int_width(a)?, false)),
         1 => Some(FieldSlotKey::Int(decode_int_width(a)?, true)),
         2 => Some(FieldSlotKey::Float(decode_float_width(a)?)),
         3 => Some(FieldSlotKey::Bool),
         4 => Some(FieldSlotKey::Char),
-        5 => Some(FieldSlotKey::Adt(resolver.def(a)?)),
+        5 => Some(FieldSlotKey::Adt(
+            resolver.def(a)?,
+            decode_slot_arg_key(arg?, resolver)?,
+        )),
         6 => Some(FieldSlotKey::PtrStr),
         7 => Some(FieldSlotKey::PtrSlice),
         8 => Some(FieldSlotKey::PtrDyn),
-        9 => Some(FieldSlotKey::PtrAdt(resolver.def(a)?)),
+        9 => Some(FieldSlotKey::PtrAdt(
+            resolver.def(a)?,
+            decode_slot_arg_key(arg?, resolver)?,
+        )),
         10 => Some(FieldSlotKey::FnPtr),
         11 => Some(FieldSlotKey::Tuple(usize::try_from(b).ok()?)),
         12 => Some(FieldSlotKey::Array(b)),

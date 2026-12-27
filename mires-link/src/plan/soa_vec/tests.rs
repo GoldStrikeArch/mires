@@ -14343,3 +14343,472 @@ fn soa_all_native_typed_array_columns_and_u32_newtypes_execute_without_ushr_in_n
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn primitive_two_tuple_vec_selects_soa_and_slice_sort_fails_closed() {
+    let run_case = |elem_width: IntWidth,
+                    is_float: bool,
+                    sort_references_tuple_slice: bool,
+                    escape_tuple_ref: bool|
+     -> SoaPlan {
+        let mut interns = Interns::new();
+        let t_unit = TypeId(0);
+        let t_elem = TypeId(1);
+        let t_tuple = TypeId(2);
+        let t_vec = TypeId(3);
+        let t_slice = TypeId(4);
+        let t_ref_slice = TypeId(5);
+        let t_mut_slice = TypeId(6);
+        let t_ref_tuple = TypeId(7);
+        let t_ref_elem = TypeId(8);
+        let t_other = TypeId(9);
+        let t_mut_other_slice = TypeId(10);
+        let t_other_slice = TypeId(11);
+        let t_ref_vec = TypeId(12);
+
+        let s_vec = interns.intern_str("Vec");
+        let s_new = interns.intern_str("vec_new_tuple");
+        let s_as_slice = interns.intern_str("vec_as_slice_tuple");
+        let s_use = interns.intern_str("use_tuple_vec");
+        let s_sort = interns.intern_str("slice_sort_helper");
+        let s_ext = interns.intern_str("ext_sink");
+
+        let mk_prim = |id: TypeId, kind: TypeKind, size: u64| {
+            let mut js = base_facts(id);
+            if let TypeKind::Integer { signed, width } = kind {
+                js.shape = JsShape::Int(IntFacts { signed, width });
+            }
+            TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: if size == 0 {
+                    LayoutFacts::zst()
+                } else {
+                    LayoutFacts::sized(size, std::num::NonZeroU64::new(size).unwrap())
+                },
+                js,
+            }
+        };
+        interns
+            .types
+            .insert(mk_prim(t_unit, TypeKind::Tuple(Vec::new()), 0));
+        let (elem_kind, elem_bytes) = if is_float {
+            (
+                TypeKind::Float(mires_object::jir::types::FloatWidth::F64),
+                8,
+            )
+        } else {
+            (
+                TypeKind::Integer {
+                    signed: false,
+                    width: elem_width,
+                },
+                u64::from(elem_width.bits() / 8),
+            )
+        };
+        interns.types.insert(mk_prim(t_elem, elem_kind, elem_bytes));
+        interns.types.insert(mk_prim(
+            t_other,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+        ));
+        let mut tuple_js = base_facts(t_tuple);
+        tuple_js.is_indirect = true;
+        tuple_js.needs_clone = true;
+        tuple_js.shape = JsShape::PositionalFields(IndexVec::from(vec![
+            FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: t_elem,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Index(1),
+                ty: t_elem,
+                offset: elem_bytes,
+            },
+        ]));
+        interns.types.insert(TypeDescriptor {
+            id: t_tuple,
+            name: None,
+            kind: TypeKind::Tuple(vec![t_elem, t_elem]),
+            layout: LayoutFacts::sized(
+                elem_bytes * 2,
+                std::num::NonZeroU64::new(elem_bytes).unwrap(),
+            ),
+            js: tuple_js,
+        });
+        let mut vec_js = base_facts(t_vec);
+        vec_js.is_indirect = true;
+        vec_js.needs_clone = true;
+        interns.types.insert(TypeDescriptor {
+            id: t_vec,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 500,
+                },
+                args: vec![t_tuple],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+            js: vec_js,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_slice,
+            name: None,
+            kind: TypeKind::Slice(t_tuple),
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(elem_bytes).unwrap()),
+            js: base_facts(t_slice),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_other_slice,
+            name: None,
+            kind: TypeKind::Slice(t_other),
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
+            js: base_facts(t_other_slice),
+        });
+        let add_ref = |interns: &mut Interns,
+                       id: TypeId,
+                       pointee: TypeId,
+                       mutable: bool,
+                       form: PointerForm| {
+            let mut d = TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference { pointee, mutable },
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+                js: base_facts(id),
+            };
+            d.js.shape = JsShape::Pointer(form);
+            interns.types.insert(d);
+        };
+        add_ref(
+            &mut interns,
+            t_ref_slice,
+            t_slice,
+            false,
+            PointerForm::FatSlice,
+        );
+        add_ref(
+            &mut interns,
+            t_mut_slice,
+            t_slice,
+            true,
+            PointerForm::FatSlice,
+        );
+        add_ref(&mut interns, t_ref_tuple, t_tuple, false, PointerForm::Thin);
+        add_ref(&mut interns, t_ref_elem, t_elem, false, PointerForm::Slot);
+        add_ref(&mut interns, t_ref_vec, t_vec, false, PointerForm::Thin);
+        add_ref(
+            &mut interns,
+            t_mut_other_slice,
+            t_other_slice,
+            true,
+            PointerForm::FatSlice,
+        );
+
+        let use_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 10,
+                local_hash: 1,
+            },
+            instantiation: 0,
+        };
+        let sort_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 10,
+                local_hash: 2,
+            },
+            instantiation: 0,
+        };
+        let mut ub = FuncBuilder::new(
+            use_id,
+            Signature {
+                arguments: Vec::new(),
+                result: t_elem,
+                abi: AbiSignature::default(),
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let v = ub.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 10,
+                            local_hash: 3,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_new,
+                },
+                args: Vec::new(),
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+            },
+            t_vec,
+            OriginId(0),
+        );
+        let v_ref = ub.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(v),
+                path: Vec::new(),
+                mutable: false,
+            },
+            t_ref_vec,
+            OriginId(0),
+        );
+        let sl = ub.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 10,
+                            local_hash: 4,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_as_slice,
+                },
+                args: vec![v_ref],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+            },
+            t_ref_slice,
+            OriginId(0),
+        );
+        let f0_ref = ub.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(sl),
+                path: vec![
+                    Proj::Deref,
+                    Proj::ConstantIndex {
+                        offset: 0,
+                        min_length: 1,
+                        from_end: false,
+                    },
+                    Proj::Field {
+                        field: 0,
+                        ty: t_elem,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_elem,
+            OriginId(0),
+        );
+        let f1_ref = ub.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(sl),
+                path: vec![
+                    Proj::Deref,
+                    Proj::ConstantIndex {
+                        offset: 0,
+                        min_length: 1,
+                        from_end: false,
+                    },
+                    Proj::Field {
+                        field: 1,
+                        ty: t_elem,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_elem,
+            OriginId(0),
+        );
+        let _v0 = ub.op(e, OpKind::Deref(f0_ref), t_elem, OriginId(0));
+        let v1 = ub.op(e, OpKind::Deref(f1_ref), t_elem, OriginId(0));
+        if escape_tuple_ref {
+            let elem_ref = ub.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(sl),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::ConstantIndex {
+                            offset: 0,
+                            min_length: 1,
+                            from_end: false,
+                        },
+                    ],
+                    mutable: false,
+                },
+                t_ref_tuple,
+                OriginId(0),
+            );
+            ub.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Foreign {
+                        definition: DefinitionId {
+                            crate_id: 99,
+                            local_hash: 1,
+                        },
+                        symbol: s_ext,
+                    },
+                    args: vec![elem_ref],
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                OriginId(0),
+            );
+        }
+        ub.terminate(e, RTerm::Return(Some(v1)));
+        let use_func = ub.finish();
+
+        // Unrelated SliceSort carrying by-value `(elem, elem)` vs SliceSort on `&mut [(elem, elem)]`.
+        let sort_arg_ty = if sort_references_tuple_slice {
+            t_mut_slice
+        } else {
+            t_mut_other_slice
+        };
+        let mut sb = FuncBuilder::new(
+            sort_id,
+            Signature {
+                arguments: vec![sort_arg_ty],
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+        );
+        let _sp = sb.param(sort_arg_ty, OriginId(0));
+        if !sort_references_tuple_slice {
+            let c0 = sb.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: if is_float { IntWidth::W64 } else { elem_width },
+                }),
+                t_elem,
+                OriginId(0),
+            );
+            let _by_val = sb.op(
+                e,
+                OpKind::Aggregate {
+                    ty: t_tuple,
+                    variant: 0,
+                    fields: vec![c0, c0],
+                    active_field: None,
+                },
+                t_tuple,
+                OriginId(0),
+            );
+        }
+        sb.terminate(e, RTerm::Return(None));
+        let sort_func = sb.finish();
+
+        let interns_arc = std::sync::Arc::new(interns);
+        let mk_item = |name: &str, id: ItemId, sem: BodySemantic, sig: Signature| LinkItem {
+            name: JsName::new(name.to_owned()),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: name.to_owned(),
+            crate_name: "test".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: crate::item::LinkJir::from_decoded(
+                ItemSummary::synthetic_available(JsName::new(name.to_owned()), Some(id)),
+                Body::Function(crate::jir::semantic::FnBody {
+                    item: id,
+                    signature: sig,
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                    semantic: sem,
+                }),
+                crate::jir::origin::OriginTable::empty(StrId(0)),
+                std::sync::Arc::clone(&interns_arc),
+            ),
+        };
+        let use_name = JsName::new(interns_arc.str(s_use).unwrap().to_owned());
+        let sort_name = JsName::new(interns_arc.str(s_sort).unwrap().to_owned());
+        let mut table = BTreeMap::new();
+        table.insert(
+            use_name.clone(),
+            mk_item(
+                use_name.as_str(),
+                use_id,
+                BodySemantic::Ordinary,
+                use_func.sig.clone(),
+            ),
+        );
+        table.insert(
+            sort_name.clone(),
+            mk_item(
+                sort_name.as_str(),
+                sort_id,
+                BodySemantic::Standard(StandardOperation::SliceSort),
+                sort_func.sig.clone(),
+            ),
+        );
+        let mut funcs = BTreeMap::new();
+        funcs.insert(use_name.clone(), Ok(use_func));
+        funcs.insert(sort_name.clone(), Ok(sort_func));
+        let live = BTreeSet::from([use_name, sort_name]);
+        let repr_bodies: BTreeMap<JsName, ()> = BTreeMap::new();
+        let opts = Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let heap = enabled_heap(None);
+        plan(&table, &funcs, &repr_bodies, &live, &opts, &heap)
+    };
+
+    // 1. Positives: `Vec<(usize/u32, usize/u32)>` and `Vec<(f64, f64)>` select 2-column tuple SoA
+    //    even when an unrelated `SliceSort` has a by-value tuple local.
+    let plan_u32 = run_case(IntWidth::W32, false, false, false);
+    let layout_u32 = plan_u32
+        .layouts
+        .get(&TypeId(2))
+        .expect("Vec<(u32, u32)> must select SoA");
+    assert_eq!(
+        layout_u32.root.kind,
+        SoaAggregateKind::Tuple { total_fields: 2 }
+    );
+    assert_eq!(layout_u32.fields.len(), 2);
+    assert_eq!(layout_u32.fields[SoaColIdx(0)].col_name, "f0");
+    assert_eq!(layout_u32.fields[SoaColIdx(0)].scalar, SoaScalar::U32);
+    assert_eq!(layout_u32.fields[SoaColIdx(1)].col_name, "f1");
+    assert_eq!(layout_u32.fields[SoaColIdx(1)].scalar, SoaScalar::U32);
+
+    let plan_f64 = run_case(IntWidth::W64, true, false, false);
+    let layout_f64 = plan_f64
+        .layouts
+        .get(&TypeId(2))
+        .expect("Vec<(f64, f64)> must select SoA");
+    assert_eq!(layout_f64.fields[SoaColIdx(0)].scalar, SoaScalar::F64);
+    assert_eq!(layout_f64.fields[SoaColIdx(1)].scalar, SoaScalar::F64);
+
+    // 2. Fail closed: `SliceSort` over `&mut [(u32, u32)]` disqualifies tuple SoA.
+    assert!(
+        run_case(IntWidth::W32, false, true, false).is_empty(),
+        "SliceSort on &mut [(u32, u32)] must fail closed"
+    );
+
+    // 3. Fail closed: escaping `&(u32, u32)` to a foreign callee disqualifies tuple SoA.
+    assert!(
+        run_case(IntWidth::W32, false, false, true).is_empty(),
+        "escaping &(u32, u32) must fail closed"
+    );
+}

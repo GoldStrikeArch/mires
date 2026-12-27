@@ -441,6 +441,8 @@ struct StageB1Committed {
     o_range_comparisons: u64,
     repr_report: Option<super::report::ReprBlock>,
     committed_iter_types: BTreeSet<mires_object::jir::TypeId>,
+    committed_collections:
+        BTreeMap<mires_object::jir::TypeId, crate::lower::semantic_ops::map::NativeCollectionKind>,
     fat_str_opt: FatStrOptCtx,
     str_region: InstalledStrRegion,
     react_report: Option<mires_jsast::artifact::ReactArtifactReport>,
@@ -454,6 +456,7 @@ impl StageB1Committed {
             o_range_comparisons: 0,
             repr_report: None,
             committed_iter_types: BTreeSet::new(),
+            committed_collections: BTreeMap::new(),
             fat_str_opt: FatStrOptCtx::default(),
             str_region,
             react_report: None,
@@ -528,6 +531,7 @@ impl<'a> Speculation<'a> {
         } = self;
         let repr_report = repr.report_block();
         let committed_iter_types = repr.outcome().committed_iter_types.clone();
+        let committed_collections = repr.outcome().committed_collections().clone();
         drop(effects);
         drop(repr);
         let world = world.commit();
@@ -539,6 +543,7 @@ impl<'a> Speculation<'a> {
                 o_range_comparisons,
                 repr_report,
                 committed_iter_types,
+                committed_collections,
                 fat_str_opt,
                 str_region,
                 react_report: react_report.map(AtEpoch::into_inner),
@@ -643,6 +648,7 @@ impl<'a> BaselinePlans<'a> {
     fn into_committed(self) -> (LinkWorld<'a>, StageB1Committed, StageB2) {
         let repr_report = self.repr.report_block();
         let committed_iter_types = self.repr.outcome().committed_iter_types.clone();
+        let committed_collections = self.repr.outcome().committed_collections().clone();
         drop(self.effects);
         drop(self.repr);
         (
@@ -653,6 +659,7 @@ impl<'a> BaselinePlans<'a> {
                 o_range_comparisons: self.o_range_comparisons,
                 repr_report,
                 committed_iter_types,
+                committed_collections,
                 fat_str_opt: self.fat_str_opt,
                 str_region: self.str_region,
                 react_report: None,
@@ -2916,6 +2923,7 @@ impl<'a> PhaseCLowered<'a> {
                         soa: Some(&self.result.final_soa_plan),
                         native_map_iters: (!committed_iter_types.is_empty())
                             .then_some(committed_iter_types),
+                        committed_collections: Some(&self.stage_b1.committed_collections),
                         string_capacity_observed: Some(self.core.heap.string_capacity_observed()),
                     },
                 )
@@ -3467,13 +3475,18 @@ impl LaneCore<'_> {
         }
         self.indexes.heap_state.heap.set_utf16_str_enabled(true);
         if repr.allows_native_repr() && PassConfig::from_opts(self.opts).native_representations() {
-            let repr_live = crate::analysis::heap::filter_live_for_repr(
+            let mut repr_live = crate::analysis::heap::filter_live_for_repr(
                 table,
                 funcs.as_map(),
                 live,
                 self.opts,
                 self.indexes.heap(),
             );
+            for name in repr.outcome().touched.iter() {
+                if live.contains(name) {
+                    repr_live.insert(name.clone());
+                }
+            }
             let repr_cx = crate::plan::native_types::ReprCx {
                 opts: self.opts,
                 drop_glue: &self.indexes.drop_glue,
@@ -3487,20 +3500,21 @@ impl LaneCore<'_> {
                 repr.outcome(),
             );
             let cur = repr.outcome();
-            if !cur.is_compatible_post_o_upgrade(&new_repr) {
+            if cur.is_compatible_post_o_upgrade(&new_repr) {
+                let out = repr.outcome_mut();
+                for (name, ssa_func) in &new_repr.ssa_bodies {
+                    if !out.ssa_bodies.contains_key(name) {
+                        funcs.replace_ok(name.clone(), ssa_func.clone());
+                    }
+                }
+                let mut merged_touched = std::mem::take(&mut out.touched);
+                merged_touched.extend(new_repr.touched.iter().cloned());
+                *out = new_repr;
+                out.touched = merged_touched;
+            } else if crate::analysis::utf16_str::repr_needs_utf16_str_upgrade(table, cur, &plan) {
                 self.indexes.heap_state.heap.disable_utf16_str();
                 return;
             }
-            let out = repr.outcome_mut();
-            for (name, ssa_func) in &new_repr.ssa_bodies {
-                if !out.ssa_bodies.contains_key(name) {
-                    funcs.replace_ok(name.clone(), ssa_func.clone());
-                }
-            }
-            let mut merged_touched = std::mem::take(&mut out.touched);
-            merged_touched.extend(new_repr.touched.iter().cloned());
-            *out = new_repr;
-            out.touched = merged_touched;
         }
         crate::analysis::utf16_str::install_utf16_str_stub_bodies(
             &plan,

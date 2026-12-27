@@ -35,7 +35,9 @@ pub(super) use solver::{
     solve_offset0_only_params_from_summaries,
 };
 #[cfg(test)]
-pub(super) use std_op::host_intrinsic_addr_free_arg_mode;
+pub(super) use std_op::{
+    host_intrinsic_addr_free_arg_mode, host_intrinsic_addr_free_arg_mode_for_ty,
+};
 pub(crate) use std_op::{
     is_ever_intercepted_std_op, std_op_addr_free_arg_mode, std_op_deep_param0_addr_mode,
 };

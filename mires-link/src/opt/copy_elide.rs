@@ -4,16 +4,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use mires_jir_ssa::bitset::BitSet;
+use mires_object::jir::interns::Interns;
 
 use crate::jir::repr::{
     BlockTarget, Carrier, CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
 };
 use crate::jir::semantic::{
-    BinaryOp, CallSemantic, CastKind, DropGlue, StandardOperation, TypeId, UnaryOp,
+    BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, StandardOperation, TypeId, UnaryOp,
 };
 use crate::jir::types::{
-    AdtKind, AllocatorIdentity, FieldIdx, FieldKey, PinnedBoundary, RepresentationCandidate,
-    TypeKind, VariantIdx,
+    AdtKind, AllocatorIdentity, EnumRepr, FieldIdx, FieldKey, PinnedBoundary, PointerForm,
+    RepresentationCandidate, SpecializedEnumRepr, TypeKind, VariantIdx,
 };
 use crate::jir::TypeTable;
 use crate::lower::fuse::{op_purity, Purity};
@@ -710,6 +711,17 @@ pub(crate) fn compute_disjoint_field_ok(
                     }
                     handled = true;
                 }
+                OpKind::Drop {
+                    root: Root::Value(base),
+                    path,
+                    glue: DropGlue::None,
+                } if path.is_empty() => {
+                    let bi = base.0 as usize;
+                    if bi < n_values {
+                        plain_use_count[bi] += 1;
+                    }
+                    handled = true;
+                }
                 OpKind::Field {
                     base,
                     variant,
@@ -1194,15 +1206,358 @@ pub(crate) fn check_barrier_free_from_cfg(
     Some(Some(reach_end))
 }
 
+/// Returns `true` iff `tree` is a fieldless `none_variant` constant of a primitive-niche enum
+/// (`NullNiche`, `SentinelNiche`, or `ZeroNicheU32`). Such constants lower to immutable JS
+/// primitives (`null`, `$sn`, `0`) rather than hoisted mutable objects.
+fn is_primitive_none_variant_const(table: &TypeTable, ty: TypeId, tree: &ConstTree) -> bool {
+    let ConstTree::Variant { variant, fields } = tree else {
+        return false;
+    };
+    if !fields.is_empty() {
+        return false;
+    }
+    matches!(
+        table.enum_repr(table.peeled(ty)),
+        Some(EnumRepr::Specialized(
+            SpecializedEnumRepr::NullNiche { none_variant, .. }
+                | SpecializedEnumRepr::SentinelNiche { none_variant, .. }
+                | SpecializedEnumRepr::ZeroNicheU32 { none_variant, .. }
+        )) if *variant == none_variant
+    )
+}
+
+fn is_pure_between_take_and_store(kind: &OpKind) -> bool {
+    matches!(
+        kind,
+        OpKind::Const(_)
+            | OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Field { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::VtableEq { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Drop {
+                glue: DropGlue::None,
+                ..
+            }
+    )
+}
+
+fn peel_ptr_in_func(
+    func: &Func,
+    def_site: &[Option<(RBlockId, usize)>],
+    mut v: ValueId,
+) -> ValueId {
+    for _ in 0..8 {
+        let Some((bb, oi)) = def_site.get(v.0 as usize).copied().flatten() else {
+            break;
+        };
+        match func.blocks[bb].plain_ops[oi].kind {
+            OpKind::Copy(inner)
+            | OpKind::Move(inner)
+            | OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                v: inner,
+                ..
+            } => v = inner,
+            _ => break,
+        }
+    }
+    v
+}
+
+fn same_ptr_in_func(
+    func: &Func,
+    def_site: &[Option<(RBlockId, usize)>],
+    a: ValueId,
+    b: ValueId,
+) -> bool {
+    let pa = peel_ptr_in_func(func, def_site, a);
+    let pb = peel_ptr_in_func(func, def_site, b);
+    if pa == pb {
+        return true;
+    }
+    let view_place = |v: ValueId| -> Option<(Root, &[Proj])> {
+        let (bb, oi) = def_site.get(v.0 as usize).copied().flatten()?;
+        match &func.blocks[bb].plain_ops[oi].kind {
+            OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+                Some((*root, path.as_slice()))
+            }
+            _ => None,
+        }
+    };
+    matches!(
+        (view_place(pa), view_place(pb)),
+        (Some((ra, path_a)), Some((rb, path_b))) if ra == rb && path_a == path_b
+    )
+}
+
+/// Elides same-block slot-take / field-replace copies (`Option::take`, `mem::replace`):
+/// - Form A: `old = Deref(ptr); cp = Copy(old); <pure non-mem>; StoreThrough { ptr: ptr2, v: repl }`
+///   when `!table.is_indirect(ty)` and `ptr` is a mutable `PointerForm::Slot` pointer (so JS
+///   lowering always emits a direct slot rebinding `target = repl`, never `overwrite_indirect`).
+/// - Form B: `old = Field(base, v, f); cp = Copy(old); <pure non-mem>; SetField { base, v, f, v: repl }`
+///   when `base` is a non-union aggregate, `(v, f)` is a non-transparent field, and either
+///   `!table.is_indirect(ty)` or `ty` is move-only (`needs_drop`), with no sibling read of the
+///   same `(base, v, f)` in `func`.
+fn elide_same_block_slot_take_copies(
+    func: &mut Func,
+    table: &TypeTable,
+    cfg: &Cfg,
+    real_uses: &[usize],
+    moved_srcs: &mut BTreeSet<ValueId>,
+) -> bool {
+    let n_values = func.values.len();
+    let mut def_site: Vec<Option<(RBlockId, usize)>> = vec![None; n_values];
+    for (bb, block) in func.blocks.iter_enumerated() {
+        for (oi, op) in block.plain_ops.iter().enumerate() {
+            if let Some(res) = op.result {
+                if let Some(slot) = def_site.get_mut(res.0 as usize) {
+                    *slot = Some((bb, oi));
+                }
+            }
+        }
+    }
+
+    let mut rewrites: Vec<(RBlockId, usize, ValueId)> = Vec::new();
+    for &bb in &cfg.doms.rpo {
+        let ops = &func.blocks[bb].plain_ops;
+        for (copy_idx, op) in ops.iter().enumerate() {
+            let (Some(cp), OpKind::Copy(old_ref)) = (op.result, &op.kind) else {
+                continue;
+            };
+            let old = *old_ref;
+            let res_def = func.values[cp];
+            let old_def = func.values[old];
+            if res_def.carrier != Carrier::Baseline
+                || old_def.carrier != Carrier::Baseline
+                || res_def.ty != old_def.ty
+                || !table.needs_clone(res_def.ty)
+                || real_uses.get(old.0 as usize).copied() != Some(1)
+            {
+                continue;
+            }
+            let ty = res_def.ty;
+            let Some(ty_desc) = table.get(ty) else {
+                continue;
+            };
+            if !ty_desc.layout.is_sized()
+                || ty_desc.layout.is_zst()
+                || ty_desc.boundary() != PinnedBoundary::None
+                || ty_desc.js.crosses_transparent_union
+            {
+                continue;
+            }
+            let Some((old_bb, old_idx)) = def_site.get(old.0 as usize).copied().flatten() else {
+                continue;
+            };
+            if old_bb != bb || old_idx >= copy_idx {
+                continue;
+            }
+
+            enum TakeTarget {
+                SlotDeref(ValueId),
+                FieldReplace {
+                    base: ValueId,
+                    variant: Option<u32>,
+                    field: u32,
+                },
+            }
+
+            let take_target = match &ops[old_idx].kind {
+                OpKind::Deref(ptr) => {
+                    if table.is_indirect(ty) {
+                        continue;
+                    }
+                    let ptr_ty = table.peeled(func.values[*ptr].ty);
+                    if table.pointer_form(ptr_ty) != Some(PointerForm::Slot) {
+                        continue;
+                    }
+                    let ptr_ok = match table.get(ptr_ty).map(|d| &d.kind) {
+                        Some(TypeKind::Reference {
+                            mutable: true,
+                            pointee,
+                        }) => table.peeled(*pointee) == table.peeled(ty),
+                        Some(TypeKind::RawPointer {
+                            mutable: true,
+                            pointee,
+                        }) => {
+                            ty_desc.layout.needs_drop()
+                                && table.peeled(*pointee) == table.peeled(ty)
+                        }
+                        _ => false,
+                    };
+                    if !ptr_ok {
+                        continue;
+                    }
+                    TakeTarget::SlotDeref(*ptr)
+                }
+                OpKind::Field {
+                    base,
+                    variant,
+                    field,
+                } => {
+                    if table.is_indirect(ty) && !ty_desc.layout.needs_drop() {
+                        continue;
+                    }
+                    let base_ty = func.values[*base].ty;
+                    if !is_disjoint_field_aggregate_ty(table, base_ty)
+                        || table.crosses_transparent_union(base_ty)
+                    {
+                        continue;
+                    }
+                    let Some(fd) = table.field(base_ty, variant.map(VariantIdx), FieldIdx(*field))
+                    else {
+                        continue;
+                    };
+                    if matches!(fd.key, FieldKey::Transparent)
+                        || table.is_zst(fd.ty)
+                        || table.crosses_transparent_union(fd.ty)
+                        || table.peeled(fd.ty) != table.peeled(ty)
+                    {
+                        continue;
+                    }
+                    // Fail closed if another `Field` op reads the same `(base, variant, field)`.
+                    let has_sibling_read = func.blocks.iter().any(|b| {
+                        b.plain_ops.iter().any(|o| {
+                            o.result != Some(old)
+                                && matches!(
+                                    o.kind,
+                                    OpKind::Field {
+                                        base: b2,
+                                        variant: v2,
+                                        field: f2,
+                                    } if b2 == *base && v2 == *variant && f2 == *field
+                                )
+                        })
+                    });
+                    if has_sibling_read {
+                        continue;
+                    }
+                    TakeTarget::FieldReplace {
+                        base: *base,
+                        variant: *variant,
+                        field: *field,
+                    }
+                }
+                _ => continue,
+            };
+
+            // Verify `(old_idx + 1)..copy_idx` is strictly pure and never touches `old` or `cp`.
+            let prefix_ok = ops[old_idx + 1..copy_idx].iter().all(|mid| {
+                let mut touches = false;
+                mid.kind.for_each_use(|u| {
+                    if u == old || u == cp {
+                        touches = true;
+                    }
+                });
+                !touches && is_pure_between_take_and_store(&mid.kind)
+            });
+            if !prefix_ok {
+                continue;
+            }
+
+            // Scan forward from `copy_idx + 1` for the matching overwriting store before any
+            // memory read, call, effect, or use of `old`/`cp`.
+            let mut matched = false;
+            for later in &ops[copy_idx + 1..] {
+                match (&take_target, &later.kind) {
+                    (TakeTarget::SlotDeref(ptr), OpKind::StoreThrough { ptr: ptr2, v: repl }) => {
+                        if *repl != old
+                            && *repl != cp
+                            && same_ptr_in_func(func, &def_site, *ptr, *ptr2)
+                        {
+                            matched = true;
+                        }
+                        break;
+                    }
+                    (
+                        TakeTarget::FieldReplace {
+                            base,
+                            variant,
+                            field,
+                        },
+                        OpKind::SetField {
+                            base: b2,
+                            variant: v2,
+                            field: f2,
+                            v: repl,
+                        },
+                    ) => {
+                        if *b2 == *base
+                            && *v2 == *variant
+                            && *f2 == *field
+                            && *repl != old
+                            && *repl != cp
+                        {
+                            matched = true;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+                let mut touches = false;
+                later.kind.for_each_use(|u| {
+                    if u == old || u == cp {
+                        touches = true;
+                    }
+                });
+                if touches || !is_pure_between_take_and_store(&later.kind) {
+                    break;
+                }
+            }
+
+            if matched {
+                rewrites.push((bb, copy_idx, old));
+            }
+        }
+    }
+
+    if rewrites.is_empty() {
+        return false;
+    }
+    for (bb, copy_idx, old) in rewrites {
+        func.blocks[bb].plain_ops[copy_idx].kind = OpKind::Move(old);
+        moved_srcs.insert(old);
+    }
+    true
+}
+
 /// Variant of [`elide_same_block_fresh_and_readonly_copies`] reusing a caller-supplied
 /// [`FreshOwnedTypeCache`] across optimizer rounds.
+#[cfg(test)]
+pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache(
+    func: &mut Func,
+    table: &TypeTable,
+    cfg: &mut CfgCache,
+    fresh_types: &mut FreshOwnedTypeCache,
+) -> bool {
+    elide_same_block_fresh_and_readonly_copies_with_cache_and_interns(
+        func,
+        table,
+        None,
+        cfg,
+        fresh_types,
+    )
+}
+
+/// Like [`elide_same_block_fresh_and_readonly_copies_with_cache`], additionally consulting
+/// `interns` to audit local non-escaping pointer intrinsics (`copy`, `write_via_move`, `offset`).
 #[expect(
     clippy::too_many_lines,
     reason = "same-block fresh-owned propagation plus deferred path-sensitive dead-source move pass"
 )]
-pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache(
+pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache_and_interns(
     func: &mut Func,
     table: &TypeTable,
+    interns: Option<&Interns>,
     cfg: &mut CfgCache,
     fresh_types: &mut FreshOwnedTypeCache,
 ) -> bool {
@@ -1214,15 +1569,43 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache(
     let n_values = func.values.len();
     let n_blocks = func.blocks.len();
     let mut total_uses = vec![0usize; n_values];
+    let mut noop_drop_uses = vec![0usize; n_values];
     for block in &func.blocks {
+        for op in &block.plain_ops {
+            if let OpKind::Drop {
+                root: Root::Value(v),
+                path,
+                glue: DropGlue::None,
+            } = &op.kind
+            {
+                if path.is_empty() {
+                    if let Some(slot) = noop_drop_uses.get_mut(v.0 as usize) {
+                        *slot += 1;
+                    }
+                }
+            }
+        }
         block.for_each_use(|v| {
             if let Some(slot) = total_uses.get_mut(v.0 as usize) {
                 *slot += 1;
             }
         });
     }
+    let real_uses: Vec<usize> = total_uses
+        .iter()
+        .zip(noop_drop_uses.iter())
+        .map(|(&t, &d)| t.saturating_sub(d))
+        .collect();
 
-    let mut changed = forward_readonly_copies(func, table, cfg_ref, &mut total_uses);
+    let mut moved_srcs: BTreeSet<ValueId> = BTreeSet::new();
+    let mut changed =
+        elide_same_block_slot_take_copies(func, table, cfg_ref, &real_uses, &mut moved_srcs);
+    changed |= forward_readonly_copies(func, table, cfg_ref, &mut total_uses);
+    let real_uses: Vec<usize> = total_uses
+        .iter()
+        .zip(noop_drop_uses.iter())
+        .map(|(&t, &d)| t.saturating_sub(d))
+        .collect();
 
     // Precompute incoming `(pred_block, edge_args)` for reachable blocks so fresh-owned values can
     // propagate across non-loop block-parameter merges.
@@ -1239,6 +1622,9 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache(
     let disjoint_field_ok = compute_disjoint_field_ok(func, table, &total_uses);
 
     let mut fresh_owned = vec![false; n_values];
+    // Immutable primitive/niche-`None` constants (`null`/`$sn`/`0` or `!needs_clone`), safe to
+    // embed in fresh `Aggregate`s or merge into non-loop `BlockParam`s without single-use checks.
+    let mut prim_const = vec![false; n_values];
     // For every `fresh_owned[v]`, `origin_block[v] = Some(b_orig)` records the CFG block where `v`
     // is uniquely fresh-owned (same-block or single-use consumption).
     let mut origin_block: Vec<Option<RBlockId>> = vec![None; n_values];
@@ -1274,7 +1660,7 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache(
                     && fresh_types.is_fresh_owned_or_container_ty(table, p_def.ty)
                 {
                     owned_origin[pi] = Some(RBlockId(0));
-                    if total_uses.get(pi).copied() == Some(1)
+                    if real_uses.get(pi).copied() == Some(1)
                         || disjoint_field_ok.get(pi).copied().unwrap_or(false)
                     {
                         fresh_owned[pi] = true;
@@ -1306,7 +1692,7 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache(
                             .is_fresh_owned_call_kind_with_containers(&op.kind, res_def.ty, table)
                     {
                         owned_origin[ri] = Some(n_blk);
-                        if total_uses.get(ri).copied() == Some(1)
+                        if real_uses.get(ri).copied() == Some(1)
                             || disjoint_field_ok.get(ri).copied().unwrap_or(false)
                         {
                             origin_block[ri] = Some(n_blk);
@@ -1320,12 +1706,12 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache(
 
     let is_unique_fresh_at = |v: ValueId,
                               b_use: RBlockId,
-                              total_uses: &[usize],
+                              real_uses: &[usize],
                               fresh_owned: &[bool],
                               origin_block: &[Option<RBlockId>]|
      -> bool {
         let vi = v.0 as usize;
-        total_uses.get(vi).copied() == Some(1)
+        real_uses.get(vi).copied() == Some(1)
             && fresh_owned.get(vi).copied().unwrap_or(false)
             && origin_block.get(vi).copied().flatten().is_some_and(|orig| {
                 cfg_ref.doms.dominates(orig, b_use) && single_exec_per_origin(cfg_ref, orig, b_use)
@@ -1354,13 +1740,14 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache(
                         return false;
                     };
                     arg != param
-                        && is_unique_fresh_at(
-                            arg,
-                            *pred_bb,
-                            &total_uses,
-                            &fresh_owned,
-                            &origin_block,
-                        )
+                        && (prim_const.get(arg.0 as usize).copied().unwrap_or(false)
+                            || is_unique_fresh_at(
+                                arg,
+                                *pred_bb,
+                                &real_uses,
+                                &fresh_owned,
+                                &origin_block,
+                            ))
                 });
                 if all_incoming_fresh {
                     fresh_owned[param.0 as usize] = true;
@@ -1379,15 +1766,23 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache(
                 continue;
             }
             match &op.kind {
+                OpKind::Const(tree) => {
+                    if !table.needs_clone(res_def.ty)
+                        || is_primitive_none_variant_const(table, res_def.ty, tree)
+                    {
+                        prim_const[res.0 as usize] = true;
+                    }
+                }
                 OpKind::Copy(v1) => {
                     let v1_val = *v1;
                     let v1_def = func.values[v1_val];
                     let can_elide = table.needs_clone(res_def.ty)
                         && v1_def.ty == res_def.ty
                         && v1_def.carrier == Carrier::Baseline
-                        && is_unique_fresh_at(v1_val, bb, &total_uses, &fresh_owned, &origin_block);
+                        && is_unique_fresh_at(v1_val, bb, &real_uses, &fresh_owned, &origin_block);
                     if can_elide {
                         op.kind = OpKind::Move(v1_val);
+                        moved_srcs.insert(v1_val);
                         changed = true;
                         fresh_owned[res.0 as usize] = true;
                         origin_block[res.0 as usize] = origin_block[v1_val.0 as usize];
@@ -1411,7 +1806,7 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache(
                     }
                 }
                 OpKind::Move(v1) => {
-                    if is_unique_fresh_at(*v1, bb, &total_uses, &fresh_owned, &origin_block) {
+                    if is_unique_fresh_at(*v1, bb, &real_uses, &fresh_owned, &origin_block) {
                         fresh_owned[res.0 as usize] = true;
                         origin_block[res.0 as usize] = origin_block[v1.0 as usize];
                         owned_origin[res.0 as usize] = origin_block[v1.0 as usize];
@@ -1429,7 +1824,7 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache(
                     v: v1,
                     ..
                 } => {
-                    if is_unique_fresh_at(*v1, bb, &total_uses, &fresh_owned, &origin_block) {
+                    if is_unique_fresh_at(*v1, bb, &real_uses, &fresh_owned, &origin_block) {
                         fresh_owned[res.0 as usize] = true;
                         origin_block[res.0 as usize] = origin_block[v1.0 as usize];
                         owned_origin[res.0 as usize] = origin_block[v1.0 as usize];
@@ -1480,11 +1875,14 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache(
                 } => {
                     let all_fields_fresh = fields.iter().all(|f| {
                         let f_ty = func.values[*f].ty;
-                        if !table.needs_clone(f_ty) || table.is_zst(f_ty) {
+                        if !table.needs_clone(f_ty)
+                            || table.is_zst(f_ty)
+                            || prim_const.get(f.0 as usize).copied().unwrap_or(false)
+                        {
                             return true;
                         }
                         func.values[*f].carrier == Carrier::Baseline
-                            && is_unique_fresh_at(*f, bb, &total_uses, &fresh_owned, &origin_block)
+                            && is_unique_fresh_at(*f, bb, &real_uses, &fresh_owned, &origin_block)
                     });
                     if all_fields_fresh {
                         fresh_owned[res.0 as usize] = true;
@@ -1513,7 +1911,7 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache(
                         .is_fresh_owned_call_kind_with_containers(&op.kind, res_def.ty, table) =>
                 {
                     owned_origin[res.0 as usize] = Some(bb);
-                    if total_uses.get(res.0 as usize).copied() == Some(1)
+                    if real_uses.get(res.0 as usize).copied() == Some(1)
                         || disjoint_field_ok
                             .get(res.0 as usize)
                             .copied()
@@ -1548,6 +1946,7 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache(
             if can_elide_path_sensitive_dead_source_move(
                 func,
                 table,
+                interns,
                 cfg_ref,
                 &cell_ctx,
                 &use_idx,
@@ -1560,8 +1959,26 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache(
             .is_some()
             {
                 func.blocks[copy_bb].plain_ops[copy_idx].kind = OpKind::Move(src);
+                moved_srcs.insert(src);
                 changed = true;
             }
+        }
+    }
+
+    // Strip any empty-path no-op `DropGlue::None` on values we converted from `Copy` to `Move` so
+    // the JIR move verifier never sees a dead `DropGlue::None` use after `OpKind::Move`.
+    if !moved_srcs.is_empty() {
+        for block in &mut func.blocks {
+            block.plain_ops.retain(|op| {
+                !matches!(
+                    &op.kind,
+                    OpKind::Drop {
+                        root: Root::Value(r),
+                        path,
+                        glue: DropGlue::None,
+                    } if path.is_empty() && moved_srcs.contains(r)
+                )
+            });
         }
     }
 
@@ -1707,6 +2124,10 @@ const fn is_non_escaping_std_container_op(std_op: StandardOperation) -> bool {
     matches!(
         std_op,
         StandardOperation::VecPush
+            | StandardOperation::VecPop
+            | StandardOperation::VecInsert
+            | StandardOperation::VecRemove
+            | StandardOperation::VecSwapRemove
             | StandardOperation::VecClear
             | StandardOperation::VecReserve
             | StandardOperation::VecReserveExact
@@ -1718,6 +2139,7 @@ const fn is_non_escaping_std_container_op(std_op: StandardOperation) -> bool {
             | StandardOperation::VecCapacity
             | StandardOperation::VecIsEmpty
             | StandardOperation::NativeVecPush
+            | StandardOperation::NativeVecPop
             | StandardOperation::NativeVecGrowOne
             | StandardOperation::NativeVecReserve
             | StandardOperation::NativeVecReserveExact
@@ -1759,9 +2181,80 @@ const fn is_derived_slice_borrow_std_op(std_op: StandardOperation) -> bool {
     )
 }
 
+enum LocalBorrowIntrinsic {
+    DerivedPtr(ValueId),
+    Copy {
+        src: ValueId,
+        dst: ValueId,
+        elem_ty: Option<TypeId>,
+    },
+    Write(ValueId),
+    Read(ValueId),
+}
+
+fn classify_local_borrow_intrinsic(
+    interns: Option<&Interns>,
+    name: mires_object::jir::interns::StrId,
+    types: &[TypeId],
+    args: &[ValueId],
+    result: Option<ValueId>,
+    cur: ValueId,
+) -> Option<LocalBorrowIntrinsic> {
+    let iname = interns.and_then(|i| i.str(name))?;
+    match iname {
+        "offset" | "arith_offset" if args.len() == 2 && args[0] == cur && args[1] != cur => {
+            Some(LocalBorrowIntrinsic::DerivedPtr(result?))
+        }
+        "copy" | "copy_nonoverlapping"
+            if args.len() == 3 && (args[0] == cur || args[1] == cur) && args[2] != cur =>
+        {
+            Some(LocalBorrowIntrinsic::Copy {
+                src: args[0],
+                dst: args[1],
+                elem_ty: types.first().copied(),
+            })
+        }
+        "write"
+        | "write_via_move"
+        | "volatile_store"
+        | "unaligned_volatile_store"
+        | "nontemporal_store"
+            if args.len() == 2 && args[0] == cur && args[1] != cur =>
+        {
+            Some(LocalBorrowIntrinsic::Write(args[1]))
+        }
+        "read" | "read_via_copy" | "volatile_load" if args.len() == 1 && args[0] == cur => {
+            Some(LocalBorrowIntrinsic::Read(result?))
+        }
+        _ => None,
+    }
+}
+
+fn verify_local_borrow_pending_ops(
+    table: &TypeTable,
+    seen: &BTreeSet<ValueId>,
+    owned_chain: Option<&BTreeSet<ValueId>>,
+    pending_stored_vals: &[ValueId],
+    pending_copies: &[(ValueId, ValueId, Option<TypeId>)],
+) -> bool {
+    if pending_stored_vals
+        .iter()
+        .any(|v| seen.contains(v) || owned_chain.is_some_and(|chain| chain.contains(v)))
+    {
+        return false;
+    }
+    pending_copies.iter().all(|&(src, dst, elem_ty)| {
+        let both_local = seen.contains(&src) && seen.contains(&dst);
+        let non_cloning_elem =
+            elem_ty.is_some_and(|t| !table.needs_clone(t) && !is_ptr_or_ref(table, t));
+        both_local || non_cloning_elem
+    })
+}
+
 struct PathSensitiveWindow<'a> {
     func: &'a Func,
     table: &'a TypeTable,
+    interns: Option<&'a Interns>,
     cfg: &'a Cfg,
     use_idx: &'a PathSensitiveUseIndex<'a>,
     copy_bb: RBlockId,
@@ -2007,8 +2500,9 @@ impl PathSensitiveWindow<'_> {
     }
 
     /// Audits that a local borrow `root_borrow` derived from `owned_chain` never escapes
-    /// (no `RawView`, no opaque `Call`, no `Return`/`Throw`/`Invoke`, no heap store of the ref,
-    /// no escaping ref return) and is completely dead at and after `(copy_bb, copy_idx)`.
+    /// (no opaque `Call`, no `Return`/`Throw`/`Invoke`, no heap store of the ref, no escaping
+    /// pointer `copy` of cloning elements, no escaping ref return) and is completely dead at and
+    /// after `(copy_bb, copy_idx)`.
     fn is_dead_local_borrow_before(
         &self,
         root_borrow: ValueId,
@@ -2018,6 +2512,8 @@ impl PathSensitiveWindow<'_> {
         const MAX_BORROW_NODES: usize = 24;
         let mut seen: BTreeSet<ValueId> = BTreeSet::new();
         let mut queue: VecDeque<(ValueId, u8)> = VecDeque::new();
+        let mut pending_copies: Vec<(ValueId, ValueId, Option<TypeId>)> = Vec::new();
+        let mut pending_stored_vals: Vec<ValueId> = Vec::new();
         seen.insert(root_borrow);
         queue.push_back((root_borrow, 1));
 
@@ -2098,7 +2594,10 @@ impl PathSensitiveWindow<'_> {
                         }
                     }
                     OpKind::StoreThrough { ptr, v }
-                        if *ptr == cur && *v != cur && !owned_chain.contains(v) => {}
+                        if *ptr == cur && *v != cur && !owned_chain.contains(v) =>
+                    {
+                        pending_stored_vals.push(*v);
+                    }
                     OpKind::Unary {
                         op: UnaryOp::PtrMetadata,
                         v,
@@ -2122,6 +2621,11 @@ impl PathSensitiveWindow<'_> {
                         }
                     }
                     OpKind::BorrowView {
+                        root: Root::Value(x),
+                        path,
+                        ..
+                    }
+                    | OpKind::RawView {
                         root: Root::Value(x),
                         path,
                         ..
@@ -2152,12 +2656,49 @@ impl PathSensitiveWindow<'_> {
                             queue.push_back((res, depth + 1));
                         }
                     }
+                    OpKind::Intrinsic {
+                        name, types, args, ..
+                    } => match classify_local_borrow_intrinsic(
+                        self.interns,
+                        *name,
+                        types,
+                        args,
+                        u_op.result,
+                        cur,
+                    ) {
+                        Some(LocalBorrowIntrinsic::DerivedPtr(res)) => {
+                            if depth >= MAX_BORROW_DEPTH || seen.len() >= MAX_BORROW_NODES {
+                                return false;
+                            }
+                            if seen.insert(res) {
+                                queue.push_back((res, depth + 1));
+                            }
+                        }
+                        Some(LocalBorrowIntrinsic::Copy { src, dst, elem_ty }) => {
+                            pending_copies.push((src, dst, elem_ty));
+                        }
+                        Some(LocalBorrowIntrinsic::Write(val)) if !owned_chain.contains(&val) => {
+                            pending_stored_vals.push(val);
+                        }
+                        Some(LocalBorrowIntrinsic::Read(r)) => {
+                            if self.table.needs_clone(self.func.values[r].ty)
+                                && !self.is_pure_scalar_obs_tree(r, false)
+                            {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    },
                     OpKind::Call {
                         semantic: CallSemantic::Standard(std_op),
                         args,
                         ..
                     } if args.first() == Some(&cur) && !args[1..].contains(&cur) => {
                         if is_non_escaping_std_container_op(*std_op) {
+                            if args[1..].iter().any(|a| owned_chain.contains(a)) {
+                                return false;
+                            }
+                            pending_stored_vals.extend_from_slice(&args[1..]);
                             if let Some(res) = u_op.result {
                                 let r_ty = self.func.values[res].ty;
                                 if self.table.needs_clone(r_ty) || is_ptr_or_ref(self.table, r_ty) {
@@ -2181,7 +2722,13 @@ impl PathSensitiveWindow<'_> {
                 }
             }
         }
-        true
+        verify_local_borrow_pending_ops(
+            self.table,
+            &seen,
+            Some(owned_chain),
+            &pending_stored_vals,
+            &pending_copies,
+        )
     }
 }
 
@@ -2204,6 +2751,7 @@ type DeadSourceOwnershipKey = (ValueId, Option<(Option<u32>, u32)>);
 fn can_elide_path_sensitive_dead_source_move(
     func: &Func,
     table: &TypeTable,
+    interns: Option<&Interns>,
     cfg: &Cfg,
     cell_ctx: &CellOwnershipContext<'_>,
     use_idx: &PathSensitiveUseIndex<'_>,
@@ -2319,6 +2867,7 @@ fn can_elide_path_sensitive_dead_source_move(
     let win = PathSensitiveWindow {
         func,
         table,
+        interns,
         cfg,
         use_idx,
         copy_bb,
@@ -2588,8 +3137,12 @@ fn is_uniquely_owned_cell_store_val(
         };
         match &func.blocks[def_bb].plain_ops[def_oi].kind {
             // Indirect `OpKind::Const` values can be hoisted into shared module-level singletons
-            // by `hoist_consts`, so only direct/non-cloning constants are uniquely owned.
-            OpKind::Const(_) => return !table.needs_clone(func.values[v].ty),
+            // by `hoist_consts`, so only direct/non-cloning constants or primitive niche-`None`
+            // constants (`null`/`$sn`/`0`) are uniquely owned.
+            OpKind::Const(tree) => {
+                let ty = func.values[v].ty;
+                return !table.needs_clone(ty) || is_primitive_none_variant_const(table, ty, tree);
+            }
             OpKind::Move(prev) => {
                 v = *prev;
                 use_bb = def_bb;
@@ -2661,6 +3214,58 @@ fn cell_load_only_reads_disjoint_fields(
     true
 }
 
+fn compute_reachable_after_excluding(
+    func: &Func,
+    cfg: &Cfg,
+    start_bb: RBlockId,
+    stop_bb: RBlockId,
+) -> Vec<bool> {
+    let n_blocks = func.blocks.len();
+    let mut reach = vec![false; n_blocks];
+    let mut work: Vec<RBlockId> = Vec::new();
+    func.blocks[start_bb].term.for_each_succ(|succ| {
+        let si = succ.0 as usize;
+        if succ != stop_bb && si < n_blocks && cfg.doms.is_reachable(succ) && !reach[si] {
+            reach[si] = true;
+            work.push(succ);
+        }
+    });
+    while let Some(cur_bb) = work.pop() {
+        func.blocks[cur_bb].term.for_each_succ(|succ| {
+            let si = succ.0 as usize;
+            if succ != stop_bb && si < n_blocks && cfg.doms.is_reachable(succ) && !reach[si] {
+                reach[si] = true;
+                work.push(succ);
+            }
+        });
+    }
+    reach
+}
+
+fn is_dead_cell_borrow_read_ok(
+    func: &Func,
+    table: &TypeTable,
+    cfg: &Cfg,
+    use_idx: &PathSensitiveUseIndex<'_>,
+    win: &PathSensitiveWindow<'_>,
+    r: ValueId,
+) -> bool {
+    if !table.needs_clone(func.values[r].ty) {
+        return true;
+    }
+    let ri = r.0 as usize;
+    let all_in_window = use_idx.plain_uses[ri]
+        .iter()
+        .all(|&(b, _)| !cfg.doms.is_reachable(b) || win.relevant(b))
+        && use_idx.edge_uses[ri]
+            .iter()
+            .all(|e| !cfg.doms.is_reachable(e.edge_bb) || win.relevant(e.edge_bb))
+        && use_idx.non_edge_term_or_invoke_uses[ri]
+            .iter()
+            .all(|&b| !cfg.doms.is_reachable(b) || win.relevant(b));
+    all_in_window && win.is_pure_scalar_obs_tree(r, false)
+}
+
 /// Audits that a borrow `root_borrow` derived from `Root::Cell(cell_id)` at `(bv_bb, bv_oi)` never
 /// escapes or survives to/past `(copy_bb, copy_idx)`.
 ///
@@ -2688,38 +3293,9 @@ fn is_dead_cell_borrow_before_copy(
     const MAX_BORROW_DEPTH: u8 = 5;
     const MAX_BORROW_NODES: usize = 24;
 
-    let n_blocks = func.blocks.len();
     let copy_bb = win.copy_bb;
     let copy_idx = win.copy_idx;
-
-    // Blocks reachable from `copy_bb`'s successors without re-entering `bv_bb` (re-entering
-    // `bv_bb` redefines `root_borrow` on the next iteration).
-    let mut reach_after_without_bv = vec![false; n_blocks];
-    let mut work: Vec<RBlockId> = Vec::new();
-    func.blocks[copy_bb].term.for_each_succ(|succ| {
-        let si = succ.0 as usize;
-        if succ != bv_bb
-            && si < n_blocks
-            && cfg.doms.is_reachable(succ)
-            && !reach_after_without_bv[si]
-        {
-            reach_after_without_bv[si] = true;
-            work.push(succ);
-        }
-    });
-    while let Some(cur_bb) = work.pop() {
-        func.blocks[cur_bb].term.for_each_succ(|succ| {
-            let si = succ.0 as usize;
-            if succ != bv_bb
-                && si < n_blocks
-                && cfg.doms.is_reachable(succ)
-                && !reach_after_without_bv[si]
-            {
-                reach_after_without_bv[si] = true;
-                work.push(succ);
-            }
-        });
-    }
+    let reach_after_without_bv = compute_reachable_after_excluding(func, cfg, copy_bb, bv_bb);
 
     let is_live_at_or_after_copy = |u_bb: RBlockId, u_oi: usize| -> bool {
         reach_after_without_bv[u_bb.0 as usize]
@@ -2729,6 +3305,8 @@ fn is_dead_cell_borrow_before_copy(
 
     let mut seen: BTreeSet<ValueId> = BTreeSet::new();
     let mut queue: VecDeque<(ValueId, u8)> = VecDeque::new();
+    let mut pending_copies: Vec<(ValueId, ValueId, Option<TypeId>)> = Vec::new();
+    let mut pending_stored_vals: Vec<ValueId> = Vec::new();
     seen.insert(root_borrow);
     queue.push_back((root_borrow, 1));
 
@@ -2789,26 +3367,13 @@ fn is_dead_cell_borrow_before_copy(
                     let Some(r) = u_op.result else {
                         return false;
                     };
-                    if table.needs_clone(func.values[r].ty) {
-                        // Only allow dereferencing a `needs_clone` value through a cell borrow
-                        // when EVERY reachable use of `r` lies inside `win.relevant` and is a
-                        // dead pure scalar/tag observation before `(copy_bb, copy_idx)`.
-                        let ri = r.0 as usize;
-                        let all_in_window = use_idx.plain_uses[ri]
-                            .iter()
-                            .all(|&(b, _)| !cfg.doms.is_reachable(b) || win.relevant(b))
-                            && use_idx.edge_uses[ri].iter().all(|e| {
-                                !cfg.doms.is_reachable(e.edge_bb) || win.relevant(e.edge_bb)
-                            })
-                            && use_idx.non_edge_term_or_invoke_uses[ri]
-                                .iter()
-                                .all(|&b| !cfg.doms.is_reachable(b) || win.relevant(b));
-                        if !all_in_window || !win.is_pure_scalar_obs_tree(r, false) {
-                            return false;
-                        }
+                    if !is_dead_cell_borrow_read_ok(func, table, cfg, use_idx, win, r) {
+                        return false;
                     }
                 }
-                OpKind::StoreThrough { ptr, v } if *ptr == cur && *v != cur => {}
+                OpKind::StoreThrough { ptr, v } if *ptr == cur && *v != cur => {
+                    pending_stored_vals.push(*v);
+                }
                 OpKind::Unary {
                     op: UnaryOp::PtrMetadata,
                     v,
@@ -2832,6 +3397,11 @@ fn is_dead_cell_borrow_before_copy(
                     }
                 }
                 OpKind::BorrowView {
+                    root: Root::Value(x),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
                     root: Root::Value(x),
                     path,
                     ..
@@ -2862,12 +3432,44 @@ fn is_dead_cell_borrow_before_copy(
                         queue.push_back((res, depth + 1));
                     }
                 }
+                OpKind::Intrinsic {
+                    name, types, args, ..
+                } => match classify_local_borrow_intrinsic(
+                    win.interns,
+                    *name,
+                    types,
+                    args,
+                    u_op.result,
+                    cur,
+                ) {
+                    Some(LocalBorrowIntrinsic::DerivedPtr(res)) => {
+                        if depth >= MAX_BORROW_DEPTH || seen.len() >= MAX_BORROW_NODES {
+                            return false;
+                        }
+                        if seen.insert(res) {
+                            queue.push_back((res, depth + 1));
+                        }
+                    }
+                    Some(LocalBorrowIntrinsic::Copy { src, dst, elem_ty }) => {
+                        pending_copies.push((src, dst, elem_ty));
+                    }
+                    Some(LocalBorrowIntrinsic::Write(val)) => {
+                        pending_stored_vals.push(val);
+                    }
+                    Some(LocalBorrowIntrinsic::Read(r)) => {
+                        if !is_dead_cell_borrow_read_ok(func, table, cfg, use_idx, win, r) {
+                            return false;
+                        }
+                    }
+                    None => return false,
+                },
                 OpKind::Call {
                     semantic: CallSemantic::Standard(std_op),
                     args,
                     ..
                 } if args.first() == Some(&cur) && !args[1..].contains(&cur) => {
                     if is_non_escaping_std_container_op(*std_op) {
+                        pending_stored_vals.extend_from_slice(&args[1..]);
                         if let Some(res) = u_op.result {
                             let r_ty = func.values[res].ty;
                             if table.needs_clone(r_ty) || is_ptr_or_ref(table, r_ty) {
@@ -2908,7 +3510,7 @@ fn is_dead_cell_borrow_before_copy(
             }
         }
     }
-    true
+    verify_local_borrow_pending_ops(table, &seen, None, &pending_stored_vals, &pending_copies)
 }
 
 #[expect(
@@ -6622,6 +7224,1314 @@ mod tests {
             assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
                 &mut func, &table, &mut cfg, &mut cache
             ));
+        }
+
+        // 10. Negative (Wave 4 regression): unboxed bare-borrowed cell (`!boxed && bare_borrowed`,
+        //     i.e. `cell_preserves_identity`) overwritten by `CellStore` in a loop MUST NOT elide
+        //     `Copy(CellLoad(cell))` to `Move(CellLoad(cell))` because `CellStore` lowers as
+        //     in-place `overwrite_indirect` and would clobber the previously moved JS object.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_id(977),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![BOOL],
+                    result: UNIT,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let flag = b.param(BOOL, O);
+            let cell = b.cell(ISSUE, false, O);
+            b.effect(e, OpKind::CellAlloc(cell), O);
+            let hdr = b.block();
+            let exit = b.block();
+            b.terminate(e, RTerm::Goto(BlockTarget::bare(hdr)));
+            let fresh_issue = b.op(
+                hdr,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def_id(978),
+                            instantiation: 0,
+                        },
+                        link_name: StrId(978),
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                ISSUE,
+                O,
+            );
+            b.effect(
+                hdr,
+                OpKind::CellStore {
+                    cell,
+                    v: fresh_issue,
+                },
+                O,
+            );
+            let br = b.op(
+                hdr,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                MUT_REF_ISSUE,
+                O,
+            );
+            b.effect(
+                hdr,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def_id(979),
+                            instantiation: 0,
+                        },
+                        link_name: StrId(979),
+                    },
+                    args: vec![br],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+            );
+            let loaded = b.op(hdr, OpKind::CellLoad(cell), ISSUE, O);
+            let copied = b.op(hdr, OpKind::Copy(loaded), ISSUE, O);
+            b.effect(
+                hdr,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def_id(980),
+                            instantiation: 0,
+                        },
+                        link_name: StrId(980),
+                    },
+                    args: vec![copied],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: flag,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, hdr)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+            let u = b.op(
+                exit,
+                OpKind::Const(mires_object::jir::semantic::ConstTree::Unit),
+                UNIT,
+                O,
+            );
+            b.terminate(exit, RTerm::Return(Some(u)));
+            let mut func = b.finish();
+            func.verify(&table)
+                .expect("pre verify unboxed bare-borrowed loop cell");
+            let mut cfg = CfgCache::new();
+            assert!(
+                !elide_same_block_fresh_and_readonly_copies_with_cache(
+                    &mut func, &table, &mut cfg, &mut cache
+                ),
+                "unboxed bare-borrowed cell overwritten in loop must keep Copy"
+            );
+            assert!(func.blocks[hdr]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(copied)
+                    && matches!(op.kind, OpKind::Copy(v) if v == loaded)));
+        }
+
+        // 11. Negative (Wave 4 regression): an indirect `OpKind::Const` (`needs_clone = true`,
+        //     hoistable to a shared module singleton) stored into a cell MUST NOT be treated as
+        //     uniquely owned, so `Copy(CellLoad(cell))` MUST stay `Copy`.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_id(981),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 0,
+                        ..AbiSignature::default()
+                    },
+                    arguments: Vec::new(),
+                    result: COPY_PAIR,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let const_pair = b.op(
+                e,
+                OpKind::Const(mires_object::jir::semantic::ConstTree::Aggregate(vec![
+                    mires_object::jir::semantic::ConstTree::Scalar {
+                        bits: 1,
+                        width: IntWidth::W32,
+                    },
+                    mires_object::jir::semantic::ConstTree::Scalar {
+                        bits: 2,
+                        width: IntWidth::W32,
+                    },
+                ])),
+                COPY_PAIR,
+                O,
+            );
+            let cell = b.cell(COPY_PAIR, true, O);
+            b.effect(e, OpKind::CellAlloc(cell), O);
+            b.effect(
+                e,
+                OpKind::CellStore {
+                    cell,
+                    v: const_pair,
+                },
+                O,
+            );
+            let loaded = b.op(e, OpKind::CellLoad(cell), COPY_PAIR, O);
+            let copied = b.op(e, OpKind::Copy(loaded), COPY_PAIR, O);
+            b.terminate(e, RTerm::Return(Some(copied)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify indirect const cell");
+            let mut cfg = CfgCache::new();
+            assert!(
+                !elide_same_block_fresh_and_readonly_copies_with_cache(
+                    &mut func, &table, &mut cfg, &mut cache
+                ),
+                "indirect OpKind::Const stored into a cell must not be treated as uniquely owned"
+            );
+            assert!(func.blocks[e]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(copied)
+                    && matches!(op.kind, OpKind::Copy(v) if v == loaded)));
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "positive and fail-closed negative tests for slot-take, field-replace, and niche-None const cell elision"
+    )]
+    fn elides_slot_take_field_replace_and_null_niche_const_and_fails_closed() {
+        use mires_jir_ssa::repr::{FuncBuilder, RCallee};
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, CallSemantic, ConstTree, ItemId, Signature,
+        };
+        use mires_object::jir::types::{DropKind, WireEnumRepr};
+
+        const UNIT: TypeId = TypeId(1);
+        const U32: TypeId = TypeId(2);
+        const BUF_LINE: TypeId = TypeId(3);
+        const OPT_BUF: TypeId = TypeId(4);
+        const MUT_REF_OPT_BUF: TypeId = TypeId(5);
+        const MUT_REF_BUF: TypeId = TypeId(6);
+        const NODE_KIND: TypeId = TypeId(7);
+        const NODE: TypeId = TypeId(8);
+        const TRANS_WRAP: TypeId = TypeId(9);
+        const O: OriginId = OriginId(0);
+
+        let mut table = TypeTable::new();
+        table.insert(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(UNIT),
+        });
+        table.insert(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: sized(4),
+            js: JsFacts::plain(U32),
+        });
+        let mut buf_layout = sized(16);
+        buf_layout.drop = DropKind::Own;
+        let mut buf_js = JsFacts::plain(BUF_LINE);
+        buf_js.is_indirect = true;
+        buf_js.needs_clone = true;
+        table.insert(TypeDescriptor {
+            id: BUF_LINE,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def_id(1001),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(1),
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: U32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: buf_layout,
+            js: buf_js,
+        });
+        let mut opt_layout = sized(16);
+        opt_layout.drop = DropKind::Own;
+        let mut opt_js = JsFacts::plain(OPT_BUF);
+        opt_js.is_indirect = false;
+        opt_js.needs_clone = true;
+        opt_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        table.insert(TypeDescriptor {
+            id: OPT_BUF,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def_id(1002),
+                args: vec![BUF_LINE],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: StrId(2),
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: StrId(3),
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: BUF_LINE,
+                                offset: 0,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::default(),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: opt_layout,
+            js: opt_js,
+        });
+        table.set_specialized_enum_repr(
+            OPT_BUF,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+        for (id, pointee) in [(MUT_REF_OPT_BUF, OPT_BUF), (MUT_REF_BUF, BUF_LINE)] {
+            let mut js = JsFacts::plain(id);
+            js.shape = JsShape::Pointer(PointerForm::Slot);
+            table.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee,
+                    mutable: true,
+                },
+                layout: sized(8),
+                js,
+            });
+        }
+        let mut nk_layout = sized(16);
+        nk_layout.drop = DropKind::Own;
+        let mut nk_js = JsFacts::plain(NODE_KIND);
+        nk_js.is_indirect = true;
+        nk_js.needs_clone = true;
+        nk_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        table.insert(TypeDescriptor {
+            id: NODE_KIND,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def_id(1003),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: StrId(4),
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: StrId(5),
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: BUF_LINE,
+                                offset: 0,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::default(),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: nk_layout,
+            js: nk_js,
+        });
+        let mut node_layout = sized(24);
+        node_layout.drop = DropKind::Own;
+        let mut node_js = JsFacts::plain(NODE);
+        node_js.is_indirect = true;
+        node_js.needs_clone = true;
+        table.insert(TypeDescriptor {
+            id: NODE,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def_id(1004),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(6),
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: NODE_KIND,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: node_layout,
+            js: node_js,
+        });
+        let mut tw_js = JsFacts::plain(TRANS_WRAP);
+        tw_js.is_indirect = true;
+        tw_js.needs_clone = true;
+        tw_js.transparent = Some(TransparentField {
+            field: FieldIdx(0),
+            ty: NODE_KIND,
+        });
+        table.insert(TypeDescriptor {
+            id: TRANS_WRAP,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def_id(1005),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(7),
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: NODE_KIND,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: nk_layout,
+            js: tw_js,
+        });
+
+        let mut cache = FreshOwnedTypeCache::default();
+
+        // A1. Positive: `Option::take` on `!is_indirect` `NullNiche` slot elides `Copy` -> `Move`.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_id(1010),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![MUT_REF_OPT_BUF],
+                    result: OPT_BUF,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(MUT_REF_OPT_BUF, O);
+            let old = b.op(e, OpKind::Deref(p), OPT_BUF, O);
+            let cp = b.op(e, OpKind::Copy(old), OPT_BUF, O);
+            let none = b.op(
+                e,
+                OpKind::Const(ConstTree::Variant {
+                    variant: VariantIdx(0),
+                    fields: Vec::new(),
+                }),
+                OPT_BUF,
+                O,
+            );
+            b.effect(e, OpKind::StoreThrough { ptr: p, v: none }, O);
+            b.terminate(e, RTerm::Return(Some(cp)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify A1");
+            let mut cfg = CfgCache::new();
+            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+                &mut func, &table, &mut cfg, &mut cache
+            ));
+            func.verify(&table).expect("post verify A1");
+            assert!(func.blocks[e]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(cp) && matches!(op.kind, OpKind::Move(v) if v == old)));
+        }
+
+        // A2. Negative: `is_indirect = true` pointee MUST stay `Copy` (may lower to `overwrite_indirect`).
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_id(1011),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![MUT_REF_BUF, BUF_LINE],
+                    result: BUF_LINE,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(MUT_REF_BUF, O);
+            let repl = b.param(BUF_LINE, O);
+            let old = b.op(e, OpKind::Deref(p), BUF_LINE, O);
+            let cp = b.op(e, OpKind::Copy(old), BUF_LINE, O);
+            b.effect(e, OpKind::StoreThrough { ptr: p, v: repl }, O);
+            b.terminate(e, RTerm::Return(Some(cp)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify A2");
+            let mut cfg = CfgCache::new();
+            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+                &mut func, &table, &mut cfg, &mut cache
+            ));
+        }
+
+        // A3. Negative: intervening `Call` between `Copy` and `StoreThrough` MUST fail closed.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_id(1012),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![MUT_REF_OPT_BUF],
+                    result: OPT_BUF,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(MUT_REF_OPT_BUF, O);
+            let old = b.op(e, OpKind::Deref(p), OPT_BUF, O);
+            let cp = b.op(e, OpKind::Copy(old), OPT_BUF, O);
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def_id(1099),
+                            instantiation: 0,
+                        },
+                        link_name: StrId(99),
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+            );
+            let none = b.op(
+                e,
+                OpKind::Const(ConstTree::Variant {
+                    variant: VariantIdx(0),
+                    fields: Vec::new(),
+                }),
+                OPT_BUF,
+                O,
+            );
+            b.effect(e, OpKind::StoreThrough { ptr: p, v: none }, O);
+            b.terminate(e, RTerm::Return(Some(cp)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify A3");
+            let mut cfg = CfgCache::new();
+            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+                &mut func, &table, &mut cfg, &mut cache
+            ));
+        }
+
+        // B1. Positive: `Field` + `Copy` + `SetField` on non-transparent `needs_drop` enum field.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_id(1013),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![NODE],
+                    result: NODE_KIND,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let node = b.param(NODE, O);
+            let old = b.op(
+                e,
+                OpKind::Field {
+                    base: node,
+                    variant: None,
+                    field: 0,
+                },
+                NODE_KIND,
+                O,
+            );
+            let cp = b.op(e, OpKind::Copy(old), NODE_KIND, O);
+            let empty = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: NODE_KIND,
+                    variant: 0,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                NODE_KIND,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::SetField {
+                    base: node,
+                    variant: None,
+                    field: 0,
+                    v: empty,
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(cp)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify B1");
+            let mut cfg = CfgCache::new();
+            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+                &mut func, &table, &mut cfg, &mut cache
+            ));
+            func.verify(&table).expect("post verify B1");
+            assert!(func.blocks[e]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(cp) && matches!(op.kind, OpKind::Move(v) if v == old)));
+        }
+
+        // B2. Negative: `FieldKey::Transparent` field replacement MUST fail closed.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_id(1014),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![TRANS_WRAP],
+                    result: NODE_KIND,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let wrap = b.param(TRANS_WRAP, O);
+            let old = b.op(
+                e,
+                OpKind::Field {
+                    base: wrap,
+                    variant: None,
+                    field: 0,
+                },
+                NODE_KIND,
+                O,
+            );
+            let cp = b.op(e, OpKind::Copy(old), NODE_KIND, O);
+            let empty = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: NODE_KIND,
+                    variant: 0,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                NODE_KIND,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::SetField {
+                    base: wrap,
+                    variant: None,
+                    field: 0,
+                    v: empty,
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(cp)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify B2");
+            let mut cfg = CfgCache::new();
+            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+                &mut func, &table, &mut cfg, &mut cache
+            ));
+        }
+
+        // C1. Positive: `NullNiche` `Const(None)` stored into a boxed cell is uniquely owned.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_id(1015),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 0,
+                        ..AbiSignature::default()
+                    },
+                    arguments: Vec::new(),
+                    result: OPT_BUF,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let none = b.op(
+                e,
+                OpKind::Const(ConstTree::Variant {
+                    variant: VariantIdx(0),
+                    fields: Vec::new(),
+                }),
+                OPT_BUF,
+                O,
+            );
+            let cell = b.cell(OPT_BUF, true, O);
+            b.effect(e, OpKind::CellAlloc(cell), O);
+            b.effect(e, OpKind::CellStore { cell, v: none }, O);
+            let loaded = b.op(e, OpKind::CellLoad(cell), OPT_BUF, O);
+            let cp = b.op(e, OpKind::Copy(loaded), OPT_BUF, O);
+            b.terminate(e, RTerm::Return(Some(cp)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify C1");
+            let mut cfg = CfgCache::new();
+            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+                &mut func, &table, &mut cfg, &mut cache
+            ));
+            func.verify(&table).expect("post verify C1");
+            assert!(func.blocks[e].plain_ops.iter().any(
+                |op| op.result == Some(cp) && matches!(op.kind, OpKind::Move(v) if v == loaded)
+            ));
+        }
+
+        // C2. Negative: `WireEnumRepr::Tag` `Const(Variant(0))` stored into a boxed cell MUST NOT elide.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_id(1016),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 0,
+                        ..AbiSignature::default()
+                    },
+                    arguments: Vec::new(),
+                    result: NODE_KIND,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let tag0 = b.op(
+                e,
+                OpKind::Const(ConstTree::Variant {
+                    variant: VariantIdx(0),
+                    fields: Vec::new(),
+                }),
+                NODE_KIND,
+                O,
+            );
+            let cell = b.cell(NODE_KIND, true, O);
+            b.effect(e, OpKind::CellAlloc(cell), O);
+            b.effect(e, OpKind::CellStore { cell, v: tag0 }, O);
+            let loaded = b.op(e, OpKind::CellLoad(cell), NODE_KIND, O);
+            let cp = b.op(e, OpKind::Copy(loaded), NODE_KIND, O);
+            b.terminate(e, RTerm::Return(Some(cp)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify C2");
+            let mut cfg = CfgCache::new();
+            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+                &mut func, &table, &mut cfg, &mut cache
+            ));
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "positive and fail-closed negative tests for local Vec::insert pointer intrinsics and merge-param no-op drop elision"
+    )]
+    fn elides_local_vec_insert_intrinsics_and_merge_param_with_noop_drop_and_fails_closed() {
+        use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, RCallee, SwitchCase};
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, CallSemantic, ConstTree, ItemId, Signature,
+        };
+        use mires_object::jir::types::{DropKind, HeapAllocator, StructCandidate, WireEnumRepr};
+
+        const UNIT: TypeId = TypeId(1);
+        const USIZE: TypeId = TypeId(2);
+        const BOOL: TypeId = TypeId(3);
+        const SEG: TypeId = TypeId(4);
+        const VEC_SEG: TypeId = TypeId(5);
+        const ISSUE: TypeId = TypeId(6);
+        const MUT_REF_VEC: TypeId = TypeId(7);
+        const RAW_SEG: TypeId = TypeId(8);
+        const OPT_ISSUE: TypeId = TypeId(9);
+        const O: OriginId = OriginId(0);
+
+        let mut interns = Interns::new();
+        let copy_str = interns.intern_str("copy");
+        let write_str = interns.intern_str("write_via_move");
+
+        let mut table = TypeTable::new();
+        table.insert(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(UNIT),
+        });
+        table.insert(TypeDescriptor {
+            id: USIZE,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: sized(4),
+            js: JsFacts::plain(USIZE),
+        });
+        table.insert(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: sized(1),
+            js: JsFacts::plain(BOOL),
+        });
+        let mut seg_layout = sized(8);
+        seg_layout.drop = DropKind::Own;
+        let mut seg_js = JsFacts::plain(SEG);
+        seg_js.is_indirect = true;
+        seg_js.needs_clone = true;
+        table.insert(TypeDescriptor {
+            id: SEG,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def_id(1101),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(1),
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: USIZE,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: seg_layout,
+            js: seg_js,
+        });
+        let mut vec_layout = sized(24);
+        vec_layout.drop = DropKind::Own;
+        let mut vec_js = JsFacts::plain(VEC_SEG);
+        vec_js.is_indirect = true;
+        vec_js.needs_clone = true;
+        let vec_meta = StructMeta {
+            candidate: StructCandidate::Vec(HeapAllocator::Global),
+            ..StructMeta::default()
+        };
+        table.insert(TypeDescriptor {
+            id: VEC_SEG,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def_id(1102),
+                args: vec![SEG],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(2),
+                    fields: IndexVec::new(),
+                    meta: vec_meta,
+                },
+            },
+            layout: vec_layout,
+            js: vec_js,
+        });
+        let mut issue_layout = sized(24);
+        issue_layout.drop = DropKind::Own;
+        let mut issue_js = JsFacts::plain(ISSUE);
+        issue_js.is_indirect = true;
+        issue_js.needs_clone = true;
+        table.insert(TypeDescriptor {
+            id: ISSUE,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def_id(1103),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(3),
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: VEC_SEG,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: issue_layout,
+            js: issue_js,
+        });
+        table.insert(TypeDescriptor {
+            id: MUT_REF_VEC,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: VEC_SEG,
+                mutable: true,
+            },
+            layout: sized(8),
+            js: JsFacts::plain(MUT_REF_VEC),
+        });
+        table.insert(TypeDescriptor {
+            id: RAW_SEG,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: SEG,
+                mutable: true,
+            },
+            layout: sized(8),
+            js: JsFacts::plain(RAW_SEG),
+        });
+        let mut opt_layout = sized(24);
+        opt_layout.drop = DropKind::Own;
+        let mut opt_js = JsFacts::plain(OPT_ISSUE);
+        opt_js.is_indirect = false;
+        opt_js.needs_clone = true;
+        opt_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        table.insert(TypeDescriptor {
+            id: OPT_ISSUE,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def_id(1104),
+                args: vec![ISSUE],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: StrId(4),
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: StrId(5),
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: ISSUE,
+                                offset: 0,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::default(),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: opt_layout,
+            js: opt_js,
+        });
+        table.set_specialized_enum_repr(
+            OPT_ISSUE,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+
+        let mut cache = FreshOwnedTypeCache::default();
+
+        // D1. Positive: inlined `Vec::insert(0, seg)` (`NativeVecGrowOne`, `NativeVecAsMutPtr`,
+        //     `Offset`, local `Intrinsic("copy")`, `Intrinsic("write_via_move")`) on owned `issue`.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_id(1110),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ISSUE, SEG],
+                    result: ISSUE,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let issue = b.param(ISSUE, O);
+            let seg = b.param(SEG, O);
+            let br = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(issue),
+                    path: vec![Proj::Field {
+                        field: 0,
+                        ty: VEC_SEG,
+                    }],
+                    mutable: true,
+                },
+                MUT_REF_VEC,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def_id(1190),
+                            instantiation: 0,
+                        },
+                        link_name: StrId(10),
+                    },
+                    args: vec![br],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecGrowOne),
+                },
+                O,
+            );
+            let ptr = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def_id(1191),
+                            instantiation: 0,
+                        },
+                        link_name: StrId(11),
+                    },
+                    args: vec![br],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutPtr),
+                },
+                RAW_SEG,
+                O,
+            );
+            let c1 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                USIZE,
+                O,
+            );
+            let dst = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: ptr,
+                    r: c1,
+                    ty: RAW_SEG,
+                },
+                RAW_SEG,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::Intrinsic {
+                    name: copy_str,
+                    types: vec![SEG],
+                    args: vec![ptr, dst, c1],
+                    fallback: None,
+                    track_caller: CallerLocation::None,
+                },
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::Intrinsic {
+                    name: write_str,
+                    types: vec![SEG],
+                    args: vec![ptr, seg],
+                    fallback: None,
+                    track_caller: CallerLocation::None,
+                },
+                O,
+            );
+            let out = b.op(e, OpKind::Copy(issue), ISSUE, O);
+            b.terminate(e, RTerm::Return(Some(out)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify D1");
+            let mut cfg = CfgCache::new();
+            assert!(
+                elide_same_block_fresh_and_readonly_copies_with_cache_and_interns(
+                    &mut func,
+                    &table,
+                    Some(&interns),
+                    &mut cfg,
+                    &mut cache,
+                )
+            );
+            func.verify(&table).expect("post verify D1");
+            assert!(func.blocks[e].plain_ops.iter().any(
+                |op| op.result == Some(out) && matches!(op.kind, OpKind::Move(v) if v == issue)
+            ));
+        }
+
+        // D2. Negative: `Intrinsic("copy")` copying `needs_clone` elements to an EXTERNAL pointer
+        //     escapes references from `issue` and MUST fail closed.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_id(1111),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ISSUE, RAW_SEG],
+                    result: ISSUE,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let issue = b.param(ISSUE, O);
+            let ext_dst = b.param(RAW_SEG, O);
+            let br = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(issue),
+                    path: vec![Proj::Field {
+                        field: 0,
+                        ty: VEC_SEG,
+                    }],
+                    mutable: true,
+                },
+                MUT_REF_VEC,
+                O,
+            );
+            let ptr = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def_id(1191),
+                            instantiation: 0,
+                        },
+                        link_name: StrId(11),
+                    },
+                    args: vec![br],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutPtr),
+                },
+                RAW_SEG,
+                O,
+            );
+            let c1 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                USIZE,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::Intrinsic {
+                    name: copy_str,
+                    types: vec![SEG],
+                    args: vec![ptr, ext_dst, c1],
+                    fallback: None,
+                    track_caller: CallerLocation::None,
+                },
+                O,
+            );
+            let out = b.op(e, OpKind::Copy(issue), ISSUE, O);
+            b.terminate(e, RTerm::Return(Some(out)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify D2");
+            let mut cfg = CfgCache::new();
+            assert!(
+                !elide_same_block_fresh_and_readonly_copies_with_cache_and_interns(
+                    &mut func,
+                    &table,
+                    Some(&interns),
+                    &mut cfg,
+                    &mut cache,
+                )
+            );
+        }
+
+        // E1. Positive: non-loop merge param combining `NullNiche` `Const(None)` and fresh
+        //     `Some(issue)` with a dead `DropGlue::None` elides `Copy(param)` -> `Move(param)`.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_id(1112),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![BOOL, ISSUE],
+                    result: OPT_ISSUE,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let cond = b.param(BOOL, O);
+            let issue = b.param(ISSUE, O);
+            let b_none = b.block();
+            let b_some = b.block();
+            let b_join = b.block();
+            let merged = b.block_param(b_join, OPT_ISSUE, O);
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, b_some)],
+                    default: BlockTarget::bare(b_none),
+                },
+            );
+            let none = b.op(
+                b_none,
+                OpKind::Const(ConstTree::Variant {
+                    variant: VariantIdx(0),
+                    fields: Vec::new(),
+                }),
+                OPT_ISSUE,
+                O,
+            );
+            b.terminate(b_none, RTerm::Goto(BlockTarget::new(b_join, vec![none])));
+            let some = b.op(
+                b_some,
+                OpKind::Aggregate {
+                    ty: OPT_ISSUE,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![issue],
+                },
+                OPT_ISSUE,
+                O,
+            );
+            b.effect(
+                b_some,
+                OpKind::Drop {
+                    root: Root::Value(issue),
+                    path: Vec::new(),
+                    glue: DropGlue::None,
+                },
+                O,
+            );
+            b.terminate(b_some, RTerm::Goto(BlockTarget::new(b_join, vec![some])));
+            let out = b.op(b_join, OpKind::Copy(merged), OPT_ISSUE, O);
+            b.terminate(b_join, RTerm::Return(Some(out)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify E1");
+            let mut cfg = CfgCache::new();
+            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+                &mut func, &table, &mut cfg, &mut cache
+            ));
+            func.verify(&table).expect("post verify E1");
+            assert!(func.blocks[b_join]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(out)
+                    && matches!(op.kind, OpKind::Move(v) if v == merged)));
+        }
+
+        // E2. Positive: indirect merge param with trailing `DropGlue::None` strips the dead
+        //     no-op drop when converting `Copy(merged)` -> `Move(merged)` so `verify` stays clean.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_id(1113),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![BOOL, ISSUE, ISSUE],
+                    result: ISSUE,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let cond = b.param(BOOL, O);
+            let i0 = b.param(ISSUE, O);
+            let i1 = b.param(ISSUE, O);
+            let b_join = b.block();
+            let merged = b.block_param(b_join, ISSUE, O);
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::new(1, BlockTarget::new(b_join, vec![i1]))],
+                    default: BlockTarget::new(b_join, vec![i0]),
+                },
+            );
+            let out = b.op(b_join, OpKind::Copy(merged), ISSUE, O);
+            b.effect(
+                b_join,
+                OpKind::Drop {
+                    root: Root::Value(merged),
+                    path: Vec::new(),
+                    glue: DropGlue::None,
+                },
+                O,
+            );
+            b.terminate(b_join, RTerm::Return(Some(out)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify E2");
+            let mut cfg = CfgCache::new();
+            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+                &mut func, &table, &mut cfg, &mut cache
+            ));
+            func.verify(&table).expect("post verify E2");
+            assert!(func.blocks[b_join]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(out)
+                    && matches!(op.kind, OpKind::Move(v) if v == merged)));
         }
     }
 }

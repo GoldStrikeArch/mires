@@ -9457,3 +9457,1141 @@ fn unbox_scalar_ref_cells_folds_dead_reborrow_derefs_and_keeps_live_reborrows() 
         "SOUNDNESS: reborrow BorrowView with remaining uses must NOT be removed"
     );
 }
+
+#[test]
+fn wave5_opt_direct_ref_and_enhanced_direct_ref_plan_rewrite_and_fail_closed() {
+    use std::sync::Arc;
+
+    use crate::item::LinkJir;
+    use crate::jir::semantic::{
+        BasicBlock, Body, CallSemantic, FnBody, StandardOperation, Terminator,
+    };
+    use crate::jir::summary::{ItemSummary, PhysicalSummary};
+    use mires_object::jir::types::{IntFacts, VariantDescriptor};
+
+    let mut interns = Interns::new();
+    let s_node = interns.intern_str("Node");
+    let s_val = interns.intern_str("val");
+    let s_rc = interns.intern_str("Rc");
+    let s_f0 = interns.intern_str("0");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_rc_deref = interns.intern_str("rc_deref");
+    let s_leaf_opt = interns.intern_str("leaf_opt");
+    let s_fwd_opt = interns.intern_str("fwd_opt");
+    let s_wrap_some = interns.intern_str("wrap_some");
+    let s_phi_ref = interns.intern_str("phi_ref");
+    let s_bad_store = interns.intern_str("bad_opt_store");
+    let s_bad_phi = interns.intern_str("bad_opt_phi");
+    let s_bad_raw = interns.intern_str("bad_opt_raw");
+    let s_bad_wrap = interns.intern_str("bad_wrap_some");
+
+    let align4 = std::num::NonZeroU64::new(4).unwrap();
+    let t_u32 = TypeId(700);
+    let t_i32 = TypeId(701);
+    let t_node = TypeId(702);
+    let t_ref_node = TypeId(703);
+    let t_rc = TypeId(704);
+    let t_ref_rc = TypeId(705);
+    let t_ref_rc_b = TypeId(706);
+    let t_opt_ref_rc = TypeId(707);
+    let t_opt_rc = TypeId(708);
+    let t_raw_u32 = TypeId(709);
+
+    let mk_int = |id: TypeId, signed: bool| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Integer {
+            signed,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            shape: JsShape::Int(IntFacts {
+                signed,
+                width: IntWidth::W32,
+            }),
+            ..JsFacts::plain(id)
+        },
+    };
+    interns.types.insert(mk_int(t_u32, false));
+    interns.types.insert(mk_int(t_i32, true));
+    interns.types.insert(TypeDescriptor {
+        id: t_node,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 3,
+                local_hash: 702,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_node,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_val),
+                    ty: t_u32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            ..JsFacts::plain(t_node)
+        },
+    });
+    let mk_ref = |id: TypeId, pointee: TypeId, form: PointerForm| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            shape: JsShape::Pointer(form),
+            ..JsFacts::plain(id)
+        },
+    };
+    interns
+        .types
+        .insert(mk_ref(t_ref_node, t_node, PointerForm::Thin));
+    interns.types.insert(TypeDescriptor {
+        id: t_rc,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 3,
+                local_hash: 704,
+            },
+            args: vec![t_node],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rc,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Rc(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, align4).with_drop(DropKind::Own),
+        js: JsFacts {
+            is_indirect: false,
+            needs_clone: false,
+            ..JsFacts::plain(t_rc)
+        },
+    });
+    interns
+        .types
+        .insert(mk_ref(t_ref_rc, t_rc, PointerForm::Slot));
+    interns
+        .types
+        .insert(mk_ref(t_ref_rc_b, t_rc, PointerForm::Slot));
+    interns.types.insert(TypeDescriptor {
+        id: t_raw_u32,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: t_u32,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Slot),
+            ..JsFacts::plain(t_raw_u32)
+        },
+    });
+    let mut insert_opt = |id: TypeId, hash: u64, payload_ty: TypeId, drop: DropKind| {
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: hash,
+                },
+                args: vec![payload_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: payload_ty,
+                                offset: 0,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4).with_drop(drop),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: false,
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(id)
+            },
+        });
+        interns.types.set_specialized_enum_repr(
+            id,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+    };
+    insert_opt(t_opt_ref_rc, 707, t_ref_rc, DropKind::None);
+    insert_opt(t_opt_rc, 708, t_rc, DropKind::Structural);
+
+    let shared = Arc::new(interns);
+    let id_rc_deref = item(960);
+    let id_leaf_opt = item(961);
+    let id_fwd_opt = item(962);
+    let id_wrap_some = item(963);
+    let id_phi_ref = item(964);
+    let id_bad_store = item(965);
+    let id_bad_phi = item(966);
+    let id_bad_raw = item(967);
+    let id_bad_wrap = item(968);
+    let id_driver = item(969);
+
+    // 1. Positive: `leaf_opt(opt: Option<&Rc<Node>>) -> u32` switches on discriminant and reads
+    //    `RcDeref` in the `Some` arm.
+    let leaf_opt_fn = {
+        let mut b = FuncBuilder::new(id_leaf_opt, signature(vec![t_opt_ref_rc], t_u32));
+        let opt = b.param(t_opt_ref_rc, NO_ORIGIN);
+        let bb_none = b.block();
+        let bb_some = b.block();
+        let discr = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Discriminant(opt),
+            t_i32,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: discr,
+                scrut_ty: t_i32,
+                cases: vec![SwitchCase::bare(0, bb_none)],
+                default: BlockTarget::bare(bb_some),
+            },
+        );
+        let z = b.op(
+            bb_none,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            NO_ORIGIN,
+        );
+        b.terminate(bb_none, RTerm::Return(Some(z)));
+        let r = b.op(
+            bb_some,
+            OpKind::Field {
+                base: opt,
+                variant: Some(1),
+                field: 0,
+            },
+            t_ref_rc,
+            NO_ORIGIN,
+        );
+        let node_ref = b.op(
+            bb_some,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_rc_deref,
+                    link_name: s_rc_deref,
+                },
+                args: vec![r],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcDeref),
+            },
+            t_ref_node,
+            NO_ORIGIN,
+        );
+        let node = b.op(bb_some, OpKind::Deref(node_ref), t_node, NO_ORIGIN);
+        let val = b.op(
+            bb_some,
+            OpKind::Field {
+                base: node,
+                variant: None,
+                field: 0,
+            },
+            t_u32,
+            NO_ORIGIN,
+        );
+        b.terminate(bb_some, RTerm::Return(Some(val)));
+        b.finish()
+    };
+
+    // 2. Positive: `fwd_opt(opt: Option<&Rc<Node>>) -> u32` forwards `opt` straight to `leaf_opt`.
+    let fwd_opt_fn = {
+        let mut b = FuncBuilder::new(id_fwd_opt, signature(vec![t_opt_ref_rc], t_u32));
+        let opt = b.param(t_opt_ref_rc, NO_ORIGIN);
+        let res = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_leaf_opt,
+                    link_name: s_leaf_opt,
+                },
+                args: vec![opt],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_u32,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res)));
+        b.finish()
+    };
+
+    // 3. Positive: `wrap_some(r: &Rc<Node>) -> u32` wraps `Some(r)` and calls `fwd_opt(Some(r))`.
+    let wrap_some_fn = {
+        let mut b = FuncBuilder::new(id_wrap_some, signature(vec![t_ref_rc], t_u32));
+        let r = b.param(t_ref_rc, NO_ORIGIN);
+        let some = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: t_opt_ref_rc,
+                variant: 1,
+                active_field: None,
+                fields: vec![r],
+            },
+            t_opt_ref_rc,
+            NO_ORIGIN,
+        );
+        let res = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_fwd_opt,
+                    link_name: s_fwd_opt,
+                },
+                args: vec![some],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_u32,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res)));
+        b.finish()
+    };
+
+    // 4. Positive: `phi_ref(a: &Rc<Node>, b: &Rc<Node>, flag: u32) -> u32` casts via `Subtype` and
+    //    joins `a`/`b` across a `Switch` block parameter before reading `RcDeref`.
+    let phi_ref_fn = {
+        let mut b = FuncBuilder::new(
+            id_phi_ref,
+            signature(vec![t_ref_rc, t_ref_rc, t_u32], t_u32),
+        );
+        let pa = b.param(t_ref_rc, NO_ORIGIN);
+        let pb = b.param(t_ref_rc, NO_ORIGIN);
+        let flag = b.param(t_u32, NO_ORIGIN);
+        let bb_join = b.block();
+        let chosen = b.block_param(bb_join, t_ref_rc_b, NO_ORIGIN);
+        let pa_sub = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: pa,
+                from: t_ref_rc,
+                to: t_ref_rc_b,
+            },
+            t_ref_rc_b,
+            NO_ORIGIN,
+        );
+        let pb_sub = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: pb,
+                from: t_ref_rc,
+                to: t_ref_rc_b,
+            },
+            t_ref_rc_b,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: flag,
+                scrut_ty: t_u32,
+                cases: vec![SwitchCase::new(0, BlockTarget::new(bb_join, vec![pa_sub]))],
+                default: BlockTarget::new(bb_join, vec![pb_sub]),
+            },
+        );
+        let node_ref = b.op(
+            bb_join,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_rc_deref,
+                    link_name: s_rc_deref,
+                },
+                args: vec![chosen],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcDeref),
+            },
+            t_ref_node,
+            NO_ORIGIN,
+        );
+        let node = b.op(bb_join, OpKind::Deref(node_ref), t_node, NO_ORIGIN);
+        let val = b.op(
+            bb_join,
+            OpKind::Field {
+                base: node,
+                variant: None,
+                field: 0,
+            },
+            t_u32,
+            NO_ORIGIN,
+        );
+        b.terminate(bb_join, RTerm::Return(Some(val)));
+        b.finish()
+    };
+
+    // 5. Negative: `bad_opt_store(opt, next)` executes `StoreThrough` on unwrapped `&Rc`.
+    let bad_store_fn = {
+        let mut b = FuncBuilder::new(id_bad_store, signature(vec![t_opt_ref_rc, t_rc], t_u32));
+        let opt = b.param(t_opt_ref_rc, NO_ORIGIN);
+        let next = b.param(t_rc, NO_ORIGIN);
+        let r = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: opt,
+                variant: Some(1),
+                field: 0,
+            },
+            t_ref_rc,
+            NO_ORIGIN,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::StoreThrough { ptr: r, v: next },
+            NO_ORIGIN,
+        );
+        let z = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(z)));
+        b.finish()
+    };
+
+    // 6. Negative: `bad_opt_phi(opt)` passes unwrapped `&Rc` into a block parameter.
+    let bad_phi_fn = {
+        let mut b = FuncBuilder::new(id_bad_phi, signature(vec![t_opt_ref_rc], t_u32));
+        let opt = b.param(t_opt_ref_rc, NO_ORIGIN);
+        let bb1 = b.block();
+        let p_ref = b.block_param(bb1, t_ref_rc, NO_ORIGIN);
+        let r = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: opt,
+                variant: Some(1),
+                field: 0,
+            },
+            t_ref_rc,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(bb1, vec![r])),
+        );
+        let _d = b.op(bb1, OpKind::Deref(p_ref), t_rc, NO_ORIGIN);
+        let z = b.op(
+            bb1,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            NO_ORIGIN,
+        );
+        b.terminate(bb1, RTerm::Return(Some(z)));
+        b.finish()
+    };
+
+    // 7. Negative: `bad_opt_raw(opt, raw)` has a raw-pointer sibling parameter.
+    let bad_raw_fn = {
+        let mut b = FuncBuilder::new(id_bad_raw, signature(vec![t_opt_ref_rc, t_raw_u32], t_u32));
+        let opt = b.param(t_opt_ref_rc, NO_ORIGIN);
+        let _raw = b.param(t_raw_u32, NO_ORIGIN);
+        let _d = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Discriminant(opt),
+            t_i32,
+            NO_ORIGIN,
+        );
+        let z = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(z)));
+        b.finish()
+    };
+
+    // 8. Negative: `bad_wrap_some(r: &Rc<Node>, next: Rc<Node>) -> u32` wraps `Some(r)` and calls
+    //    `bad_opt_store` (which fails OptDirectRef), so `bad_wrap_some` must fail closed too.
+    let bad_wrap_fn = {
+        let mut b = FuncBuilder::new(id_bad_wrap, signature(vec![t_ref_rc, t_rc], t_u32));
+        let r = b.param(t_ref_rc, NO_ORIGIN);
+        let next = b.param(t_rc, NO_ORIGIN);
+        let some = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: t_opt_ref_rc,
+                variant: 1,
+                active_field: None,
+                fields: vec![r],
+            },
+            t_opt_ref_rc,
+            NO_ORIGIN,
+        );
+        let res = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_bad_store,
+                    link_name: s_bad_store,
+                },
+                args: vec![some, next],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_u32,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res)));
+        b.finish()
+    };
+
+    // Exported driver invoking all callees.
+    let mut driver_fn = {
+        let mut b = FuncBuilder::new(
+            id_driver,
+            signature(vec![t_opt_ref_rc, t_ref_rc, t_rc, t_raw_u32, t_u32], t_u32),
+        );
+        let opt = b.param(t_opt_ref_rc, NO_ORIGIN);
+        let r = b.param(t_ref_rc, NO_ORIGIN);
+        let next = b.param(t_rc, NO_ORIGIN);
+        let raw = b.param(t_raw_u32, NO_ORIGIN);
+        let flag = b.param(t_u32, NO_ORIGIN);
+        let r0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_fwd_opt,
+                    link_name: s_fwd_opt,
+                },
+                args: vec![opt],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_u32,
+            NO_ORIGIN,
+        );
+        let _r1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_wrap_some,
+                    link_name: s_wrap_some,
+                },
+                args: vec![r],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_u32,
+            NO_ORIGIN,
+        );
+        let _r2 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_phi_ref,
+                    link_name: s_phi_ref,
+                },
+                args: vec![r, r, flag],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_u32,
+            NO_ORIGIN,
+        );
+        let _r3 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_bad_phi,
+                    link_name: s_bad_phi,
+                },
+                args: vec![opt],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_u32,
+            NO_ORIGIN,
+        );
+        let _r4 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_bad_raw,
+                    link_name: s_bad_raw,
+                },
+                args: vec![opt, raw],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_u32,
+            NO_ORIGIN,
+        );
+        let _r5 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_bad_wrap,
+                    link_name: s_bad_wrap,
+                },
+                args: vec![r, next],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_u32,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r0)));
+        b.finish()
+    };
+
+    let make_link = |name: &str, id: ItemId, sig: Signature, exported: bool, refs: &[&str]| {
+        let mut it = link_item(name, refs);
+        if exported {
+            it.linkage = Linkage::exported(name.into());
+        }
+        let body = Body::Function(FnBody {
+            item: id,
+            locals: IndexVec::new(),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: sig,
+        });
+        let hash = crate::jir::summary::semantic_hash(&body, &shared);
+        let physical = PhysicalSummary::of(&body, &shared.types, hash);
+        let summary = ItemSummary::synthetic_available(JsName::from(name), Some(id))
+            .with_hashes(hash, hash)
+            .with_deps(refs.iter().map(|r| JsName::from(*r)).collect())
+            .with_physical(physical)
+            .with_linkage(it.linkage.clone())
+            .with_class(ItemClass::AGGREGATE);
+        it.jir = LinkJir::from_decoded(
+            summary,
+            body,
+            crate::jir::origin::OriginTable::empty(StrId(0)),
+            Arc::clone(&shared),
+        );
+        it
+    };
+
+    let mut leaf_rewritten = leaf_opt_fn.clone();
+    let mut fwd_rewritten = fwd_opt_fn.clone();
+    let mut wrap_rewritten = wrap_some_fn.clone();
+    let mut phi_rewritten = phi_ref_fn.clone();
+
+    let table = BTreeMap::from([
+        (
+            JsName::new("leaf_opt".to_owned()),
+            make_link("leaf_opt", id_leaf_opt, leaf_opt_fn.sig.clone(), false, &[]),
+        ),
+        (
+            JsName::new("fwd_opt".to_owned()),
+            make_link(
+                "fwd_opt",
+                id_fwd_opt,
+                fwd_opt_fn.sig.clone(),
+                false,
+                &["leaf_opt"],
+            ),
+        ),
+        (
+            JsName::new("wrap_some".to_owned()),
+            make_link(
+                "wrap_some",
+                id_wrap_some,
+                wrap_some_fn.sig.clone(),
+                false,
+                &["fwd_opt"],
+            ),
+        ),
+        (
+            JsName::new("phi_ref".to_owned()),
+            make_link("phi_ref", id_phi_ref, phi_ref_fn.sig.clone(), false, &[]),
+        ),
+        (
+            JsName::new("bad_opt_store".to_owned()),
+            make_link(
+                "bad_opt_store",
+                id_bad_store,
+                bad_store_fn.sig.clone(),
+                false,
+                &[],
+            ),
+        ),
+        (
+            JsName::new("bad_opt_phi".to_owned()),
+            make_link(
+                "bad_opt_phi",
+                id_bad_phi,
+                bad_phi_fn.sig.clone(),
+                false,
+                &[],
+            ),
+        ),
+        (
+            JsName::new("bad_opt_raw".to_owned()),
+            make_link(
+                "bad_opt_raw",
+                id_bad_raw,
+                bad_raw_fn.sig.clone(),
+                false,
+                &[],
+            ),
+        ),
+        (
+            JsName::new("bad_wrap_some".to_owned()),
+            make_link(
+                "bad_wrap_some",
+                id_bad_wrap,
+                bad_wrap_fn.sig.clone(),
+                false,
+                &["bad_opt_store"],
+            ),
+        ),
+        (
+            JsName::new("driver".to_owned()),
+            make_link(
+                "driver",
+                id_driver,
+                driver_fn.sig.clone(),
+                true,
+                &[
+                    "fwd_opt",
+                    "wrap_some",
+                    "phi_ref",
+                    "bad_opt_phi",
+                    "bad_opt_raw",
+                    "bad_wrap_some",
+                ],
+            ),
+        ),
+    ]);
+    let funcs = BTreeMap::from([
+        (JsName::new("leaf_opt".to_owned()), Ok(leaf_opt_fn)),
+        (JsName::new("fwd_opt".to_owned()), Ok(fwd_opt_fn)),
+        (JsName::new("wrap_some".to_owned()), Ok(wrap_some_fn)),
+        (JsName::new("phi_ref".to_owned()), Ok(phi_ref_fn)),
+        (JsName::new("bad_opt_store".to_owned()), Ok(bad_store_fn)),
+        (JsName::new("bad_opt_phi".to_owned()), Ok(bad_phi_fn)),
+        (JsName::new("bad_opt_raw".to_owned()), Ok(bad_raw_fn)),
+        (JsName::new("bad_wrap_some".to_owned()), Ok(bad_wrap_fn)),
+        (JsName::new("driver".to_owned()), Ok(driver_fn.clone())),
+    ]);
+
+    let speed_opts = Opts::default()
+        .with_optimized()
+        .with_profile(Some(crate::opts::Profile::ReleaseSpeed))
+        .with_flat_abi(true);
+    let opaque_rc = BTreeSet::from([t_rc]);
+    let excluded = BTreeSet::new();
+    let mut input = AbiPlan::input(
+        &table,
+        &funcs,
+        &speed_opts,
+        &excluded,
+        crate::analysis::reach::InterceptedOpPolicy::baseline(),
+    );
+    input.opaque_types = Some(&opaque_rc);
+    let plan = AbiPlan::plan_with_effects(input);
+
+    let leaf_sig = plan
+        .call_signature(id_leaf_opt)
+        .expect("leaf_opt(Option<&Rc<Node>>) must get OptDirectRef");
+    assert!(
+        leaf_sig.params[0]
+            .as_ref()
+            .is_some_and(FlatParam::is_opt_direct_ref),
+        "expected OptDirectRef on leaf_opt, got {:?}",
+        leaf_sig.params[0]
+    );
+    let fwd_sig = plan
+        .call_signature(id_fwd_opt)
+        .expect("fwd_opt(Option<&Rc<Node>>) must get OptDirectRef");
+    assert!(fwd_sig.params[0]
+        .as_ref()
+        .is_some_and(FlatParam::is_opt_direct_ref));
+    let wrap_sig = plan
+        .call_signature(id_wrap_some)
+        .expect("wrap_some(&Rc<Node>) forwarding Some(r) to OptDirectRef must get DirectRef");
+    assert!(wrap_sig.params[0]
+        .as_ref()
+        .is_some_and(FlatParam::is_direct_ref));
+    let phi_sig = plan
+        .call_signature(id_phi_ref)
+        .expect("phi_ref(&Rc, &Rc, flag) with Subtype + Switch phi must get DirectRef");
+    assert!(phi_sig.params[0]
+        .as_ref()
+        .is_some_and(FlatParam::is_direct_ref));
+    assert!(phi_sig.params[1]
+        .as_ref()
+        .is_some_and(FlatParam::is_direct_ref));
+
+    assert!(
+        plan.call_signature(id_bad_store).is_none(),
+        "OptDirectRef must fail closed when unwrapped &Rc is mutated via StoreThrough"
+    );
+    assert!(
+        plan.call_signature(id_bad_phi).is_none(),
+        "OptDirectRef must fail closed when unwrapped &Rc crosses a block parameter"
+    );
+    assert!(
+        plan.call_signature(id_bad_raw).is_none(),
+        "OptDirectRef must fail closed when callee takes a raw-pointer sibling arg"
+    );
+    assert!(
+        plan.call_signature(id_bad_wrap).is_none(),
+        "DirectRef wrapping Some(r) into a non-OptDirectRef callee must fail closed"
+    );
+
+    // Rewrite callees and callers and verify all resulting SSA passes `Func::verify`.
+    rewrite_callee_with(&mut leaf_rewritten, leaf_sig, Some(&shared.types));
+    rewrite_callee_with(&mut fwd_rewritten, fwd_sig, Some(&shared.types));
+    rewrite_calls(&mut fwd_rewritten, &plan, Some(&shared.types));
+    rewrite_callee_with(&mut wrap_rewritten, wrap_sig, Some(&shared.types));
+    rewrite_calls(&mut wrap_rewritten, &plan, Some(&shared.types));
+    rewrite_callee_with(&mut phi_rewritten, phi_sig, Some(&shared.types));
+    rewrite_calls(&mut driver_fn, &plan, Some(&shared.types));
+
+    assert_eq!(leaf_rewritten.sig.arguments[0], t_opt_rc);
+    assert_eq!(fwd_rewritten.sig.arguments[0], t_opt_rc);
+    // Forwarded OptDirectRef -> OptDirectRef stays single-block (zero Switch conversion).
+    assert_eq!(fwd_rewritten.blocks.len(), 1);
+    assert_eq!(wrap_rewritten.sig.arguments[0], t_rc);
+    assert_eq!(phi_rewritten.sig.arguments[0], t_rc);
+    assert_eq!(phi_rewritten.sig.arguments[1], t_rc);
+    leaf_rewritten
+        .verify(&shared.types)
+        .expect("rewritten OptDirectRef leaf callee must pass SSA verification");
+    fwd_rewritten
+        .verify(&shared.types)
+        .expect("rewritten OptDirectRef forwarding callee must pass SSA verification");
+    wrap_rewritten
+        .verify(&shared.types)
+        .expect("rewritten DirectRef->OptDirectRef wrapper must pass SSA verification");
+    phi_rewritten
+        .verify(&shared.types)
+        .expect("rewritten DirectRef phi callee must pass SSA verification");
+    driver_fn
+        .verify(&shared.types)
+        .expect("rewritten OptDirectRef driver caller must pass SSA verification");
+}
+
+#[test]
+fn wave5_slice_result_allows_escaping_subslice_and_fails_closed_on_root_escape() {
+    use std::sync::Arc;
+
+    use crate::item::LinkJir;
+    use crate::jir::semantic::{BasicBlock, Body, CallSemantic, FnBody, Terminator, UnaryOp};
+    use crate::jir::summary::{ItemSummary, PhysicalSummary};
+
+    let mut shared = interns();
+    let t_slice_u32 = TypeId(720);
+    let t_ref_slice = TypeId(721);
+    let s_get_ok = shared.intern_str("get_slice_sub");
+    let s_get_bad = shared.intern_str("get_slice_root_esc");
+    let s_use_slice = shared.intern_str("use_flat_slice");
+
+    shared.types.insert(TypeDescriptor {
+        id: t_slice_u32,
+        name: None,
+        kind: TypeKind::Slice(U32),
+        layout: LayoutFacts::unknown(false),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(t_slice_u32)
+        },
+    });
+    shared.types.insert(TypeDescriptor {
+        id: t_ref_slice,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_slice_u32,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::FatSlice),
+            ..JsFacts::plain(t_ref_slice)
+        },
+    });
+    let shared = Arc::new(shared);
+
+    let id_get_ok = item(970);
+    let id_get_bad = item(971);
+    let id_use_slice = item(972);
+    let id_caller_ok = item(973);
+    let id_caller_bad = item(974);
+
+    let mk_get = |id: ItemId| {
+        let mut b = FuncBuilder::new(id, signature(vec![t_ref_slice], t_ref_slice));
+        let p = b.param(t_ref_slice, NO_ORIGIN);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(p)));
+        b.finish()
+    };
+    let get_ok = mk_get(id_get_ok);
+    let get_bad = mk_get(id_get_bad);
+
+    let use_slice_fn = {
+        let mut b = FuncBuilder::new(id_use_slice, signature(vec![t_ref_slice], U32));
+        let p = b.param(t_ref_slice, NO_ORIGIN);
+        let len = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: p,
+                ty: t_ref_slice,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(len)));
+        b.finish()
+    };
+
+    // Positive caller: calls `get_ok`, forwards `s` to `use_flat_slice`, reads `s.$l`, AND
+    // returns a derived subslice `&s[1..]`. `get_ok` MUST still flatten as `FlatResultKind::Slice`.
+    let caller_ok = {
+        let mut b = FuncBuilder::new(id_caller_ok, signature(vec![t_ref_slice], t_ref_slice));
+        let p = b.param(t_ref_slice, NO_ORIGIN);
+        let s = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_get_ok,
+                    link_name: s_get_ok,
+                },
+                args: vec![p],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_ref_slice,
+            NO_ORIGIN,
+        );
+        let _n = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_use_slice,
+                    link_name: s_use_slice,
+                },
+                args: vec![s],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let _len = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: s,
+                ty: t_ref_slice,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let sub = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(s),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Subslice {
+                        from: 1,
+                        to: 0,
+                        from_end: true,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_slice,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sub)));
+        b.finish()
+    };
+
+    // Negative caller: returns `s` itself directly without unboxed consumption -> fails closed.
+    let caller_bad = {
+        let mut b = FuncBuilder::new(id_caller_bad, signature(vec![t_ref_slice], t_ref_slice));
+        let p = b.param(t_ref_slice, NO_ORIGIN);
+        let s = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_get_bad,
+                    link_name: s_get_bad,
+                },
+                args: vec![p],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_ref_slice,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(s)));
+        b.finish()
+    };
+
+    let mk_item = |name: &str, id: ItemId, sig: Signature, exported: bool, refs: &[&str]| {
+        let mut it = link_item(name, refs);
+        if exported {
+            it.linkage = Linkage::exported(name.into());
+        }
+        let body = Body::Function(FnBody {
+            item: id,
+            locals: IndexVec::new(),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: sig,
+        });
+        let hash = crate::jir::summary::semantic_hash(&body, &shared);
+        let physical = PhysicalSummary::of(&body, &shared.types, hash);
+        let summary = ItemSummary::synthetic_available(JsName::from(name), Some(id))
+            .with_hashes(hash, hash)
+            .with_deps(refs.iter().map(|r| JsName::from(*r)).collect())
+            .with_physical(physical)
+            .with_linkage(it.linkage.clone())
+            .with_class(ItemClass::AGGREGATE);
+        it.jir = LinkJir::from_decoded(
+            summary,
+            body,
+            crate::jir::origin::OriginTable::empty(StrId(0)),
+            Arc::clone(&shared),
+        );
+        it
+    };
+
+    let table = BTreeMap::from([
+        (
+            JsName::new("get_slice_sub".to_owned()),
+            mk_item("get_slice_sub", id_get_ok, get_ok.sig.clone(), false, &[]),
+        ),
+        (
+            JsName::new("get_slice_root_esc".to_owned()),
+            mk_item(
+                "get_slice_root_esc",
+                id_get_bad,
+                get_bad.sig.clone(),
+                false,
+                &[],
+            ),
+        ),
+        (
+            JsName::new("use_flat_slice".to_owned()),
+            mk_item(
+                "use_flat_slice",
+                id_use_slice,
+                use_slice_fn.sig.clone(),
+                false,
+                &[],
+            ),
+        ),
+        (
+            JsName::new("caller_ok".to_owned()),
+            mk_item(
+                "caller_ok",
+                id_caller_ok,
+                caller_ok.sig.clone(),
+                true,
+                &["get_slice_sub", "use_flat_slice"],
+            ),
+        ),
+        (
+            JsName::new("caller_bad".to_owned()),
+            mk_item(
+                "caller_bad",
+                id_caller_bad,
+                caller_bad.sig.clone(),
+                true,
+                &["get_slice_root_esc"],
+            ),
+        ),
+    ]);
+    let funcs = BTreeMap::from([
+        (JsName::new("get_slice_sub".to_owned()), Ok(get_ok)),
+        (JsName::new("get_slice_root_esc".to_owned()), Ok(get_bad)),
+        (JsName::new("use_flat_slice".to_owned()), Ok(use_slice_fn)),
+        (JsName::new("caller_ok".to_owned()), Ok(caller_ok)),
+        (JsName::new("caller_bad".to_owned()), Ok(caller_bad)),
+    ]);
+    let speed_opts = Opts::default()
+        .with_optimized()
+        .with_profile(Some(crate::opts::Profile::ReleaseSpeed))
+        .with_flat_abi(true);
+    let plan = plan_excluding(&table, &funcs, &speed_opts, &BTreeSet::new());
+
+    let ok_sig = plan
+        .call_signature(id_get_ok)
+        .expect("get_slice_sub must flatten even when caller returns a derived subslice");
+    assert!(
+        ok_sig.result.as_ref().is_some_and(FlatResult::is_slice),
+        "expected FlatResultKind::Slice on get_slice_sub, got {:?}",
+        ok_sig.result
+    );
+    assert!(
+        plan.call_signature(id_get_bad)
+            .and_then(|s| s.result.as_ref())
+            .is_none(),
+        "get_slice_root_esc whose caller escapes the root slice directly must fail closed"
+    );
+}

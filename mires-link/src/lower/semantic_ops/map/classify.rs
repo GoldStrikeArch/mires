@@ -1403,8 +1403,14 @@ fn classify_shallow_copy_inner(
         || desc.layout.has_own_drop()
         || !desc.js.is_freeze
         || desc.js.crosses_transparent_union
-        || desc.candidate() != RepresentationCandidate::None
-        || desc.boundary_kind() != BoundaryKind::None
+        || !matches!(
+            desc.candidate(),
+            RepresentationCandidate::None | RepresentationCandidate::StructuralEqEnum
+        )
+        || !matches!(
+            desc.boundary_kind(),
+            BoundaryKind::None | BoundaryKind::Option | BoundaryKind::Result
+        )
         || desc.boundary() != PinnedBoundary::None
     {
         return None;
@@ -1412,8 +1418,108 @@ fn classify_shallow_copy_inner(
     if desc.layout.is_zst() {
         return Some((super::ShallowCopyPlan::Leaf, false));
     }
+    if let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    {
+        let repr = table.enum_repr(peeled)?;
+        if repr.tagged_int().is_some()
+            || matches!(
+                repr,
+                EnumRepr::Wire(WireEnumRepr::Number { .. } | WireEnumRepr::Tag { fieldless: true })
+                    | EnumRepr::Specialized(
+                        SpecializedEnumRepr::IntTag { fieldless: true }
+                            | SpecializedEnumRepr::ZeroNicheU32 { .. }
+                    )
+            )
+        {
+            // Direct immutable primitive enum representation: verify every variant's non-ZST
+            // fields are immutable leaves.
+            let mut any_wide_int = false;
+            for variant in variants {
+                for f in &variant.fields {
+                    if table.is_zst(f.ty) {
+                        continue;
+                    }
+                    let (sub_plan, sub_wide) =
+                        classify_shallow_copy_inner(table, interns, f.ty, fat_str, depth + 1)?;
+                    if !matches!(sub_plan, super::ShallowCopyPlan::Leaf) {
+                        return None;
+                    }
+                    any_wide_int |= sub_wide;
+                }
+            }
+            return Some((super::ShallowCopyPlan::Leaf, any_wide_int));
+        }
+        if let EnumRepr::Specialized(SpecializedEnumRepr::SentinelNiche { some_variant, .. }) = repr
+        {
+            let var = variants.get(some_variant)?;
+            let mut non_zst = var.fields.iter().filter(|f| !table.is_zst(f.ty));
+            let payload = non_zst.next()?;
+            if non_zst.next().is_some() {
+                return None;
+            }
+            let (sub_plan, sub_wide) =
+                classify_shallow_copy_inner(table, interns, payload.ty, fat_str, depth + 1)?;
+            return matches!(sub_plan, super::ShallowCopyPlan::Leaf)
+                .then_some((super::ShallowCopyPlan::Leaf, sub_wide));
+        }
+        if let EnumRepr::Specialized(SpecializedEnumRepr::NullNiche { some_variant, .. }) = repr {
+            let var = variants.get(some_variant)?;
+            let mut non_zst = var.fields.iter().filter(|f| !table.is_zst(f.ty));
+            let payload = non_zst.next()?;
+            if non_zst.next().is_some() {
+                return None;
+            }
+            let (sub_plan, sub_wide) =
+                classify_shallow_copy_inner(table, interns, payload.ty, fat_str, depth + 1)?;
+            if matches!(sub_plan, super::ShallowCopyPlan::Leaf) {
+                return Some((super::ShallowCopyPlan::Leaf, sub_wide));
+            }
+            return Some((
+                super::ShallowCopyPlan::NullNiche(Box::new(sub_plan)),
+                sub_wide,
+            ));
+        }
+        if matches!(
+            repr,
+            EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false })
+                | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false })
+        ) {
+            // Indirect flat `Copy` enum (`{ TAG, ... }`): `Object.assign({}, v)` clones every
+            // variant without aliasing when every non-ZST variant field is an immutable `Leaf`
+            // and no field key is `"__proto__"`.
+            let mut any_wide_int = false;
+            for variant in variants {
+                for f in &variant.fields {
+                    if table.is_zst(f.ty) {
+                        continue;
+                    }
+                    match f.key {
+                        FieldKey::Name(sym) => {
+                            let name = interns.str(sym)?;
+                            if name == "__proto__" || name.is_empty() {
+                                return None;
+                            }
+                        }
+                        FieldKey::Index(_) => {}
+                        FieldKey::Transparent => return None,
+                    }
+                    let (sub_plan, sub_wide) =
+                        classify_shallow_copy_inner(table, interns, f.ty, fat_str, depth + 1)?;
+                    if !matches!(sub_plan, super::ShallowCopyPlan::Leaf) {
+                        return None;
+                    }
+                    any_wide_int |= sub_wide;
+                }
+            }
+            return Some((super::ShallowCopyPlan::FlatObjectAssign, any_wide_int));
+        }
+        return None;
+    }
     if !desc.js.is_indirect {
-        match desc.kind {
+        match &desc.kind {
             TypeKind::Bool | TypeKind::Char | TypeKind::Float(_) => {
                 return Some((super::ShallowCopyPlan::Leaf, false));
             }
@@ -1426,18 +1532,8 @@ fn classify_shallow_copy_inner(
                 mutable: false,
             } if !fat_str
                 && table
-                    .get(table.peeled(pointee))
+                    .get(table.peeled(*pointee))
                     .is_some_and(|p| p.kind == TypeKind::Str) =>
-            {
-                return Some((super::ShallowCopyPlan::Leaf, false));
-            }
-            TypeKind::Adt {
-                kind: AdtKind::Enum { .. },
-                ..
-            } if matches!(
-                desc.js.enum_repr(),
-                Some(crate::jir::types::WireEnumRepr::Number { .. })
-            ) =>
             {
                 return Some((super::ShallowCopyPlan::Leaf, false));
             }

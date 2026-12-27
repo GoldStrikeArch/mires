@@ -606,7 +606,102 @@ fn find_prior_const_init(stmts: &[Stmt], loop_idx: usize, iv: &str) -> Option<(u
     None
 }
 
-fn match_math_imul_iv(expr: &Expr, iv: &str) -> Option<i32> {
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ImulPattern {
+    base: Option<String>,
+    stride: i32,
+}
+
+fn unwrap_int32_wrap(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Binary(BinOp::BitOr | BinOp::UShr, l, r) if exact_i32(r) == Some(0) => l.as_ref(),
+        other => other,
+    }
+}
+
+fn is_proven_int32_rhs(expr: &Expr) -> bool {
+    if exact_i32(expr).is_some() {
+        return true;
+    }
+    match expr {
+        Expr::Binary(
+            BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr,
+            _,
+            _,
+        ) => true,
+        Expr::Unary(UnOp::BitNot, _) => true,
+        Expr::Call(callee, _) => math_member(callee) == Some("imul"),
+        Expr::Member(_, prop) => prop == "length" || prop == "byteLength",
+        _ => false,
+    }
+}
+
+/// Collects locals that are safe integer bases for `Math.imul(base + iv, k)`:
+/// either never written in the function (function parameters — typed integer args in Mires) or
+/// written exclusively by proven 32-bit integer expressions.
+fn collect_safe_int32_bases(
+    stmts: &[Stmt],
+    local_names: &HashSet<String>,
+    closure_or_shadowed: &HashSet<String>,
+) -> HashSet<String> {
+    let mut bad: HashSet<String> = HashSet::new();
+    visit_local_writes_stmts(stmts, |ident, kind, _| {
+        if !local_names.contains(ident) || closure_or_shadowed.contains(ident) {
+            return;
+        }
+        let ok = match kind {
+            crate::lower::js::ast_util::LocalWrite::LetUninit => true,
+            crate::lower::js::ast_util::LocalWrite::Assign(rhs)
+            | crate::lower::js::ast_util::LocalWrite::LetInit(rhs)
+            | crate::lower::js::ast_util::LocalWrite::ConstInit(rhs) => is_proven_int32_rhs(rhs),
+            _ => false,
+        };
+        if !ok {
+            bad.insert(ident.to_owned());
+        }
+    });
+    local_names
+        .iter()
+        .filter(|n| !closure_or_shadowed.contains(*n) && !bad.contains(*n))
+        .cloned()
+        .collect()
+}
+
+fn match_iv_or_offset_expr(
+    expr: &Expr,
+    iv: &str,
+    assigned_in_loop: &HashSet<String>,
+    safe_bases: &HashSet<String>,
+) -> Option<Option<String>> {
+    let inner = unwrap_int32_wrap(expr);
+    if matches!(inner, Expr::Ident(id) if id == iv) {
+        return Some(None);
+    }
+    let Expr::Binary(BinOp::Add, l, r) = inner else {
+        return None;
+    };
+    let check_base = |other: &Expr| -> Option<String> {
+        let Expr::Ident(base) = unwrap_int32_wrap(other) else {
+            return None;
+        };
+        (base != iv && safe_bases.contains(base) && !assigned_in_loop.contains(base))
+            .then(|| base.clone())
+    };
+    if matches!(unwrap_int32_wrap(l), Expr::Ident(id) if id == iv) {
+        check_base(r).map(Some)
+    } else if matches!(unwrap_int32_wrap(r), Expr::Ident(id) if id == iv) {
+        check_base(l).map(Some)
+    } else {
+        None
+    }
+}
+
+fn match_math_imul_iv(
+    expr: &Expr,
+    iv: &str,
+    assigned_in_loop: &HashSet<String>,
+    safe_bases: &HashSet<String>,
+) -> Option<ImulPattern> {
     let Expr::Call(callee, args) = expr else {
         return None;
     };
@@ -616,20 +711,33 @@ fn match_math_imul_iv(expr: &Expr, iv: &str) -> Option<i32> {
     let [ArgOrElem::Value(a), ArgOrElem::Value(b)] = args.as_slice() else {
         return None;
     };
-    let k = if matches!(a, Expr::Ident(id) if id == iv) {
-        exact_i32(b)?
-    } else if matches!(b, Expr::Ident(id) if id == iv) {
-        exact_i32(a)?
+    let (base, k) = if let Some(k) = exact_i32(b) {
+        (
+            match_iv_or_offset_expr(a, iv, assigned_in_loop, safe_bases)?,
+            k,
+        )
     } else {
-        return None;
+        let k = exact_i32(a)?;
+        (
+            match_iv_or_offset_expr(b, iv, assigned_in_loop, safe_bases)?,
+            k,
+        )
     };
-    (k != 0 && k != 1 && k != -1 && k.unsigned_abs() <= 65_536).then_some(k)
+    (k != 0 && k != 1 && k != -1 && k.unsigned_abs() <= 65_536)
+        .then_some(ImulPattern { base, stride: k })
 }
 
-fn collect_iv_imul_strides(stmts: &[Stmt], iv: &str) -> (BTreeSet<i32>, usize) {
+fn collect_iv_imul_strides(
+    stmts: &[Stmt],
+    iv: &str,
+    assigned_in_loop: &HashSet<String>,
+    safe_bases: &HashSet<String>,
+) -> (BTreeSet<ImulPattern>, usize) {
     struct Scan<'a> {
         iv: &'a str,
-        strides: BTreeSet<i32>,
+        assigned_in_loop: &'a HashSet<String>,
+        safe_bases: &'a HashSet<String>,
+        patterns: BTreeSet<ImulPattern>,
         count: usize,
     }
     impl Visit for Scan<'_> {
@@ -642,8 +750,10 @@ fn collect_iv_imul_strides(stmts: &[Stmt], iv: &str) -> (BTreeSet<i32>, usize) {
             if matches!(expr, Expr::Arrow(..)) {
                 return;
             }
-            if let Some(k) = match_math_imul_iv(expr, self.iv) {
-                self.strides.insert(k);
+            if let Some(pat) =
+                match_math_imul_iv(expr, self.iv, self.assigned_in_loop, self.safe_bases)
+            {
+                self.patterns.insert(pat);
                 self.count += 1;
                 return;
             }
@@ -652,17 +762,28 @@ fn collect_iv_imul_strides(stmts: &[Stmt], iv: &str) -> (BTreeSet<i32>, usize) {
     }
     let mut scan = Scan {
         iv,
-        strides: BTreeSet::new(),
+        assigned_in_loop,
+        safe_bases,
+        patterns: BTreeSet::new(),
         count: 0,
     };
     scan.visit_stmts(stmts);
-    (scan.strides, scan.count)
+    (scan.patterns, scan.count)
 }
 
-fn replace_iv_imul_in_stmts(stmts: &mut [Stmt], iv: &str, stride: i32, repl_ident: &str) {
+fn replace_iv_imul_in_stmts(
+    stmts: &mut [Stmt],
+    iv: &str,
+    assigned_in_loop: &HashSet<String>,
+    safe_bases: &HashSet<String>,
+    target: &ImulPattern,
+    repl_ident: &str,
+) {
     struct Repl<'a> {
         iv: &'a str,
-        stride: i32,
+        assigned_in_loop: &'a HashSet<String>,
+        safe_bases: &'a HashSet<String>,
+        target: &'a ImulPattern,
         repl_ident: &'a str,
     }
     impl VisitMut for Repl<'_> {
@@ -675,7 +796,9 @@ fn replace_iv_imul_in_stmts(stmts: &mut [Stmt], iv: &str, stride: i32, repl_iden
             if matches!(expr, Expr::Arrow(..)) {
                 return;
             }
-            if match_math_imul_iv(expr, self.iv) == Some(self.stride) {
+            if match_math_imul_iv(expr, self.iv, self.assigned_in_loop, self.safe_bases).as_ref()
+                == Some(self.target)
+            {
                 *expr = jsast::id(self.repl_ident);
                 return;
             }
@@ -684,7 +807,9 @@ fn replace_iv_imul_in_stmts(stmts: &mut [Stmt], iv: &str, stride: i32, repl_iden
     }
     Repl {
         iv,
-        stride,
+        assigned_in_loop,
+        safe_bases,
+        target,
         repl_ident,
     }
     .visit_stmts_mut(stmts);
@@ -714,70 +839,177 @@ struct IvReduceCx<'a> {
     local_names: &'a mut HashSet<String>,
     extra_decls: &'a mut Vec<(String, Option<Expr>)>,
     closure_or_shadowed: &'a HashSet<String>,
+    safe_bases: &'a HashSet<String>,
     fn_reads: &'a HashMap<String, usize>,
     changed: bool,
 }
 
+fn update_const_inits_for_stmt(
+    stmt: &Stmt,
+    consts: &mut HashMap<String, i32>,
+    local_names: &HashSet<String>,
+    closure_or_shadowed: &HashSet<String>,
+) {
+    match stmt {
+        Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), rhs))
+            if local_names.contains(dst) && !closure_or_shadowed.contains(dst) =>
+        {
+            if !expr_has_call(rhs) && !expr_has_side_effect(rhs) {
+                if let Some(val) = exact_i32(rhs) {
+                    consts.insert(dst.clone(), val);
+                    return;
+                }
+            }
+            consts.remove(dst);
+            if expr_has_call(rhs) || expr_has_side_effect(rhs) {
+                visit_local_writes_stmts(std::slice::from_ref(stmt), |ident, _, _| {
+                    consts.remove(ident);
+                });
+            }
+        }
+        Stmt::Let(dst, init) => {
+            if let Some(rhs) = init {
+                if local_names.contains(dst)
+                    && !closure_or_shadowed.contains(dst)
+                    && !expr_has_call(rhs)
+                    && !expr_has_side_effect(rhs)
+                {
+                    if let Some(val) = exact_i32(rhs) {
+                        consts.insert(dst.clone(), val);
+                        return;
+                    }
+                }
+            }
+            consts.remove(dst);
+            visit_local_writes_stmts(std::slice::from_ref(stmt), |ident, _, _| {
+                consts.remove(ident);
+            });
+        }
+        Stmt::Lets(decls) => {
+            for (dst, init) in decls {
+                if let Some(rhs) = init {
+                    if local_names.contains(dst)
+                        && !closure_or_shadowed.contains(dst)
+                        && !expr_has_call(rhs)
+                        && !expr_has_side_effect(rhs)
+                    {
+                        if let Some(val) = exact_i32(rhs) {
+                            consts.insert(dst.clone(), val);
+                            continue;
+                        }
+                    }
+                }
+                consts.remove(dst);
+            }
+            visit_local_writes_stmts(std::slice::from_ref(stmt), |ident, _, _| {
+                if !decls.iter().any(|(d, _)| d == ident) {
+                    consts.remove(ident);
+                }
+            });
+        }
+        _ => {
+            visit_local_writes_stmts(std::slice::from_ref(stmt), |ident, _, _| {
+                consts.remove(ident);
+            });
+        }
+    }
+}
+
 impl IvReduceCx<'_> {
-    fn reduce_block(&mut self, stmts: &mut Vec<Stmt>) {
+    fn reduce_block(&mut self, stmts: &mut Vec<Stmt>, outer_consts: &HashMap<String, i32>) {
         if self.local_names.contains("Math") {
             return;
         }
+        let mut cur_consts = outer_consts.clone();
         let mut i = 0usize;
         while i < stmts.len() {
             // Recurse into children first.
             match &mut stmts[i] {
                 Stmt::FunctionDecl { .. } => {}
-                Stmt::Block(b) | Stmt::LoopForever(b) | Stmt::While(_, b) => self.reduce_block(b),
-                Stmt::If(_, tb, eb) => {
-                    self.reduce_block(tb);
+                Stmt::Block(b) => self.reduce_block(b, &cur_consts),
+                Stmt::LoopForever(b) | Stmt::While(_, b) => {
+                    let empty = HashMap::new();
+                    self.reduce_block(b, &empty);
+                }
+                Stmt::If(cond, tb, eb) => {
+                    let arm_consts = if expr_has_call(cond) || expr_has_side_effect(cond) {
+                        HashMap::new()
+                    } else {
+                        cur_consts.clone()
+                    };
+                    self.reduce_block(tb, &arm_consts);
                     if let Some(e) = eb {
-                        self.reduce_block(e);
+                        self.reduce_block(e, &arm_consts);
                     }
                 }
-                Stmt::Labeled(_, inner) => self.reduce_stmt(inner),
+                Stmt::Labeled(_, inner) => self.reduce_stmt(inner, &cur_consts),
                 Stmt::Switch(_, cases) => {
+                    let empty = HashMap::new();
                     for c in cases {
-                        self.reduce_block(c.body_mut());
+                        self.reduce_block(c.body_mut(), &empty);
                     }
                 }
                 Stmt::TryCatch { body, handler, .. } => {
-                    self.reduce_block(body);
-                    self.reduce_block(handler);
+                    let empty = HashMap::new();
+                    self.reduce_block(body, &empty);
+                    self.reduce_block(handler, &empty);
                 }
                 _ => {}
             }
 
-            let inserted_before = self.try_reduce_while_at(stmts, i);
-            i += inserted_before + 1;
+            let inserted_before = self.try_reduce_while_at(stmts, i, &cur_consts);
+            i += inserted_before;
+            update_const_inits_for_stmt(
+                &stmts[i],
+                &mut cur_consts,
+                self.local_names,
+                self.closure_or_shadowed,
+            );
+            i += 1;
         }
     }
 
-    fn reduce_stmt(&mut self, stmt: &mut Stmt) {
+    fn reduce_stmt(&mut self, stmt: &mut Stmt, outer_consts: &HashMap<String, i32>) {
         match stmt {
             Stmt::FunctionDecl { .. } => {}
-            Stmt::Block(b) | Stmt::LoopForever(b) | Stmt::While(_, b) => self.reduce_block(b),
-            Stmt::If(_, tb, eb) => {
-                self.reduce_block(tb);
+            Stmt::Block(b) => self.reduce_block(b, outer_consts),
+            Stmt::LoopForever(b) | Stmt::While(_, b) => {
+                let empty = HashMap::new();
+                self.reduce_block(b, &empty);
+            }
+            Stmt::If(cond, tb, eb) => {
+                let arm_consts = if expr_has_call(cond) || expr_has_side_effect(cond) {
+                    HashMap::new()
+                } else {
+                    outer_consts.clone()
+                };
+                self.reduce_block(tb, &arm_consts);
                 if let Some(e) = eb {
-                    self.reduce_block(e);
+                    self.reduce_block(e, &arm_consts);
                 }
             }
-            Stmt::Labeled(_, inner) => self.reduce_stmt(inner),
+            Stmt::Labeled(_, inner) => self.reduce_stmt(inner, outer_consts),
             Stmt::Switch(_, cases) => {
+                let empty = HashMap::new();
                 for c in cases {
-                    self.reduce_block(c.body_mut());
+                    self.reduce_block(c.body_mut(), &empty);
                 }
             }
             Stmt::TryCatch { body, handler, .. } => {
-                self.reduce_block(body);
-                self.reduce_block(handler);
+                let empty = HashMap::new();
+                self.reduce_block(body, &empty);
+                self.reduce_block(handler, &empty);
             }
             _ => {}
         }
     }
 
-    fn try_reduce_while_at(&mut self, stmts: &mut Vec<Stmt>, idx: usize) -> usize {
+    fn try_reduce_while_at(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        idx: usize,
+        cur_consts: &HashMap<String, i32>,
+    ) -> usize {
         let (loop_label, cond_ref, body_ref) = match &stmts[idx] {
             Stmt::While(c, b) => (None, c, b),
             Stmt::Labeled(lbl, inner) => match inner.as_ref() {
@@ -792,6 +1024,10 @@ impl IvReduceCx<'_> {
         if stmts_have_break_or_continue_targeting(body_ref, loop_label, false, true) {
             return 0;
         }
+        let mut assigned_in_loop: HashSet<String> = HashSet::new();
+        visit_local_writes_stmts(body_ref, |ident, _, _| {
+            assigned_in_loop.insert(ident.to_owned());
+        });
         let body_prefix = &body_ref[..body_ref.len() - 1];
         let matched = match_iv_cond_candidates(cond_ref)
             .into_iter()
@@ -801,20 +1037,21 @@ impl IvReduceCx<'_> {
                 if !self.local_names.contains(&iv) || self.closure_or_shadowed.contains(&iv) {
                     return None;
                 }
-                let mut bound_written = false;
-                visit_local_writes_stmts(body_ref, |ident, _, _| {
-                    if expr_reads_ident(cand.bound, ident) {
-                        bound_written = true;
-                    }
-                });
-                if bound_written {
+                if assigned_in_loop
+                    .iter()
+                    .any(|ident| expr_reads_ident(cand.bound, ident))
+                {
                     return None;
                 }
                 let step_form =
                     detect_iv_step(body_ref, &iv, self.local_names, self.closure_or_shadowed)?;
-                let (init_idx, init_val) = find_prior_const_init(stmts, idx, &iv)?;
-                let (strides, imul_count) = collect_iv_imul_strides(body_prefix, &iv);
-                if strides.is_empty() {
+                let (init_idx, init_val) = match find_prior_const_init(stmts, idx, &iv) {
+                    Some((j, v)) => (Some(j), v),
+                    None => (None, cur_consts.get(&iv).copied()?),
+                };
+                let (patterns, imul_count) =
+                    collect_iv_imul_strides(body_prefix, &iv, &assigned_in_loop, self.safe_bases);
+                if patterns.is_empty() {
                     return None;
                 }
                 Some((
@@ -826,7 +1063,7 @@ impl IvReduceCx<'_> {
                     step_form,
                     init_idx,
                     init_val,
-                    strides,
+                    patterns,
                     imul_count,
                 ))
             });
@@ -837,9 +1074,9 @@ impl IvReduceCx<'_> {
             iv_on_left,
             iv_unsigned,
             step_form,
-            init_idx,
+            init_idx_opt,
             init_val,
-            strides,
+            patterns,
             imul_count,
         )) = matched
         else {
@@ -849,70 +1086,99 @@ impl IvReduceCx<'_> {
         let step = step_form.step();
 
         // Mode A: Direct in-place IV scaling (zero extra local!) when `iv` has a single
-        // wrap-free positive stride `K` and is read strictly by loop control + `Math.imul(iv, K)`.
-        if strides.len() == 1 && !iv_unsigned {
-            let k = *strides.iter().next().expect("single stride");
-            if let Some(const_bound) = is_smi_wrap_free(init_val, cmp, &bound_clone, step, k) {
-                let loop_iv_reads =
-                    count_reads_of_ident_in_stmts(std::slice::from_ref(&stmts[idx]), &iv);
-                let fn_iv_reads = self.fn_reads.get(&iv).copied().unwrap_or(usize::MAX);
-                let step_tmp_ok = match &step_form {
-                    IvStepForm::Direct { .. } => true,
-                    IvStepForm::CopySplit { tmp, .. } => self.fn_reads.get(tmp).copied() == Some(1),
-                };
-                if step_tmp_ok && fn_iv_reads == loop_iv_reads && loop_iv_reads == 2 + imul_count {
-                    let scaled_init = init_val * k;
-                    let scaled_bound = const_bound * k;
-                    let scaled_step = step * k;
-                    match &mut stmts[init_idx] {
-                        Stmt::ExprStmt(Expr::Assign(_, rhs)) => {
-                            **rhs = num_expr_i32(scaled_init);
-                        }
-                        Stmt::Let(_, Some(rhs)) => {
-                            *rhs = num_expr_i32(scaled_init);
-                        }
-                        _ => unreachable!(),
-                    }
-                    let (cond_mut, body_mut) = match &mut stmts[idx] {
-                        Stmt::While(c, b) => (c, b),
-                        Stmt::Labeled(_, inner) => match inner.as_mut() {
-                            Stmt::While(c, b) => (c, b),
-                            _ => unreachable!(),
-                        },
-                        _ => unreachable!(),
-                    };
-                    if let Expr::Binary(_, l, r) = cond_mut {
-                        if iv_on_left {
-                            **r = num_expr_i32(scaled_bound);
-                        } else {
-                            **l = num_expr_i32(scaled_bound);
-                        }
-                    }
-                    let last_idx = body_mut.len() - 1;
-                    replace_iv_imul_in_stmts(&mut body_mut[..last_idx], &iv, k, &iv);
-                    match step_form {
-                        IvStepForm::Direct { .. } => {
-                            body_mut[last_idx] = jsast::assign_stmt(
-                                AssignTarget::ident(iv.clone()),
-                                jsast::binary(BinOp::Add, jsast::id(iv), num_expr_i32(scaled_step)),
+        // wrap-free positive stride `K` (with no offset base) initialized in the same block and
+        // read strictly by loop control + `Math.imul(iv, K)`.
+        if let Some(init_idx) = init_idx_opt {
+            if patterns.len() == 1 && !iv_unsigned {
+                let pat = patterns.iter().next().expect("single pattern");
+                if pat.base.is_none() {
+                    let k = pat.stride;
+                    if let Some(const_bound) =
+                        is_smi_wrap_free(init_val, cmp, &bound_clone, step, k)
+                    {
+                        let loop_iv_reads =
+                            count_reads_of_ident_in_stmts(std::slice::from_ref(&stmts[idx]), &iv);
+                        let fn_iv_reads = self.fn_reads.get(&iv).copied().unwrap_or(usize::MAX);
+                        let step_tmp_ok = match &step_form {
+                            IvStepForm::Direct { .. } => true,
+                            IvStepForm::CopySplit { tmp, .. } => {
+                                self.fn_reads.get(tmp).copied() == Some(1)
+                            }
+                        };
+                        if step_tmp_ok
+                            && fn_iv_reads == loop_iv_reads
+                            && loop_iv_reads == 2 + imul_count
+                        {
+                            let scaled_init = init_val * k;
+                            let scaled_bound = const_bound * k;
+                            let scaled_step = step * k;
+                            match &mut stmts[init_idx] {
+                                Stmt::ExprStmt(Expr::Assign(_, rhs)) => {
+                                    **rhs = num_expr_i32(scaled_init);
+                                }
+                                Stmt::Let(_, Some(rhs)) => {
+                                    *rhs = num_expr_i32(scaled_init);
+                                }
+                                _ => unreachable!(),
+                            }
+                            let (cond_mut, body_mut) = match &mut stmts[idx] {
+                                Stmt::While(c, b) => (c, b),
+                                Stmt::Labeled(_, inner) => match inner.as_mut() {
+                                    Stmt::While(c, b) => (c, b),
+                                    _ => unreachable!(),
+                                },
+                                _ => unreachable!(),
+                            };
+                            if let Expr::Binary(_, l, r) = cond_mut {
+                                if iv_on_left {
+                                    **r = num_expr_i32(scaled_bound);
+                                } else {
+                                    **l = num_expr_i32(scaled_bound);
+                                }
+                            }
+                            let last_idx = body_mut.len() - 1;
+                            replace_iv_imul_in_stmts(
+                                &mut body_mut[..last_idx],
+                                &iv,
+                                &assigned_in_loop,
+                                self.safe_bases,
+                                pat,
+                                &iv,
                             );
-                        }
-                        IvStepForm::CopySplit { tmp, def_idx, .. } => {
-                            body_mut[def_idx] = jsast::assign_stmt(
-                                AssignTarget::ident(tmp),
-                                jsast::binary(BinOp::Add, jsast::id(iv), num_expr_i32(scaled_step)),
-                            );
+                            match step_form {
+                                IvStepForm::Direct { .. } => {
+                                    body_mut[last_idx] = jsast::assign_stmt(
+                                        AssignTarget::ident(iv.clone()),
+                                        jsast::binary(
+                                            BinOp::Add,
+                                            jsast::id(iv),
+                                            num_expr_i32(scaled_step),
+                                        ),
+                                    );
+                                }
+                                IvStepForm::CopySplit { tmp, def_idx, .. } => {
+                                    body_mut[def_idx] = jsast::assign_stmt(
+                                        AssignTarget::ident(tmp),
+                                        jsast::binary(
+                                            BinOp::Add,
+                                            jsast::id(iv),
+                                            num_expr_i32(scaled_step),
+                                        ),
+                                    );
+                                }
+                            }
+                            self.changed = true;
+                            return 0;
                         }
                     }
-                    self.changed = true;
-                    return 0;
                 }
             }
         }
 
-        // Mode B: Companion additive stride variable `$iv_N` for each constant stride `k`.
-        let mut pre_stmts = Vec::with_capacity(strides.len());
-        let mut post_updates = Vec::with_capacity(strides.len());
+        // Mode B: Companion additive stride variable `$iv_N` for each constant stride pattern
+        // (`Math.imul(iv, k)` or `Math.imul(base + iv, k)`).
+        let mut pre_stmts = Vec::with_capacity(patterns.len());
+        let mut post_updates = Vec::with_capacity(patterns.len());
         let (_, body_mut) = match &mut stmts[idx] {
             Stmt::While(c, b) => (c, b),
             Stmt::Labeled(_, inner) => match inner.as_mut() {
@@ -923,17 +1189,41 @@ impl IvReduceCx<'_> {
         };
         let last_idx = body_mut.len() - 1;
 
-        for k in strides {
+        for pat in &patterns {
+            let k = pat.stride;
             let s_name = alloc_fresh_local(self.local_names, self.extra_decls, "$iv_");
-            let s_init = init_val.wrapping_mul(k);
+            let init_expr = match &pat.base {
+                None => num_expr_i32(init_val.wrapping_mul(k)),
+                Some(base) => {
+                    let arg0 = if init_val == 0 {
+                        jsast::id(base)
+                    } else {
+                        jsast::i32_wrap(jsast::binary(
+                            BinOp::Add,
+                            jsast::id(base),
+                            num_expr_i32(init_val),
+                        ))
+                    };
+                    jsast::method_call(jsast::id("Math"), "imul", vec![arg0, num_expr_i32(k)])
+                }
+            };
             let s_delta = step.wrapping_mul(k);
             pre_stmts.push(jsast::assign_stmt(
                 AssignTarget::ident(s_name.clone()),
-                num_expr_i32(s_init),
+                init_expr,
             ));
-            replace_iv_imul_in_stmts(&mut body_mut[..last_idx], &iv, k, &s_name);
+            replace_iv_imul_in_stmts(
+                &mut body_mut[..last_idx],
+                &iv,
+                &assigned_in_loop,
+                self.safe_bases,
+                pat,
+                &s_name,
+            );
             let add_expr = jsast::binary(BinOp::Add, jsast::id(&s_name), num_expr_i32(s_delta));
-            let next_expr = if is_smi_wrap_free(init_val, cmp, &bound_clone, step, k).is_some() {
+            let next_expr = if pat.base.is_none()
+                && is_smi_wrap_free(init_val, cmp, &bound_clone, step, k).is_some()
+            {
                 add_expr
             } else {
                 jsast::i32_wrap(add_expr)
@@ -965,14 +1255,17 @@ pub(super) fn strength_reduce_loop_iv_muls(
         }
         fn_reads.insert(name, u.reads);
     }
+    let safe_bases = collect_safe_int32_bases(stmts, local_names, &closure_or_shadowed);
     let mut cx = IvReduceCx {
         local_names,
         extra_decls,
         closure_or_shadowed: &closure_or_shadowed,
+        safe_bases: &safe_bases,
         fn_reads: &fn_reads,
         changed: false,
     };
-    cx.reduce_block(stmts);
+    let empty_consts = HashMap::new();
+    cx.reduce_block(stmts, &empty_consts);
     cx.changed
 }
 
@@ -1423,6 +1716,159 @@ for (const n of [0, 1, 5, 100, 60000]) {{
         assert!(
             js.contains("i >>> 0"),
             "unsigned `i >>> 0` loop guard must remain intact (Mode B, never Mode A):\n{js}"
+        );
+    }
+
+    #[test]
+    fn strength_reduces_offset_base_plus_iv_imul_and_fails_closed_on_mutated_or_float_base() {
+        // 1. Positive: `Math.imul(c + m, 3)` and `Math.imul(d + m | 0, 3)` inside counted loop.
+        let orig = Stmt::FunctionDecl {
+            name: "offset_mul".to_owned(),
+            params: vec![
+                "buf".to_owned(),
+                "c".to_owned(),
+                "d".to_owned(),
+                "n".to_owned(),
+            ],
+            body: vec![
+                jsast::lets(vec![("m".to_owned(), None), ("acc".to_owned(), None)]),
+                jsast::assign_stmt(AssignTarget::ident("acc"), jsast::num(0.0)),
+                jsast::assign_stmt(AssignTarget::ident("m"), jsast::num(0.0)),
+                Stmt::While(
+                    jsast::binary(BinOp::Lt, jsast::id("m"), jsast::id("n")),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::ident("acc"),
+                            jsast::i32_wrap(jsast::binary(
+                                BinOp::Add,
+                                jsast::id("acc"),
+                                jsast::binary(
+                                    BinOp::Add,
+                                    jsast::index(
+                                        jsast::id("buf"),
+                                        jsast::method_call(
+                                            jsast::id("Math"),
+                                            "imul",
+                                            vec![
+                                                jsast::binary(
+                                                    BinOp::Add,
+                                                    jsast::id("c"),
+                                                    jsast::id("m"),
+                                                ),
+                                                jsast::num(3.0),
+                                            ],
+                                        ),
+                                    ),
+                                    jsast::index(
+                                        jsast::id("buf"),
+                                        jsast::method_call(
+                                            jsast::id("Math"),
+                                            "imul",
+                                            vec![
+                                                jsast::i32_wrap(jsast::binary(
+                                                    BinOp::Add,
+                                                    jsast::id("d"),
+                                                    jsast::id("m"),
+                                                )),
+                                                jsast::num(3.0),
+                                            ],
+                                        ),
+                                    ),
+                                ),
+                            )),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("m"),
+                            jsast::i32_wrap(jsast::binary(
+                                BinOp::Add,
+                                jsast::id("m"),
+                                jsast::num(1.0),
+                            )),
+                        ),
+                    ],
+                ),
+                Stmt::Return(Some(jsast::id("acc"))),
+            ],
+        };
+        let mut opt = orig.clone();
+        run_loop_opt(&mut opt);
+        let opt_js = jsast::stmt_to_string(&opt);
+        // `Math.imul` appears only in pre-loop init (`$iv_0 = Math.imul(c, 3)`), NOT inside `while`.
+        let while_pos = opt_js.find("while").expect("while loop");
+        assert!(
+            !opt_js[while_pos..].contains("Math.imul")
+                && opt_js[..while_pos].contains("Math.imul(c, 3)")
+                && opt_js[..while_pos].contains("Math.imul(d, 3)"),
+            "expected Math.imul(base + m, 3) hoisted out of loop into additive IVs:\n{opt_js}"
+        );
+        let orig_js =
+            jsast::stmt_to_string(&orig).replace("function offset_mul", "function orig_offset_mul");
+        let script = format!(
+            r#"
+{orig_js}
+{opt_js}
+const buf = Int32Array.from({{ length: 64 }}, (_, i) => (i * 17 + 3) | 0);
+for (const [c, d, n] of [[0, 0, 10], [2, 5, 8], [1, 3, 0]]) {{
+  if (orig_offset_mul(buf, c, d, n) !== offset_mul(buf, c, d, n)) throw new Error("mismatch");
+}}
+"#
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run");
+        assert!(
+            out.status.success(),
+            "Node offset Math.imul parity failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // 2. Negative: base local written with non-int32 float (`1e20`) MUST fail closed!
+        let mut bad_float = Stmt::FunctionDecl {
+            name: "bad_float_base".to_owned(),
+            params: vec!["n".to_owned()],
+            body: vec![
+                jsast::lets(vec![
+                    ("c".to_owned(), Some(jsast::num(1e20))),
+                    ("m".to_owned(), Some(jsast::num(0.0))),
+                    ("s".to_owned(), Some(jsast::num(0.0))),
+                ]),
+                Stmt::While(
+                    jsast::binary(BinOp::Lt, jsast::id("m"), jsast::id("n")),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::ident("s"),
+                            jsast::i32_wrap(jsast::binary(
+                                BinOp::Add,
+                                jsast::id("s"),
+                                jsast::method_call(
+                                    jsast::id("Math"),
+                                    "imul",
+                                    vec![
+                                        jsast::binary(BinOp::Add, jsast::id("c"), jsast::id("m")),
+                                        jsast::num(3.0),
+                                    ],
+                                ),
+                            )),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("m"),
+                            jsast::i32_wrap(jsast::binary(
+                                BinOp::Add,
+                                jsast::id("m"),
+                                jsast::num(1.0),
+                            )),
+                        ),
+                    ],
+                ),
+                Stmt::Return(Some(jsast::id("s"))),
+            ],
+        };
+        run_loop_opt(&mut bad_float);
+        assert!(
+            !jsast::stmt_to_string(&bad_float).contains("$iv_"),
+            "non-int32 float base 1e20 must fail closed"
         );
     }
 }

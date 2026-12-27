@@ -494,25 +494,104 @@ fn op_uses_val(op: &Op, target: ValueId) -> bool {
     used
 }
 
-fn is_benign_between_sep(op: &Op) -> bool {
+fn is_pure_read_only_std_op(op: StandardOperation) -> bool {
     matches!(
-        &op.kind,
-        OpKind::Copy(_)
-            | OpKind::Move(_)
-            | OpKind::Const(_)
-            | OpKind::CellAlloc(_)
-            | OpKind::Cast {
-                kind: CastKind::Subtype,
-                ..
-            }
-            | OpKind::Drop {
-                glue: DropGlue::None,
-                ..
-            }
+        op,
+        StandardOperation::NativeStrAsStr
+            | StandardOperation::StringAsStr
+            | StandardOperation::VecAsSlice
+            | StandardOperation::NativeVecAsSlice
+            | StandardOperation::VecLen
+            | StandardOperation::StrLen
+            | StandardOperation::NativeStrLen
+            | StandardOperation::StringLen
     )
 }
 
-fn is_benign_between_join(op: &Op, tracked: ValueId) -> bool {
+fn is_immut_ref_ty(types: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        types.get(types.peeled(ty)).map(|d| &d.kind),
+        Some(TypeKind::Reference { mutable: false, .. })
+    )
+}
+
+fn is_const_str_val(func: &Func, def_loc: &[Option<(RBlockId, usize)>], mut v: ValueId) -> bool {
+    for _ in 0..8 {
+        let Some((bb, oi)) = def_loc[v.0 as usize] else {
+            return false;
+        };
+        let Some(op) = func.blocks[bb].all_ops().nth(oi) else {
+            return false;
+        };
+        match &op.kind {
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: src,
+                ..
+            } => v = *src,
+            OpKind::BorrowView {
+                root: Root::Value(src),
+                path,
+                mutable: false,
+            } if path.is_empty() => v = *src,
+            OpKind::Const(tree) => {
+                let mut cur = tree;
+                while let ConstTree::Reference(inner) = cur {
+                    cur = inner;
+                }
+                return matches!(cur, ConstTree::Str(_));
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn is_benign_between_sep(op: &Op, allow_cell_store: bool, func: &Func, types: &TypeTable) -> bool {
+    match &op.kind {
+        OpKind::Copy(_)
+        | OpKind::Move(_)
+        | OpKind::Const(_)
+        | OpKind::CellAlloc(_)
+        | OpKind::CellLoad(_)
+        | OpKind::Aggregate { .. }
+        | OpKind::Field { .. }
+        | OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            ..
+        }
+        | OpKind::Cast {
+            kind: CastKind::Subtype | CastKind::PointerCoercion,
+            ..
+        }
+        | OpKind::Drop {
+            glue: DropGlue::None,
+            ..
+        } => true,
+        OpKind::Deref(ptr) => is_immut_ref_ty(types, func.values[*ptr].ty),
+        OpKind::BorrowView {
+            path,
+            mutable: false,
+            ..
+        } => path.iter().all(|step| {
+            matches!(
+                step,
+                Proj::Deref | Proj::Field { .. } | Proj::Downcast { .. }
+            )
+        }),
+        OpKind::Call {
+            track_caller,
+            semantic: CallSemantic::Standard(std_op),
+            ..
+        } => !track_caller.is_tracked() && is_pure_read_only_std_op(*std_op),
+        OpKind::CellStore { .. } => allow_cell_store,
+        _ => false,
+    }
+}
+
+fn is_benign_between_join(op: &Op, tracked: ValueId, func: &Func, types: &TypeTable) -> bool {
     match &op.kind {
         OpKind::Drop {
             glue: DropGlue::None,
@@ -523,10 +602,17 @@ fn is_benign_between_join(op: &Op, tracked: ValueId) -> bool {
         OpKind::Copy(_)
         | OpKind::Move(_)
         | OpKind::Const(_)
+        | OpKind::Aggregate { .. }
+        | OpKind::Field { .. }
+        | OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            ..
+        }
         | OpKind::Cast {
-            kind: CastKind::Subtype,
+            kind: CastKind::Subtype | CastKind::PointerCoercion,
             ..
         } => !op_uses_val(op, tracked),
+        OpKind::Deref(ptr) => *ptr != tracked && is_immut_ref_ty(types, func.values[*ptr].ty),
         // Unrelated local cell writes (e.g. staging `&text` for `format!("{text} {}",
         // aliases.join(" "))`) cannot throw, call user code, or alias `tracked` (an SSA value
         // whose sole real consumer is `NativeStrFromVec` and which is never stored in a cell).
@@ -540,20 +626,106 @@ fn is_benign_between_join(op: &Op, tracked: ValueId) -> bool {
                     )
                 })
         }
+        OpKind::Call {
+            track_caller,
+            semantic: CallSemantic::Standard(std_op),
+            ..
+        } => {
+            !op_uses_val(op, tracked)
+                && !track_caller.is_tracked()
+                && is_pure_read_only_std_op(*std_op)
+        }
         _ => false,
     }
 }
 
-pub(crate) fn find_fused_str_joins(func: &Func, interns: &Interns) -> FusedStrJoins {
-    let mut candidates: Vec<(
-        RBlockId,
-        usize,
-        bool,
-        ItemId,
-        ValueId,
-        StrJoinElemKind,
-        ValueId,
-    )> = Vec::new();
+#[derive(Clone, Copy)]
+struct JoinOpLoc {
+    bb: RBlockId,
+    oi: usize,
+    is_invoke: bool,
+}
+
+/// Verifies that every op along a unique single-predecessor `Goto` / `Invoke`-normal path from
+/// `from` to `to` satisfies `pred`.
+fn benign_path_between(
+    func: &Func,
+    pred_counts: &[usize],
+    from: JoinOpLoc,
+    to: JoinOpLoc,
+    mut pred: impl FnMut(&Op) -> bool,
+) -> bool {
+    if from.bb == to.bb {
+        return to.oi > from.oi
+            && (from.oi + 1..to.oi)
+                .all(|k| func.blocks[from.bb].all_ops().nth(k).is_some_and(&mut pred));
+    }
+    let mut bb = from.bb;
+    let mut is_inv_start = from.is_invoke;
+    let mut visited = BTreeSet::from([from.bb]);
+    for _ in 0..4 {
+        let blk = &func.blocks[bb];
+        let total = blk.plain_ops.len() + usize::from(blk.invoke_op().is_some());
+        if bb == from.bb {
+            if !is_inv_start {
+                if blk.invoke_op().is_some() {
+                    return false;
+                }
+                if !(from.oi + 1..total).all(|k| blk.all_ops().nth(k).is_some_and(&mut pred)) {
+                    return false;
+                }
+            }
+        } else {
+            if blk.invoke_op().is_some() {
+                return false;
+            }
+            if !(0..total).all(|k| blk.all_ops().nth(k).is_some_and(&mut pred)) {
+                return false;
+            }
+        }
+        let next = match &blk.term {
+            RTerm::Invoke { normal, .. }
+                if is_inv_start
+                    && normal.args.is_empty()
+                    && pred_counts[normal.block.0 as usize] == 1 =>
+            {
+                Some(normal.block)
+            }
+            RTerm::Goto(t) if t.args.is_empty() && pred_counts[t.block.0 as usize] == 1 => {
+                Some(t.block)
+            }
+            _ => None,
+        };
+        let Some(next_bb) = next else {
+            return false;
+        };
+        if !visited.insert(next_bb) {
+            return false;
+        }
+        if next_bb == to.bb {
+            return (0..to.oi).all(|k| func.blocks[to.bb].all_ops().nth(k).is_some_and(&mut pred));
+        }
+        bb = next_bb;
+        is_inv_start = false;
+    }
+    false
+}
+
+struct JoinGenericCopyCandidate {
+    bb: RBlockId,
+    oi: usize,
+    is_invoke: bool,
+    join_item: ItemId,
+    join_res: ValueId,
+    elem: StrJoinElemKind,
+    sep_arg: ValueId,
+}
+
+fn collect_join_generic_copy_candidates(
+    func: &Func,
+    interns: &Interns,
+) -> Vec<JoinGenericCopyCandidate> {
+    let mut candidates = Vec::new();
     for (bi, block) in func.blocks.iter().enumerate() {
         let bb = RBlockId::new(bi);
         let plain_len = block.plain_ops.len();
@@ -578,12 +750,25 @@ pub(crate) fn find_fused_str_joins(func: &Func, interns: &Interns) -> FusedStrJo
                     classify_str_slice_join_call(callee, args, op.result, func, interns)
                 {
                     if let Some(res) = op.result {
-                        candidates.push((bb, oi, oi >= plain_len, *join_item, res, elem, args[1]));
+                        candidates.push(JoinGenericCopyCandidate {
+                            bb,
+                            oi,
+                            is_invoke: oi >= plain_len,
+                            join_item: *join_item,
+                            join_res: res,
+                            elem,
+                            sep_arg: args[1],
+                        });
                     }
                 }
             }
         }
     }
+    candidates
+}
+
+pub(crate) fn find_fused_str_joins(func: &Func, interns: &Interns) -> FusedStrJoins {
+    let candidates = collect_join_generic_copy_candidates(func, interns);
     if candidates.is_empty() {
         return FusedStrJoins::default();
     }
@@ -651,42 +836,41 @@ pub(crate) fn find_fused_str_joins(func: &Func, interns: &Interns) -> FusedStrJo
     let types = &interns.types;
     let mut fused = FusedStrJoins::default();
 
-    for (join_bb, join_oi, is_invoke, join_item, join_res, elem, sep_arg) in candidates {
-        let normal_sole_succ = if is_invoke {
-            match &func.blocks[join_bb].term {
-                RTerm::Invoke { normal, .. }
-                    if normal.args.is_empty()
-                        && normal.block != join_bb
-                        && pred_counts[normal.block.0 as usize] == 1 =>
-                {
-                    Some(normal.block)
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-
+    for JoinGenericCopyCandidate {
+        bb: join_bb,
+        oi: join_oi,
+        is_invoke,
+        join_item,
+        join_res,
+        elem,
+        sep_arg,
+    } in candidates
+    {
         let mut cur_val = join_res;
         let mut cur_bb = join_bb;
         let mut cur_oi = join_oi;
+        let mut cur_is_invoke = is_invoke;
         let mut matched_from_vec: Option<ValueId> = None;
 
         for _ in 0..8 {
             let Some((ubb, uoi)) = single_real_consumer(cur_val) else {
                 break;
             };
-            let order_ok = if ubb == cur_bb {
-                uoi > cur_oi
-                    && (cur_oi + 1..uoi).all(|k| {
-                        op_at(cur_bb, k).is_some_and(|op| is_benign_between_join(op, cur_val))
-                    })
-            } else if cur_bb == join_bb && normal_sole_succ == Some(ubb) {
-                (0..uoi)
-                    .all(|k| op_at(ubb, k).is_some_and(|op| is_benign_between_join(op, cur_val)))
-            } else {
-                false
-            };
+            let order_ok = benign_path_between(
+                func,
+                &pred_counts,
+                JoinOpLoc {
+                    bb: cur_bb,
+                    oi: cur_oi,
+                    is_invoke: cur_is_invoke,
+                },
+                JoinOpLoc {
+                    bb: ubb,
+                    oi: uoi,
+                    is_invoke: false,
+                },
+                |op| is_benign_between_join(op, cur_val, func, types),
+            );
             if !order_ok {
                 break;
             }
@@ -706,6 +890,7 @@ pub(crate) fn find_fused_str_joins(func: &Func, interns: &Interns) -> FusedStrJo
                     cur_val = next_res;
                     cur_bb = ubb;
                     cur_oi = uoi;
+                    cur_is_invoke = uoi >= func.blocks[ubb].plain_ops.len();
                 }
                 OpKind::Call {
                     args,
@@ -728,28 +913,57 @@ pub(crate) fn find_fused_str_joins(func: &Func, interns: &Interns) -> FusedStrJo
             continue;
         };
 
-        // Optionally match a single-use same-block `&str -> &[u8]` cast feeding `sep_arg`.
+        // Optionally match a single-use `&str -> &[u8]` cast feeding `sep_arg` (either same-block
+        // across benign staging ops, or across a single-predecessor `Goto` chain for constant
+        // `&str` literals such as `" "` in `format!("{text} {}", aliases.join(" "))`).
         let mut sep_str_opt: Option<ValueId> = None;
         let mut sep_cast_opt: Option<ValueId> = None;
         let mut walk_v = sep_arg;
+        let mut consumer_bb = join_bb;
         let mut consumer_oi = join_oi;
         for _ in 0..8 {
             let Some((dbb, doi)) = def_loc[walk_v.0 as usize] else {
                 break;
             };
-            if dbb != join_bb || doi >= consumer_oi {
+            if single_real_consumer(walk_v) != Some((consumer_bb, consumer_oi)) {
                 break;
             }
-            if single_real_consumer(walk_v) != Some((join_bb, consumer_oi)) {
-                break;
-            }
-            if !(doi + 1..consumer_oi).all(|k| op_at(join_bb, k).is_some_and(is_benign_between_sep))
-            {
-                break;
-            }
-            let Some(dop) = op_at(join_bb, doi) else {
+            let Some(dop) = op_at(dbb, doi) else {
                 break;
             };
+            let is_const_sep = match &dop.kind {
+                OpKind::Cast {
+                    kind: CastKind::Transmute | CastKind::PtrToPtr,
+                    v: src_str,
+                    from,
+                    to,
+                } if is_unpeeled_const_str_ref(types, *from)
+                    && is_unpeeled_const_u8_slice_ref(types, *to) =>
+                {
+                    is_const_str_val(func, &def_loc, *src_str)
+                }
+                _ => false,
+            };
+            if dbb != consumer_bb && !is_const_sep {
+                break;
+            }
+            if !benign_path_between(
+                func,
+                &pred_counts,
+                JoinOpLoc {
+                    bb: dbb,
+                    oi: doi,
+                    is_invoke: false,
+                },
+                JoinOpLoc {
+                    bb: consumer_bb,
+                    oi: consumer_oi,
+                    is_invoke: false,
+                },
+                |op| is_benign_between_sep(op, is_const_sep, func, types),
+            ) {
+                break;
+            }
             match &dop.kind {
                 OpKind::Copy(src)
                 | OpKind::Move(src)
@@ -759,6 +973,7 @@ pub(crate) fn find_fused_str_joins(func: &Func, interns: &Interns) -> FusedStrJo
                     ..
                 } => {
                     walk_v = *src;
+                    consumer_bb = dbb;
                     consumer_oi = doi;
                 }
                 OpKind::Cast {
@@ -2413,6 +2628,23 @@ fn cast_requires_bytes(types: &TypeTable, kind: CastKind, from: TypeId, to: Type
     if !touches {
         return false;
     }
+    // Thin pointer/reference casts whose peeled sized pointees are identical (e.g.
+    // `*const UnsafeCell<T> -> *const T`, `*mut T -> *const T`, `*const MaybeUninit<T> -> *const T`,
+    // `*const ManuallyDrop<T> -> *const T`) perform no byte reinterpretation; every `String`/`&str`
+    // inside `T` keeps its identical wire representation.
+    if matches!(kind, CastKind::PtrToPtr) {
+        if let (Some(fp), Some(tp)) = (value::pointee_of(types, from), value::pointee_of(types, to))
+        {
+            let fp_peeled = types.peeled(fp);
+            let tp_peeled = types.peeled(tp);
+            if fp_peeled == tp_peeled
+                && types.get(fp_peeled).is_some_and(|d| d.layout.is_sized())
+                && is_owned_string(types, fp) == is_owned_string(types, tp)
+            {
+                return false;
+            }
+        }
+    }
     let same_str_kind = (value::is_const_str_ptr(types, from)
         && value::is_const_str_ptr(types, to))
         || (is_owned_string(types, from) && is_owned_string(types, to));
@@ -3742,6 +3974,35 @@ struct CouplingStep {
     fn_ptr_sigs: BTreeSet<Option<FnPtrSigKey>>,
 }
 
+#[derive(Clone, Copy)]
+enum LoopTaintPolicy<'a> {
+    /// Pass 1: taint both conditional and unconditional in-loop `$h2b` crossings.
+    Strict,
+    /// Pass 2: allow conditional in-loop `$h2b` crossings; taint unconditional in-loop ones.
+    RelaxConditional,
+    /// Pass 3: like `RelaxConditional`, plus allow in-loop `$h2b` crossings inside functions
+    /// proven reachable only via cold conditional call edges.
+    RelaxColdOnly(&'a BTreeSet<JsName>),
+}
+
+impl LoopTaintPolicy<'_> {
+    const fn taints_conditional_in_loop(self) -> bool {
+        matches!(self, Self::Strict)
+    }
+
+    fn relaxes_uncond_loop_for(self, caller: &JsName) -> bool {
+        matches!(self, Self::RelaxColdOnly(cold) if cold.contains(caller))
+    }
+
+    const fn pass_num(self) -> u8 {
+        match self {
+            Self::Strict => 1,
+            Self::RelaxConditional => 2,
+            Self::RelaxColdOnly(_) => 3,
+        }
+    }
+}
+
 struct RegionFixpointCx<'a> {
     table: &'a BTreeMap<JsName, LinkItem>,
     scans: &'a BTreeMap<JsName, FuncScan>,
@@ -3810,6 +4071,71 @@ impl RegionFixpointCx<'_> {
         })
     }
 
+    /// Computes the set of internal functions reachable ONLY via cold conditional call edges
+    /// (never exported/root, never address-taken/vtable/coupled, and never unconditionally called
+    /// from any hot-reachable function). When `treat_conditional_loop_as_hot` is `true`, only
+    /// non-loop `CallHotness::Cold` edges stay cold; when `false`, `ConditionalInLoop` edges are
+    /// also treated as cold (for error-accumulating branches inside hot loops).
+    fn cold_only_callees(&self, treat_conditional_loop_as_hot: bool) -> BTreeSet<JsName> {
+        let mut hot_reached: BTreeSet<JsName> = BTreeSet::new();
+        let mut queue: Vec<JsName> = Vec::new();
+        let mut mark_hot = |name: &JsName| {
+            if self.scans.contains_key(name) && hot_reached.insert(name.clone()) {
+                queue.push(name.clone());
+            }
+        };
+        for (name, item) in self.table {
+            if item.linkage.is_exported() || item.linkage.is_root() {
+                mark_hot(name);
+            }
+        }
+        for name in self
+            .coupling
+            .all_vtable_method_str_fns
+            .iter()
+            .chain(self.coupling.all_vtable_drop_str_fns.iter())
+            .chain(self.coupling.all_fn_ptr_str_fns.iter())
+        {
+            mark_hot(name);
+        }
+        for fns in self.coupling.static_fn_ptrs.values() {
+            for name in fns {
+                mark_hot(name);
+            }
+        }
+        for scan in self.scans.values() {
+            for name in scan.coupled_items.iter().chain(scan.str_fn_ptrs.keys()) {
+                mark_hot(name);
+            }
+        }
+        while let Some(caller) = queue.pop() {
+            let Some(scan) = self.scans.get(&caller) else {
+                continue;
+            };
+            for (callee, hotness) in &scan.direct_calls {
+                let is_hot_edge = match hotness {
+                    CallHotness::Cold => false,
+                    CallHotness::ConditionalInLoop => treat_conditional_loop_as_hot,
+                    CallHotness::ColdUnconditional | CallHotness::UnconditionalInLoop => true,
+                };
+                if is_hot_edge
+                    && self.scans.contains_key(callee)
+                    && hot_reached.insert(callee.clone())
+                {
+                    queue.push(callee.clone());
+                }
+            }
+        }
+        self.scans
+            .iter()
+            .filter(|(name, scan)| {
+                !hot_reached.contains(*name)
+                    && (treat_conditional_loop_as_hot || !scan.has_host_win)
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// Propagate hotness across thin HostUtf16 wrappers: if a `HostUtf16` helper `mid`
     /// unconditionally executes a string-converting `$h2b` call on every invocation, and a
     /// `HostUtf16` loop calls `mid` unconditionally (or conditionally in Pass 1), keeping `mid`
@@ -3817,7 +4143,7 @@ impl RegionFixpointCx<'_> {
     fn propagate_unconditional_h2b_helpers(
         &self,
         cur_bytes: &mut BTreeSet<JsName>,
-        taint_conditional_in_loop: bool,
+        policy: LoopTaintPolicy<'_>,
     ) -> bool {
         let mut uncond_h2b_helpers: BTreeSet<JsName> = BTreeSet::new();
         let mut helper_changed = true;
@@ -3849,12 +4175,12 @@ impl RegionFixpointCx<'_> {
         let mut changed = false;
         if !uncond_h2b_helpers.is_empty() {
             for (caller, scan) in self.scans {
-                if cur_bytes.contains(caller) {
+                if cur_bytes.contains(caller) || policy.relaxes_uncond_loop_for(caller) {
                     continue;
                 }
                 for (callee, hotness) in &scan.direct_calls {
                     let is_hot = *hotness == CallHotness::UnconditionalInLoop
-                        || (taint_conditional_in_loop
+                        || (policy.taints_conditional_in_loop()
                             && *hotness == CallHotness::ConditionalInLoop);
                     if is_hot && uncond_h2b_helpers.contains(callee) {
                         cur_bytes.insert(caller.clone());
@@ -4089,7 +4415,7 @@ impl RegionFixpointCx<'_> {
     fn run_fixpoint(
         &self,
         seed: &BTreeSet<JsName>,
-        taint_conditional_in_loop: bool,
+        policy: LoopTaintPolicy<'_>,
     ) -> FixpointOutcome {
         let mut cur_bytes = seed.clone();
         let mut bytes_statics = self.coupling.seed_bytes_statics.clone();
@@ -4171,7 +4497,7 @@ impl RegionFixpointCx<'_> {
                         if host_str_debug_verbose() {
                             eprintln!(
                                 "[host-str]   taint(pass={}) {} via static={} repr_callee={} repr_ty={} coupled={} vtable={} dyn_drop={} fn_ptr={}",
-                                if taint_conditional_in_loop { 1 } else { 2 },
+                                policy.pass_num(),
                                 caller.as_str(),
                                 scan.str_statics.iter().any(|st| bytes_statics.contains(st)),
                                 scan.str_repr_callees.iter().any(|rc| bytes_repr_callees.contains(rc)),
@@ -4186,20 +4512,21 @@ impl RegionFixpointCx<'_> {
                         changed = true;
                         continue;
                     }
+                    let relax_uncond_loop = policy.relaxes_uncond_loop_for(caller);
                     for (callee, hotness) in &scan.direct_calls {
                         if !cur_bytes.contains(callee) || !self.callee_carries_str(callee) {
                             continue;
                         }
                         let hot_taint = match hotness {
                             CallHotness::Cold | CallHotness::ColdUnconditional => false,
-                            CallHotness::ConditionalInLoop => taint_conditional_in_loop,
-                            CallHotness::UnconditionalInLoop => true,
+                            CallHotness::ConditionalInLoop => policy.taints_conditional_in_loop(),
+                            CallHotness::UnconditionalInLoop => !relax_uncond_loop,
                         };
                         if hot_taint || self.bridge_spec(callee).is_none() {
                             if host_str_debug_verbose() {
                                 eprintln!(
                                     "[host-str]   taint(pass={}) {} via callee {} (hot={:?}, bridge={})",
-                                    if taint_conditional_in_loop { 1 } else { 2 },
+                                    policy.pass_num(),
                                     caller.as_str(),
                                     callee.as_str(),
                                     hotness,
@@ -4230,7 +4557,7 @@ impl RegionFixpointCx<'_> {
                 }
             }
 
-            if self.propagate_unconditional_h2b_helpers(&mut cur_bytes, taint_conditional_in_loop) {
+            if self.propagate_unconditional_h2b_helpers(&mut cur_bytes, policy) {
                 changed = true;
             }
 
@@ -4666,28 +4993,53 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
 
     // Pass 1: strict non-hot `$h2b` bridging (taints both unconditional and conditional loop
     // calls). Pure-Rust programs activate directly on Pass 1 with zero in-loop `$h2b` bridges;
-    // Pass 2 only runs when strict taint poisoned a `JsExport`/host-win item so parser loops
+    // Pass 2/3 only run when strict taint poisoned a `JsExport`/host-win item so parser loops
     // without host wins never pay per-iteration `$h2b` conversions.
-    let pass1 = fp.run_fixpoint(&bytes_items, true);
-    let pass1_poisoned_win = scans
-        .iter()
-        .any(|(n, s)| s.has_host_win && !s.requires_bytes && pass1.bytes_items.contains(n));
-    let outcome = if pass1.any_bytes_marshal || pass1_poisoned_win {
-        let pass2 = fp.run_fixpoint(&bytes_items, false);
-        let pass2_improves = pass2.has_any_win
-            && pass2.has_real_str_in_host
-            && !pass2.host_items.is_empty()
-            && ((!pass1.has_any_win || !pass1.has_real_str_in_host || pass1.host_items.is_empty())
-                || (pass1.any_bytes_marshal && !pass2.any_bytes_marshal)
-                || pass2.host_wins_preserved > pass1.host_wins_preserved);
-        if pass2_improves {
-            pass2
-        } else {
-            pass1
-        }
-    } else {
-        pass1
+    let outcome_poisoned_win = |out: &FixpointOutcome| -> bool {
+        out.any_bytes_marshal
+            || scans
+                .iter()
+                .any(|(n, s)| s.has_host_win && !s.requires_bytes && out.bytes_items.contains(n))
     };
+    let candidate_improves = |prev: &FixpointOutcome, cand: &FixpointOutcome| -> bool {
+        cand.has_any_win
+            && cand.has_real_str_in_host
+            && !cand.host_items.is_empty()
+            && ((!prev.has_any_win || !prev.has_real_str_in_host || prev.host_items.is_empty())
+                || (prev.any_bytes_marshal && !cand.any_bytes_marshal)
+                || cand.host_wins_preserved > prev.host_wins_preserved)
+    };
+    let mut outcome = fp.run_fixpoint(&bytes_items, LoopTaintPolicy::Strict);
+    if outcome_poisoned_win(&outcome) {
+        let pass2 = fp.run_fixpoint(&bytes_items, LoopTaintPolicy::RelaxConditional);
+        if candidate_improves(&outcome, &pass2) {
+            outcome = pass2;
+        }
+    }
+    // Pass 3: when a `JsExport`/host-win item is still poisoned via a non-bridgeable signature
+    // into a cold-only error-reporting helper that loops over a bridgeable `Bytes` formatter,
+    // allow `$h2b` bridging inside that cold-only helper (first strictly `Cold`-only callees,
+    // then `Cold`/`ConditionalInLoop`-only callees without host wins) so hot callers stay in
+    // `HostUtf16` with zero `$h2b` overhead on the valid path.
+    if outcome_poisoned_win(&outcome) {
+        let cold_strict = fp.cold_only_callees(true);
+        if !cold_strict.is_empty() {
+            let pass3a =
+                fp.run_fixpoint(&bytes_items, LoopTaintPolicy::RelaxColdOnly(&cold_strict));
+            if candidate_improves(&outcome, &pass3a) {
+                outcome = pass3a;
+            }
+        }
+    }
+    if outcome_poisoned_win(&outcome) {
+        let cold_cond = fp.cold_only_callees(false);
+        if !cold_cond.is_empty() {
+            let pass3b = fp.run_fixpoint(&bytes_items, LoopTaintPolicy::RelaxColdOnly(&cold_cond));
+            if candidate_improves(&outcome, &pass3b) {
+                outcome = pass3b;
+            }
+        }
+    }
     let FixpointOutcome {
         bytes_items,
         host_items,
@@ -9210,6 +9562,1109 @@ mod tests {
         assert!(
             matches!(spoof_region, HostStrRegion::Disabled),
             "spoofed user is_ascii::runtime export MUST fail closed to Disabled, got {spoof_region:?}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds transparent wrapper, string, and pointer type fixtures for cast_requires_bytes positive and negative checks"
+    )]
+    fn cast_requires_bytes_allows_same_peeled_thin_ptr_and_rejects_reinterp() {
+        use std::num::NonZeroU64;
+
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldIdx, FieldKey, HeapAllocator, NominalAbi,
+            PinnedBoundary, PointerForm, StructCandidate, StructMeta, TransparentField,
+        };
+
+        let mut interns = Interns::default();
+        let sized = |s: u64, a: u64| LayoutFacts::sized(s, NonZeroU64::new(a).unwrap());
+        let t_u8 = TypeId(1);
+        let t_str = TypeId(2);
+        let t_ref_str = TypeId(3);
+        let t_with_str = TypeId(4);
+        let t_unsafe_cell = TypeId(5);
+        let t_maybe_uninit = TypeId(6);
+        let t_manually_drop = TypeId(7);
+        let t_string = TypeId(8);
+        let t_vec_u8 = TypeId(9);
+        let t_const_with = TypeId(10);
+        let t_mut_with = TypeId(11);
+        let t_const_uc = TypeId(12);
+        let t_const_mu = TypeId(13);
+        let t_const_md = TypeId(14);
+        let t_const_str = TypeId(15);
+        let t_mut_str = TypeId(16);
+        let t_const_string = TypeId(17);
+        let t_const_vec = TypeId(18);
+        let t_const_u8 = TypeId(19);
+
+        let s_with = interns.intern_str("WithStr");
+        let s_uc = interns.intern_str("UnsafeCell");
+        let s_mu = interns.intern_str("MaybeUninit");
+        let s_md = interns.intern_str("ManuallyDrop");
+        let s_str_ty = interns.intern_str("String");
+        let s_vec = interns.intern_str("Vec");
+        let s_f0 = interns.intern_str("f0");
+
+        interns.types.insert(TypeDescriptor {
+            id: t_u8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: sized(1, 1),
+            js: JsFacts::plain(t_u8),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_str),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_str,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Str),
+                ..JsFacts::plain(t_ref_str)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_with_str,
+            name: Some(s_with),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_with,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_ref_str,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_with_str)
+            },
+        });
+        let mk_transparent =
+            |id: TypeId, name: mires_object::jir::StrId, hash: u64| TypeDescriptor {
+                id,
+                name: Some(name),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    args: vec![t_with_str],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_with_str,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: sized(8, 4),
+                js: JsFacts {
+                    is_indirect: true,
+                    transparent: Some(TransparentField {
+                        field: FieldIdx(0),
+                        ty: t_with_str,
+                    }),
+                    peeled: t_with_str,
+                    ..JsFacts::plain(id)
+                },
+            };
+        interns.types.insert(mk_transparent(t_unsafe_cell, s_uc, 2));
+        interns
+            .types
+            .insert(mk_transparent(t_maybe_uninit, s_mu, 3));
+        interns
+            .types
+            .insert(mk_transparent(t_manually_drop, s_md, 4));
+        interns.types.insert(TypeDescriptor {
+            id: t_string,
+            name: Some(s_str_ty),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 5,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_str_ty,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(12, 4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_string)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_vec_u8,
+            name: Some(s_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 6,
+                },
+                args: vec![t_u8],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(12, 4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_vec_u8)
+            },
+        });
+
+        let mk_raw =
+            |id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm| TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::RawPointer { pointee, mutable },
+                layout: sized(4, 4),
+                js: JsFacts {
+                    shape: JsShape::Pointer(form),
+                    ..JsFacts::plain(id)
+                },
+            };
+        interns
+            .types
+            .insert(mk_raw(t_const_with, t_with_str, false, PointerForm::Thin));
+        interns
+            .types
+            .insert(mk_raw(t_mut_with, t_with_str, true, PointerForm::Thin));
+        interns
+            .types
+            .insert(mk_raw(t_const_uc, t_unsafe_cell, false, PointerForm::Thin));
+        interns
+            .types
+            .insert(mk_raw(t_const_mu, t_maybe_uninit, false, PointerForm::Thin));
+        interns.types.insert(mk_raw(
+            t_const_md,
+            t_manually_drop,
+            false,
+            PointerForm::Thin,
+        ));
+        interns
+            .types
+            .insert(mk_raw(t_const_str, t_str, false, PointerForm::Str));
+        interns
+            .types
+            .insert(mk_raw(t_mut_str, t_str, true, PointerForm::Str));
+        interns
+            .types
+            .insert(mk_raw(t_const_string, t_string, false, PointerForm::Thin));
+        interns
+            .types
+            .insert(mk_raw(t_const_vec, t_vec_u8, false, PointerForm::Thin));
+        interns
+            .types
+            .insert(mk_raw(t_const_u8, t_u8, false, PointerForm::Thin));
+
+        let types = &interns.types;
+        // Positive: thin PtrToPtr with identical sized peeled pointee requires NO bytes.
+        assert!(!cast_requires_bytes(
+            types,
+            CastKind::PtrToPtr,
+            t_const_uc,
+            t_const_with
+        ));
+        assert!(!cast_requires_bytes(
+            types,
+            CastKind::PtrToPtr,
+            t_mut_with,
+            t_const_with
+        ));
+        assert!(!cast_requires_bytes(
+            types,
+            CastKind::PtrToPtr,
+            t_const_mu,
+            t_const_with
+        ));
+        assert!(!cast_requires_bytes(
+            types,
+            CastKind::PtrToPtr,
+            t_const_md,
+            t_const_with
+        ));
+
+        // Negative (fail closed): unsized `*const str -> *mut str`, distinct peeled pointees
+        // (`*const String -> *const Vec<u8>`, `*const WithStr -> *const u8`), and `Transmute`.
+        assert!(cast_requires_bytes(
+            types,
+            CastKind::PtrToPtr,
+            t_const_str,
+            t_mut_str
+        ));
+        assert!(cast_requires_bytes(
+            types,
+            CastKind::PtrToPtr,
+            t_const_string,
+            t_const_vec
+        ));
+        assert!(cast_requires_bytes(
+            types,
+            CastKind::PtrToPtr,
+            t_const_with,
+            t_const_u8
+        ));
+        assert!(cast_requires_bytes(
+            types,
+            CastKind::Transmute,
+            t_const_uc,
+            t_const_with
+        ));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs full join_generic_copy + NativeStrFromVec SSA fixtures for benign staging and fail-closed call checks"
+    )]
+    fn find_fused_str_joins_accepts_benign_staging_and_fails_closed_on_calls() {
+        use std::num::NonZeroU64;
+
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, HeapAllocator, NominalAbi, PinnedBoundary,
+            PointerForm, StructCandidate, StructMeta,
+        };
+
+        let mut interns = Interns::default();
+        let sized = |s: u64, a: u64| LayoutFacts::sized(s, NonZeroU64::new(a).unwrap());
+        let t_u8 = TypeId(1);
+        let t_str = TypeId(2);
+        let t_ref_str = TypeId(3);
+        let t_slice_u8 = TypeId(4);
+        let t_ref_u8 = TypeId(5);
+        let t_string = TypeId(6);
+        let t_vec_u8 = TypeId(7);
+        let t_slice_str = TypeId(8);
+        let t_ref_slice_str = TypeId(9);
+        let t_vec_str = TypeId(10);
+        let t_ref_vec_str = TypeId(11);
+        let t_wrap = TypeId(12);
+
+        let s_str_ty = interns.intern_str("String");
+        let s_vec = interns.intern_str("Vec");
+        let s_wrap = interns.intern_str("Wrap");
+        let s_f0 = interns.intern_str("v");
+        let sym_join = interns.intern_str("alloc$str$join_generic_copy$h9dae5ad3a620cc0b");
+        let sym_from_vec = interns.intern_str("mires_str_from_vec");
+        let sym_vec_as_slice = interns.intern_str("mires_vec_as_slice");
+        let sym_user = interns.intern_str("user_side_effect");
+
+        interns.types.insert(TypeDescriptor {
+            id: t_u8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: sized(1, 1),
+            js: JsFacts::plain(t_u8),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_str),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_str,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Str),
+                ..JsFacts::plain(t_ref_str)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_slice_u8,
+            name: None,
+            kind: TypeKind::Slice(t_u8),
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_slice_u8),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_u8,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_slice_u8,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(t_ref_u8)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_string,
+            name: Some(s_str_ty),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_str_ty,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(12, 4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_string)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_vec_u8,
+            name: Some(s_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 11,
+                },
+                args: vec![t_u8],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(12, 4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_vec_u8)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_slice_str,
+            name: None,
+            kind: TypeKind::Slice(t_string),
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(t_slice_str),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_slice_str,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_slice_str,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(t_ref_slice_str)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_vec_str,
+            name: Some(s_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 12,
+                },
+                args: vec![t_string],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(12, 4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_vec_str)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_vec_str,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_vec_str,
+            },
+            layout: sized(4, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(t_ref_vec_str)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_wrap,
+            name: Some(s_wrap),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 13,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_wrap,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_ref_slice_str,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_wrap)
+            },
+        });
+
+        let sym_space = interns.intern_str(" ");
+        let build = |with_user_call: bool| -> Func {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 3,
+                        local_hash: if with_user_call { 2 } else { 1 },
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_ref_vec_str],
+                    result: t_string,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let p_vec = b.param(t_ref_vec_str, OriginId(0));
+            let e = FuncBuilder::ENTRY;
+            let bb1 = b.block();
+            let sep_lit = b.op(
+                e,
+                OpKind::Const(ConstTree::Str(sym_space)),
+                t_ref_str,
+                OriginId(0),
+            );
+            let sep_bytes = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: sep_lit,
+                    from: t_ref_str,
+                    to: t_ref_u8,
+                },
+                t_ref_u8,
+                OriginId(0),
+            );
+            // Benign staging ops between sep_bytes and join_generic_copy.
+            let slice_v = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 30,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: sym_vec_as_slice,
+                    },
+                    args: vec![p_vec],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+                },
+                t_ref_slice_str,
+                OriginId(0),
+            );
+            let wrap = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: t_wrap,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![slice_v],
+                },
+                t_wrap,
+                OriginId(0),
+            );
+            let slice_f = b.op(
+                e,
+                OpKind::Field {
+                    base: wrap,
+                    variant: None,
+                    field: 0,
+                },
+                t_ref_slice_str,
+                OriginId(0),
+            );
+            let join_vec = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 31,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: sym_join,
+                    },
+                    args: vec![slice_f, sep_bytes],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_vec_u8,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Goto(BlockTarget::bare(bb1)));
+            if with_user_call {
+                b.effect(
+                    bb1,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 3,
+                                    local_hash: 32,
+                                },
+                                instantiation: 0,
+                            },
+                            link_name: sym_user,
+                        },
+                        args: Vec::new(),
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    OriginId(0),
+                );
+            }
+            let out = b.op(
+                bb1,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 33,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: sym_from_vec,
+                    },
+                    args: vec![join_vec],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeStrFromVec),
+                },
+                t_string,
+                OriginId(0),
+            );
+            b.terminate(bb1, RTerm::Return(Some(out)));
+            b.finish()
+        };
+
+        let f_ok = build(false);
+        let plan_ok = find_fused_str_joins(&f_ok, &interns);
+        assert_eq!(plan_ok.join_calls.len(), 1);
+        assert_eq!(plan_ok.elided_sep_casts.len(), 1);
+
+        let f_bad = build(true);
+        let plan_bad = find_fused_str_joins(&f_bad, &interns);
+        assert!(
+            plan_bad.join_calls.is_empty(),
+            "ordinary call between join_generic_copy and NativeStrFromVec MUST fail closed"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs 3-function cold error helper + hot export SSA fixtures verifying Pass 3a cold-only bridging and hot-loop fail-closed behavior"
+    )]
+    fn cold_error_loop_h2b_keeps_hot_caller_in_host_utf16_and_fails_closed_on_hot_loop() {
+        use std::num::NonZeroU64;
+
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, NominalAbi, PinnedBoundary, PointerForm,
+            StructCandidate, StructMeta,
+        };
+
+        let mut interns = Interns::default();
+        let sized = |s: u64, a: u64| LayoutFacts::sized(s, NonZeroU64::new(a).unwrap());
+        let t_bool = TypeId(1);
+        let t_u8 = TypeId(2);
+        let t_str = TypeId(3);
+        let t_ref_str = TypeId(4);
+        let t_slice_u8 = TypeId(5);
+        let t_ref_u8 = TypeId(6);
+        let t_string = TypeId(7);
+        let t_err = TypeId(8);
+        let t_mut_err = TypeId(9);
+
+        let s_str_ty = interns.intern_str("String");
+        let s_err = interns.intern_str("IssueBuf");
+        let s_f0 = interns.intern_str("msg");
+        let sym_cold = interns.intern_str("finalize_err");
+        let sym_bytes = interns.intern_str("format_bytes_msg");
+
+        interns.types.insert(TypeDescriptor {
+            id: t_bool,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: sized(1, 1),
+            js: JsFacts::plain(t_bool),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_u8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: sized(1, 1),
+            js: JsFacts::plain(t_u8),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_str),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_str,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Str),
+                ..JsFacts::plain(t_ref_str)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_slice_u8,
+            name: None,
+            kind: TypeKind::Slice(t_u8),
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_slice_u8),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_u8,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_slice_u8,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(t_ref_u8)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_string,
+            name: Some(s_str_ty),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 20,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_str_ty,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(12, 4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_string)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_err,
+            name: Some(s_err),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 21,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_err,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_string,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(12, 4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_err)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_mut_err,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: true,
+                pointee: t_err,
+            },
+            layout: sized(4, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(t_mut_err)
+            },
+        });
+
+        let id_parse = ItemId {
+            definition: DefinitionId {
+                crate_id: 3,
+                local_hash: 1,
+            },
+            instantiation: 0,
+        };
+        let id_cold = ItemId {
+            definition: DefinitionId {
+                crate_id: 3,
+                local_hash: 2,
+            },
+            instantiation: 0,
+        };
+        let id_bytes = ItemId {
+            definition: DefinitionId {
+                crate_id: 3,
+                local_hash: 3,
+            },
+            instantiation: 0,
+        };
+
+        // `format_bytes_msg(&str) -> String`: forces `Bytes` via `&str -> &[u8]` transmute.
+        let f_bytes = {
+            let mut b = FuncBuilder::new(
+                id_bytes,
+                Signature {
+                    arguments: vec![t_ref_str],
+                    result: t_string,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let s = b.param(t_ref_str, OriginId(0));
+            let _raw = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: s,
+                    from: t_ref_str,
+                    to: t_ref_u8,
+                },
+                t_ref_u8,
+                OriginId(0),
+            );
+            let out = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 90,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: interns.intern_str("mires_str_from_str"),
+                    },
+                    args: vec![s],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeStrFromStr),
+                },
+                t_string,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+            b.finish()
+        };
+
+        // `finalize_err(&mut IssueBuf, &str, bool) -> String`: non-bridgeable (`&mut IssueBuf`)
+        // cold error helper that loops calling `format_bytes_msg`.
+        let f_cold = {
+            let mut b = FuncBuilder::new(
+                id_cold,
+                Signature {
+                    arguments: vec![t_mut_err, t_ref_str, t_bool],
+                    result: t_string,
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let _err = b.param(t_mut_err, OriginId(0));
+            let s = b.param(t_ref_str, OriginId(0));
+            let cond = b.param(t_bool, OriginId(0));
+            let e = FuncBuilder::ENTRY;
+            let lp = b.block();
+            let exit = b.block();
+            b.terminate(e, RTerm::Goto(BlockTarget::bare(lp)));
+            let res = b.op(
+                lp,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: id_bytes,
+                        link_name: sym_bytes,
+                    },
+                    args: vec![s],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_string,
+                OriginId(0),
+            );
+            b.terminate(
+                lp,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::bare(1, lp)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+            b.terminate(exit, RTerm::Return(Some(res)));
+            b.finish()
+        };
+
+        // `parse_obj(&mut IssueBuf, &str, bool) -> String` (exported JsExport): hot path returns
+        // host string; cold error branch calls `finalize_err`.
+        let f_parse = {
+            let mut b = FuncBuilder::new(
+                id_parse,
+                Signature {
+                    arguments: vec![t_mut_err, t_ref_str, t_bool],
+                    result: t_string,
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let err = b.param(t_mut_err, OriginId(0));
+            let s = b.param(t_ref_str, OriginId(0));
+            let is_err = b.param(t_bool, OriginId(0));
+            let e = FuncBuilder::ENTRY;
+            let bb_ok = b.block();
+            let bb_err = b.block();
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: is_err,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::bare(1, bb_err)],
+                    default: BlockTarget::bare(bb_ok),
+                },
+            );
+            let ok_s = b.op(
+                bb_ok,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 91,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: interns.intern_str("mires_str_from_str"),
+                    },
+                    args: vec![s],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeStrFromStr),
+                },
+                t_string,
+                OriginId(0),
+            );
+            b.terminate(bb_ok, RTerm::Return(Some(ok_s)));
+            let err_s = b.op(
+                bb_err,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: id_cold,
+                        link_name: sym_cold,
+                    },
+                    args: vec![err, s, is_err],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_string,
+                OriginId(0),
+            );
+            b.terminate(bb_err, RTerm::Return(Some(err_s)));
+            b.finish()
+        };
+
+        let shared = Arc::new(interns);
+        let n_parse = JsName::new("parse_obj".to_owned());
+        let n_cold = JsName::new("finalize_err".to_owned());
+        let n_bytes = JsName::new("format_bytes_msg".to_owned());
+        let table = BTreeMap::from([
+            (
+                n_parse.clone(),
+                mk_test_str_link_item("parse_obj", id_parse, f_parse.sig.clone(), &shared, true),
+            ),
+            (
+                n_cold.clone(),
+                mk_test_str_link_item("finalize_err", id_cold, f_cold.sig.clone(), &shared, false),
+            ),
+            (
+                n_bytes.clone(),
+                mk_test_str_link_item(
+                    "format_bytes_msg",
+                    id_bytes,
+                    f_bytes.sig.clone(),
+                    &shared,
+                    false,
+                ),
+            ),
+        ]);
+        let funcs = BTreeMap::from([
+            (n_parse.clone(), Ok(&f_parse)),
+            (n_cold.clone(), Ok(&f_cold)),
+            (n_bytes.clone(), Ok(&f_bytes)),
+        ]);
+        let region = compute_host_str_region(HostStrRegionInput {
+            table: &table,
+            funcs: &funcs,
+            repr_bodies: &BTreeMap::new(),
+            item_index: &ItemIndex::new(),
+            drop_glue: &DropGlueIndex::new(),
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            string_capacity_observed: false,
+        });
+        assert!(
+            matches!(&region, HostStrRegion::Partitioned(a)
+                if a.host_items.contains(&n_parse)
+                    && a.host_items.contains(&n_cold)
+                    && !a.host_items.contains(&n_bytes)),
+            "cold-only error helper looping over bridgeable Bytes callee must bridge at cold site and keep parse_obj in HostUtf16, got {region:?}"
+        );
+
+        // Negative: when `finalize_err` itself is exported (not cold-only), unconditional in-loop
+        // `format_bytes_msg` call MUST NOT be bridged (taints `finalize_err` to `Bytes` / `Disabled`).
+        let hot_table = BTreeMap::from([
+            (
+                n_cold.clone(),
+                mk_test_str_link_item("finalize_err", id_cold, f_cold.sig.clone(), &shared, true),
+            ),
+            (
+                n_bytes.clone(),
+                mk_test_str_link_item(
+                    "format_bytes_msg",
+                    id_bytes,
+                    f_bytes.sig.clone(),
+                    &shared,
+                    false,
+                ),
+            ),
+        ]);
+        let hot_funcs = BTreeMap::from([(n_cold, Ok(&f_cold)), (n_bytes, Ok(&f_bytes))]);
+        let hot_region = compute_host_str_region(HostStrRegionInput {
+            table: &hot_table,
+            funcs: &hot_funcs,
+            repr_bodies: &BTreeMap::new(),
+            item_index: &ItemIndex::new(),
+            drop_glue: &DropGlueIndex::new(),
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            string_capacity_observed: false,
+        });
+        assert!(
+            matches!(hot_region, HostStrRegion::Disabled),
+            "exported hot loop calling Bytes callee unconditionally MUST fail closed to Disabled, got {hot_region:?}"
         );
     }
 }

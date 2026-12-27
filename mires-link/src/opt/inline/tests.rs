@@ -10716,10 +10716,14 @@ fn w7_4_miss_a_loop_acyclic_sole_helper_is_budget_free_under_speed_first() {
             eval(&acyclic_callee, 1_400).is_ok(),
             "1_400 B acyclic loop-nested sole helper (<= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT) must be budget-free"
         );
+        assert!(
+            eval(&looping_callee, 1_400).is_ok(),
+            "1_400 B compact (1, 1) single-loop inline leaf (<= SPEED_SINGLE_LOOP_LEAF_IN_LOOP_FOOTPRINT) must be budget-free"
+        );
         assert_eq!(
-            eval(&looping_callee, 1_400).err(),
+            eval(&looping_callee, 2_100).err(),
             Some(InlineDecline::CostRejected),
-            "1_400 B looping helper (> SPEED_LOOP_CALLEE_FOOTPRINT) must stay budget-gated"
+            "2_100 B single-loop leaf (> SPEED_SINGLE_LOOP_LEAF_IN_LOOP_FOOTPRINT) must stay budget-gated"
         );
     }
 }

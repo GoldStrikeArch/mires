@@ -86,6 +86,8 @@ pub(crate) enum ShallowCopyPlan {
     /// Positional JS array tuple `[clone(v[0]), clone(v[1]), ...]` with at least one nested
     /// indirect `Copy` element.
     Tuple(Vec<ShallowCopyPlan>),
+    /// `NullNiche` 2-variant enum (`null` or indirect `Copy` payload) -> `v === null ? null : clone(v)`.
+    NullNiche(Box<ShallowCopyPlan>),
 }
 
 /// Property key for one field of [`ShallowCopyPlan::Struct`].

@@ -576,6 +576,7 @@ pub fn clone_expr_with_pod_flat(
                 split_i64_fields: None,
                 soa: None,
                 native_map_iters: None,
+                committed_collections: None,
                 string_capacity_observed: None,
             },
         },
@@ -980,17 +981,27 @@ pub(super) fn clone_struct_inline(
                 jsast::object_of(vec![("s", jsast::member(value, "s"))])
             }
         }
-        RepresentationCandidate::BTreeMap if nested_clone.map => clone_once(value, "$cm", |v| {
-            jsast::cond(
-                jsast::binary(
-                    BinOp::StrictNe,
-                    jsast::member(v.clone(), "size"),
-                    jsast::undefined(),
-                ),
-                v.clone(),
-                struct_clone(v),
-            )
-        }),
+        RepresentationCandidate::BTreeMap if nested_clone.map => {
+            if let Some(committed) = plans.committed_collections {
+                if committed.contains_key(&peeled_ty) {
+                    value
+                } else {
+                    struct_clone(value)
+                }
+            } else {
+                clone_once(value, "$cm", |v| {
+                    jsast::cond(
+                        jsast::binary(
+                            BinOp::StrictNe,
+                            jsast::member(v.clone(), "size"),
+                            jsast::undefined(),
+                        ),
+                        v.clone(),
+                        struct_clone(v),
+                    )
+                })
+            }
+        }
         RepresentationCandidate::Rc | RepresentationCandidate::Arc
             if nested_clone.rc_cell
                 && descriptor.allocator()
@@ -1072,25 +1083,33 @@ pub(super) fn clone_struct_inline(
                 BoundaryKind::StdHashMap | BoundaryKind::StdHashSet | BoundaryKind::HostHashMap
             ) =>
         {
-            clone_once(value, "$cm", |v| {
-                jsast::cond(
-                    jsast::binary(
-                        BinOp::Or,
+            if let Some(committed) = plans.committed_collections {
+                if committed.contains_key(&peeled_ty) {
+                    value
+                } else {
+                    struct_clone(value)
+                }
+            } else {
+                clone_once(value, "$cm", |v| {
+                    jsast::cond(
                         jsast::binary(
-                            BinOp::StrictNe,
-                            jsast::member(v.clone(), "size"),
-                            jsast::undefined(),
+                            BinOp::Or,
+                            jsast::binary(
+                                BinOp::StrictNe,
+                                jsast::member(v.clone(), "size"),
+                                jsast::undefined(),
+                            ),
+                            jsast::binary(
+                                BinOp::StrictNe,
+                                jsast::member(v.clone(), "c"),
+                                jsast::undefined(),
+                            ),
                         ),
-                        jsast::binary(
-                            BinOp::StrictNe,
-                            jsast::member(v.clone(), "c"),
-                            jsast::undefined(),
-                        ),
-                    ),
-                    v.clone(),
-                    struct_clone(v),
-                )
-            })
+                        v.clone(),
+                        struct_clone(v),
+                    )
+                })
+            }
         }
         _ => struct_clone(value),
     }

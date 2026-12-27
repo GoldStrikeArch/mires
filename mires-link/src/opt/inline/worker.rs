@@ -20,12 +20,13 @@ use super::super::copy_elide::FreshOwnedTypeCache;
 use super::super::dce::{DceRunOutcome, DceScope};
 use super::cost::{
     callee_is_heavy_multi_loop_for_site, callee_is_multi_loop, callee_loop_shape,
-    is_blocked_conditional_multi_loop, is_cold_fallback_site,
+    is_blocked_conditional_multi_loop_for_site, is_cold_fallback_site,
     is_compact_inline_always_non_loop_helper, is_speed_early_exit_single_loop_leaf,
     is_speed_fast_exit_closure_helper, is_speed_hot_loop_callee, is_speed_in_loop_tiny_ref_leaf,
-    is_speed_loop_consumed_agg_ctor, is_speed_sole_multi_loop_iter_callee,
-    speed_fast_exit_closure_recursive_cap, speed_recursive_caller_cap, BudgetTicket, CostModel,
-    SiteCostInput, SiteFlags, SpeedExemptFacts, SpeedExemptQuery, SPEED_NON_LOOP_GROWTH_CAP,
+    is_speed_loop_consumed_agg_ctor, is_speed_small_in_loop_leaf,
+    is_speed_sole_multi_loop_iter_callee, speed_fast_exit_closure_recursive_cap,
+    speed_recursive_caller_cap, BudgetTicket, CostModel, SiteCostInput, SiteFlags,
+    SpeedExemptFacts, SpeedExemptQuery, SPEED_NON_LOOP_GROWTH_CAP,
     SPEED_NON_LOOP_INLINE_ALWAYS_DELTA, SPEED_NON_LOOP_TINY_DELTA, SPEED_V8_CLIFF_MIN_DELTA,
     SPEED_V8_HOT_HELPER_CLIFF, SPEED_V8_SMALL_CALLER_BYTES,
 };
@@ -2881,10 +2882,11 @@ where
                         info.callee_bytes,
                         state.bytes(),
                     ))
-                    || (is_blocked_conditional_multi_loop(
+                    || (is_blocked_conditional_multi_loop_for_site(
+                        eval_flags.with_if(SiteFlags::CONDITIONAL_IN_LOOP, all_conditional_in_loop),
                         info.callee_func,
                         info.callee_bytes,
-                        all_conditional_in_loop,
+                        state.bytes(),
                     ) && info.callee_bytes > SPEED_LOOP_CALLEE_FOOTPRINT)))
             || state.probe_budget_exhausted();
         if preblocked && blocked_by_budget {
@@ -3123,8 +3125,9 @@ where
             } else {
                 state.limit
             };
-            let tiny_for_rec =
-                speed_tiny_exempt || callee_is_tiny_for_recursive_caller(info.callee_func);
+            let tiny_for_rec = speed_tiny_exempt
+                || is_speed_small_in_loop_leaf(batch_flags, info.callee_func, info.callee_bytes)
+                || callee_is_tiny_for_recursive_caller(info.callee_func);
             let max_rec_callee = if fast_exit_closure_helper && is_sole {
                 SPEED_SOLE_CLOSURE_HELPER_FOOTPRINT
             } else if info.callee_func.sig.abi.inline.wants_inline()
@@ -3585,6 +3588,7 @@ where
             flags: eval_flags,
         });
         let tiny_for_rec = facts.has(SpeedExemptFacts::SPEED_TINY_EXEMPT)
+            || is_speed_small_in_loop_leaf(eval_flags, q.callee_func, q.callee_bytes)
             || callee_is_tiny_for_recursive_caller(q.callee_func)
             || (is_sole && callee_is_tiny_sole_mutual_helper(q.callee_func));
         let sole_multi_loop_iter = speed
@@ -3614,10 +3618,11 @@ where
                 q.callee_func,
                 q.callee_bytes,
                 current_bytes,
-            ) || is_blocked_conditional_multi_loop(
+            ) || is_blocked_conditional_multi_loop_for_site(
+                eval_flags,
                 q.callee_func,
                 q.callee_bytes,
-                f.has(SiteFlags::CONDITIONAL_IN_LOOP),
+                current_bytes,
             ));
         let flat_mutator_exempt = speed
             && f.has(SiteFlags::FLAT_MUTATOR)
@@ -3739,13 +3744,15 @@ where
             return true;
         }
         if speed && caller_recursive {
-            let tiny_for_rec = is_speed_tiny_exempt(
-                q.callee_func,
-                q.callee_bytes,
-                q.flags.has(SiteFlags::TRIVIAL_LEAF),
-            ) || callee_is_tiny_for_recursive_caller(q.callee_func)
-                || (q.flags.has(SiteFlags::IS_SOLE)
-                    && callee_is_tiny_sole_mutual_helper(q.callee_func));
+            let tiny_for_rec =
+                is_speed_tiny_exempt(
+                    q.callee_func,
+                    q.callee_bytes,
+                    q.flags.has(SiteFlags::TRIVIAL_LEAF),
+                ) || is_speed_small_in_loop_leaf(eval_flags, q.callee_func, q.callee_bytes)
+                    || callee_is_tiny_for_recursive_caller(q.callee_func)
+                    || (q.flags.has(SiteFlags::IS_SOLE)
+                        && callee_is_tiny_sole_mutual_helper(q.callee_func));
             if !tiny_for_rec {
                 let fast_exit_closure_helper = is_speed_fast_exit_closure_helper(
                     eval_flags,
@@ -4353,10 +4360,11 @@ where
                     state.bytes(),
                 ))
                 || (callee_bytes > SPEED_LOOP_CALLEE_FOOTPRINT
-                    && is_blocked_conditional_multi_loop(
+                    && is_blocked_conditional_multi_loop_for_site(
+                        sole_batch_flags,
                         callee_func,
                         callee_bytes,
-                        any_cond_in_loop_pre,
+                        state.bytes(),
                     )))
         {
             return Err(InlineDecline::CostRejected);

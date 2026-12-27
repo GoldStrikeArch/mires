@@ -632,6 +632,9 @@ pub(crate) fn build_rc_same_alloc_expr(
         | RcPayloadKind::Slice {
             elem_utf16_str: true,
             ..
+        }
+        | RcPayloadKind::Slice {
+            elem_zst: false, ..
         } => direct_eq,
         RcPayloadKind::Sized {
             indirect: false, ..
@@ -1180,6 +1183,9 @@ fn build_rc_native_body(cand: &RcCandidate, op: RcOpKind) -> NativeBody {
                 | RcPayloadKind::Slice {
                     elem_utf16_str: true,
                     ..
+                }
+                | RcPayloadKind::Slice {
+                    elem_zst: false, ..
                 } => {
                     vec![jsast::ret(build_rc_same_alloc_expr(
                         &cand.payload_kind,
@@ -1191,6 +1197,7 @@ fn build_rc_native_body(cand: &RcCandidate, op: RcOpKind) -> NativeBody {
                     indirect: false, ..
                 }
                 | RcPayloadKind::Slice {
+                    elem_zst: true,
                     elem_utf16_str: false,
                     ..
                 } => vec![

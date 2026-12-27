@@ -321,6 +321,33 @@ pub(super) fn mark_raw_view_containers(
     }
 }
 
+/// Lifetime-independent structural discriminator for the primary generic type argument `T` of a
+/// generic ADT (such as `RcInner<T>`, `ArcInner<T>`, `Cell<T>`, `UnsafeCell<T>`, `MaybeUninit<T>`,
+/// `ManuallyDrop<T>`, `RefCell<T>`, `Option<T>`), keeping [`FieldSlotKey`] `Copy` while preventing
+/// unrelated instantiations `Wrapper<A>` and `Wrapper<B>` from colliding on one key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::analysis::heap) enum SlotArgKey {
+    /// Non-generic ADT (no type arguments).
+    None,
+    Int(IntWidth, bool),
+    Float(FloatWidth),
+    Bool,
+    Char,
+    Str,
+    Slice,
+    Dyn(Option<DefinitionId>),
+    /// Nominal ADT argument with optional 2nd-level primary ADT/dyn/closure/foreign argument
+    /// (separating e.g. `RcInner<RefCell<A>>` from `RcInner<RefCell<B>>`).
+    Adt(DefinitionId, Option<DefinitionId>),
+    Ptr,
+    Fn,
+    Tuple(usize),
+    Array(u64),
+    Closure(DefinitionId),
+    Foreign(DefinitionId),
+    Opaque,
+}
+
 /// Lifetime-independent structural key for a direct non-ZST slot pointee type `F` (e.g. `i32`,
 /// `&str`, `Option<NonZeroU32>`). Borrowing a non-transparent field `f: F` out of an indirect
 /// aggregate `C` produces `{ $b: c, $o: "f" }`; if any site observes the address or ordering of a
@@ -332,11 +359,11 @@ pub(in crate::analysis::heap) enum FieldSlotKey {
     Float(FloatWidth),
     Bool,
     Char,
-    Adt(DefinitionId),
+    Adt(DefinitionId, SlotArgKey),
     PtrStr,
     PtrSlice,
     PtrDyn,
-    PtrAdt(DefinitionId),
+    PtrAdt(DefinitionId, SlotArgKey),
     PtrInt(IntWidth, bool),
     PtrFloat(FloatWidth),
     PtrBool,
@@ -364,7 +391,7 @@ impl FieldSlotKey {
             Self::PtrStr
                 | Self::PtrSlice
                 | Self::PtrDyn
-                | Self::PtrAdt(_)
+                | Self::PtrAdt(_, _)
                 | Self::PtrInt(_, _)
                 | Self::PtrFloat(_)
                 | Self::PtrBool
@@ -399,6 +426,72 @@ fn peel_pattern_for_slot_key(table: &TypeTable, mut ty: TypeId) -> TypeId {
     table.peeled(ty)
 }
 
+fn slot_arg_nominal_def(table: &TypeTable, ty: TypeId) -> Option<DefinitionId> {
+    let p = peel_pattern_for_slot_key(table, ty);
+    match table.get(p).map(|d| &d.kind)? {
+        TypeKind::Adt { def, .. }
+        | TypeKind::Closure { def, .. }
+        | TypeKind::CoroutineClosure { def, .. }
+        | TypeKind::Foreign(def) => Some(*def),
+        TypeKind::Coroutine(cd) => Some(cd.def),
+        TypeKind::Dynamic { principal, .. } => *principal,
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Str
+        | TypeKind::Never
+        | TypeKind::Tuple(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Slice(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. } => None,
+    }
+}
+
+fn slot_arg_key_of(table: &TypeTable, args: &[TypeId]) -> SlotArgKey {
+    let Some(&first) = args.first() else {
+        return SlotArgKey::None;
+    };
+    let p = peel_pattern_for_slot_key(table, first);
+    match table.get(p).map(|d| &d.kind) {
+        None => SlotArgKey::Opaque,
+        Some(kind) => match kind {
+            TypeKind::Integer { width, signed } => SlotArgKey::Int(*width, *signed),
+            TypeKind::Float(width) => SlotArgKey::Float(*width),
+            TypeKind::Bool => SlotArgKey::Bool,
+            TypeKind::Char => SlotArgKey::Char,
+            TypeKind::Str => SlotArgKey::Str,
+            TypeKind::Slice(_) => SlotArgKey::Slice,
+            TypeKind::Dynamic { principal, .. } => SlotArgKey::Dyn(*principal),
+            TypeKind::Adt {
+                def,
+                args: inner_args,
+                ..
+            } => {
+                let inner_def = inner_args
+                    .first()
+                    .and_then(|&inner_ty| slot_arg_nominal_def(table, inner_ty));
+                SlotArgKey::Adt(*def, inner_def)
+            }
+            TypeKind::Reference { .. } | TypeKind::RawPointer { .. } => SlotArgKey::Ptr,
+            TypeKind::FnDef { .. } | TypeKind::FnPtr { .. } => SlotArgKey::Fn,
+            TypeKind::Tuple(elems) => SlotArgKey::Tuple(elems.len()),
+            TypeKind::Array { length, .. } => SlotArgKey::Array(*length),
+            TypeKind::Closure { def, .. } | TypeKind::CoroutineClosure { def, .. } => {
+                SlotArgKey::Closure(*def)
+            }
+            TypeKind::Coroutine(cd) => SlotArgKey::Closure(cd.def),
+            TypeKind::Foreign(def) => SlotArgKey::Foreign(*def),
+            TypeKind::Never | TypeKind::Pattern(_) | TypeKind::Opaque => SlotArgKey::Opaque,
+        },
+    }
+}
+
 fn ptr_pointee_slot_key(table: &TypeTable, pointee: TypeId) -> FieldSlotKey {
     let pt = peel_pattern_for_slot_key(table, pointee);
     match table.get(pt).map(|d| &d.kind) {
@@ -407,7 +500,9 @@ fn ptr_pointee_slot_key(table: &TypeTable, pointee: TypeId) -> FieldSlotKey {
             TypeKind::Str => FieldSlotKey::PtrStr,
             TypeKind::Slice(_) => FieldSlotKey::PtrSlice,
             TypeKind::Dynamic { .. } => FieldSlotKey::PtrDyn,
-            TypeKind::Adt { def, .. } => FieldSlotKey::PtrAdt(*def),
+            TypeKind::Adt { def, args, .. } => {
+                FieldSlotKey::PtrAdt(*def, slot_arg_key_of(table, args))
+            }
             TypeKind::Integer { width, signed } => FieldSlotKey::PtrInt(*width, *signed),
             TypeKind::Float(width) => FieldSlotKey::PtrFloat(*width),
             TypeKind::Bool => FieldSlotKey::PtrBool,
@@ -436,7 +531,7 @@ pub(super) fn field_slot_key_of(table: &TypeTable, ty: TypeId) -> FieldSlotKey {
         TypeKind::Float(width) => FieldSlotKey::Float(*width),
         TypeKind::Bool => FieldSlotKey::Bool,
         TypeKind::Char => FieldSlotKey::Char,
-        TypeKind::Adt { def, .. } => FieldSlotKey::Adt(*def),
+        TypeKind::Adt { def, args, .. } => FieldSlotKey::Adt(*def, slot_arg_key_of(table, args)),
         TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
             ptr_pointee_slot_key(table, *pointee)
         }

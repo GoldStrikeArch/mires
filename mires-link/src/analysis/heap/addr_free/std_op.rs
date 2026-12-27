@@ -3,6 +3,7 @@
 
 use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 use mires_object::jir::semantic::StandardOperation;
+use mires_object::jir::types::{TypeId, TypeKind, TypeTable};
 
 use crate::analysis::reach::InterceptedOpPolicy;
 
@@ -671,4 +672,134 @@ pub(crate) const fn host_intrinsic_addr_free_arg_mode(
         | H::ImportChunk
         | H::NoMemo => M::MayObserveOrEscape,
     }
+}
+
+/// Whether `ty` is value-copied into a detached JS primitive (`boolean`, `number`, `bigint`, or
+/// `string`) by `lower/js/host.rs::host_argument` without ever reading `_boxes`/`$bo`/`$ps`/`$f`/
+/// `$es` or retaining/returning a Rust pointer or slice carrier.
+///
+/// Includes `bool | char | Integer | Float` and immutable `&str` (both non-fat `HostUtf16`/`Bytes`
+/// and fat-slice `fstr_out` decode to a detached JS `string` primitive without observing pointer
+/// identity). Fails closed on `&mut str`, `&T` for non-`str` `T`, raw pointers, and aggregates.
+pub(crate) fn is_value_copied_host_arg_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let peeled = table.peeled(ty);
+    match table.get(peeled).map(|d| &d.kind) {
+        Some(TypeKind::Bool | TypeKind::Char | TypeKind::Integer { .. } | TypeKind::Float(_)) => {
+            true
+        }
+        Some(TypeKind::Reference {
+            pointee,
+            mutable: false,
+        }) => matches!(
+            table.get(table.peeled(*pointee)).map(|d| &d.kind),
+            Some(TypeKind::Str)
+        ),
+        Some(
+            TypeKind::Reference { mutable: true, .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Tuple(_)
+            | TypeKind::Array { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::Adt { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_),
+        )
+        | None => false,
+    }
+}
+
+/// Whether `intrinsic` passes `arg_idx` through `lower/js/host.rs::host_argument` (converting
+/// `bool | char | Integer | Float | &str` into a detached JS primitive), rather than passing raw
+/// Rust carrier objects verbatim (`RawToJs`, `OpaqueToJs`, `BoxNew`, `VecArr`, callbacks).
+const fn host_intrinsic_value_copies_arg(intrinsic: HostIntrinsic, arg_idx: usize) -> bool {
+    use HostIntrinsic as H;
+    match intrinsic {
+        H::Erase | H::Throw => arg_idx == 0,
+        H::StrictEq | H::Add | H::PropGet | H::SlotGet | H::Construct => arg_idx <= 1,
+        H::BigIntRange | H::PropSet | H::SlotSet | H::Invoke => arg_idx <= 2,
+        H::ObjLit | H::ArrLit => true,
+        H::Map(_)
+        | H::Undefined
+        | H::Null
+        | H::IsUndefined
+        | H::IsNull
+        | H::Truthy
+        | H::IsBoolean
+        | H::IsNumber
+        | H::IsBigInt
+        | H::IsString
+        | H::IsFunction
+        | H::IsObject
+        | H::IsError
+        | H::IsInteger
+        | H::Read
+        | H::BadRead
+        | H::Try
+        | H::Abort
+        | H::Uint8ArrayFromBytes
+        | H::Uint8ArrayLength
+        | H::Uint8ArrayIntoBytes
+        | H::VecArr
+        | H::Callback0
+        | H::Callback1
+        | H::Callback2
+        | H::Callback3
+        | H::Callback4
+        | H::CallbackMut
+        | H::CallbackOnce
+        | H::CallbackDisposable
+        | H::CallbackScoped
+        | H::CallbackScopedMut
+        | H::CallbackScopedOnce
+        | H::Settled
+        | H::Task
+        | H::Spawn
+        | H::FuturePromise
+        | H::BoxNew
+        | H::BoxRef
+        | H::BoxMut
+        | H::BoxVal
+        | H::BoxTake
+        | H::BoxDrop
+        | H::BoxAlive
+        | H::RawToJs
+        | H::RawFromJs
+        | H::OpaqueToJs
+        | H::OpaqueFromJs
+        | H::Init
+        | H::Once
+        | H::ImportChunk
+        | H::NoMemo => false,
+    }
+}
+
+/// Type-aware extension of [`host_intrinsic_addr_free_arg_mode`]: admits value-copied host
+/// arguments (`bool | char | Integer | Float | &str`) to [`HostIntrinsic::Erase`] and other
+/// `host_argument`-marshaled host intrinsics as [`StdOpArgAddrMode::NoAddrNoRet`], while failing
+/// closed on raw/opaque carriers and non-`str` pointer/reference arguments.
+pub(crate) fn host_intrinsic_addr_free_arg_mode_for_ty(
+    table: &TypeTable,
+    intrinsic: HostIntrinsic,
+    arg_idx: usize,
+    arg_ty: Option<TypeId>,
+) -> StdOpArgAddrMode {
+    let base = host_intrinsic_addr_free_arg_mode(intrinsic, arg_idx);
+    if base != StdOpArgAddrMode::MayObserveOrEscape {
+        return base;
+    }
+    if host_intrinsic_value_copies_arg(intrinsic, arg_idx)
+        && arg_ty.is_some_and(|ty| is_value_copied_host_arg_ty(table, ty))
+    {
+        return StdOpArgAddrMode::NoAddrNoRet;
+    }
+    StdOpArgAddrMode::MayObserveOrEscape
 }

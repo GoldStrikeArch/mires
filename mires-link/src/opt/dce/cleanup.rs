@@ -15,7 +15,7 @@ use crate::jir::types::TypeKind;
 use crate::jir::TypeTable;
 use crate::lower::fuse::{op_purity, Purity};
 
-use super::{is_rematerializable_const_ty, reset_index_vec, substitute, DceScratch};
+use super::{is_rematerializable_const_ty, reset_index_vec, substitute, CfgCache, DceScratch};
 
 fn is_pure_host_marker(payload: &HostPayload, interns: &Interns) -> bool {
     let HostPayload::Marker {
@@ -1104,16 +1104,149 @@ fn classify_trivial_param(
     Some(Replacement::Constant(tree.clone(), ty))
 }
 
+type InvariantPhiCycle = (ValueId, Vec<(RBlockId, usize, ValueId)>);
+
+/// Finds a mutual loop-invariant phi component (2..=16 live non-entry block parameters) containing
+/// `start_param` where every edge entering the component from outside passes one single value
+/// `init` that strictly dominates every block in the component (with zero moved values).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "loop-invariant phi-cycle audit borrows CFG dominators, scratch arrays, and start param coordinates"
+)]
+fn find_invariant_phi_cycle(
+    func: &Func,
+    scratch: &DceScratch,
+    edge_slices: &[&[ValueId]],
+    doms: &crate::jir::repr::Dominators,
+    def_block: &IndexVec<ValueId, Option<RBlockId>>,
+    start_param: ValueId,
+    start_head: u32,
+    start_pos: usize,
+) -> Option<InvariantPhiCycle> {
+    const MAX_CYCLE_PARAMS: usize = 16;
+
+    let flags = &scratch.val_flags;
+    let uses = &scratch.val_uses;
+    let param_of = &scratch.deletable_def;
+    let param_block_slot = &scratch.block_slots;
+    let edge_head = &scratch.edge_head;
+    let edge_next = &scratch.edge_next;
+
+    if (flags[start_param] & FLAG_MOVED) != 0 {
+        return None;
+    }
+
+    // Collect distinct direct incoming arguments of `start_param` (other than `start_param` itself)
+    // as candidate invariant `init` values.
+    let mut init_cands: Vec<ValueId> = Vec::new();
+    let mut cur = start_head;
+    while cur != u32::MAX {
+        let &arg = edge_slices[cur as usize].get(start_pos)?;
+        if arg != start_param && !init_cands.contains(&arg) {
+            init_cands.push(arg);
+        }
+        cur = edge_next[cur as usize];
+    }
+    if init_cands.len() < 2 {
+        return None;
+    }
+
+    let start_def = func.values[start_param];
+    for init in init_cands {
+        if (flags[init] & FLAG_MOVED) != 0 {
+            continue;
+        }
+        let init_def = func.values[init];
+        if init_def.ty != start_def.ty || init_def.carrier != start_def.carrier {
+            continue;
+        }
+        let Some(init_bb) = def_block[init] else {
+            continue;
+        };
+
+        let mut group: Vec<(RBlockId, usize, ValueId)> = Vec::new();
+        let Some((start_bb, _)) = param_of[start_param].get() else {
+            continue;
+        };
+        if start_bb == init_bb || !doms.dominates(init_bb, start_bb) {
+            continue;
+        }
+        group.push((start_bb, start_pos, start_param));
+        let mut cursor = 0usize;
+        let mut init_edges = 0usize;
+        let mut ok = true;
+
+        while cursor < group.len() {
+            let (bb, pos, _p) = group[cursor];
+            cursor += 1;
+            let slot = param_block_slot[bb];
+            if slot == u32::MAX {
+                ok = false;
+                break;
+            }
+            let head = edge_head[slot as usize];
+            if head == u32::MAX {
+                ok = false;
+                break;
+            }
+            let mut e = head;
+            while e != u32::MAX {
+                let Some(&arg) = edge_slices[e as usize].get(pos) else {
+                    ok = false;
+                    break;
+                };
+                if arg == init {
+                    init_edges += 1;
+                } else if group.iter().any(|&(_, _, gp)| gp == arg) {
+                    // Internal edge within the invariant phi component.
+                } else if let Some((arg_bb, arg_pos)) = param_of[arg].get() {
+                    if (flags[arg] & FLAG_MOVED) != 0
+                        || (flags[arg] & FLAG_LIVE_PARAM) == 0
+                        || func.values[arg].ty != init_def.ty
+                        || func.values[arg].carrier != init_def.carrier
+                        || arg_bb == init_bb
+                        || !doms.dominates(init_bb, arg_bb)
+                        || group.len() >= MAX_CYCLE_PARAMS
+                    {
+                        ok = false;
+                        break;
+                    }
+                    group.push((arg_bb, arg_pos, arg));
+                } else {
+                    ok = false;
+                    break;
+                }
+                e = edge_next[e as usize];
+            }
+            if !ok {
+                break;
+            }
+        }
+
+        if ok
+            && group.len() >= 2
+            && init_edges > 0
+            && (stays_named(uses, flags, init, init_edges)
+                || (init_edges == 1 && uses[init] == 1 && (flags[init] & FLAG_IS_VIEW) != 0))
+        {
+            return Some((init, group));
+        }
+    }
+    None
+}
+
 /// Collects dead non-entry block parameters and trivial replacement candidates in one analysis pass.
 fn collect_trivial_param_candidates(
     func: &Func,
     table: &TypeTable,
     constant_merge: bool,
+    cfg: &mut CfgCache,
     scratch: &mut DceScratch,
 ) -> TrivialParamCandidates {
     let edge_slices = scan_param_uses_and_edges(func, constant_merge, scratch);
     let mut dead_params: Vec<(RBlockId, usize)> = Vec::new();
     let mut candidates: Vec<(RBlockId, usize, ValueId, Replacement)> = Vec::new();
+    let mut unresolved: Vec<(RBlockId, usize, ValueId, u32)> = Vec::new();
     for (slot_idx, &block_id) in scratch.param_blocks.iter().enumerate() {
         let block = &func.blocks[block_id];
         let head = scratch.edge_head[slot_idx];
@@ -1134,6 +1267,50 @@ fn collect_trivial_param_candidates(
                 constant_merge,
             ) {
                 candidates.push((block_id, position, param, replacement));
+            } else if (scratch.val_flags[param] & FLAG_MOVED) == 0 {
+                unresolved.push((block_id, position, param, head));
+            }
+        }
+    }
+    if unresolved.len() >= 2 {
+        let doms = cfg.doms(func);
+        let mut def_block: IndexVec<ValueId, Option<RBlockId>> =
+            IndexVec::from_elem(None, func.values.len());
+        for (bb, block) in func.blocks.iter_enumerated() {
+            for &p in &block.params {
+                def_block[p] = Some(bb);
+            }
+            for op in block.all_ops() {
+                if let Some(res) = op.result {
+                    def_block[res] = Some(bb);
+                }
+            }
+        }
+        let mut claimed: IndexVec<ValueId, bool> = IndexVec::from_elem(false, func.values.len());
+        for &(_, _, param, _) in &candidates {
+            claimed[param] = true;
+        }
+        for (_, pos, param, head) in unresolved {
+            if claimed[param] {
+                continue;
+            }
+            if let Some((init, group)) = find_invariant_phi_cycle(
+                func,
+                scratch,
+                &edge_slices,
+                doms,
+                &def_block,
+                param,
+                head,
+                pos,
+            ) {
+                if group.iter().any(|&(_, _, gp)| claimed[gp]) {
+                    continue;
+                }
+                for (bb, gpos, gp) in group {
+                    claimed[gp] = true;
+                    candidates.push((bb, gpos, gp, Replacement::Value(init)));
+                }
             }
         }
     }
@@ -1151,6 +1328,7 @@ pub(super) fn remove_trivial_params(
     func: &mut FuncMut<'_>,
     table: &TypeTable,
     constant_merge: bool,
+    cfg: &mut CfgCache,
     scratch: &mut DceScratch,
 ) -> bool {
     if func.blocks.iter().skip(1).all(|b| b.params.is_empty()) {
@@ -1158,7 +1336,7 @@ pub(super) fn remove_trivial_params(
     }
     let n_values = func.values.len();
     let (dead_params, candidates) =
-        collect_trivial_param_candidates(func, table, constant_merge, scratch);
+        collect_trivial_param_candidates(func, table, constant_merge, cfg, scratch);
 
     if candidates.is_empty() && dead_params.is_empty() {
         return false;

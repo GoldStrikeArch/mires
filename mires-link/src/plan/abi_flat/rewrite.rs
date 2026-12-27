@@ -8,7 +8,7 @@ use crate::jir::repr::{
     BlockTarget, Carrier, CellDef, CellId, Func, Op, OpKind, Proj, RBlock, RBlockId, RCallee,
     RTerm, Root, SpillSlot, SwitchCase, ThrowingOpMut, ValueDef, ValueId,
 };
-use crate::jir::semantic::{ConstTree, TypeId};
+use crate::jir::semantic::{CastKind, ConstTree, TypeId};
 use crate::jir::types::TypeTable;
 use crate::opt::dynamic_witness::{
     self, ActualSource, ClonedHelper, EmitReadSpec, ShadowCheckSite, WitnessPass,
@@ -18,7 +18,7 @@ use super::plan::AbiPlan;
 use super::shapes::{
     default_const_tree, is_direct_rc_ty, is_flattenable_scalar, is_thin_indirect_ref_ty,
     mut_enum_shape, store_view_ty, ClosureNode, FlatParamKind, FlatResultKind, FlatReturnModeRef,
-    FlatSig, MutEnumShape, ParamAccess, ScalarRefAccess,
+    FlatSig, MutEnumShape, OptDirectRefShape, ParamAccess, ScalarRefAccess,
 };
 
 struct MutEnumEntry {
@@ -32,6 +32,7 @@ struct CalleeParamState {
     aggregates: BTreeMap<usize, ValueId>,
     scalar_cells: BTreeMap<usize, CellId>,
     mut_enum_entries: Vec<MutEnumEntry>,
+    opt_direct_refs: Vec<(ValueId, OptDirectRefShape)>,
     orig_params_by_pos: BTreeMap<usize, ValueId>,
     scalar_read_only: Vec<(ValueId, CellId, TypeId, OriginId)>,
     unwritten_agg_fields: Vec<(ValueId, u32, ValueId, TypeId, OriginId)>,
@@ -81,6 +82,10 @@ pub(crate) fn rewrite_callee_with_dynamic_witness(
         );
     }
 
+    if !state.opt_direct_refs.is_empty() {
+        rewrite_opt_direct_ref_callee_uses(func, &state.opt_direct_refs);
+    }
+
     let outs = sig.out_fields();
     if sig.result.is_some()
         || !outs.is_empty()
@@ -116,6 +121,7 @@ fn rewrite_callee_params(
         aggregates: BTreeMap::new(),
         scalar_cells: BTreeMap::new(),
         mut_enum_entries: Vec::new(),
+        opt_direct_refs: Vec::new(),
         orig_params_by_pos: BTreeMap::new(),
         scalar_read_only: Vec::new(),
         unwritten_agg_fields: Vec::new(),
@@ -166,6 +172,10 @@ fn rewrite_callee_params(
                     },
                 });
                 state.scalar_cells.insert(position, cell);
+            }
+            FlatParamKind::OptDirectRef(shape) => {
+                params.push(*param);
+                state.opt_direct_refs.push((*param, shape.clone()));
             }
             FlatParamKind::ScalarRef { access } => {
                 let v_in = define(func, flat.ty, origin);
@@ -409,6 +419,118 @@ fn rebuild_closure_node_param(
                 agg
             }
         }
+    }
+}
+
+/// Retypes each `OptDirectRef` parameter (`Option<&T>`) and its `Copy`/`Move` aliases in place to
+/// `shape.opt_owned_ty` (`Option<T>`), replacing each `Field(some_variant, some_field)` projection
+/// with `rc = Field(owned_some_variant, owned_some_field); CellStore(cell, rc); BorrowView(cell)`
+/// backed by a `bb0`-allocated `CellDef` that `unbox_scalar_ref_cells` / `DirectRcPlan` elides.
+fn rewrite_opt_direct_ref_callee_uses(
+    func: &mut Func,
+    opt_direct_refs: &[(ValueId, OptDirectRefShape)],
+) {
+    let mut alias_to_idx: BTreeMap<ValueId, usize> = BTreeMap::new();
+    for (idx, &(param, _)) in opt_direct_refs.iter().enumerate() {
+        alias_to_idx.insert(param, idx);
+    }
+    loop {
+        let before = alias_to_idx.len();
+        for block in &func.blocks {
+            for op in &block.plain_ops {
+                let Some(res) = op.result else { continue };
+                if alias_to_idx.contains_key(&res) {
+                    continue;
+                }
+                if let OpKind::Copy(src) | OpKind::Move(src) = op.kind {
+                    if let Some(&idx) = alias_to_idx.get(&src) {
+                        alias_to_idx.insert(res, idx);
+                    }
+                }
+            }
+        }
+        if alias_to_idx.len() == before {
+            break;
+        }
+    }
+    for (&val, &idx) in &alias_to_idx {
+        func.values[val].ty = opt_direct_refs[idx].1.opt_owned_ty;
+    }
+
+    let mut alloc_ops: Vec<Op> = Vec::new();
+    let block_ids: Vec<RBlockId> = func.blocks.indices().collect();
+    for bi in block_ids {
+        let old_ops = std::mem::take(&mut func.blocks[bi].plain_ops);
+        let mut new_ops = Vec::with_capacity(old_ops.len());
+        for mut op in old_ops {
+            let matched = match &op.kind {
+                OpKind::Field {
+                    base,
+                    variant: Some(variant),
+                    field,
+                } => alias_to_idx.get(base).and_then(|&idx| {
+                    let shape = &opt_direct_refs[idx].1;
+                    (*variant == shape.some_variant && *field == shape.some_field)
+                        .then_some((*base, idx))
+                }),
+                _ => None,
+            };
+            let Some((base, idx)) = matched else {
+                new_ops.push(op);
+                continue;
+            };
+            let shape = &opt_direct_refs[idx].1;
+            let origin = op.origin;
+            if let Some(orig_res) = op.result {
+                let cell = func.cells.push(CellDef {
+                    ty: shape.pointee_ty,
+                    boxed: true,
+                    origin,
+                });
+                alloc_ops.push(Op {
+                    result: None,
+                    origin,
+                    kind: OpKind::CellAlloc(cell),
+                });
+                let rc_val = define(func, shape.pointee_ty, origin);
+                new_ops.push(Op {
+                    result: Some(rc_val),
+                    origin,
+                    kind: OpKind::Field {
+                        base,
+                        variant: Some(shape.owned_some_variant),
+                        field: shape.owned_some_field,
+                    },
+                });
+                new_ops.push(Op {
+                    result: None,
+                    origin,
+                    kind: OpKind::CellStore { cell, v: rc_val },
+                });
+                new_ops.push(Op {
+                    result: Some(orig_res),
+                    origin,
+                    kind: OpKind::BorrowView {
+                        root: Root::Cell(cell),
+                        path: Vec::new(),
+                        mutable: false,
+                    },
+                });
+            } else {
+                op.kind = OpKind::Field {
+                    base,
+                    variant: Some(shape.owned_some_variant),
+                    field: shape.owned_some_field,
+                };
+                new_ops.push(op);
+            }
+        }
+        func.blocks[bi].plain_ops = new_ops;
+    }
+
+    if !alloc_ops.is_empty() {
+        let orig_entry = std::mem::take(&mut func.blocks[RBlockId(0)].plain_ops);
+        func.blocks[RBlockId(0)].plain_ops = alloc_ops.into_iter().chain(orig_entry).collect();
     }
 }
 
@@ -1348,6 +1470,74 @@ fn rewrite_call_args(
                 flat_args.push(val);
                 pointers.insert(position, *arg);
             }
+            FlatParamKind::OptDirectRef(shape) => {
+                if func.values[*arg].ty == shape.opt_owned_ty {
+                    flat_args.push(*arg);
+                } else {
+                    let discr = define(func, shape.discr_ty, origin);
+                    func.blocks[*cur_block].plain_ops.push(Op {
+                        result: Some(discr),
+                        origin,
+                        kind: OpKind::Discriminant(*arg),
+                    });
+                    let none_bb = push_block(func);
+                    let some_bb = push_block(func);
+                    let join = push_block(func);
+
+                    let v_none = define(func, shape.opt_owned_ty, origin);
+                    func.blocks[none_bb].plain_ops.push(Op {
+                        result: Some(v_none),
+                        origin,
+                        kind: OpKind::Aggregate {
+                            ty: shape.opt_owned_ty,
+                            variant: shape.owned_none_variant,
+                            active_field: None,
+                            fields: Vec::new(),
+                        },
+                    });
+                    func.blocks[none_bb].term = RTerm::Goto(BlockTarget::new(join, vec![v_none]));
+
+                    let v_ref = define(func, shape.ref_ty, origin);
+                    func.blocks[some_bb].plain_ops.push(Op {
+                        result: Some(v_ref),
+                        origin,
+                        kind: OpKind::Field {
+                            base: *arg,
+                            variant: Some(shape.some_variant),
+                            field: shape.some_field,
+                        },
+                    });
+                    let v_rc = define(func, shape.pointee_ty, origin);
+                    func.blocks[some_bb].plain_ops.push(Op {
+                        result: Some(v_rc),
+                        origin,
+                        kind: OpKind::Deref(v_ref),
+                    });
+                    let v_some = define(func, shape.opt_owned_ty, origin);
+                    func.blocks[some_bb].plain_ops.push(Op {
+                        result: Some(v_some),
+                        origin,
+                        kind: OpKind::Aggregate {
+                            ty: shape.opt_owned_ty,
+                            variant: shape.owned_some_variant,
+                            active_field: None,
+                            fields: vec![v_rc],
+                        },
+                    });
+                    func.blocks[some_bb].term = RTerm::Goto(BlockTarget::new(join, vec![v_some]));
+
+                    func.blocks[*cur_block].term = RTerm::Switch {
+                        scrut: discr,
+                        scrut_ty: shape.discr_ty,
+                        cases: vec![SwitchCase::bare(shape.none_discr, none_bb)],
+                        default: BlockTarget::bare(some_bb),
+                    };
+                    let v_opt = define(func, shape.opt_owned_ty, origin);
+                    func.blocks[join].params.push(v_opt);
+                    *cur_block = join;
+                    flat_args.push(v_opt);
+                }
+            }
             FlatParamKind::MutEnum { field_tys, .. } => {
                 let types = table.expect("mut_enum requires TypeTable");
                 let shape = mut_enum_shape(None, types, flat.ty, Some(field_tys))
@@ -1741,6 +1931,15 @@ pub(super) fn unbox_scalar_ref_cells(func: &mut Func, types: &TypeTable) {
                                 views.insert(result);
                             }
                         }
+                        OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: src,
+                            ..
+                        } if views.contains(src) => {
+                            if let Some(result) = op.result {
+                                views.insert(result);
+                            }
+                        }
                         OpKind::BorrowView {
                             root: Root::Value(src),
                             path,
@@ -1782,6 +1981,11 @@ pub(super) fn unbox_scalar_ref_cells(func: &mut Func, types: &TypeTable) {
                     {
                         true
                     }
+                    OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: src,
+                        ..
+                    } if views.contains(src) && op.result.is_some() => true,
                     OpKind::BorrowView {
                         root: Root::Value(src),
                         path,
@@ -1848,10 +2052,18 @@ pub(super) fn unbox_scalar_ref_cells(func: &mut Func, types: &TypeTable) {
         }
     }
 
-    // Fold `Deref(v)` over pure reborrows (`v = BorrowView { root: Root::Value(p), path: [Proj::Deref], .. }`)
-    // with matching pointee type and `Carrier::Baseline` directly to `Deref(p)`, deleting `v`
-    // whenever zero remaining uses exist. This lets caller-side `&*p` reborrows feeding `DirectRef`
-    // or `ScalarRef` calls disappear immediately during ABI rewriting and local cost screening.
+    fold_pure_reborrow_derefs(func, types, &mut dead_views);
+    crate::lower::ssa::compact_values(func, &dead_views);
+}
+
+/// Folds `Deref(v)` over pure reborrows (`v = BorrowView { root: Root::Value(p), path: [Proj::Deref], .. }`)
+/// with matching pointee type and `Carrier::Baseline` directly to `Deref(p)`, deleting `v`
+/// whenever zero remaining uses exist.
+fn fold_pure_reborrow_derefs(
+    func: &mut Func,
+    types: &TypeTable,
+    dead_views: &mut BTreeSet<ValueId>,
+) {
     let mut reborrows: BTreeMap<ValueId, ValueId> = BTreeMap::new();
     for block in &func.blocks {
         for op in &block.plain_ops {
@@ -1877,59 +2089,59 @@ pub(super) fn unbox_scalar_ref_cells(func: &mut Func, types: &TypeTable) {
             }
         }
     }
-    if !reborrows.is_empty() {
-        let mut rewrote = false;
-        for block in &mut func.blocks {
-            for op in &mut block.plain_ops {
-                if let OpKind::Deref(ptr) = &mut op.kind {
-                    let mut cur = *ptr;
-                    for _ in 0..8 {
-                        let Some(&next) = reborrows.get(&cur) else {
-                            break;
-                        };
-                        if next == cur {
-                            break;
-                        }
-                        cur = next;
+    if reborrows.is_empty() {
+        return;
+    }
+    let mut rewrote = false;
+    for block in &mut func.blocks {
+        for op in &mut block.plain_ops {
+            if let OpKind::Deref(ptr) = &mut op.kind {
+                let mut cur = *ptr;
+                for _ in 0..8 {
+                    let Some(&next) = reborrows.get(&cur) else {
+                        break;
+                    };
+                    if next == cur {
+                        break;
                     }
-                    if cur != *ptr {
-                        *ptr = cur;
-                        rewrote = true;
-                    }
+                    cur = next;
                 }
-            }
-        }
-        if rewrote {
-            let mut used: BTreeSet<ValueId> = BTreeSet::new();
-            for block in &func.blocks {
-                for op in block.all_ops() {
-                    op.kind.for_each_use(|u| {
-                        if reborrows.contains_key(&u) {
-                            used.insert(u);
-                        }
-                    });
+                if cur != *ptr {
+                    *ptr = cur;
+                    rewrote = true;
                 }
-                block.term.for_each_use(|u| {
-                    if reborrows.contains_key(&u) {
-                        used.insert(u);
-                    }
-                });
-            }
-            for block in &mut func.blocks {
-                block.plain_ops.retain(|op| {
-                    if let Some(res) = op.result {
-                        if reborrows.contains_key(&res) && !used.contains(&res) {
-                            dead_views.insert(res);
-                            return false;
-                        }
-                    }
-                    true
-                });
             }
         }
     }
-
-    crate::lower::ssa::compact_values(func, &dead_views);
+    if !rewrote {
+        return;
+    }
+    let mut used: BTreeSet<ValueId> = BTreeSet::new();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            op.kind.for_each_use(|u| {
+                if reborrows.contains_key(&u) {
+                    used.insert(u);
+                }
+            });
+        }
+        block.term.for_each_use(|u| {
+            if reborrows.contains_key(&u) {
+                used.insert(u);
+            }
+        });
+    }
+    for block in &mut func.blocks {
+        block.plain_ops.retain(|op| {
+            if let Some(res) = op.result {
+                if reborrows.contains_key(&res) && !used.contains(&res) {
+                    dead_views.insert(res);
+                    return false;
+                }
+            }
+            true
+        });
+    }
 }
 
 /// Defines a fresh SSA value of type `ty`. The caller owes it exactly one definition site.

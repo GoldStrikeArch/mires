@@ -1811,28 +1811,48 @@ enum RcOpValidation {
     Decline(&'static str),
 }
 
-/// Recognizes a single-block pure forwarding wrapper (such as
-/// `<Global as NativeRcOps<T>>::rc_deref`, `rc_clone`, `rc_drop`, `rc_from_vec`,
-/// `rc_strong_count`, `rc_try_unwrap`, `rc_ptr_eq`, `rc_ptr_eq_global`, or
-/// `<str as RcCloneFromRef>::clone_to_rc_global`) whose sole call forwards its parameters 1:1
-/// to a directly-called `supported_rc_items` entry with identical signature and returns its
-/// result directly.
+/// Returns `true` when `bb` is a pure unwind cleanup block containing only `Copy`/`Move`/`Const`/
+/// `Drop(None)` and ending in `Throw` or `Unreachable` (no user drop glue or calls).
+fn is_pure_rc_unwind_block(func: &Func, bb: RBlockId) -> bool {
+    let block = &func.blocks[bb];
+    let ops_ok = block.plain_ops.iter().all(|op| {
+        matches!(
+            op.kind,
+            OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Const(_)
+                | OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                }
+        )
+    });
+    ops_ok && matches!(block.term, RTerm::Throw(_) | RTerm::Unreachable)
+}
+
+/// Recognizes a pure forwarding wrapper (either single-block or multi-block `Invoke` under
+/// `panic = "unwind"` with a pure unwind block, such as `<Global as NativeRcOps<T>>::rc_deref`,
+/// `rc_clone`, `rc_drop`, `rc_from_vec`, `rc_strong_count`, `rc_try_unwrap`, `rc_ptr_eq`,
+/// `rc_ptr_eq_global`, `<Rc<str> as From<&str>>::from`, `<Rc<str> as From<String>>::from`,
+/// `Into::into`, or `<str as RcCloneFromRef>::clone_to_rc_global`) whose sole call forwards its
+/// parameters 1:1 to a directly-called `supported_rc_items` entry with identical signature and
+/// returns its result directly.
 fn match_pure_rc_forwarding_wrapper(
     func: &Func,
     interns: &Interns,
     table: &BTreeMap<JsName, LinkItem>,
     supported_rc_items: &BTreeMap<JsName, SupportedRcItem>,
 ) -> Option<SupportedRcItem> {
-    if func.blocks.len() != 1 || func.sig.abi.caller_location || func.sig.abi.spread.is_some() {
+    if func.blocks.is_empty()
+        || func.blocks.len() > 4
+        || func.sig.abi.caller_location
+        || func.sig.abi.spread.is_some()
+    {
         return None;
     }
-    let block = &func.blocks[RBlockId(0)];
-    let RTerm::Return(ret_val) = block.term else {
-        return None;
-    };
     let mut alias: BTreeMap<ValueId, ValueId> = BTreeMap::new();
     let mut unit_consts: BTreeSet<ValueId> = BTreeSet::new();
-    let mut sole_call: Option<(&str, &[ValueId], Option<ValueId>)> = None;
+    let mut sole_call: Option<(&str, Vec<ValueId>, Option<ValueId>)> = None;
 
     let resolve = |mut v: ValueId, alias: &BTreeMap<ValueId, ValueId>| -> ValueId {
         for _ in 0..16 {
@@ -1844,37 +1864,153 @@ fn match_pure_rc_forwarding_wrapper(
         v
     };
 
-    for op in &block.plain_ops {
-        match &op.kind {
-            OpKind::Copy(src)
-            | OpKind::Move(src)
-            | OpKind::Cast {
-                kind: CastKind::Subtype,
-                v: src,
-                ..
-            } => {
-                if let Some(res) = op.result {
-                    let root = resolve(*src, &alias);
-                    alias.insert(res, root);
+    let mut cur_bb = RBlockId(0);
+    let mut visited: BTreeSet<RBlockId> = BTreeSet::new();
+    let ret_val = loop {
+        if !visited.insert(cur_bb) {
+            return None;
+        }
+        let block = &func.blocks[cur_bb];
+        for op in &block.plain_ops {
+            match &op.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    ..
+                } => {
+                    if let Some(res) = op.result {
+                        let root = resolve(*src, &alias);
+                        alias.insert(res, root);
+                    }
                 }
-            }
-            OpKind::Const(ConstTree::Unit) => {
-                if let Some(res) = op.result {
-                    unit_consts.insert(res);
+                OpKind::Const(ConstTree::Unit) => {
+                    if let Some(res) = op.result {
+                        unit_consts.insert(res);
+                    }
                 }
+                OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                } => {}
+                OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    args,
+                    track_caller,
+                    semantic,
+                } => {
+                    if sole_call.is_some()
+                        || semantic.is_host()
+                        || !matches!(
+                            track_caller,
+                            CallerLocation::None | CallerLocation::NotTracked
+                        )
+                    {
+                        return None;
+                    }
+                    let callee_name = interns.str(*link_name)?;
+                    sole_call = Some((callee_name, args.clone(), op.result));
+                }
+                OpKind::Const(
+                    ConstTree::Scalar { .. }
+                    | ConstTree::Str(_)
+                    | ConstTree::Address(_)
+                    | ConstTree::SliceAddress { .. }
+                    | ConstTree::Aggregate(_)
+                    | ConstTree::Variant { .. }
+                    | ConstTree::Slice(_)
+                    | ConstTree::Reference(_)
+                    | ConstTree::ConstSlot { .. }
+                    | ConstTree::Dyn { .. }
+                    | ConstTree::Global { .. }
+                    | ConstTree::StaticField { .. }
+                    | ConstTree::StaticSlice { .. },
+                )
+                | OpKind::Call {
+                    callee:
+                        RCallee::Foreign { .. }
+                        | RCallee::Indirect { .. }
+                        | RCallee::Virtual { .. }
+                        | RCallee::Runtime { .. }
+                        | RCallee::Nop,
+                    ..
+                }
+                | OpKind::Cast {
+                    kind:
+                        CastKind::IntToInt
+                        | CastKind::FloatToInt
+                        | CastKind::IntToFloat
+                        | CastKind::FloatToFloat
+                        | CastKind::PtrToPtr
+                        | CastKind::PointerCoercion
+                        | CastKind::PointerExposeProvenance
+                        | CastKind::PointerWithExposedProvenance
+                        | CastKind::FnPtrToPtr
+                        | CastKind::Transmute
+                        | CastKind::DynUpcast { .. },
+                    ..
+                }
+                | OpKind::Drop {
+                    glue: DropGlue::Direct(_) | DropGlue::Dynamic,
+                    ..
+                }
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => return None,
             }
-            OpKind::Drop {
-                glue: DropGlue::None,
-                ..
-            } => {}
-            OpKind::Call {
-                callee: RCallee::Direct { link_name, .. },
-                args,
-                track_caller,
-                semantic,
-            } => {
-                if sole_call.is_some()
-                    || semantic.is_host()
+        }
+        match &block.term {
+            RTerm::Return(rv) => break *rv,
+            RTerm::Goto(next) => {
+                let next_params = &func.blocks[next.block].params;
+                if next.args.len() != next_params.len() {
+                    return None;
+                }
+                for (&arg, &param) in next.args.iter().zip(next_params) {
+                    let root = resolve(arg, &alias);
+                    alias.insert(param, root);
+                    if unit_consts.contains(&root) {
+                        unit_consts.insert(param);
+                    }
+                }
+                cur_bb = next.block;
+            }
+            RTerm::Invoke { op, normal, unwind } => {
+                if sole_call.is_some() || !is_pure_rc_unwind_block(func, unwind.block) {
+                    return None;
+                }
+                let raw_op = op.as_op();
+                let OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    args,
+                    track_caller,
+                    semantic,
+                } = &raw_op.kind
+                else {
+                    return None;
+                };
+                if semantic.is_host()
                     || !matches!(
                         track_caller,
                         CallerLocation::None | CallerLocation::NotTracked
@@ -1883,76 +2019,23 @@ fn match_pure_rc_forwarding_wrapper(
                     return None;
                 }
                 let callee_name = interns.str(*link_name)?;
-                sole_call = Some((callee_name, args.as_slice(), op.result));
+                sole_call = Some((callee_name, args.clone(), raw_op.result));
+                let next_params = &func.blocks[normal.block].params;
+                if normal.args.len() != next_params.len() {
+                    return None;
+                }
+                for (&arg, &param) in normal.args.iter().zip(next_params) {
+                    let root = resolve(arg, &alias);
+                    alias.insert(param, root);
+                    if unit_consts.contains(&root) {
+                        unit_consts.insert(param);
+                    }
+                }
+                cur_bb = normal.block;
             }
-            OpKind::Const(
-                ConstTree::Scalar { .. }
-                | ConstTree::Str(_)
-                | ConstTree::Address(_)
-                | ConstTree::SliceAddress { .. }
-                | ConstTree::Aggregate(_)
-                | ConstTree::Variant { .. }
-                | ConstTree::Slice(_)
-                | ConstTree::Reference(_)
-                | ConstTree::ConstSlot { .. }
-                | ConstTree::Dyn { .. }
-                | ConstTree::Global { .. }
-                | ConstTree::StaticField { .. }
-                | ConstTree::StaticSlice { .. },
-            )
-            | OpKind::Call {
-                callee:
-                    RCallee::Foreign { .. }
-                    | RCallee::Indirect { .. }
-                    | RCallee::Virtual { .. }
-                    | RCallee::Runtime { .. }
-                    | RCallee::Nop,
-                ..
-            }
-            | OpKind::Cast {
-                kind:
-                    CastKind::IntToInt
-                    | CastKind::FloatToInt
-                    | CastKind::IntToFloat
-                    | CastKind::FloatToFloat
-                    | CastKind::PtrToPtr
-                    | CastKind::PointerCoercion
-                    | CastKind::PointerExposeProvenance
-                    | CastKind::PointerWithExposedProvenance
-                    | CastKind::FnPtrToPtr
-                    | CastKind::Transmute
-                    | CastKind::DynUpcast { .. },
-                ..
-            }
-            | OpKind::Drop {
-                glue: DropGlue::Direct(_) | DropGlue::Dynamic,
-                ..
-            }
-            | OpKind::Aggregate { .. }
-            | OpKind::Repeat { .. }
-            | OpKind::Field { .. }
-            | OpKind::SetField { .. }
-            | OpKind::Discriminant(_)
-            | OpKind::SetDiscriminant { .. }
-            | OpKind::CellAlloc(_)
-            | OpKind::CellLoad(_)
-            | OpKind::CellStore { .. }
-            | OpKind::BorrowView { .. }
-            | OpKind::RawView { .. }
-            | OpKind::SliceView { .. }
-            | OpKind::Deref(_)
-            | OpKind::StoreThrough { .. }
-            | OpKind::Binary { .. }
-            | OpKind::Unary { .. }
-            | OpKind::Intrinsic { .. }
-            | OpKind::Host { .. }
-            | OpKind::Assert { .. }
-            | OpKind::SpillRead(_)
-            | OpKind::SpillWrite { .. }
-            | OpKind::NativeMap(_)
-            | OpKind::VtableEq { .. } => return None,
+            RTerm::Switch { .. } | RTerm::Throw(_) | RTerm::Unreachable => return None,
         }
-    }
+    };
 
     let (callee_name, call_args, call_res) = sole_call?;
     let target_info = supported_rc_items.get(callee_name)?;
@@ -2258,12 +2341,21 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                 // JS strings (`a === b`) are 100% observationally identical. Any non-`PartialEq`
                 // caller or escape fails closed in `audit.rs`.
                 RcPayloadKind::Str => RcOpValidation::RequireFree,
-                // `Rc::ptr_eq(a, b)` must return `false` for two distinct allocations even when
-                // their values are equal. Empty/ZST/UTF-16 slices can share backing buffers or
-                // string values.
+                // Non-ZST, non-UTF-16 `Rc<[T]>` allocates a fresh `{ $b, $o, $l }` fat-slice JS
+                // object on every `FromVec` / `FromSliceCopy`, so strict JS object identity
+                // (`ta === tb`) distinguishes distinct allocations (even empty slices whose `$b`
+                // shares `_nv_ea`). `finish()` still declines slices that combine `PtrEq` with
+                // `FromBox` because empty `Box<[T]>::default()` can share hoisted `$es_esl`.
+                RcPayloadKind::Slice {
+                    elem_zst: false,
+                    elem_utf16_str: false,
+                    ..
+                } => RcOpValidation::RequireFree,
+                // ZST slices, UTF-16 JS-string slices, and counted-only payloads cannot guarantee
+                // unique JS object identity per allocation.
                 RcPayloadKind::Slice { .. } | RcPayloadKind::Counted { .. } => {
                     RcOpValidation::Decline(
-                        "legality.rc-ptr-eq requires sized payload with unique object identity",
+                        "legality.rc-ptr-eq requires sized or non-ZST/non-UTF16 slice payload with unique object identity",
                     )
                 }
                 // Direct scalars and ZSTs allocate a fresh 1-element JS array slot
@@ -2958,9 +3050,7 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
     fn scan_live_items(&mut self) {
         let mut pruned_native_rc_hooks: BTreeSet<JsName> = BTreeSet::new();
         for name in self.live {
-            if self.existing_bodies.contains_key(name)
-                || self.existing_ssa_bodies.contains_key(name)
-            {
+            if self.existing_bodies.contains_key(name) {
                 continue;
             }
             let Some(item) = self.table.get(name) else {
@@ -2971,9 +3061,14 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                     pruned_native_rc_hooks.insert(r.clone());
                 }
             }
-            if let (Some(Ok(func_ref)), Some(interns)) = (self.funcs.get(name), item.jir.interns())
-            {
-                let func = func_ref.borrow();
+            let existing_ssa = self.existing_ssa_bodies.get(name);
+            let scanned_func: Option<&Func> =
+                existing_ssa.map(VerifiedFunc::as_func).or_else(|| {
+                    self.funcs
+                        .get(name)
+                        .and_then(|res| res.as_ref().ok().map(Borrow::borrow))
+                });
+            if let (Some(func), Some(interns)) = (scanned_func, item.jir.interns()) {
                 for block in &func.blocks {
                     for op in block.all_ops() {
                         if let OpKind::Call {
@@ -2991,6 +3086,9 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                         }
                     }
                 }
+            }
+            if existing_ssa.is_some() {
+                continue;
             }
             let (Some(body_ref), Some(interns)) = (item.jir.body_ref(), item.jir.interns()) else {
                 continue;
@@ -3051,7 +3149,12 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                 continue;
             }
             if let Some(BodySemantic::Standard(op)) = body_ref.semantic() {
-                if op.is_native_rc() {
+                if op.is_native_rc()
+                    || matches!(
+                        op,
+                        StandardOperation::RcPtrEq | StandardOperation::RcSameAlloc
+                    )
+                {
                     if let Some(RcCellStdOp::Rc(spec)) = classify_rc_cell_std_op(op) {
                         self.register_rc_std_op(hook_name, sig, interns, spec);
                     }
@@ -3132,6 +3235,49 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
     /// Pass 2: attach guard deref/drop-glue items, any remaining unpeeled guard types observed in
     /// live `TypeTable`s, and `LockResult`/`TryLockResult`/`PoisonError`/`TryLockError` drop glues.
     fn finish(mut self) -> Discovery {
+        // Fail closed on `Rc<[T]>` combining `PtrEq` with `FromBox`: `FromBox` forwards the
+        // `Box<[T]>` fat-slice object verbatim, which for empty `Box::<[T]>::default()` can share
+        // the hoisted `$es_esl` singleton across distinct allocations.
+        let mut slice_has_ptr_eq: BTreeSet<TypeId> = BTreeSet::new();
+        let mut slice_has_from_box: BTreeSet<TypeId> = BTreeSet::new();
+        for info in self.supported_rc_items.values() {
+            match info.op {
+                RcOpKind::PtrEq => {
+                    slice_has_ptr_eq.insert(info.rc_ty);
+                }
+                RcOpKind::FromBox => {
+                    slice_has_from_box.insert(info.rc_ty);
+                }
+                RcOpKind::New
+                | RcOpKind::Clone
+                | RcOpKind::Deref
+                | RcOpKind::Drop
+                | RcOpKind::DropGlue
+                | RcOpKind::FromVec
+                | RcOpKind::FromSliceCopy
+                | RcOpKind::FromStr
+                | RcOpKind::FromString
+                | RcOpKind::SameAlloc
+                | RcOpKind::AsPtr
+                | RcOpKind::StrongCount
+                | RcOpKind::GetMut
+                | RcOpKind::MakeMut
+                | RcOpKind::TryUnwrap => {}
+            }
+        }
+        for (&rc_ty, cand) in &mut self.rc_candidates {
+            if matches!(cand.payload_kind, RcPayloadKind::Slice { .. })
+                && cand.state.is_active()
+                && slice_has_ptr_eq.contains(&rc_ty)
+                && slice_has_from_box.contains(&rc_ty)
+            {
+                cand.intrusive = RcIntrusiveMode::Disqualified;
+                cand.state = RcPlanState::Declined(
+                    "legality.rc-ptr-eq slice FromBox may share hoisted empty slice",
+                );
+            }
+        }
+
         for pg in self.pending_guards {
             let cell_ty = self.guard_to_cell.get(&pg.guard_ty).copied().or_else(|| {
                 self.payload_to_cell
@@ -3393,10 +3539,10 @@ fn push_own_drop_container_children(
             true
         }
         RepresentationCandidate::Vec
-            if !heap.non_rc_raw_alloc_reachable()
-                && (heap.is_native_vec_ty(table, ty)
-                    || (heap.is_unregistered_typed_heap()
-                        && !heap.has_vec_from_raw_disqualified())) =>
+            if heap.is_native_vec_ty(table, ty)
+                || (!heap.non_rc_raw_alloc_reachable()
+                    && heap.is_unregistered_typed_heap()
+                    && !heap.has_vec_from_raw_disqualified()) =>
         {
             args.first().is_some_and(|&elem| {
                 stack.push(elem);
@@ -3412,8 +3558,7 @@ fn push_own_drop_container_children(
             })
         }
         RepresentationCandidate::Rc | RepresentationCandidate::Arc
-            if !heap.non_rc_raw_alloc_reachable()
-                && heap.is_native_rc_ty(table, ty)
+            if heap.is_native_rc_ty(table, ty)
                 && heap
                     .native_rc_plan()
                     .is_some_and(|plan| !plan.is_count_observed(ty)) =>
@@ -3589,10 +3734,7 @@ pub(super) fn payload_is_drop_free(
         }
         // Check `TypeKind::Dynamic` before `has_own_drop()` because trait objects may carry
         // `DropKind::Own`; closed-world CHA proves every concrete implementor's drop is a no-op.
-        if let TypeKind::Dynamic {
-            principal: Some(_), ..
-        } = &desc.kind
-        {
+        if let TypeKind::Dynamic { .. } = &desc.kind {
             if heap.is_noop_drop_dyn_ty(table, ty) {
                 continue;
             }

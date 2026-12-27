@@ -1471,6 +1471,7 @@ fn pod_flat_clone_uninit_fresh_container_and_zero_value() {
             split_i64_fields: None,
             soa: None,
             native_map_iters: None,
+            committed_collections: None,
             string_capacity_observed: None,
         },
     )
@@ -3698,5 +3699,203 @@ fn flat_fields_unboxed_string_fresh_uninit_zero_and_clone() {
             && !helper_js.contains("{ s:")
             && !helper_js.contains(".s"),
         "ReleaseSize clone helper for UnboxedString struct must copy bare string props:\n{helper_js}"
+    );
+}
+
+#[test]
+fn static_monomorphic_map_clone_eliminates_runtime_iife() {
+    use crate::lower::semantic_ops::map::NativeCollectionKind;
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::semantic::DefinitionId;
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, HeapAllocator, JsFacts, LayoutFacts, NominalAbi,
+        PinnedBoundary, StructBoundaryKind, StructCandidate, StructMeta, TypeDescriptor, TypeId,
+        TypeKind,
+    };
+
+    let mut interns = Interns::new();
+    let u32_ty = TypeId(1);
+    let committed_hm_ty = TypeId(2);
+    let uncommitted_hm_ty = TypeId(3);
+    let committed_bt_ty = TypeId(4);
+    let uncommitted_bt_ty = TypeId(5);
+    let holder_ty = TypeId(6);
+
+    let s_hm = interns.intern_str("HashMap");
+    let s_bt = interns.intern_str("BTreeMap");
+    let s_holder = interns.intern_str("Holder");
+    let s_ctrl = interns.intern_str("ctrl");
+    let s_root = interns.intern_str("root");
+    let s_c_hm = interns.intern_str("c_hm");
+    let s_u_hm = interns.intern_str("u_hm");
+    let s_c_bt = interns.intern_str("c_bt");
+    let s_u_bt = interns.intern_str("u_bt");
+
+    interns.intern_type(TypeDescriptor {
+        id: u32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(u32_ty),
+    });
+
+    let mut mk_indirect_struct = |id: TypeId, name, field_name, meta: StructMeta| {
+        let mut js = JsFacts::plain(id);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: id.0 as u64,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(field_name),
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta,
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js,
+        });
+    };
+
+    mk_indirect_struct(
+        committed_hm_ty,
+        s_hm,
+        s_ctrl,
+        StructMeta {
+            boundary_kind: StructBoundaryKind::StdHashMap,
+            ..StructMeta::default()
+        },
+    );
+    mk_indirect_struct(
+        uncommitted_hm_ty,
+        s_hm,
+        s_ctrl,
+        StructMeta {
+            boundary_kind: StructBoundaryKind::StdHashMap,
+            ..StructMeta::default()
+        },
+    );
+    mk_indirect_struct(
+        committed_bt_ty,
+        s_bt,
+        s_root,
+        StructMeta {
+            candidate: StructCandidate::BTreeMap(HeapAllocator::Global),
+            ..StructMeta::default()
+        },
+    );
+    mk_indirect_struct(
+        uncommitted_bt_ty,
+        s_bt,
+        s_root,
+        StructMeta {
+            candidate: StructCandidate::BTreeMap(HeapAllocator::Global),
+            ..StructMeta::default()
+        },
+    );
+
+    let mut holder_js = JsFacts::plain(holder_ty);
+    holder_js.is_indirect = true;
+    holder_js.needs_clone = true;
+    interns.intern_type(TypeDescriptor {
+        id: holder_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 60,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_holder,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_c_hm),
+                        ty: committed_hm_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_u_hm),
+                        ty: uncommitted_hm_ty,
+                        offset: 8,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_c_bt),
+                        ty: committed_bt_ty,
+                        offset: 16,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_u_bt),
+                        ty: uncommitted_bt_ty,
+                        offset: 24,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(32, std::num::NonZeroU64::new(4).unwrap()),
+        js: holder_js,
+    });
+
+    let nc = crate::lower::NestedClone {
+        map: true,
+        ..crate::lower::NestedClone::default()
+    };
+
+    // 1. Static committed_collections: committed maps copy by reference directly; uncommitted maps
+    //    emit direct struct clones; ZERO runtime IIFE or `.size`/`.c` probes!
+    let committed = BTreeMap::from([
+        (committed_hm_ty, NativeCollectionKind::StdHashMap),
+        (committed_bt_ty, NativeCollectionKind::BTreeMap),
+    ]);
+    let static_plans = FlatPlans {
+        committed_collections: Some(&committed),
+        ..FlatPlans::default()
+    };
+    let static_js = jsast::expr_to_string(&clone_expr_with_flat_plans(
+        &interns.types,
+        &interns,
+        holder_ty,
+        jsast::id("h"),
+        nc,
+        ClonePolicy::Speed,
+        static_plans,
+    ));
+    assert_eq!(
+        static_js,
+        "{ c_hm: h.c_hm, u_hm: { ctrl: h.u_hm.ctrl }, c_bt: h.c_bt, u_bt: { root: h.u_bt.root } }",
+        "committed_collections must eliminate all runtime $cm IIFEs and shape checks"
+    );
+
+    // 2. Fallback (`committed_collections: None`): preserves runtime guard for standalone callers.
+    let fallback_js = jsast::expr_to_string(&clone_expr_with_flat_plans(
+        &interns.types,
+        &interns,
+        holder_ty,
+        jsast::id("h"),
+        nc,
+        ClonePolicy::Speed,
+        FlatPlans::default(),
+    ));
+    assert!(
+        fallback_js.contains("$cm") && fallback_js.contains(".size"),
+        "committed_collections: None must preserve fail-closed runtime guard:\n{fallback_js}"
     );
 }

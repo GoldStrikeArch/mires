@@ -3133,6 +3133,16 @@ fn is_pure_address_proj(table: &TypeTable, root_ty: TypeId, path: &[Proj]) -> bo
         | [Proj::Deref, Proj::Subslice { .. } | Proj::Index(_) | Proj::ConstantIndex { .. }] => {
             true
         }
+        // Any non-empty chain of transparent field projections (`&Node` -> `&Rc<NodeInner>`, etc.)
+        // is a zero-read pure address retype regardless of `Thin` vs `Slot` pointer form.
+        [Proj::Deref, rest @ ..]
+            if !rest.is_empty()
+                && table.pointee(root_ty).is_some_and(|pt| {
+                    resolve_transparent_field_projs(table, pt, rest).is_some()
+                }) =>
+        {
+            true
+        }
         // `&(*ptr).field` is a pure address computation (no memory deref) only when `ptr` is an
         // immutable `PointerForm::Thin` reference (the JS object itself) AND the projected field
         // is direct (`!table.is_indirect(ty)`), so the resulting reference lowers to `{ $b: ptr,
@@ -4991,8 +5001,11 @@ fn rematerialize_non_escaping_view_derefs(
     }
 
     // Collect candidate pure pointer-deref `BorrowView`/`RawView` defs in RPO + op order so
-    // outermost views run before any inner derived views.
-    let mut candidates: Vec<(ValueId, RBlockId, usize, ValueId, Vec<Proj>)> = Vec::new();
+    // outermost views run before any inner derived views. Note: `moved.contains(res)` is allowed
+    // for Mode B (cloning fresh views before hot non-escaping reads while leaving `res` intact for
+    // `sink_pure_ops_checked` to sink alongside its cold `Move(res)`), while Mode A (deleting
+    // `def_oi`) still strictly requires `!moved.contains(res)`.
+    let mut candidates: Vec<(ValueId, RBlockId, usize, ValueId, Vec<Proj>, bool)> = Vec::new();
     for &bb in &cfg.doms.rpo {
         for (op_idx, op) in func.blocks[bb].plain_ops.iter().enumerate() {
             let Some(res) = op.result else {
@@ -5002,10 +5015,10 @@ fn rematerialize_non_escaping_view_derefs(
                 .values
                 .get(res)
                 .is_none_or(|d| d.carrier != Carrier::Baseline)
-                || moved.contains(res)
             {
                 continue;
             }
+            let res_moved = moved.contains(res);
             match &op.kind {
                 OpKind::BorrowView {
                     root: Root::Value(v),
@@ -5035,7 +5048,7 @@ fn rematerialize_non_escaping_view_derefs(
                         _ => true,
                     });
                     if root_ok && path_ok {
-                        candidates.push((res, bb, op_idx, *v, path.clone()));
+                        candidates.push((res, bb, op_idx, *v, path.clone(), res_moved));
                     }
                 }
                 _ => {}
@@ -5115,7 +5128,7 @@ fn rematerialize_non_escaping_view_derefs(
     let mut per_block_edits: BTreeMap<RBlockId, Vec<RematEdit>> = BTreeMap::new();
     let mut claimed_ops: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
 
-    for (v, def_bb, def_oi, root_v, base_path) in candidates {
+    for (v, def_bb, def_oi, root_v, base_path, res_moved) in candidates {
         if used_in_unreach.contains(v) || claimed_ops.contains(&(def_bb, def_oi)) {
             continue;
         }
@@ -5275,7 +5288,8 @@ fn rematerialize_non_escaping_view_derefs(
         // `BorrowView(slice, [Deref, Index(i)])`) adjacent to each of their `1..=4` `Deref` uses
         // so `fuse.rs` emits `slice.$b[slice.$o + i]` directly with zero `{ $b, $o }` allocation.
         if escape_bbs.is_empty() {
-            if derived_subtrees.is_empty()
+            if !res_moved
+                && derived_subtrees.is_empty()
                 && table.pointer_form(v_ty) == Some(PointerForm::Slot)
                 && !direct_derefs.is_empty()
                 && direct_derefs.len() <= 4
@@ -5363,24 +5377,40 @@ fn rematerialize_non_escaping_view_derefs(
             continue;
         }
 
+        let loop_ok = |leaf: &RematLeaf| {
+            loop_members
+                .iter()
+                .all(|m| !m.contains(leaf.deref_bb) || m.contains(def_bb))
+        };
         let mut selected_leaves: Vec<RematLeaf> = direct_derefs
             .into_iter()
-            .filter(|leaf| !cfg.doms.dominates(target_bb, leaf.deref_bb))
+            .filter(|leaf| !cfg.doms.dominates(target_bb, leaf.deref_bb) && loop_ok(leaf))
             .collect();
         let mut selected_nodes: Vec<(RBlockId, usize, ValueId)> = Vec::new();
         let mut selected_drops: Vec<(RBlockId, usize)> = Vec::new();
 
         for subtree in derived_subtrees {
-            // Only rematerialize a derived subtree if ALL of its leaf Derefs lie outside
-            // `dom(target_bb)`, so every intermediate derived op becomes dead and neutralizable.
-            if subtree
+            // If ALL leaf Derefs lie outside `dom(target_bb)`, neutralize the intermediate pure
+            // derived views as well; if SOME leaves lie inside `dom(target_bb)` and SOME outside
+            // (e.g. a shared transparent `&Node -> &Rc<NodeInner>` view read both before and inside
+            // a guard), rematerialize ONLY the hot leaves outside `dom(target_bb)` and keep the
+            // intermediate pure views intact so `sink_pure_ops_checked` sinks them into `target_bb`.
+            let all_outside = subtree
                 .leaves
                 .iter()
-                .all(|leaf| !cfg.doms.dominates(target_bb, leaf.deref_bb))
-            {
-                selected_leaves.extend(subtree.leaves);
-                selected_nodes.extend(subtree.nodes);
-                selected_drops.extend(subtree.drops);
+                .all(|leaf| !cfg.doms.dominates(target_bb, leaf.deref_bb));
+            if all_outside {
+                if subtree.leaves.iter().all(&loop_ok) {
+                    selected_leaves.extend(subtree.leaves);
+                    selected_nodes.extend(subtree.nodes);
+                    selected_drops.extend(subtree.drops);
+                }
+            } else {
+                for leaf in subtree.leaves {
+                    if !cfg.doms.dominates(target_bb, leaf.deref_bb) && loop_ok(&leaf) {
+                        selected_leaves.push(leaf);
+                    }
+                }
             }
         }
 
@@ -8539,7 +8569,6 @@ fn rematerialize_non_escaping_slot_offsets(
             };
             if claimed_ops.contains(&(def_bb, def_oi))
                 || used_in_unreach.contains(off_val)
-                || moved.contains(off_val)
                 || moved.contains(l)
                 || moved.contains(r)
                 || mutated.contains(l)
@@ -8547,6 +8576,7 @@ fn rematerialize_non_escaping_slot_offsets(
             {
                 continue;
             }
+            let off_moved = moved.contains(off_val);
             let off_def = func.values[off_val];
             if off_def.carrier != Carrier::Baseline
                 || peeled_desc(table, off_def.ty).and_then(|d| d.js.pointer_form())
@@ -8555,15 +8585,17 @@ fn rematerialize_non_escaping_slot_offsets(
                 continue;
             }
 
-            // Peel up to `MAX_CHAIN_HOPS` single-use `Slot -> Slot` pure hops (`Copy`,
+            // Peel up to `MAX_CHAIN_HOPS` single-use `Slot -> Slot` pure hops (`Copy`, `Move`,
             // `Cast(PtrToPtr | Subtype | Transmute)`, `[Proj::Deref]` `BorrowView` / `RawView`),
-            // ignoring no-op `Drop`s along the chain.
+            // ignoring no-op `Drop`s along the chain. `Move` hops are only permitted for Mode B
+            // (where fresh cloned chains use `Copy` and never delete the original ops).
             let mut root_val = off_val;
             let mut hops: Vec<SlotHopSpec> = Vec::new();
             let mut chain_noop_drops: Vec<(RBlockId, usize)> = Vec::new();
             let mut any_mut_borrow = false;
+            let mut any_hop_moved = off_moved;
             while hops.len() < MAX_CHAIN_HOPS {
-                if !non_plain_bbs[root_val].is_empty() || moved.contains(root_val) {
+                if !non_plain_bbs[root_val].is_empty() {
                     break;
                 }
                 let mut real_uses = Vec::new();
@@ -8603,6 +8635,10 @@ fn rematerialize_non_escaping_slot_offsets(
                 }
                 let hop_kind = match &h_op.kind {
                     OpKind::Copy(p) if *p == root_val => SlotHopKind::Copy,
+                    OpKind::Move(p) if *p == root_val => {
+                        any_hop_moved = true;
+                        SlotHopKind::Copy
+                    }
                     OpKind::Cast {
                         kind: kind @ (CastKind::PtrToPtr | CastKind::Subtype),
                         v: p,
@@ -8756,7 +8792,10 @@ fn rematerialize_non_escaping_slot_offsets(
 
             if escape_bbs.is_empty() {
                 // Mode A: all uses are non-escaping; move/rematerialize adjacent to every use.
-                if moved.contains(root_val) || non_esc_uses.len() > MAX_OFFSET_REMAT_USES {
+                if any_hop_moved
+                    || moved.contains(root_val)
+                    || non_esc_uses.len() > MAX_OFFSET_REMAT_USES
+                {
                     continue;
                 }
                 if non_esc_uses.len() == 1
@@ -8850,11 +8889,26 @@ fn rematerialize_non_escaping_slot_offsets(
                 && !table
                     .ptr_info(func.values[root_val].ty)
                     .is_some_and(|(_, is_mut, _)| is_mut)
-                && hops.iter().all(|h| h.bb == def_bb)
+                && {
+                    let root_bb = hops.last().map_or(def_bb, |h| h.bb);
+                    let same_loops = |b: RBlockId| {
+                        loop_members
+                            .iter()
+                            .all(|m| m.contains(b) == m.contains(def_bb))
+                    };
+                    cfg.doms.dominates(def_bb, root_bb)
+                        && same_loops(root_bb)
+                        && hops.iter().all(|h| {
+                            cfg.doms.dominates(def_bb, h.bb)
+                                && cfg.doms.dominates(h.bb, root_bb)
+                                && same_loops(h.bb)
+                        })
+                }
             {
                 // Mode B: mixed hot non-escaping read + cold escaping use; clone fresh offset
                 // chains before hot reads outside `dom(target_bb)` so `sink_pure_ops_checked` can
                 // sink the original offset chain past guards/branches into `target_bb`.
+                let root_bb = hops.last().map_or(def_bb, |h| h.bb);
                 let mut lca = escape_bbs[0];
                 let mut lca_ok = true;
                 for &eb in &escape_bbs[1..] {
@@ -8870,8 +8924,8 @@ fn rematerialize_non_escaping_slot_offsets(
                     continue;
                 }
                 let target_bb =
-                    clamp_sink_target_outside_loops(cfg, loop_info, loop_members, def_bb, lca);
-                if target_bb == def_bb || !cfg.doms.dominates(def_bb, target_bb) {
+                    clamp_sink_target_outside_loops(cfg, loop_info, loop_members, root_bb, lca);
+                if target_bb == root_bb || !cfg.doms.dominates(root_bb, target_bb) {
                     continue;
                 }
                 let hot_uses: Vec<(RBlockId, usize)> = non_esc_uses
@@ -15274,6 +15328,339 @@ mod tests {
                         .iter()
                         .any(|op| op.result == Some(v25_neg)),
                 "{label} must fail closed and keep offset chain in entry"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests positive Mode B rematerialization with cold Move/mixed RcDeref and fail-closed negatives"
+    )]
+    fn rematerializes_indexed_slice_view_with_cold_move_and_mixed_rc_deref_subtree() {
+        use mires_object::jir::semantic::StandardOperation;
+        use mires_object::jir::types::{
+            AdtKind, FieldIdx, NominalAbi, PinnedBoundary, StructCandidate, StructMeta,
+            TransparentField,
+        };
+
+        const RC_INNER: TypeId = TypeId(70);
+        const NODE_WRAP: TypeId = TypeId(71);
+        const SLICE_NODE: TypeId = TypeId(72);
+        const REF_SLICE_NODE: TypeId = TypeId(73);
+        const REF_NODE: TypeId = TypeId(74);
+        const REF_RC: TypeId = TypeId(75);
+        const REF_INNER: TypeId = TypeId(76);
+        const MUT_REF_NODE: TypeId = TypeId(77);
+
+        let align8 = NonZeroU64::new(8).unwrap();
+        let align4 = NonZeroU64::new(4).unwrap();
+        let mut interns = Interns::default();
+        let rc_name = interns.intern_str("Rc");
+        let node_name = interns.intern_str("Node");
+        let rc_deref_sym = interns.intern_str("rc_deref");
+        let visit_sym = interns.intern_str("visit");
+
+        for (id, kind, size, align) in [
+            (UNIT, TypeKind::Tuple(Vec::new()), 0, NonZeroU64::MIN),
+            (BOOL, TypeKind::Bool, 1, NonZeroU64::MIN),
+            (
+                U32,
+                TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                4,
+                align4,
+            ),
+            (
+                USIZE,
+                TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                4,
+                align4,
+            ),
+        ] {
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: if size == 0 {
+                    LayoutFacts::zst()
+                } else {
+                    LayoutFacts::sized(size, align)
+                },
+                js: js_facts(id),
+            });
+        }
+        interns.intern_type(TypeDescriptor {
+            id: RC_INNER,
+            name: Some(rc_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 70,
+                },
+                args: vec![U32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: rc_name,
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: U32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(
+                            mires_object::jir::types::HeapAllocator::Global,
+                        ),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, align8),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: false,
+                ..js_facts(RC_INNER)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: NODE_WRAP,
+            name: Some(node_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 71,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: node_name,
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: RC_INNER,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align8),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: false,
+                peeled: RC_INNER,
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: RC_INNER,
+                }),
+                ..js_facts(NODE_WRAP)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: SLICE_NODE,
+            name: None,
+            kind: TypeKind::Slice(NODE_WRAP),
+            layout: LayoutFacts::unsized_layout(0, align8),
+            js: js_facts(SLICE_NODE),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: REF_SLICE_NODE,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: SLICE_NODE,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(16, align8),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..js_facts(REF_SLICE_NODE)
+            },
+        });
+        for (id, pointee, mutable, form) in [
+            (REF_NODE, NODE_WRAP, false, PointerForm::Slot),
+            (MUT_REF_NODE, NODE_WRAP, true, PointerForm::Slot),
+            (REF_RC, RC_INNER, false, PointerForm::Slot),
+            (REF_INNER, U32, false, PointerForm::Thin),
+        ] {
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference { pointee, mutable },
+                layout: LayoutFacts::sized(8, align8),
+                js: JsFacts {
+                    shape: JsShape::Pointer(form),
+                    ..js_facts(id)
+                },
+            });
+        }
+
+        #[derive(Clone, Copy)]
+        enum Mode {
+            PositiveColdMoveAndSharedSubtree,
+            NegativeMovedIndex,
+            NegativeMutableView,
+        }
+
+        let run_case = |mode: Mode| {
+            let mut b = FuncBuilder::new(
+                item(890),
+                Signature {
+                    arguments: vec![REF_SLICE_NODE, USIZE, BOOL],
+                    result: U32,
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let cold = b.block();
+            let skip = b.block();
+            let slice = b.param(REF_SLICE_NODE, O);
+            let idx = b.param(USIZE, O);
+            let flag = b.param(BOOL, O);
+
+            let is_mut = matches!(mode, Mode::NegativeMutableView);
+            let h_ty = if is_mut { MUT_REF_NODE } else { REF_NODE };
+            let h = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(slice),
+                    path: vec![Proj::Deref, Proj::Index(idx)],
+                    mutable: is_mut,
+                },
+                h_ty,
+                O,
+            );
+            let h0 = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(h),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: RC_INNER,
+                        },
+                    ],
+                    mutable: false,
+                },
+                REF_RC,
+                O,
+            );
+            let hot_ref = b.op(
+                entry,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(891),
+                        link_name: rc_deref_sym,
+                    },
+                    args: vec![h0],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcDeref),
+                },
+                REF_INNER,
+                O,
+            );
+            let hot_val = b.op(entry, OpKind::Deref(hot_ref), U32, O);
+            if matches!(mode, Mode::NegativeMovedIndex) {
+                let _moved_idx = b.op(entry, OpKind::Move(idx), USIZE, O);
+            }
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: flag,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, cold)],
+                    default: BlockTarget::bare(skip),
+                },
+            );
+
+            // Cold branch reuses shared `h0` for a second `RcDeref` AND moves `h` into a call!
+            let cold_ref = b.op(
+                cold,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(891),
+                        link_name: rc_deref_sym,
+                    },
+                    args: vec![h0],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcDeref),
+                },
+                REF_INNER,
+                O,
+            );
+            let cold_val = b.op(cold, OpKind::Deref(cold_ref), U32, O);
+            let h_moved = b.op(cold, OpKind::Move(h), h_ty, O);
+            let visited = b.op(
+                cold,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(892),
+                        link_name: visit_sym,
+                    },
+                    args: vec![h_moved, cold_val],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                U32,
+                O,
+            );
+            b.terminate(cold, RTerm::Return(Some(visited)));
+            b.terminate(skip, RTerm::Return(Some(hot_val)));
+
+            let mut func = b.finish();
+            func.verify(&interns.types)
+                .expect("pre verify indexed slice remat");
+            let changed = sink_pure_ops_standalone(&mut func, &interns.types);
+            func.verify(&interns.types)
+                .expect("post verify indexed slice remat");
+            (func, changed, entry, cold, h, h0)
+        };
+
+        // Positive: `h` and shared transparent `h0` both sink into `cold`, while hot `RcDeref`
+        // rematerializes its own adjacent `[Deref, Index(idx), Field(0)]` view in `entry`.
+        let (func, changed, entry, cold, h, h0) = run_case(Mode::PositiveColdMoveAndSharedSubtree);
+        assert!(
+            changed,
+            "indexed slice view with cold Move + mixed RcDeref subtree must remat & sink"
+        );
+        for sunk in [h, h0] {
+            assert!(
+                func.blocks[cold]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(sunk))
+                    && !func.blocks[entry]
+                        .plain_ops
+                        .iter()
+                        .any(|op| op.result == Some(sunk)),
+                "escaping view {sunk:?} must sink strictly into cold block"
+            );
+        }
+
+        // Negatives: moved index or mutable BorrowView MUST fail closed and keep `h` in `entry`.
+        for (label, mode) in [
+            ("moved index", Mode::NegativeMovedIndex),
+            ("mutable BorrowView", Mode::NegativeMutableView),
+        ] {
+            let (func_neg, _, entry_neg, cold_neg, h_neg, _) = run_case(mode);
+            assert!(
+                func_neg.blocks[entry_neg]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(h_neg))
+                    && !func_neg.blocks[cold_neg]
+                        .plain_ops
+                        .iter()
+                        .any(|op| op.result == Some(h_neg)),
+                "{label} must fail closed and keep h in entry"
             );
         }
     }

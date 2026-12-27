@@ -19,7 +19,7 @@ use super::driver::{CallSiteAbi, InternsResolver, SiteLookup};
 use super::eligibility::{
     callee_has_call_free_fast_path, callee_has_fast_exit_closure_path, callee_has_host_boundary,
     callee_has_loop, callee_has_only_noop_invokes, callee_invoke_safe, callee_is_closure,
-    callee_is_tiny_for_recursive_caller, callee_is_tiny_sole_mutual_helper,
+    callee_is_inline_leaf, callee_is_tiny_for_recursive_caller, callee_is_tiny_sole_mutual_helper,
     callee_retargets_collide, callee_takes_closure_param, callee_total_ops, count_direct_sites,
     count_item_refs, directly_calls_self, has_non_baseline_carrier,
     has_origin_sensitive_slice_align_cast, is_const_char_arg, is_core_encode_utf8_const_link_name,
@@ -558,10 +558,14 @@ impl SiteCollector<'_> {
             } else {
                 super::SPEED_RECURSIVE_CALLER_CAP
             };
+            let small_in_loop_leaf = in_loop
+                && !callee_has_loop(cf)
+                && callee_bytes <= super::SPEED_SMALL_IN_LOOP_LEAF_FOOTPRINT
+                && callee_is_inline_leaf(cf);
             return !callee_has_loop(cf)
                 && callee_bytes <= max_bytes
                 && callee_total_ops(cf) <= max_ops
-                && caller_bytes <= max_caller
+                && (small_in_loop_leaf || caller_bytes <= max_caller)
                 && (caller_bytes, cx.caller.as_str()) > (callee_bytes, callee.as_str());
         }
         let in_loop = cx.is_looping(block_id);

@@ -17,8 +17,8 @@ use crate::item::JsName;
 use crate::lower::js::value;
 
 use super::std_op::{
-    host_intrinsic_addr_free_arg_mode, is_ever_intercepted_std_op, std_op_addr_free_arg_mode,
-    std_op_deep_param0_addr_mode,
+    host_intrinsic_addr_free_arg_mode_for_ty, is_ever_intercepted_std_op,
+    is_value_copied_host_arg_ty, std_op_addr_free_arg_mode, std_op_deep_param0_addr_mode,
 };
 use super::types::{
     aggregate_track_state, collect_wrapper_peel_uses, is_addr_free_intrinsic,
@@ -1821,7 +1821,31 @@ impl<'a> AddrFreeDepCollector<'a> {
                 .str(*marker)
                 .and_then(MapIntrinsic::from_marker)
                 .map(HostIntrinsic::Map),
-            HostPayload::Block(_) | HostPayload::Extern(_) => None,
+            HostPayload::Extern(_) => {
+                // `#[js_extern]` marshals every argument through `host_argument`: immutable `&str`
+                // and scalar primitives are value-copied to detached JS primitives without
+                // observing `_boxes` or returning the Rust pointer/slice carrier.
+                if !matches!(input_state, TrackState::DirectRef) {
+                    return false;
+                }
+                let mut matched = false;
+                for &arg in args {
+                    if arg != v {
+                        continue;
+                    }
+                    matched = true;
+                    if !self
+                        .env
+                        .func
+                        .ty(arg)
+                        .is_some_and(|ty| is_value_copied_host_arg_ty(self.env.table, ty))
+                    {
+                        return false;
+                    }
+                }
+                return matched;
+            }
+            HostPayload::Block(_) => None,
         };
         let Some(intrinsic) = intrinsic else {
             return false;
@@ -1851,7 +1875,12 @@ impl<'a> AddrFreeDepCollector<'a> {
                         }
                         _ => arg_idx,
                     };
-                    match host_intrinsic_addr_free_arg_mode(intrinsic, pre_idx) {
+                    match host_intrinsic_addr_free_arg_mode_for_ty(
+                        self.env.table,
+                        intrinsic,
+                        pre_idx,
+                        self.env.func.ty(arg),
+                    ) {
                         StdOpArgAddrMode::NoAddrNoRet => {}
                         StdOpArgAddrMode::NoAddrMayRet => may_ret = true,
                         StdOpArgAddrMode::MayObserveOrEscape => return false,

@@ -424,6 +424,38 @@ fn emit_shallow_copy_plan(
                 .collect();
             jsast::array(items)
         }
+        ShallowCopyPlan::NullNiche(inner) => {
+            let base = if matches!(val, Expr::Ident(_)) {
+                val
+            } else {
+                let tmp = format!("$ncp{}", *next_tmp);
+                *next_tmp += 1;
+                stmts.push(jsast::const_(tmp.as_str(), val));
+                jsast::id(tmp)
+            };
+            let mut inner_stmts = Vec::new();
+            let cloned = emit_shallow_copy_plan(inner, base.clone(), &mut inner_stmts, next_tmp);
+            if inner_stmts.is_empty() {
+                jsast::cond(
+                    jsast::binary(BinOp::StrictEq, base, jsast::null()),
+                    jsast::null(),
+                    cloned,
+                )
+            } else {
+                let out_tmp = format!("$ncp{}", *next_tmp);
+                *next_tmp += 1;
+                stmts.push(jsast::let_(out_tmp.as_str(), jsast::null()));
+                inner_stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(out_tmp.as_str()),
+                    cloned,
+                ));
+                stmts.push(jsast::if_(
+                    jsast::binary(BinOp::StrictNe, base, jsast::null()),
+                    inner_stmts,
+                ));
+                jsast::id(out_tmp)
+            }
+        }
     }
 }
 

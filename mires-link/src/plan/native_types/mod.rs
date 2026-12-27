@@ -143,6 +143,11 @@ pub(crate) struct ReprOutcome {
 }
 
 impl ReprOutcome {
+    /// Committed collection `TypeId`s paired with their [`NativeCollectionKind`].
+    pub(crate) fn committed_collections(&self) -> &BTreeMap<TypeId, NativeCollectionKind> {
+        &self.committed_collections
+    }
+
     /// True when at least one `BTreeMap`, `StdHashMap`, or `StdHashSet` type committed to native
     /// JS lowering, so nested struct copies in `value::clone_expr_with` and
     /// `ptr::try_inline_overwrite` guard against native map carriers.
@@ -1229,6 +1234,7 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
         funcs,
         live,
         cx,
+        core_crate_id,
         &index.supported_map_items,
         &index.maps,
     );
@@ -3268,7 +3274,7 @@ fn op_yields_collection_value_ref(kind: NativeCollectionKind, op: CollectionItem
 fn collection_op_has_mut_handle(kind: NativeCollectionKind, op: CollectionItemOp) -> bool {
     matches!(
         op,
-        CollectionItemOp::Basic(MapOp::Entry | MapOp::IterMut | MapOp::ValuesMut)
+        CollectionItemOp::Basic(MapOp::IterMut | MapOp::ValuesMut)
             | CollectionItemOp::BTreeExt(
                 BTreeExtOp::FirstEntry
                     | BTreeExtOp::LastEntry
@@ -3286,18 +3292,11 @@ fn collection_op_has_mut_handle(kind: NativeCollectionKind, op: CollectionItemOp
                             | BTreeExtIterFamily::RangeMut,
                     ),
             )
-            | CollectionItemOp::HashAux(
-                HashAuxOp::OccupiedGetMut
-                    | HashAuxOp::OccupiedIntoMut
-                    | HashAuxOp::OccupiedInsert
-                    | HashAuxOp::VacantInsert
-                    | HashAuxOp::VacantInsertEntry
-                    | HashAuxOp::IterNext(
-                        HashIterFamily::MapIterMut
-                            | HashIterFamily::MapValuesMut
-                            | HashIterFamily::HostIterMut,
-                    ),
-            )
+            | CollectionItemOp::HashAux(HashAuxOp::IterNext(
+                HashIterFamily::MapIterMut
+                    | HashIterFamily::MapValuesMut
+                    | HashIterFamily::HostIterMut,
+            ))
     ) || (op == CollectionItemOp::Retain && kind != NativeCollectionKind::StdHashSet)
 }
 
@@ -3472,6 +3471,11 @@ fn compute_group_storage(
             .get(name)
             .is_some_and(|info| info.op == CollectionItemOp::Basic(MapOp::GetMut))
     });
+    let has_entry = items_for_group.iter().any(|name| {
+        supported_map_items
+            .get(name)
+            .is_some_and(|info| info.op == CollectionItemOp::Basic(MapOp::Entry))
+    });
     let has_mut_handle = group.iter().any(|m| audit.maps_with_mut_handle.contains(m))
         || items_for_group.iter().any(|name| {
             supported_map_items
@@ -3509,7 +3513,7 @@ fn compute_group_storage(
         !preserve_key
             && !has_mut_handle
             && !get_identity
-            && !(kind == NativeCollectionKind::BTreeMap && has_value_ref_iter)
+            && !(kind == NativeCollectionKind::BTreeMap && (has_value_ref_iter || has_entry))
             && group.iter().all(|&m| {
                 sample_interns_for(m).is_some_and(|interns| {
                     map::collection_value_ty(&interns.types, kind, m).is_some_and(|raw_v_ty| {
@@ -3529,8 +3533,8 @@ fn compute_group_storage(
     };
     if is_str_pair {
         // `NestedStrMap` lowers via `NativeBody` (not SSA `OpKind::NativeMap`), so any reachable
-        // `GetMut` requires boxed `[v]` slots to hand out `&mut V`.
-        let unboxed_values = !has_get_mut && direct_unboxed_ok();
+        // `GetMut` or `Entry` requires boxed `[v]` slots to hand out `&mut V`.
+        let unboxed_values = !has_get_mut && !has_entry && direct_unboxed_ok();
         let storage = MapStorage::NestedStrMap {
             values: if unboxed_values {
                 JsMapValueMode::UnboxedDirect

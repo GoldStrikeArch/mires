@@ -36,7 +36,7 @@ use scan::StrPoolBuilder;
 use wire::{encode_float_width, encode_int_width};
 
 use super::addr_free::AddrFreeUnsizeDep;
-use super::boxes::{BoxScanAcc, BoxedSet, FieldSlotKey};
+use super::boxes::{BoxScanAcc, BoxedSet, FieldSlotKey, SlotArgKey};
 use super::containers::{DynDropFuncFacts, DynDropVtableFact};
 use super::native_rc::{NativeRcAuditAcc, RcFamilyEntry};
 use super::unboxed_box::UnboxedBoxMeta;
@@ -95,6 +95,52 @@ impl Hash for HashZstKey {
     }
 }
 
+fn hash_slot_arg_key<H: Hasher>(arg: SlotArgKey, state: &mut H) {
+    match arg {
+        SlotArgKey::None => state.write_u8(0),
+        SlotArgKey::Int(w, signed) => {
+            state.write_u8(if signed { 2 } else { 1 });
+            state.write_u32(encode_int_width(w));
+        }
+        SlotArgKey::Float(w) => {
+            state.write_u8(3);
+            state.write_u32(encode_float_width(w));
+        }
+        SlotArgKey::Bool => state.write_u8(4),
+        SlotArgKey::Char => state.write_u8(5),
+        SlotArgKey::Str => state.write_u8(6),
+        SlotArgKey::Slice => state.write_u8(7),
+        SlotArgKey::Dyn(principal) => {
+            state.write_u8(8);
+            principal.hash(state);
+        }
+        SlotArgKey::Adt(d, inner) => {
+            state.write_u8(9);
+            d.hash(state);
+            inner.hash(state);
+        }
+        SlotArgKey::Ptr => state.write_u8(10),
+        SlotArgKey::Fn => state.write_u8(11),
+        SlotArgKey::Tuple(n) => {
+            state.write_u8(12);
+            state.write_usize(n);
+        }
+        SlotArgKey::Array(len) => {
+            state.write_u8(13);
+            state.write_u64(len);
+        }
+        SlotArgKey::Closure(d) => {
+            state.write_u8(14);
+            d.hash(state);
+        }
+        SlotArgKey::Foreign(d) => {
+            state.write_u8(15);
+            d.hash(state);
+        }
+        SlotArgKey::Opaque => state.write_u8(16),
+    }
+}
+
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct HashFieldSlotKey(FieldSlotKey);
 
@@ -112,16 +158,18 @@ impl Hash for HashFieldSlotKey {
             }
             FieldSlotKey::Bool => state.write_u8(3),
             FieldSlotKey::Char => state.write_u8(4),
-            FieldSlotKey::Adt(d) => {
+            FieldSlotKey::Adt(d, arg) => {
                 state.write_u8(5);
                 d.hash(state);
+                hash_slot_arg_key(arg, state);
             }
             FieldSlotKey::PtrStr => state.write_u8(6),
             FieldSlotKey::PtrSlice => state.write_u8(7),
             FieldSlotKey::PtrDyn => state.write_u8(8),
-            FieldSlotKey::PtrAdt(d) => {
+            FieldSlotKey::PtrAdt(d, arg) => {
                 state.write_u8(9);
                 d.hash(state);
+                hash_slot_arg_key(arg, state);
             }
             FieldSlotKey::PtrInt(w, signed) => {
                 state.write_u8(if signed { 15 } else { 14 });
@@ -176,7 +224,7 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 21;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 22;
 
 // Bitflags packed into `ItemHeapFact::flags`.
 const FLAG_IS_ROOT: u64 = 1 << 0;

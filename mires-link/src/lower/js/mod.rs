@@ -2021,6 +2021,7 @@ impl<'a> LowerEnv<'a> {
             split_i64_fields: Some(self.heap().split_i64_fields()),
             soa: self.plans.soa,
             native_map_iters: self.plans.repr.native_map_iters,
+            committed_collections: self.plans.repr.committed_collections,
             string_capacity_observed: Some(self.heap().string_capacity_observed()),
         }
     }

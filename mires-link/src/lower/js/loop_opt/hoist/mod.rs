@@ -180,6 +180,7 @@ pub(super) struct HoistPropsCx<'a> {
     readonly_callees: Option<&'a BTreeSet<JsName>>,
     fn_ident_reads: HashMap<String, usize>,
     pub(super) fn_has_raw: bool,
+    pub(super) in_soa_fallback: bool,
     pub(super) changed: bool,
 }
 
@@ -265,15 +266,18 @@ fn hoist_loop_invariant_props_inner(
         readonly_callees,
         fn_ident_reads,
         fn_has_raw,
+        in_soa_fallback: false,
         changed: sink_changed,
     };
     hoist_props_in_block(stmts, &mut cx, &mut state);
     let norm_changed = iv_norm::normalize_counted_loops_in_block(stmts);
+    let counter_changed =
+        props::promote_loop_scalar_counters(stmts, cx.local_names, cx.extra_decls);
     let unswitch_changed = copy_opt::unswitch_invariant_loop_guards(stmts, cx.local_names);
     let copy_changed =
         copy_opt::optimize_typed_array_copy_loops(stmts, cx.local_names, cx.extra_decls);
     let iv_changed = iv_norm::strength_reduce_loop_iv_muls(stmts, cx.local_names, cx.extra_decls);
-    cx.changed || norm_changed || unswitch_changed || copy_changed || iv_changed
+    cx.changed || norm_changed || counter_changed || unswitch_changed || copy_changed || iv_changed
 }
 
 pub(super) fn hoist_props_in_block(
@@ -565,7 +569,12 @@ fn hoist_props_if(
     if let Some(eb) = b {
         let mut b_st = state.clone();
         if stmts_have_loop(eb) {
+            let prev_soa_fallback = cx.in_soa_fallback;
+            if props::is_soa_hoist_guard_cond(cond) && stmts_have_loop(a) {
+                cx.in_soa_fallback = true;
+            }
             hoist_props_in_block(eb, cx, &mut b_st);
+            cx.in_soa_fallback = prev_soa_fallback;
             if let Some(last_lp) = eb
                 .iter()
                 .rposition(|s| stmts_have_loop(std::slice::from_ref(s)))

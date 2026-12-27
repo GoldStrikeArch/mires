@@ -251,28 +251,260 @@ fn collect_read_idents_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
 // Pass A: Loop-Invariant Guard Unswitching
 // =================================================================================================
 
-/// Returns the single loop-invariant local identifier tested by a pure, non-throwing guard
-/// (`flag`, `!flag`, `x === null`, `x !== null`, `x === K`, `x !== K`).
-fn simple_invariant_guard_ident<'a>(
+/// Pure, non-throwing loop-invariant guard classification for unswitching.
+enum InvariantGuard {
+    /// Side-effect-free boolean combination of invariant local identifiers and strict primitive
+    /// comparisons (`flag`, `!flag`, `x === null`, `x !== 0`, `a && !b`, etc.). Never throws even
+    /// on 0-trip loops.
+    PureLocal,
+    /// Guard built from loop-invariant `obj.size === 0` / `obj.size !== 0` / `obj.size > 0`
+    /// checks on `local_names` objects. Emits `obj instanceof Map && obj.size === 0 && ...` as a
+    /// side-effect-free, non-throwing fast-path condition falling back to the untouched original
+    /// loop on `else`.
+    MapSizeFastPath {
+        fast_cond: Expr,
+        /// `true` when the fast path corresponds to the `else` arm of the `if` (e.g. `if (a.size !== 0) { slow }`).
+        fast_is_else: bool,
+    },
+}
+
+/// Returns `true` iff `expr` is a pure, non-throwing boolean combination of loop-invariant local
+/// identifiers and strict primitive comparisons (`===`/`!==` against `null`/`bool`/`num`/`void 0`).
+fn is_pure_local_invariant_guard(
+    expr: &Expr,
+    local_names: &HashSet<String>,
+    assigned_in_loop: &HashSet<String>,
+) -> bool {
+    let is_inv = |id: &str| local_names.contains(id) && !assigned_in_loop.contains(id);
+    let is_const_prim = |e: &Expr| {
+        matches!(
+            e,
+            Expr::Null | Expr::Bool(_) | Expr::Num(_) | Expr::Undefined
+        )
+    };
+    match expr {
+        Expr::Ident(id) => is_inv(id),
+        Expr::Unary(UnOp::Not, inner) => {
+            is_pure_local_invariant_guard(inner, local_names, assigned_in_loop)
+        }
+        Expr::Binary(BinOp::And | BinOp::Or, l, r) => {
+            is_pure_local_invariant_guard(l, local_names, assigned_in_loop)
+                && is_pure_local_invariant_guard(r, local_names, assigned_in_loop)
+        }
+        Expr::Binary(BinOp::StrictEq | BinOp::StrictNe, l, r) => match (l.as_ref(), r.as_ref()) {
+            (Expr::Ident(id), rhs) => is_inv(id) && is_const_prim(rhs),
+            (lhs, Expr::Ident(id)) => is_inv(id) && is_const_prim(lhs),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Matches `obj.size === 0` (`is_zero = true`) or `obj.size !== 0` / `obj.size > 0` (`is_zero = false`)
+/// on a loop-invariant local `obj`.
+fn match_invariant_size_zero_cmp<'a>(
     expr: &'a Expr,
     local_names: &HashSet<String>,
     assigned_in_loop: &HashSet<String>,
-) -> Option<&'a str> {
-    let is_inv = |id: &str| local_names.contains(id) && !assigned_in_loop.contains(id);
-    let is_const_prim = |e: &Expr| matches!(e, Expr::Null | Expr::Bool(_) | Expr::Num(_));
-    match expr {
-        Expr::Ident(id) if is_inv(id) => Some(id.as_str()),
-        Expr::Unary(UnOp::Not, inner) => match inner.as_ref() {
-            Expr::Ident(id) if is_inv(id) => Some(id.as_str()),
-            _ => None,
-        },
-        Expr::Binary(BinOp::StrictEq | BinOp::StrictNe, l, r) => match (l.as_ref(), r.as_ref()) {
-            (Expr::Ident(id), rhs) if is_inv(id) && is_const_prim(rhs) => Some(id.as_str()),
-            (lhs, Expr::Ident(id)) if is_inv(id) && is_const_prim(lhs) => Some(id.as_str()),
-            _ => None,
-        },
+) -> Option<(&'a str, bool)> {
+    let is_inv_obj = |e: &'a Expr| -> Option<&'a str> {
+        let Expr::Member(obj, prop) = e else {
+            return None;
+        };
+        if prop != "size" {
+            return None;
+        }
+        let Expr::Ident(id) = obj.as_ref() else {
+            return None;
+        };
+        (local_names.contains(id) && !assigned_in_loop.contains(id)).then_some(id.as_str())
+    };
+    let is_zero = |e: &Expr| exact_i32(e) == Some(0);
+    let Expr::Binary(op, l, r) = expr else {
+        return None;
+    };
+    match op {
+        BinOp::StrictEq => {
+            if let Some(id) = is_inv_obj(l) {
+                is_zero(r).then_some((id, true))
+            } else if let Some(id) = is_inv_obj(r) {
+                is_zero(l).then_some((id, true))
+            } else {
+                None
+            }
+        }
+        BinOp::StrictNe => {
+            if let Some(id) = is_inv_obj(l) {
+                is_zero(r).then_some((id, false))
+            } else if let Some(id) = is_inv_obj(r) {
+                is_zero(l).then_some((id, false))
+            } else {
+                None
+            }
+        }
+        BinOp::Gt => is_inv_obj(l).and_then(|id| is_zero(r).then_some((id, false))),
+        BinOp::Lt => is_inv_obj(r).and_then(|id| is_zero(l).then_some((id, false))),
         _ => None,
     }
+}
+
+/// Collects invariant `obj` names when `expr` is a conjunction of `obj.size === 0` (`want_zero = true`)
+/// or disjunction of `obj.size !== 0` / `obj.size > 0` (`want_zero = false`), up to 4 distinct maps.
+fn collect_map_size_guard_objs<'a>(
+    expr: &'a Expr,
+    want_zero: bool,
+    local_names: &HashSet<String>,
+    assigned_in_loop: &HashSet<String>,
+    out: &mut Vec<&'a str>,
+) -> bool {
+    if out.len() >= 4 {
+        return false;
+    }
+    if let Some((id, is_zero)) = match_invariant_size_zero_cmp(expr, local_names, assigned_in_loop)
+    {
+        if is_zero == want_zero {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+            return true;
+        }
+        return false;
+    }
+    match expr {
+        Expr::Unary(UnOp::Not, inner) => {
+            collect_map_size_guard_objs(inner, !want_zero, local_names, assigned_in_loop, out)
+        }
+        Expr::Binary(BinOp::And, l, r) if want_zero => {
+            collect_map_size_guard_objs(l, true, local_names, assigned_in_loop, out)
+                && collect_map_size_guard_objs(r, true, local_names, assigned_in_loop, out)
+        }
+        Expr::Binary(BinOp::Or, l, r) if !want_zero => {
+            collect_map_size_guard_objs(l, false, local_names, assigned_in_loop, out)
+                && collect_map_size_guard_objs(r, false, local_names, assigned_in_loop, out)
+        }
+        _ => false,
+    }
+}
+
+fn classify_invariant_guard(
+    expr: &Expr,
+    local_names: &HashSet<String>,
+    assigned_in_loop: &HashSet<String>,
+    then_empty: bool,
+    else_empty: bool,
+) -> Option<InvariantGuard> {
+    if is_pure_local_invariant_guard(expr, local_names, assigned_in_loop) {
+        return Some(InvariantGuard::PureLocal);
+    }
+    if !(then_empty ^ else_empty) || local_names.contains("Map") {
+        return None;
+    }
+    // When `else_empty`, the slow arm is `then_arm`, so the fast path holds when `expr` is false
+    // (`want_zero = false`, e.g. `a.size !== 0 || b.size !== 0`). When `then_empty`, the fast path
+    // holds when `expr` is true (`want_zero = true`, e.g. `a.size === 0 && b.size === 0`).
+    let want_zero = then_empty;
+    let mut objs = Vec::new();
+    if !collect_map_size_guard_objs(expr, want_zero, local_names, assigned_in_loop, &mut objs)
+        || objs.is_empty()
+    {
+        return None;
+    }
+    let mut checks = objs.into_iter().map(|id| {
+        jsast::binary(
+            BinOp::And,
+            jsast::binary(BinOp::Instanceof, jsast::id(id), jsast::id("Map")),
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::member(jsast::id(id), "size"),
+                jsast::num(0.0),
+            ),
+        )
+    });
+    let first = checks.next()?;
+    let fast_cond = checks.fold(first, |acc, c| jsast::binary(BinOp::And, acc, c));
+    Some(InvariantGuard::MapSizeFastPath {
+        fast_cond,
+        fast_is_else: else_empty,
+    })
+}
+
+/// True iff `stmts` contains any call/new/raw other than pure `Math.imul` or diverging panic
+/// helpers (or any write to a `.size` property).
+fn stmts_have_non_pure_fast_loop_op(stmts: &[Stmt], local_names: &HashSet<String>) -> bool {
+    struct Scan<'a> {
+        local_names: &'a HashSet<String>,
+        bad: bool,
+    }
+    impl Visit for Scan<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if !self.bad && !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.bad || matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            match expr {
+                Expr::New(..) | Expr::Raw(..) => {
+                    self.bad = true;
+                }
+                Expr::Call(callee, args) => {
+                    let is_imul =
+                        !self.local_names.contains("Math") && math_member(callee) == Some("imul");
+                    let is_panic = is_panic_callee(callee);
+                    if !is_imul && !is_panic {
+                        self.bad = true;
+                        return;
+                    }
+                    for a in args {
+                        self.visit_expr(a.expr());
+                    }
+                }
+                Expr::Assign(AssignTarget::Member { prop, .. }, _)
+                | Expr::CompoundAssign(_, AssignTarget::Member { prop, .. }, _)
+                    if prop == "size" =>
+                {
+                    self.bad = true;
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    let mut s = Scan {
+        local_names,
+        bad: false,
+    };
+    s.visit_stmts(stmts);
+    s.bad
+}
+
+fn stmts_have_any_non_math_call(stmts: &[Stmt]) -> bool {
+    struct Scan {
+        hit: bool,
+    }
+    impl Visit for Scan {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if !self.hit && !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.hit || matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            if let Expr::Call(callee, _) = expr {
+                if math_member(callee) != Some("imul") {
+                    self.hit = true;
+                    return;
+                }
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+    let mut s = Scan { hit: false };
+    s.visit_stmts(stmts);
+    s.hit
 }
 
 fn is_tiny_index_arm(stmts: &[Stmt]) -> bool {
@@ -314,36 +546,57 @@ fn try_unswitch_loop_stmt(stmt: &Stmt, local_names: &HashSet<String>) -> Option<
     }
 
     let loop_has_index_or_imul = stmts_have_imul_or_index(body);
-    let mut chosen: Option<usize> = None;
+    let mut chosen: Option<(usize, InvariantGuard)> = None;
     for (idx, s) in body.iter().enumerate() {
         let Stmt::If(guard, then_arm, else_opt) = s else {
             continue;
         };
         let else_arm: &[Stmt] = else_opt.as_deref().unwrap_or(&[]);
-        if simple_invariant_guard_ident(guard, local_names, &assigned_in_loop).is_none() {
-            continue;
-        }
         if stmts_have_top_level_lexical_decl(then_arm)
             || stmts_have_top_level_lexical_decl(else_arm)
         {
             continue;
         }
+        let Some(guard_kind) = classify_invariant_guard(
+            guard,
+            local_names,
+            &assigned_in_loop,
+            then_arm.is_empty(),
+            else_arm.is_empty(),
+        ) else {
+            continue;
+        };
         let then_has_loop = stmts_have_loop(then_arm);
         let else_has_loop = stmts_have_loop(else_arm);
-        let asymmetric_inner_loop = then_has_loop ^ else_has_loop;
-        let tiny_index_dispatch = loop_has_index_or_imul
+        let asymmetric_inner_loop =
+            matches!(guard_kind, InvariantGuard::PureLocal) && (then_has_loop ^ else_has_loop);
+        let tiny_index_dispatch = matches!(guard_kind, InvariantGuard::PureLocal)
+            && loop_has_index_or_imul
             && !then_has_loop
             && !else_has_loop
             && is_tiny_index_arm(then_arm)
             && is_tiny_index_arm(else_arm)
             && !(then_arm.is_empty() && else_arm.is_empty());
-        if asymmetric_inner_loop || tiny_index_dispatch {
-            chosen = Some(idx);
+        let asymmetric_slow_call_arm = loop_has_index_or_imul
+            && (then_arm.is_empty() ^ else_arm.is_empty())
+            && cond_opt.is_none_or(|c| !expr_has_call(c))
+            && {
+                let slow_arm = if then_arm.is_empty() {
+                    else_arm
+                } else {
+                    then_arm.as_slice()
+                };
+                (stmts_have_loop(slow_arm) || stmts_have_any_non_math_call(slow_arm))
+                    && !stmts_have_non_pure_fast_loop_op(&body[..idx], local_names)
+                    && !stmts_have_non_pure_fast_loop_op(&body[idx + 1..], local_names)
+            };
+        if asymmetric_inner_loop || tiny_index_dispatch || asymmetric_slow_call_arm {
+            chosen = Some((idx, guard_kind));
             break;
         }
     }
 
-    let if_idx = chosen?;
+    let (if_idx, guard_kind) = chosen?;
     let Stmt::If(guard, then_arm, else_opt) = &body[if_idx] else {
         unreachable!();
     };
@@ -364,13 +617,33 @@ fn try_unswitch_loop_stmt(stmt: &Stmt, local_names: &HashSet<String>) -> Option<
         }
     };
 
-    let then_loop = rebuild_loop(then_arm.clone());
-    let else_loop = rebuild_loop(else_arm);
-    Some(Stmt::If(
-        guard.clone(),
-        vec![then_loop],
-        Some(vec![else_loop]),
-    ))
+    match guard_kind {
+        InvariantGuard::PureLocal => {
+            let then_loop = rebuild_loop(then_arm.clone());
+            let else_loop = rebuild_loop(else_arm);
+            Some(Stmt::If(
+                guard.clone(),
+                vec![then_loop],
+                Some(vec![else_loop]),
+            ))
+        }
+        InvariantGuard::MapSizeFastPath {
+            fast_cond,
+            fast_is_else,
+        } => {
+            let fast_arm = if fast_is_else {
+                else_arm
+            } else {
+                then_arm.clone()
+            };
+            let fast_loop = rebuild_loop(fast_arm);
+            Some(Stmt::If(
+                fast_cond,
+                vec![fast_loop],
+                Some(vec![stmt.clone()]),
+            ))
+        }
+    }
 }
 
 pub(super) fn unswitch_invariant_loop_guards(
@@ -3711,6 +3984,207 @@ for (const n of [0, 1, 16, 32, 33, 64]) {{
             out.status.success(),
             "Node dynamic k == 1 threshold test failed: {}",
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn unswitches_map_size_guard_in_stride3_copy_loop_to_bulk_set_and_fails_closed() {
+        // Stride-3 cell-copy loop with loop-invariant `if (src_ext.size !== 0 || dst_ext.size !== 0) { copy_ext(...); }`
+        // must unswitch to `if (src_ext instanceof Map && src_ext.size === 0 && dst_ext instanceof Map && dst_ext.size === 0)`
+        // whose fast arm lowers to `dst.set(src.subarray(...), ...)`, while `else` keeps the untouched original loop.
+        let mk_copy_cells = |extra_fast_call: bool| {
+            let mut body = vec![
+                jsast::lets(vec![
+                    ("m".to_owned(), None),
+                    ("si".to_owned(), None),
+                    ("di".to_owned(), None),
+                ]),
+                jsast::assign_stmt(AssignTarget::ident("m"), jsast::num(0.0)),
+                Stmt::While(
+                    jsast::binary(BinOp::Lt, jsast::id("m"), jsast::id("count")),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::ident("si"),
+                            jsast::method_call(
+                                jsast::id("Math"),
+                                "imul",
+                                vec![
+                                    jsast::i32_wrap(jsast::binary(
+                                        BinOp::Add,
+                                        jsast::id("c"),
+                                        jsast::id("m"),
+                                    )),
+                                    jsast::num(3.0),
+                                ],
+                            ),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("di"),
+                            jsast::method_call(
+                                jsast::id("Math"),
+                                "imul",
+                                vec![
+                                    jsast::i32_wrap(jsast::binary(
+                                        BinOp::Add,
+                                        jsast::id("d"),
+                                        jsast::id("m"),
+                                    )),
+                                    jsast::num(3.0),
+                                ],
+                            ),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::index(jsast::id("dst"), jsast::id("di")),
+                            jsast::index(jsast::id("src"), jsast::id("si")),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::index(
+                                jsast::id("dst"),
+                                jsast::binary(BinOp::Add, jsast::id("di"), jsast::num(1.0)),
+                            ),
+                            jsast::index(
+                                jsast::id("src"),
+                                jsast::binary(BinOp::Add, jsast::id("si"), jsast::num(1.0)),
+                            ),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::index(
+                                jsast::id("dst"),
+                                jsast::binary(BinOp::Add, jsast::id("di"), jsast::num(2.0)),
+                            ),
+                            jsast::index(
+                                jsast::id("src"),
+                                jsast::binary(BinOp::Add, jsast::id("si"), jsast::num(2.0)),
+                            ),
+                        ),
+                        Stmt::If(
+                            jsast::binary(
+                                BinOp::Or,
+                                jsast::binary(
+                                    BinOp::StrictNe,
+                                    jsast::member(jsast::id("src_ext"), "size"),
+                                    jsast::num(0.0),
+                                ),
+                                jsast::binary(
+                                    BinOp::StrictNe,
+                                    jsast::member(jsast::id("dst_ext"), "size"),
+                                    jsast::num(0.0),
+                                ),
+                            ),
+                            vec![jsast::expr_stmt(jsast::call(
+                                jsast::id("copy_ext"),
+                                vec![
+                                    jsast::id("src_ext"),
+                                    jsast::id("dst_ext"),
+                                    jsast::binary(BinOp::Add, jsast::id("c"), jsast::id("m")),
+                                    jsast::binary(BinOp::Add, jsast::id("d"), jsast::id("m")),
+                                ],
+                            ))],
+                            None,
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("m"),
+                            jsast::i32_wrap(jsast::binary(
+                                BinOp::Add,
+                                jsast::id("m"),
+                                jsast::num(1.0),
+                            )),
+                        ),
+                    ],
+                ),
+            ];
+            if extra_fast_call {
+                if let Stmt::While(_, ref mut wb) = body[2] {
+                    wb.insert(
+                        0,
+                        jsast::expr_stmt(jsast::call(jsast::id("mutate"), vec![])),
+                    );
+                }
+            }
+            Stmt::FunctionDecl {
+                name: "copy_cells".to_owned(),
+                params: vec![
+                    "src".to_owned(),
+                    "dst".to_owned(),
+                    "c".to_owned(),
+                    "d".to_owned(),
+                    "count".to_owned(),
+                    "src_ext".to_owned(),
+                    "dst_ext".to_owned(),
+                ],
+                body,
+            }
+        };
+
+        let orig = mk_copy_cells(false);
+        let mut opt = orig.clone();
+        run_loop_opt(&mut opt);
+        let opt_js = jsast::stmt_to_string(&opt);
+        assert!(
+            opt_js.contains("src_ext instanceof Map")
+                && opt_js.contains("dst_ext instanceof Map")
+                && opt_js.contains(".subarray("),
+            "expected Map.size unswitch + bulk TypedArray subarray copy on fast path:\n{opt_js}"
+        );
+        // Fallback loop must also have `Math.imul(c + m, 3)` strength-reduced!
+        assert!(
+            opt_js.contains("$iv_"),
+            "expected fallback loop Math.imul(c + m, 3) strength-reduced to additive IV:\n{opt_js}"
+        );
+
+        let orig_js =
+            jsast::stmt_to_string(&orig).replace("function copy_cells", "function orig_copy_cells");
+        let script = format!(
+            r#"
+function copy_ext(se, de, si, di) {{
+  if (se.has(si)) de.set(di, se.get(si));
+  else de.delete(di);
+}}
+{orig_js}
+{opt_js}
+// 1. Empty maps fast path
+{{
+  const s = Uint32Array.from({{ length: 30 }}, (_, i) => i + 1);
+  const d1 = new Uint32Array(30), d2 = new Uint32Array(30);
+  orig_copy_cells(s, d1, 2, 4, 5, new Map(), new Map());
+  copy_cells(s, d2, 2, 4, 5, new Map(), new Map());
+  if (JSON.stringify(Array.from(d1)) !== JSON.stringify(Array.from(d2))) throw new Error("empty maps mismatch");
+}}
+// 2. Non-empty map slow path
+{{
+  const s = Uint32Array.from({{ length: 30 }}, (_, i) => i + 1);
+  const d1 = new Uint32Array(30), d2 = new Uint32Array(30);
+  const se1 = new Map([[3, "x"]]), de1 = new Map();
+  const se2 = new Map([[3, "x"]]), de2 = new Map();
+  orig_copy_cells(s, d1, 2, 4, 5, se1, de1);
+  copy_cells(s, d2, 2, 4, 5, se2, de2);
+  if (JSON.stringify(Array.from(d1)) !== JSON.stringify(Array.from(d2))) throw new Error("slow path data mismatch");
+  if (de1.get(5) !== "x" || de2.get(5) !== "x") throw new Error("slow path map mismatch");
+}}
+// 3. 0-trip count with null `src_ext` MUST NOT throw!
+{{
+  const s = new Uint32Array(9), d = new Uint32Array(9);
+  copy_cells(s, d, 0, 0, 0, null, null);
+}}
+"#
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run");
+        assert!(
+            out.status.success(),
+            "Node stride-3 Map.size unswitch parity failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Negative: if fast loop has a mutating call, MUST NOT unswitch Map.size guard.
+        let mut bad = mk_copy_cells(true);
+        run_loop_opt(&mut bad);
+        assert!(
+            !jsast::stmt_to_string(&bad).contains("instanceof Map"),
+            "loop with mutating call outside guard must fail closed"
         );
     }
 }

@@ -47,7 +47,8 @@ use super::phase_c::{
 };
 use super::stage6_synth::{
     collect_missing_enum_clone_refs, hoist_bigints_in_lowered, install_bigint_support_items,
-    install_enum_clone_helpers, install_hoisted_const_refs, EnumClonePlans, SynthWorldMut,
+    install_enum_clone_helpers_with_collections, install_hoisted_const_refs, EnumClonePlans,
+    SynthWorldMut,
 };
 
 pub(super) fn run_thin_lto_lane_with_cgu(
@@ -1794,7 +1795,7 @@ impl<'a> ThinLtoBatchCx<'a> {
                         live: self.live,
                         synthesized_names: Some(&mut synthesized_names),
                     };
-                    added_items |= install_enum_clone_helpers(
+                    added_items |= install_enum_clone_helpers_with_collections(
                         &mut synth_world,
                         &mut lowered,
                         self.miss_offered
@@ -1813,6 +1814,7 @@ impl<'a> ThinLtoBatchCx<'a> {
                                 self.env.heap.string_capacity_observed(),
                             ),
                         },
+                        Some(self.repr.committed_collections()),
                     );
 
                     let mut const_refs: BTreeMap<JsName, jsast::Expr> = BTreeMap::new();

@@ -9,6 +9,8 @@
 //!   under optimized profiles, or
 //! - `__rt.slice_sort_val` / `__rt.slice_sort_ind` fallback helpers.
 
+use std::collections::BTreeSet;
+
 use mires_jir_ssa::repr::Func;
 use mires_jsast::jsast::{self, AssignTarget, BinOp, CompoundOp, Expr, Stmt};
 use mires_jsast::ptr::{BUF, LEN, OFF};
@@ -386,21 +388,25 @@ fn elem_may_be_js_undefined_at(
 
 /// Returns `true` when `elem_ty` contains an `UnsafeCell`, `Union`, or opaque type by value so
 /// passing a direct element through a scratch `{ $b, $o }` slot could drop interior mutations.
+///
+/// Stops descending at global `Rc<T>` / `Arc<T>` / `Box<T>` indirection boundaries: passing an
+/// `Rc<T>` / `Arc<T>` / `Box<T>` handle into comparator args `(a, b)` copies the shared JS object
+/// reference rather than copying `T`'s interior `Cell`/`UnsafeCell` fields by value.
 fn elem_contains_unsafe_cell(
     table: &mires_object::jir::types::TypeTable,
     interns: &mires_object::jir::interns::Interns,
     elem_ty: mires_object::jir::types::TypeId,
 ) -> bool {
-    use mires_object::jir::types::{AdtKind, TypeKind, TypeWalk};
+    use mires_object::jir::types::{AdtKind, AllocatorIdentity, RepresentationCandidate, TypeKind};
 
-    let mut found = false;
-    table.visit_types(elem_ty, TypeWalk::ByValue, &mut |cur| {
-        if found {
-            return;
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![elem_ty];
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
         }
         let Some(desc) = table.get(cur) else {
-            found = true;
-            return;
+            return true;
         };
         if desc.js.crosses_transparent_union
             || crate::analysis::heap::is_unsafe_cell_descriptor(desc, interns)
@@ -413,10 +419,71 @@ fn elem_contains_unsafe_cell(
                     | TypeKind::Foreign(_)
             )
         {
-            found = true;
+            return true;
         }
-    });
-    found
+        // Global `Rc<T>` / `Arc<T>` / `Box<T>` store `T` behind a heap object reference; copying
+        // the handle into comparator arguments shares that object rather than copying `T` by value.
+        if matches!(
+            desc.candidate(),
+            RepresentationCandidate::Rc
+                | RepresentationCandidate::Arc
+                | RepresentationCandidate::Box
+        ) && desc.allocator() == AllocatorIdentity::Global
+        {
+            continue;
+        }
+        match &desc.kind {
+            TypeKind::Tuple(elements) => {
+                for &elem in elements.iter().rev() {
+                    stack.push(elem);
+                }
+            }
+            TypeKind::Array { element, .. }
+            | TypeKind::Slice(element)
+            | TypeKind::Pattern(element) => stack.push(*element),
+            TypeKind::Adt { kind, .. } => match kind {
+                AdtKind::Struct { fields, .. } => {
+                    for field in fields.iter().rev() {
+                        stack.push(field.ty);
+                    }
+                }
+                AdtKind::Enum { variants, .. } => {
+                    for variant in variants.iter().rev() {
+                        for field in variant.fields.iter().rev() {
+                            stack.push(field.ty);
+                        }
+                    }
+                }
+                AdtKind::Union { .. } | AdtKind::Opaque => unreachable!("handled above"),
+            },
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                for &upvar in upvars.iter().rev() {
+                    stack.push(upvar);
+                }
+            }
+            TypeKind::Coroutine(coro) => {
+                for saved in coro.saved_locals.iter().rev() {
+                    stack.push(saved.ty);
+                }
+                for &upvar in coro.upvars.iter().rev() {
+                    stack.push(upvar);
+                }
+            }
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. } => {}
+            TypeKind::Opaque | TypeKind::Foreign(_) => unreachable!("handled above"),
+        }
+    }
+    false
 }
 
 /// Returns `true` when sorting `&mut [elem_ty]` may require `_boxes` slot relocation via
@@ -6174,5 +6241,222 @@ mod tests {
             String::from_utf8_lossy(&out.stderr),
             script
         );
+    }
+
+    #[test]
+    fn elem_contains_unsafe_cell_stops_at_global_rc_arc_box_and_fails_closed() {
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::semantic::DefinitionId;
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, HeapAllocator, IntWidth, JsFacts, LayoutFacts,
+            NominalAbi, PinnedBoundary, StructCandidate, StructMeta, TypeDescriptor, TypeId,
+            TypeKind,
+        };
+
+        let mut interns = Interns::new();
+        let u32_ty = TypeId(1);
+        let uc_ty = TypeId(2);
+        let rc_uc_ty = TypeId(3);
+        let arc_uc_ty = TypeId(4);
+        let box_uc_ty = TypeId(5);
+        let custom_box_uc_ty = TypeId(6);
+        let outer_uc_rc_ty = TypeId(7);
+        let tuple_rc_ty = TypeId(8);
+        let struct_uc_ty = TypeId(9);
+
+        let s_uc = interns.intern_str("UnsafeCell");
+        let s_rc = interns.intern_str("Rc");
+        let s_arc = interns.intern_str("Arc");
+        let s_box = interns.intern_str("Box");
+        let s_wrap = interns.intern_str("Wrap");
+        let s_val = interns.intern_str("value");
+        let s_ptr = interns.intern_str("ptr");
+
+        interns.intern_type(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(u32_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: uc_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: vec![u32_ty],
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_uc,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_val),
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_freeze: false,
+                ..JsFacts::plain(uc_ty)
+            },
+        });
+        for (id, name, cand) in [
+            (rc_uc_ty, s_rc, StructCandidate::Rc(HeapAllocator::Global)),
+            (
+                arc_uc_ty,
+                s_arc,
+                StructCandidate::Arc(HeapAllocator::Global),
+            ),
+            (
+                box_uc_ty,
+                s_box,
+                StructCandidate::Box(HeapAllocator::Global),
+            ),
+            (
+                custom_box_uc_ty,
+                s_box,
+                StructCandidate::Box(HeapAllocator::Custom),
+            ),
+        ] {
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: id.0 as u64,
+                    },
+                    args: vec![uc_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_ptr),
+                            ty: uc_ty,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta {
+                            candidate: cand,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts::plain(id),
+            });
+        }
+        interns.intern_type(TypeDescriptor {
+            id: outer_uc_rc_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 11,
+                },
+                args: vec![rc_uc_ty],
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_uc,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_val),
+                        ty: rc_uc_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_freeze: false,
+                ..JsFacts::plain(outer_uc_rc_ty)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: tuple_rc_ty,
+            name: None,
+            kind: TypeKind::Tuple(vec![u32_ty, rc_uc_ty]),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(tuple_rc_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: struct_uc_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 20,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_wrap,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_val),
+                        ty: uc_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_freeze: false,
+                ..JsFacts::plain(struct_uc_ty)
+            },
+        });
+
+        // Positive: global Rc/Arc/Box stop ByValue walk at the heap indirection boundary.
+        assert!(!elem_contains_unsafe_cell(
+            &interns.types,
+            &interns,
+            rc_uc_ty
+        ));
+        assert!(!elem_contains_unsafe_cell(
+            &interns.types,
+            &interns,
+            arc_uc_ty
+        ));
+        assert!(!elem_contains_unsafe_cell(
+            &interns.types,
+            &interns,
+            box_uc_ty
+        ));
+        assert!(!elem_contains_unsafe_cell(
+            &interns.types,
+            &interns,
+            tuple_rc_ty
+        ));
+
+        // Fail closed: direct UnsafeCell, struct containing UnsafeCell, UnsafeCell<Rc<T>>, and
+        // custom-allocator Box<UnsafeCell<T>, A> all return true.
+        assert!(elem_contains_unsafe_cell(&interns.types, &interns, uc_ty));
+        assert!(elem_contains_unsafe_cell(
+            &interns.types,
+            &interns,
+            struct_uc_ty
+        ));
+        assert!(elem_contains_unsafe_cell(
+            &interns.types,
+            &interns,
+            outer_uc_rc_ty
+        ));
+        assert!(elem_contains_unsafe_cell(
+            &interns.types,
+            &interns,
+            custom_box_uc_ty
+        ));
     }
 }

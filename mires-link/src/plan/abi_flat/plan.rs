@@ -34,15 +34,17 @@ use super::rewrite::{
     rewrite_callee_with_dynamic_witness, rewrite_calls_with_dynamic_witness, unbox_scalar_ref_cells,
 };
 use super::shapes::{
-    build_ref_pointees, by_value_opt_ref_result_shape, by_value_ref_result_shape, find_u32_type,
-    flat_param_fallback_without_closure_flat, flat_param_with_opaque, flat_result_with_opaque,
-    has_store_view_ty, is_direct_rc_ty, niche_payload_needs_clone,
-    niche_product_result_shape_with_opaque, recursive_shape_with_opaque, scalar_leaf_op,
-    scalar_leaf_result, sentinel_result_shape_with_opaque, shape_agrees_with_ref_check,
-    signature_shape, slice_param_with_u32, slice_result_shape_with_opaque,
-    tagged_result_shape_with_opaque, ByValueOptRefResultShape, ClosureNode, FlatParam,
-    FlatParamKind, FlatResult, FlatResultKind, FlatReturnMode, FlatSig, LaneComponent,
-    NicheProductResultShape, ParamAccess, ProductNode, SentinelResultShape,
+    build_opt_direct_owned_map, build_ref_pointees, by_value_opt_ref_result_shape,
+    by_value_ref_result_shape, find_direct_rc_ty, find_u32_type,
+    flat_param_fallback_without_closure_flat, flat_param_with_opaque_and_opt,
+    flat_result_with_opaque, has_store_view_ty, niche_payload_needs_clone,
+    niche_product_result_shape_with_opaque, opt_direct_ref_shape_with_opaque,
+    recursive_shape_with_opaque, scalar_leaf_op, scalar_leaf_result,
+    sentinel_result_shape_with_opaque, shape_agrees_with_ref_check, signature_shape,
+    slice_param_with_u32, slice_result_shape_with_opaque, tagged_result_shape_with_opaque,
+    ByValueOptRefResultShape, ClosureNode, FlatParam, FlatParamKind, FlatResult, FlatResultKind,
+    FlatReturnMode, FlatSig, LaneComponent, NicheProductResultShape, OptDirectOwnedMap,
+    OptDirectRefShape, ParamAccess, ProductNode, SentinelResultShape,
 };
 use super::zero_offset::{specialize_zero_offset_slices, ZeroOffsetContext, ZeroOffsetLayoutMode};
 
@@ -1765,6 +1767,7 @@ pub(super) struct CachedTypeTable<'a> {
     pub(super) table: &'a TypeTable,
     u32_ty: OnceLock<Option<TypeId>>,
     ref_pointees: OnceLock<LookupSet<TypeId>>,
+    opt_direct_owned: OnceLock<OptDirectOwnedMap>,
 }
 
 impl<'a> CachedTypeTable<'a> {
@@ -1774,6 +1777,7 @@ impl<'a> CachedTypeTable<'a> {
             table: &interns.types,
             u32_ty: OnceLock::new(),
             ref_pointees: OnceLock::new(),
+            opt_direct_owned: OnceLock::new(),
         }
     }
 
@@ -1788,6 +1792,12 @@ impl<'a> CachedTypeTable<'a> {
             self.ref_pointees
                 .get_or_init(|| build_ref_pointees(self.table))
         })
+    }
+
+    #[inline]
+    pub(super) fn opt_direct_owned_map(&self) -> &OptDirectOwnedMap {
+        self.opt_direct_owned
+            .get_or_init(|| build_opt_direct_owned_map(self.table))
     }
 }
 
@@ -2347,8 +2357,15 @@ fn record_physical_summaries(
                         cached_table.u32_ty()
                     })
                     .is_some()
-                        || flat_param_with_opaque(Some(func), types, def.ty, true, opaque_types)
-                            .is_some()
+                        || flat_param_with_opaque_and_opt(
+                            Some(func),
+                            types,
+                            def.ty,
+                            true,
+                            opaque_types,
+                            Some(cached_table.opt_direct_owned_map()),
+                        )
+                        .is_some()
                 }) {
                     return true;
                 }
@@ -2761,7 +2778,16 @@ fn build_potential_params(
                 let shape = slice_param_with_u32(func, types, param, ty, opaque_types, || {
                     cached_table.u32_ty()
                 })
-                .or_else(|| flat_param_with_opaque(Some(func), types, ty, true, opaque_types));
+                .or_else(|| {
+                    flat_param_with_opaque_and_opt(
+                        Some(func),
+                        types,
+                        ty,
+                        true,
+                        opaque_types,
+                        Some(cached_table.opt_direct_owned_map()),
+                    )
+                });
                 any_some |= shape.is_some();
                 shape
             })
@@ -3102,7 +3128,8 @@ fn param_kinds_for_shapes(shapes: &[Option<FlatParam>]) -> Vec<Option<ParamKind>
                 FlatParamKind::I64Pair
                 | FlatParamKind::ByteStr { .. }
                 | FlatParamKind::ClosureFlat { .. }
-                | FlatParamKind::DirectRef { .. } => None,
+                | FlatParamKind::DirectRef { .. }
+                | FlatParamKind::OptDirectRef(_) => None,
                 FlatParamKind::Slice { .. } => Some(ParamKind::Slice),
                 FlatParamKind::MutEnum { .. } => Some(ParamKind::ByRefEnum),
                 FlatParamKind::ScalarRef { .. } => Some(ParamKind::ByRefScalar),
@@ -3211,13 +3238,15 @@ fn filter_param_shapes(
             .as_ref()
             .is_some_and(|shape| shape.is_scalar_ref() && !shape.mutable())
             && (!read_only_callee || mutated);
-        let unflattened_shared_direct_ref = shape
-            .as_ref()
-            .is_some_and(|shape| shape.is_direct_ref() && !shape.mutable())
-            && has_raw_ptr_arg;
+        let unflattened_shared_direct_ref = shape.as_ref().is_some_and(|shape| {
+            (shape.is_direct_ref() && !shape.mutable()) || shape.is_opt_direct_ref()
+        }) && has_raw_ptr_arg;
         let unflattened_loop_entry_by_ref = entry_targeted
             && shape.as_ref().is_some_and(|shape| {
-                shape.is_scalar_ref() || shape.is_mut_enum() || shape.is_direct_ref()
+                shape.is_scalar_ref()
+                    || shape.is_mut_enum()
+                    || shape.is_direct_ref()
+                    || shape.is_opt_direct_ref()
             });
         if unflattened_shared_scalar
             || unflattened_shared_direct_ref
@@ -3830,36 +3859,184 @@ fn audit_closure_flat_param<'a>(
     Some(whole_forwards)
 }
 
-/// Audits that a `FlatParamKind::DirectRef` parameter (`&T` / `&mut T` with `PointerForm::Slot`)
-/// never reassigns `*param`, never observes the slot's address/provenance, and never escapes; every
-/// use must be `Deref`, `Copy`/`Move`, a `[Proj::Deref]` reborrow, a no-op `Drop`, a read-only
-/// `rc_cell` operation (`RcDeref`, `RcGetMut`, `RcClone`, `RcStrongCount`, `RcSameAlloc`,
-/// `RcPtrEq`) when `T` is a committed `rc_direct` `Rc`/`Arc`, or an ordinary direct-call forward
-/// closed interprocedurally.
-fn audit_direct_ref_param(
-    func: &Func,
-    table: &TypeTable,
-    index: &PartitionIndex<'_>,
-    param: ValueId,
-    pointee_ty: TypeId,
-) -> Option<BTreeSet<(ItemId, usize)>> {
-    let mut ops_by_val: BTreeMap<ValueId, Vec<(RBlockId, usize)>> = BTreeMap::new();
-    let mut term_uses: BTreeSet<ValueId> = BTreeSet::new();
-    for (bi, block) in func.blocks.iter_enumerated() {
-        block.term.for_each_use(|v| {
-            term_uses.insert(v);
-        });
-        for (oi, op) in block.all_ops().enumerate() {
-            op.kind.for_each_use(|v| {
-                let list = ops_by_val.entry(v).or_default();
-                if list.last().copied() != Some((bi, oi)) {
-                    list.push((bi, oi));
+/// Reusable per-function value-use index for [`audit_direct_ref_param`] and
+/// [`audit_opt_direct_ref_param`], separating non-edge terminator escapes (`Return`, `Throw`,
+/// `Switch` scrutinee, `Invoke` unwind args, entry-block targets) from normal CFG block-param
+/// edges (`Goto`, `Switch` arm targets, `Invoke` normal target).
+struct RefAuditIndex {
+    ops_by_val: BTreeMap<ValueId, Vec<(RBlockId, usize)>>,
+    term_escapes: BTreeSet<ValueId>,
+    edge_targets: BTreeMap<ValueId, Vec<ValueId>>,
+}
+
+impl RefAuditIndex {
+    fn build(func: &Func) -> Self {
+        let mut ops_by_val: BTreeMap<ValueId, Vec<(RBlockId, usize)>> = BTreeMap::new();
+        let mut term_escapes: BTreeSet<ValueId> = BTreeSet::new();
+        let mut edge_targets: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();
+        fn record_target(
+            func: &Func,
+            target: &crate::jir::repr::BlockTarget,
+            is_unwind: bool,
+            term_escapes: &mut BTreeSet<ValueId>,
+            edge_targets: &mut BTreeMap<ValueId, Vec<ValueId>>,
+        ) {
+            if is_unwind || target.block == RBlockId(0) {
+                term_escapes.extend(target.args.iter().copied());
+                return;
+            }
+            let target_params = func
+                .blocks
+                .get(target.block)
+                .map(|b| b.params.as_slice())
+                .unwrap_or_default();
+            for (pos, &arg) in target.args.iter().enumerate() {
+                if let Some(&param) = target_params.get(pos) {
+                    edge_targets.entry(arg).or_default().push(param);
+                } else {
+                    term_escapes.insert(arg);
                 }
-            });
+            }
+        }
+        for (bi, block) in func.blocks.iter_enumerated() {
+            for (oi, op) in block.all_ops().enumerate() {
+                op.kind.for_each_use(|v| {
+                    let list = ops_by_val.entry(v).or_default();
+                    if list.last().copied() != Some((bi, oi)) {
+                        list.push((bi, oi));
+                    }
+                });
+            }
+            match &block.term {
+                RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) => {
+                    term_escapes.insert(*v);
+                }
+                RTerm::Return(None) | RTerm::Throw(None) | RTerm::Unreachable => {}
+                RTerm::Goto(target) => {
+                    record_target(func, target, false, &mut term_escapes, &mut edge_targets);
+                }
+                RTerm::Switch {
+                    scrut,
+                    cases,
+                    default,
+                    ..
+                } => {
+                    term_escapes.insert(*scrut);
+                    for case in cases {
+                        record_target(
+                            func,
+                            &case.target,
+                            false,
+                            &mut term_escapes,
+                            &mut edge_targets,
+                        );
+                    }
+                    record_target(func, default, false, &mut term_escapes, &mut edge_targets);
+                }
+                RTerm::Invoke { normal, unwind, .. } => {
+                    record_target(func, normal, false, &mut term_escapes, &mut edge_targets);
+                    record_target(func, unwind, true, &mut term_escapes, &mut edge_targets);
+                }
+            }
+        }
+        Self {
+            ops_by_val,
+            term_escapes,
+            edge_targets,
         }
     }
+}
 
-    let is_rc = is_direct_rc_ty(table, pointee_ty);
+/// Shared read-only context for [`audit_direct_ref_param`] and [`audit_opt_direct_ref_param`].
+struct RefAuditCx<'a> {
+    func: &'a Func,
+    table: &'a TypeTable,
+    index: &'a PartitionIndex<'a>,
+    audit_idx: &'a RefAuditIndex,
+    opaque_types: Option<&'a BTreeSet<TypeId>>,
+    opt_owned_map: &'a OptDirectOwnedMap,
+}
+
+/// Audits that a `Some(v)` aggregate wrapping a `DirectRef` value is only ever copied/moved,
+/// no-op dropped, or forwarded directly into an `OptDirectRef` callee parameter.
+fn audit_direct_ref_some_wrapper(
+    cx: &RefAuditCx<'_>,
+    agg_val: ValueId,
+    whole_forwards: &mut BTreeSet<(ItemId, usize)>,
+) -> bool {
+    let mut tracked: BTreeSet<ValueId> = BTreeSet::from([agg_val]);
+    let mut queue: Vec<ValueId> = vec![agg_val];
+    while let Some(v) = queue.pop() {
+        if cx.audit_idx.term_escapes.contains(&v) || cx.audit_idx.edge_targets.contains_key(&v) {
+            return false;
+        }
+        let Some(sites) = cx.audit_idx.ops_by_val.get(&v) else {
+            continue;
+        };
+        for &(bi, oi) in sites {
+            let Some(op) = cx.func.blocks[bi].op(oi) else {
+                return false;
+            };
+            match &op.kind {
+                OpKind::Copy(src) | OpKind::Move(src) if *src == v => {
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    if tracked.insert(res) {
+                        queue.push(res);
+                    }
+                }
+                OpKind::Drop {
+                    root: Root::Value(r),
+                    path,
+                    glue: DropGlue::None,
+                } if *r == v && path.is_empty() => {}
+                OpKind::Call {
+                    callee: RCallee::Direct { item, .. },
+                    args,
+                    semantic: CallSemantic::Ordinary,
+                    ..
+                } => {
+                    let callee_is_std = cx
+                        .index
+                        .item_to_entry
+                        .get(item)
+                        .and_then(|&ei| cx.index.entries[ei].item)
+                        .is_some_and(|it| {
+                            matches!(it.jir.semantic(), Some(BodySemantic::Standard(_)))
+                        });
+                    if callee_is_std {
+                        return false;
+                    }
+                    for (pos, arg) in args.iter().enumerate() {
+                        if *arg == v {
+                            whole_forwards.insert((*item, pos));
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Audits that a `FlatParamKind::DirectRef` parameter (`&T` / `&mut T` with `PointerForm::Slot`)
+/// never reassigns `*param`, never observes the slot's address/provenance, and never escapes; every
+/// use must be `Deref`, `Copy`/`Move`, `Subtype` cast, a `[Proj::Deref]` (or transparent
+/// single-field) reborrow, a no-op `Drop`, a read-only `rc_cell` operation (`RcDeref`, `RcGetMut`,
+/// `RcClone`, `RcStrongCount`, `RcSameAlloc`, `RcPtrEq`) when `T` is a committed `rc_direct`
+/// `Rc`/`Arc`, a non-escaping `Some(v)` forward to an `OptDirectRef` callee, a normal CFG block
+/// param edge (when `allow_term_block_params`), or an ordinary / `SliceSortCmp` direct-call
+/// forward closed interprocedurally.
+fn audit_direct_ref_param(
+    cx: &RefAuditCx<'_>,
+    param: ValueId,
+    pointee_ty: TypeId,
+    allow_term_block_params: bool,
+) -> Option<BTreeSet<(ItemId, usize)>> {
+    let direct_rc_ty = find_direct_rc_ty(cx.table, pointee_ty);
+    let is_rc = direct_rc_ty.is_some();
     let mut tracked: BTreeSet<ValueId> = BTreeSet::new();
     let mut queue: Vec<ValueId> = Vec::new();
     tracked.insert(param);
@@ -3867,16 +4044,41 @@ fn audit_direct_ref_param(
     let mut whole_forwards: BTreeSet<(ItemId, usize)> = BTreeSet::new();
 
     while let Some(v) = queue.pop() {
-        if term_uses.contains(&v) {
+        if cx.audit_idx.term_escapes.contains(&v) {
             return None;
         }
-        let Some(sites) = ops_by_val.get(&v) else {
+        if let Some(targets) = cx.audit_idx.edge_targets.get(&v) {
+            if !allow_term_block_params {
+                return None;
+            }
+            for &target_param in targets {
+                let tp_ty = cx.func.ty(target_param)?;
+                if cx.table.pointee(tp_ty) != Some(pointee_ty) {
+                    return None;
+                }
+                if tracked.insert(target_param) {
+                    queue.push(target_param);
+                }
+            }
+        }
+        let Some(sites) = cx.audit_idx.ops_by_val.get(&v) else {
             continue;
         };
         for &(bi, oi) in sites {
-            let op = func.blocks[bi].op(oi)?;
+            let op = cx.func.blocks[bi].op(oi)?;
             match &op.kind {
                 OpKind::Copy(src) | OpKind::Move(src) if *src == v => {
+                    let res = op.result?;
+                    if tracked.insert(res) {
+                        queue.push(res);
+                    }
+                }
+                OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    to,
+                    ..
+                } if *src == v && cx.table.pointee(*to) == Some(pointee_ty) => {
                     let res = op.result?;
                     if tracked.insert(res) {
                         queue.push(res);
@@ -3885,9 +4087,19 @@ fn audit_direct_ref_param(
                 OpKind::BorrowView {
                     root: Root::Value(src),
                     path,
-                    ..
+                    mutable,
                 } if *src == v => {
-                    if path.as_slice() != [Proj::Deref] {
+                    let ok = path.as_slice() == [Proj::Deref]
+                        || (!*mutable
+                            && direct_rc_ty.is_some_and(|rc_ty| {
+                                rc_ty != pointee_ty
+                                    && matches!(
+                                        path.as_slice(),
+                                        [Proj::Deref, Proj::Field { field: 0, ty }]
+                                            if find_direct_rc_ty(cx.table, *ty) == Some(rc_ty)
+                                    )
+                            }));
+                    if !ok {
                         return None;
                     }
                     let res = op.result?;
@@ -3901,6 +4113,27 @@ fn audit_direct_ref_param(
                     path,
                     glue: DropGlue::None,
                 } if *r == v && path.is_empty() => {}
+                OpKind::Aggregate {
+                    ty,
+                    variant,
+                    active_field: None,
+                    fields,
+                } if fields.as_slice() == [v] => {
+                    let opt_shape = opt_direct_ref_shape_with_opaque(
+                        Some(cx.func),
+                        cx.table,
+                        *ty,
+                        cx.opaque_types,
+                        Some(cx.opt_owned_map),
+                    )?;
+                    if opt_shape.some_variant != *variant || opt_shape.pointee_ty != pointee_ty {
+                        return None;
+                    }
+                    let res = op.result?;
+                    if !audit_direct_ref_some_wrapper(cx, res, &mut whole_forwards) {
+                        return None;
+                    }
+                }
                 OpKind::Call {
                     callee: RCallee::Direct { item, .. },
                     args,
@@ -3909,10 +4142,11 @@ fn audit_direct_ref_param(
                 } => {
                     let callee_std = match semantic {
                         CallSemantic::Standard(std_op) => Some(*std_op),
-                        _ => index
+                        _ => cx
+                            .index
                             .item_to_entry
                             .get(item)
-                            .and_then(|&ei| index.entries[ei].item)
+                            .and_then(|&ei| cx.index.entries[ei].item)
                             .and_then(|it| match it.jir.semantic() {
                                 Some(BodySemantic::Standard(std_op)) => Some(std_op),
                                 _ => None,
@@ -3935,7 +4169,88 @@ fn audit_direct_ref_param(
                             continue;
                         }
                     }
-                    if !matches!(semantic, CallSemantic::Ordinary) || callee_std.is_some() {
+                    let allowed_forward = (matches!(semantic, CallSemantic::Ordinary)
+                        && callee_std.is_none())
+                        || callee_std == Some(StandardOperation::SliceSortCmp);
+                    if !allowed_forward {
+                        return None;
+                    }
+                    for (pos, arg) in args.iter().enumerate() {
+                        if *arg == v {
+                            whole_forwards.insert((*item, pos));
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    Some(whole_forwards)
+}
+
+/// Audits that a `FlatParamKind::OptDirectRef` (`Option<&T>`) parameter is only ever copied/moved,
+/// no-op dropped, discriminant-tested, projected via `Field(some_variant, some_field)` into an
+/// audited non-escaping `DirectRef` use closure (with `allow_term_block_params = false` so a
+/// cell allocated for `Field` cannot alias across loop iterations), or forwarded directly to
+/// another callee closed interprocedurally.
+fn audit_opt_direct_ref_param(
+    cx: &RefAuditCx<'_>,
+    param: ValueId,
+    shape: &OptDirectRefShape,
+) -> Option<BTreeSet<(ItemId, usize)>> {
+    let mut tracked: BTreeSet<ValueId> = BTreeSet::from([param]);
+    let mut queue: Vec<ValueId> = vec![param];
+    let mut whole_forwards: BTreeSet<(ItemId, usize)> = BTreeSet::new();
+
+    while let Some(v) = queue.pop() {
+        if cx.audit_idx.term_escapes.contains(&v) || cx.audit_idx.edge_targets.contains_key(&v) {
+            return None;
+        }
+        let Some(sites) = cx.audit_idx.ops_by_val.get(&v) else {
+            continue;
+        };
+        for &(bi, oi) in sites {
+            let op = cx.func.blocks[bi].op(oi)?;
+            match &op.kind {
+                OpKind::Copy(src) | OpKind::Move(src) if *src == v => {
+                    let res = op.result?;
+                    if tracked.insert(res) {
+                        queue.push(res);
+                    }
+                }
+                OpKind::Drop {
+                    root: Root::Value(r),
+                    path,
+                    glue: DropGlue::None,
+                } if *r == v && path.is_empty() => {}
+                OpKind::Discriminant(base) if *base == v => {}
+                OpKind::Field {
+                    base,
+                    variant: Some(variant),
+                    field,
+                } if *base == v && *variant == shape.some_variant && *field == shape.some_field => {
+                    if let Some(res) = op.result {
+                        let ref_forwards =
+                            audit_direct_ref_param(cx, res, shape.pointee_ty, false)?;
+                        whole_forwards.extend(ref_forwards);
+                    }
+                }
+                OpKind::Call {
+                    callee: RCallee::Direct { item, .. },
+                    args,
+                    semantic: CallSemantic::Ordinary,
+                    ..
+                } => {
+                    let callee_is_std = cx
+                        .index
+                        .item_to_entry
+                        .get(item)
+                        .and_then(|&ei| cx.index.entries[ei].item)
+                        .is_some_and(|it| {
+                            matches!(it.jir.semantic(), Some(BodySemantic::Standard(_)))
+                        });
+                    if callee_is_std {
                         return None;
                     }
                     for (pos, arg) in args.iter().enumerate() {
@@ -4049,39 +4364,60 @@ fn finalize_pending_candidate(
         }
     }
 
-    // Audit `DirectRef` (`&T` / `&mut T` where `T` is a committed `rc_direct` `Rc`/`Arc` or a
-    // `PointerForm::Thin` indirect reference): require zero slot mutation (`StoreThrough` /
-    // `RcMakeMut` / `RcDrop` / `RawView`), zero address observation, and only direct-call forwards
-    // closed interprocedurally.
-    for (pos, shape_opt) in shapes.iter_mut().enumerate() {
-        let Some(FlatParam {
-            ty: pointee_ty,
-            kind: FlatParamKind::DirectRef { .. },
-        }) = shape_opt.as_ref()
-        else {
-            continue;
+    // Audit `DirectRef` (`&T` / `&mut T`) and `OptDirectRef` (`Option<&T>` -> `Option<T>`) where
+    // `T` is a committed `rc_direct` `Rc`/`Arc` or a `PointerForm::Thin` indirect reference:
+    // require zero slot mutation (`StoreThrough` / `RcMakeMut` / `RcDrop` / `RawView`), zero
+    // address observation, and only direct-call forwards closed interprocedurally.
+    let needs_ref_audit = shapes.iter().flatten().any(|s| {
+        matches!(
+            s.kind,
+            FlatParamKind::DirectRef { .. } | FlatParamKind::OptDirectRef(_)
+        )
+    });
+    if needs_ref_audit {
+        let audit_idx = RefAuditIndex::build(entry.func);
+        let ref_cx = RefAuditCx {
+            func: entry.func,
+            table: entry.types,
+            index: cx.index,
+            audit_idx: &audit_idx,
+            opaque_types: cx.opaque_types,
+            opt_owned_map: cx.index.tables[entry.table_idx].opt_direct_owned_map(),
         };
-        let pointee_ty = *pointee_ty;
-        let Some(&param_val) = entry.func.params().get(pos) else {
-            *shape_opt = None;
-            uses[pos] = ParamUse::escapes();
-            continue;
-        };
-        if let Some(whole_forwards) =
-            audit_direct_ref_param(entry.func, entry.types, cx.index, param_val, pointee_ty)
-        {
-            // `DirectRef` never writes back to `*param`, so copy-back is always empty and
-            // unwind-safe (`WriteAccess::ReadOnly`). Interprocedural forward agreement is enforced
-            // by `close_over_forwards_fast`.
-            uses[pos] = ParamUse::field_only(
-                WriteAccess::ReadOnly,
-                WrittenFields::NONE,
-                whole_forwards.clone(),
-                whole_forwards,
-            );
-        } else {
-            *shape_opt = None;
-            uses[pos] = ParamUse::escapes();
+        for (pos, shape_opt) in shapes.iter_mut().enumerate() {
+            let Some(&param_val) = entry.func.params().get(pos) else {
+                if shape_opt
+                    .as_ref()
+                    .is_some_and(|s| s.is_direct_ref() || s.is_opt_direct_ref())
+                {
+                    *shape_opt = None;
+                    uses[pos] = ParamUse::escapes();
+                }
+                continue;
+            };
+            let audited = match shape_opt.as_ref().map(|s| (s.ty, &s.kind)) {
+                Some((pointee_ty, FlatParamKind::DirectRef { .. })) => {
+                    audit_direct_ref_param(&ref_cx, param_val, pointee_ty, true)
+                }
+                Some((_, FlatParamKind::OptDirectRef(opt_shape))) => {
+                    audit_opt_direct_ref_param(&ref_cx, param_val, opt_shape)
+                }
+                _ => continue,
+            };
+            if let Some(whole_forwards) = audited {
+                // Neither `DirectRef` nor `OptDirectRef` writes back to `*param`, so copy-back is
+                // always empty and unwind-safe (`WriteAccess::ReadOnly`). Interprocedural forward
+                // agreement is enforced by `close_over_forwards_fast`.
+                uses[pos] = ParamUse::field_only(
+                    WriteAccess::ReadOnly,
+                    WrittenFields::NONE,
+                    whole_forwards.clone(),
+                    whole_forwards,
+                );
+            } else {
+                *shape_opt = None;
+                uses[pos] = ParamUse::escapes();
+            }
         }
     }
 
@@ -4669,9 +5005,12 @@ fn escaping_slice_probe_targets<'a>(
         return None;
     }
     let has_iter_like_ops = func.blocks.iter().any(|block| {
-        block
-            .all_ops()
-            .any(|op| matches!(op.kind, OpKind::Aggregate { .. } | OpKind::RawView { .. }))
+        block.all_ops().any(|op| {
+            matches!(
+                op.kind,
+                OpKind::Aggregate { .. } | OpKind::RawView { .. } | OpKind::CellStore { .. }
+            )
+        })
     });
     if !has_iter_like_ops {
         return None;
@@ -6154,7 +6493,10 @@ fn slice_only_value_indexed(
             };
             let propagates = match &op.kind {
                 OpKind::Move(src) | OpKind::Copy(src) if *src == cur => true,
-                OpKind::SliceView { ptr, .. } if *ptr == cur => true,
+                // Only whole-slice `[Proj::Deref]` reborrows alias `cur`; subslices
+                // (`Proj::Subslice`) and `OpKind::SliceView` read `cur`'s `(buf, off, len)`
+                // lanes directly without requiring `cur` to stay materialized if the derived
+                // subslice escapes or crosses a block param.
                 OpKind::BorrowView {
                     root: Root::Value(root),
                     path,
@@ -6164,13 +6506,7 @@ fn slice_only_value_indexed(
                     root: Root::Value(root),
                     path,
                     ..
-                } if *root == cur
-                    && param_use::slice_path(path)
-                    && (path.len() == 1
-                        || path.iter().any(|p| matches!(p, Proj::Subslice { .. }))) =>
-                {
-                    true
-                }
+                } if *root == cur && param_use::slice_path(path) && path.len() == 1 => true,
                 OpKind::Cast {
                     kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
                     v,
@@ -6350,6 +6686,10 @@ fn close_over_forwards_fast(
                     .as_ref()
                     .filter(|s| s.is_direct_ref())
                     .map(|s| s.ty);
+                let opt_direct_ref_pair = candidate.shapes[position]
+                    .as_ref()
+                    .and_then(FlatParam::opt_direct_ref_shape)
+                    .map(|s| (s.opt_owned_ty, s.pointee_ty));
                 let keeps = matches!(
                     use_,
                     ParamUse::FieldOnly { forwards, .. }
@@ -6371,7 +6711,25 @@ fn close_over_forwards_fast(
                                     .get(callee)
                                     .and_then(|c| c.shapes.get(*argument))
                                     .and_then(Option::as_ref)
-                                    .is_some_and(|cs| cs.is_direct_ref() && cs.ty == expected_ty)
+                                    .is_some_and(|cs| {
+                                        (cs.is_direct_ref() && cs.ty == expected_ty)
+                                            || cs
+                                                .opt_direct_ref_shape()
+                                                .is_some_and(|os| os.pointee_ty == expected_ty)
+                                    })
+                            } else if let Some((expected_opt_ty, expected_pointee_ty)) =
+                                opt_direct_ref_pair
+                            {
+                                candidates
+                                    .get(callee)
+                                    .and_then(|c| c.shapes.get(*argument))
+                                    .and_then(Option::as_ref)
+                                    .is_some_and(|cs| {
+                                        cs.opt_direct_ref_shape()
+                                            .is_some_and(|os| os.opt_owned_ty == expected_opt_ty)
+                                            || (cs.is_direct_ref()
+                                                && cs.ty == expected_pointee_ty)
+                                    })
                             } else {
                                 true
                             }

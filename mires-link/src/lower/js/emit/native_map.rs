@@ -256,11 +256,8 @@ impl<'a> JsCx<'a> {
                 let recv = self.native_map_recv(*map)?;
                 let key_expr = self.emit_native_map_key(meta, *key, &mut prelude)?;
                 let expr = if let Some((key_kind, _)) = meta.tier1_key() {
-                    jsast::binary(
-                        BinOp::Ge,
-                        shim_call(tier1_find_helper(key_kind), vec![recv, key_expr]),
-                        jsast::num(0),
-                    )
+                    let slot = self.emit_tier1_find(key_kind, recv, key_expr, &mut prelude);
+                    jsast::binary(BinOp::Ge, slot, jsast::num(0))
                 } else if is_adaptive_str_map_meta(self.table, self.interns, meta) {
                     let recv_ref = self.bind_if_complex(recv, &mut prelude);
                     let key_ref = self.bind_if_complex(key_expr, &mut prelude);
@@ -293,10 +290,10 @@ impl<'a> JsCx<'a> {
                         }
                     }
                     NativeMapStorage::Tier1Map { layout, .. } => {
-                        shim_call(tier1_find_helper(layout.key), vec![recv, key_expr])
+                        self.emit_tier1_find(layout.key, recv, key_expr, &mut prelude)
                     }
                     NativeMapStorage::Tier1Set { key: key_kind, .. } => {
-                        shim_call(tier1_find_helper(key_kind), vec![recv, key_expr])
+                        self.emit_tier1_find(key_kind, recv, key_expr, &mut prelude)
                     }
                 };
                 Ok(Lowered::Value(prelude, expr))
@@ -506,6 +503,145 @@ impl<'a> JsCx<'a> {
                 Ok(Lowered::Done(prelude))
             }
         }
+    }
+
+    /// Lowers a Tier-1 probe for `key_kind`. Under `ReleaseSpeed`, inlines `U32`/`I32` linear
+    /// probes directly so hot integer-keyed map lookup loops avoid megamorphic `__rt.t1_find_*`
+    /// call overhead and let V8 hoist `m.m`/`m.size`/`m.s`/`m.c`/`m.k` out of loops; under
+    /// `ReleaseSize`/dev (and for `F64` packed keys), delegates to `__rt.t1_find_*`.
+    fn emit_tier1_find(
+        &mut self,
+        key_kind: Tier1KeyKind,
+        recv: Expr,
+        key_expr: Expr,
+        prelude: &mut Vec<Stmt>,
+    ) -> Expr {
+        if self.opts.profile() != Some(mires_object::opts::Profile::ReleaseSpeed)
+            || !matches!(key_kind, Tier1KeyKind::U32 | Tier1KeyKind::I32)
+        {
+            return shim_call(tier1_find_helper(key_kind), vec![recv, key_expr]);
+        }
+        let m_ref = self.bind_if_complex(recv, prelude);
+        let k_ref = self.bind_if_complex(key_expr, prelude);
+        let (slot_stmt, slot_name) = self.temp_let(jsast::num(-1));
+        prelude.push(slot_stmt);
+        let (mk_stmt, mk_id) = self.temp(jsast::member(m_ref.clone(), "m"));
+        prelude.push(mk_stmt);
+        let (h_stmt, h_name) = self.temp_let(jsast::binary(
+            BinOp::BitOr,
+            jsast::binary(
+                BinOp::BitXor,
+                k_ref.clone(),
+                jsast::member(m_ref.clone(), "s"),
+            ),
+            jsast::num(0),
+        ));
+        let h_id = jsast::id(h_name.clone());
+        let (tg_stmt, tg_id) = self.temp(jsast::binary(
+            BinOp::BitOr,
+            jsast::num(128),
+            jsast::binary(BinOp::UShr, h_id.clone(), jsast::num(25)),
+        ));
+        let (c_stmt, c_id) = self.temp(jsast::member(m_ref.clone(), "c"));
+        let (ka_stmt, ka_id) = self.temp(jsast::member(m_ref.clone(), "k"));
+        let (i_stmt, i_name) =
+            self.temp_let(jsast::binary(BinOp::BitAnd, h_id.clone(), mk_id.clone()));
+        let i_id = jsast::id(i_name.clone());
+        let (b_stmt, b_id) = self.temp(jsast::index(c_id, i_id.clone()));
+        let probe_body = vec![
+            h_stmt,
+            jsast::assign_stmt(
+                AssignTarget::ident(h_name.clone()),
+                jsast::method_call(
+                    jsast::id("Math"),
+                    "imul",
+                    vec![
+                        jsast::binary(
+                            BinOp::BitXor,
+                            h_id.clone(),
+                            jsast::binary(BinOp::UShr, h_id.clone(), jsast::num(16)),
+                        ),
+                        jsast::num(0x85eb_ca6bu32 as f64),
+                    ],
+                ),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident(h_name.clone()),
+                jsast::method_call(
+                    jsast::id("Math"),
+                    "imul",
+                    vec![
+                        jsast::binary(
+                            BinOp::BitXor,
+                            h_id.clone(),
+                            jsast::binary(BinOp::UShr, h_id.clone(), jsast::num(13)),
+                        ),
+                        jsast::num(0xc2b2_ae35u32 as f64),
+                    ],
+                ),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident(h_name),
+                jsast::binary(
+                    BinOp::UShr,
+                    jsast::binary(
+                        BinOp::BitXor,
+                        h_id.clone(),
+                        jsast::binary(BinOp::UShr, h_id, jsast::num(16)),
+                    ),
+                    jsast::num(0),
+                ),
+            ),
+            tg_stmt,
+            c_stmt,
+            ka_stmt,
+            i_stmt,
+            jsast::while_(
+                jsast::boolean(true),
+                vec![
+                    b_stmt,
+                    jsast::if_(
+                        jsast::binary(BinOp::StrictEq, b_id.clone(), jsast::num(0)),
+                        vec![Stmt::Break(None)],
+                    ),
+                    jsast::if_(
+                        jsast::binary(
+                            BinOp::And,
+                            jsast::binary(BinOp::StrictEq, b_id, tg_id),
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                jsast::index(ka_id, i_id.clone()),
+                                k_ref,
+                            ),
+                        ),
+                        vec![
+                            jsast::assign_stmt(
+                                AssignTarget::ident(slot_name.clone()),
+                                i_id.clone(),
+                            ),
+                            Stmt::Break(None),
+                        ],
+                    ),
+                    jsast::assign_stmt(
+                        AssignTarget::ident(i_name),
+                        jsast::binary(
+                            BinOp::BitAnd,
+                            jsast::binary(BinOp::Add, i_id, jsast::num(1)),
+                            mk_id.clone(),
+                        ),
+                    ),
+                ],
+            ),
+        ];
+        prelude.push(jsast::if_(
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::Ge, mk_id, jsast::num(0)),
+                jsast::binary(BinOp::StrictNe, jsast::member(m_ref, "size"), jsast::num(0)),
+            ),
+            probe_body,
+        ));
+        jsast::id(slot_name)
     }
 
     fn emit_native_map_new(&mut self, meta: NativeMapMeta) -> Expr {
@@ -3087,6 +3223,272 @@ mod w9b_tests {
         assert!(
             out.status.success(),
             "unboxed_mut_slot_ref Node execution failed:\n{}\nJS:\n{js_host}\n{js_adapt}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end ReleaseSpeed inline probe vs ReleaseSize delegate Node execution test"
+    )]
+    fn tier1_int_probe_inlines_in_release_speed_and_delegates_in_release_size() {
+        use mires_jir_ssa::repr::{
+            FuncBuilder, NativeMapAction, NativeMapKey, NativeMapMeta, NativeMapOp,
+            NativeMapStorage, OpKind, RTerm, Tier1KeyKind, Tier1Layout, Tier1ValKind,
+            TypedArrayKind,
+        };
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::JsName;
+        use mires_object::jir::interns::{Interns, StrId};
+        use mires_object::jir::origin::{OriginId, OriginTable};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, DefinitionId, FnBody, ItemId, Signature,
+        };
+        use mires_object::jir::summary::ItemSummary;
+        use mires_object::jir::types::{
+            AdtKind, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary,
+            StructBoundaryKind, StructMeta, TypeDescriptor, TypeId, TypeKind,
+        };
+        use std::collections::BTreeMap;
+
+        const O: OriginId = OriginId(0);
+        let lower_probe = |fn_name: &str,
+                           key_kind: Tier1KeyKind,
+                           profile: mires_object::opts::Profile|
+         -> String {
+            let mut interns = Interns::new();
+            let s_hm = interns.intern_str("HashMap");
+            let map_ty = TypeId(1);
+            let k_ty = TypeId(2);
+            let i32_ty = TypeId(3);
+            let k_desc = match key_kind {
+                Tier1KeyKind::U32 => TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                Tier1KeyKind::I32 => TypeKind::Integer {
+                    signed: true,
+                    width: IntWidth::W32,
+                },
+                Tier1KeyKind::F64 => TypeKind::Float(mires_object::jir::types::FloatWidth::F64),
+            };
+            interns.intern_type(TypeDescriptor {
+                id: k_ty,
+                name: None,
+                kind: k_desc,
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts::plain(k_ty),
+            });
+            let mut i32_js = JsFacts::plain(i32_ty);
+            i32_js.shape = JsShape::Int(IntFacts {
+                signed: true,
+                width: IntWidth::W32,
+            });
+            interns.intern_type(TypeDescriptor {
+                id: i32_ty,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: true,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: i32_js,
+            });
+            let mut map_js = JsFacts::plain(map_ty);
+            map_js.is_indirect = true;
+            interns.intern_type(TypeDescriptor {
+                id: map_ty,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 41,
+                    },
+                    args: vec![k_ty, i32_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_hm,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            boundary_kind: StructBoundaryKind::StdHashMap,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
+                js: map_js,
+            });
+            let meta = NativeMapMeta {
+                map_ty,
+                key_ty: k_ty,
+                storage: NativeMapStorage::Tier1Map {
+                    val_ty: i32_ty,
+                    layout: Tier1Layout {
+                        key: key_kind,
+                        val: Tier1ValKind::Typed(TypedArrayKind::I32),
+                        key_is_bool: false,
+                    },
+                },
+                checks_hash_capacity: true,
+            };
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![map_ty, k_ty],
+                result: i32_ty,
+            };
+            let id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 77,
+                },
+                instantiation: 0,
+            };
+            let mut b = FuncBuilder::new(id, sig.clone());
+            let p_m = b.param(map_ty, O);
+            let p_k = b.param(k_ty, O);
+            let slot = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::NativeMap(Box::new(NativeMapOp {
+                    meta,
+                    action: NativeMapAction::Probe {
+                        map: p_m,
+                        key: NativeMapKey::Direct {
+                            val: p_k,
+                            is_bool: false,
+                        },
+                    },
+                })),
+                i32_ty,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(slot)));
+            let js_name = JsName::new(fn_name.to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), Some(id));
+            let dummy_body = Body::Function(FnBody {
+                item: id,
+                signature: sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let origins = OriginTable::empty(StrId(0));
+            let opts = crate::opts::Opts::for_profile(profile);
+            let heap = crate::analysis::heap::HeapPlan::default();
+            let items = crate::lower::js::host::ItemIndex::default();
+            let vtables = crate::lower::js::unsize::VtableIndex::default();
+            let drop_glue = BTreeMap::new();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                vtables: &vtables,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy_body),
+                origins: Some(&origins),
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = b
+                .finish()
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("valid SSA")
+                .into_abi_rewritten_unchanged();
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        let speed_u32 = lower_probe(
+            "probe_u32",
+            Tier1KeyKind::U32,
+            mires_object::opts::Profile::ReleaseSpeed,
+        );
+        let speed_i32 = lower_probe(
+            "probe_i32",
+            Tier1KeyKind::I32,
+            mires_object::opts::Profile::ReleaseSpeed,
+        );
+        let size_u32 = lower_probe(
+            "probe_size_u32",
+            Tier1KeyKind::U32,
+            mires_object::opts::Profile::ReleaseSize,
+        );
+        let speed_f64 = lower_probe(
+            "probe_f64",
+            Tier1KeyKind::F64,
+            mires_object::opts::Profile::ReleaseSpeed,
+        );
+        assert!(
+            !speed_u32.contains("t1_find_u32") && speed_u32.contains("Math.imul"),
+            "ReleaseSpeed U32 Probe must inline probe:\n{speed_u32}"
+        );
+        assert!(
+            !speed_i32.contains("t1_find_i32") && speed_i32.contains("Math.imul"),
+            "ReleaseSpeed I32 Probe must inline probe:\n{speed_i32}"
+        );
+        assert!(
+            size_u32.contains("t1_find_u32"),
+            "ReleaseSize U32 Probe must delegate to t1_find_u32:\n{size_u32}"
+        );
+        assert!(
+            speed_f64.contains("t1_find_f64"),
+            "F64 Probe must delegate to t1_find_f64:\n{speed_f64}"
+        );
+
+        // Execute inlined probes in Node against real Tier-1 put/del helpers (including empty map,
+        // cleared tombstones, high-bit u32, negative i32, and collisions).
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             function mkHash(key, s) {{\n\
+               let h = (key ^ s) | 0;\n\
+               h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);\n\
+               h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);\n\
+               return (h ^ (h >>> 16)) >>> 0;\n\
+             }}\n\
+             function put(m, key) {{\n\
+               const h = mkHash(key, m.s), tg = 0x80 | (h >>> 25);\n\
+               let idx = h & m.m;\n\
+               while (m.c[idx] >= 128 && !(m.c[idx] === tg && m.k[idx] === key)) idx = (idx + 1) & m.m;\n\
+               m.c[idx] = tg; m.k[idx] = key; m.size++; return idx;\n\
+             }}\n\
+             {speed_u32}\n{speed_i32}\n\
+             // Empty table (m: -1) and cleared table with tombstones (size: 0, c filled with 1).\n\
+             const empty = {{ c: new Uint8Array(0), k: new Uint32Array(0), v: null, m: -1, size: 0, tomb: 0, s: 123 }};\n\
+             assert.strictEqual(probe_u32(empty, 0), -1);\n\
+             const tombOnly = {{ c: new Uint8Array(8).fill(1), k: new Uint32Array(8), v: null, m: 7, size: 0, tomb: 8, s: 123 }};\n\
+             assert.strictEqual(probe_u32(tombOnly, 0), -1);\n\
+             const um = {{ c: new Uint8Array(16), k: new Uint32Array(16), v: null, m: 15, size: 0, tomb: 0, s: 0x12345678 }};\n\
+             const uKeys = [0, 1, 42, 0x7fffffff, 0x80000000, 0xffffffff];\n\
+             const uSlots = uKeys.map(k => put(um, k));\n\
+             uKeys.forEach((k, i) => assert.strictEqual(probe_u32(um, k), uSlots[i]));\n\
+             assert.strictEqual(probe_u32(um, 9999), -1);\n\
+             const im = {{ c: new Uint8Array(16), k: new Int32Array(16), v: null, m: 15, size: 0, tomb: 0, s: 0x55aa55aa }};\n\
+             const iKeys = [-2147483648, -1, 0, 1, 12345, 2147483647];\n\
+             const iSlots = iKeys.map(k => put(im, k));\n\
+             iKeys.forEach((k, i) => assert.strictEqual(probe_i32(im, k), iSlots[i]));\n\
+             assert.strictEqual(probe_i32(im, -42), -1);\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "inlined tier1 probe Node test failed:\n{}\nJS:\n{speed_u32}\n{speed_i32}",
             String::from_utf8_lossy(&out.stderr)
         );
     }

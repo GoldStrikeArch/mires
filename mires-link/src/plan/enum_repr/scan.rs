@@ -19,7 +19,7 @@ use mires_object::object::ItemKind;
 
 use crate::analysis::type_escape::{
     child_escape_flags, descriptor_escape_flags, for_each_child_type, is_js_boundary_item,
-    lookup_desc, peel_global, ChildTypeMode, TypeEscapeAudit, TypeEscapeFlags,
+    lookup_desc, peel_global, ChildTypeMode, TypeCycleGuard, TypeEscapeAudit, TypeEscapeFlags,
 };
 use crate::item::{JsName, LinkItem};
 use crate::opt::pass_config::PassConfig;
@@ -179,6 +179,66 @@ pub(super) fn collect_interns_map_entry_options(
             out.insert((val_ty, field.ty));
         }
     }
+}
+
+/// Returns the inner payload `TypeId` when `host_payload` is a valid `#[js(nullable)]` extern
+/// descriptor (`ReturnKind::Nullable`) whose destination peels to a standard 2-variant
+/// `Option<T>` (`BoundaryKind::Option` with `"Some"` and `"None"` variants).
+///
+/// `lower::js::host::nullable_with_guarantee` constructs the outer `Option<T>` through
+/// `value::enum_value` (which supports `NullNiche`, `ZeroNicheU32`, and `Tag`) and only passes
+/// the inner payload `T` through `boundary_value_with_guarantee`. Therefore the outer `Option<T>`
+/// only needs `EXPORTED` (allowing `NullNiche`/`ZeroNicheU32` when `T` is eligible) while `T`
+/// itself receives the full `HOST_BOUNDARY` closure. Any non-`Nullable` descriptor, malformed
+/// descriptor, or non-`Option` destination returns `None` so callers fail closed to
+/// `HOST_BOUNDARY`.
+pub(super) fn nullable_extern_option_inner(
+    host_payload: Option<&HostPayload>,
+    dest_ty: TypeId,
+    local: &TypeTable,
+    global_types: &BTreeMap<TypeId, TypeDescriptor>,
+    interns: &Interns,
+) -> Option<TypeId> {
+    let Some(HostPayload::Extern(bytes_id)) = host_payload else {
+        return None;
+    };
+    let raw = interns.bytes(*bytes_id)?;
+    let text = std::str::from_utf8(raw).ok()?;
+    let desc = crate::descriptor::Descriptor::decode(text).ok()?;
+    if desc.return_kind() != crate::descriptor::ReturnKind::Nullable {
+        return None;
+    }
+    let mut peeled = dest_ty;
+    let mut guard = TypeCycleGuard::default();
+    while guard.insert(peeled) {
+        let td = lookup_desc(peeled, local, global_types)?;
+        if let Some(inner) = td.js.transparent {
+            peeled = inner.ty;
+        } else {
+            break;
+        }
+    }
+    let td = lookup_desc(peeled, local, global_types)?;
+    if td.boundary_kind() != BoundaryKind::Option {
+        return None;
+    }
+    let TypeKind::Adt {
+        args,
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &td.kind
+    else {
+        return None;
+    };
+    if variants.len() != 2 {
+        return None;
+    }
+    let has_some = variants.iter().any(|v| interns.str(v.name) == Some("Some"));
+    let has_none = variants.iter().any(|v| interns.str(v.name) == Some("None"));
+    if !has_some || !has_none {
+        return None;
+    }
+    args.first().copied()
 }
 
 /// Bitmask summarizing single-payload `"_0"` JS key shape for a 2-variant
@@ -1833,7 +1893,26 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
             for arg in &call.arguments {
                 self.walk_both(arg.ty, interns);
             }
-            self.walk_both(call.destination.ty, interns);
+            if item_is_offered {
+                if let Some(inner) = nullable_extern_option_inner(
+                    host_payload,
+                    call.destination.ty,
+                    local,
+                    self.ctx.global_types,
+                    interns,
+                ) {
+                    self.record_sig_edges(interns);
+                    self.out
+                        .mark_direct(call.destination.ty, TypeEscapeFlags::EXPORTED);
+                    let peeled = peel_global(call.destination.ty, self.ctx.global_types);
+                    self.out.mark_direct(peeled, TypeEscapeFlags::EXPORTED);
+                    self.walk_both(inner, interns);
+                } else {
+                    self.walk_both(call.destination.ty, interns);
+                }
+            } else {
+                self.walk_both(call.destination.ty, interns);
+            }
             if let Some(host) = host_payload {
                 for (_, helper) in host.helpers() {
                     if let Some(&helper_name) = self.ctx.items_by_id.get(&helper.item) {

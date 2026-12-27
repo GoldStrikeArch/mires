@@ -304,17 +304,32 @@ pub(super) fn emit_tier1_op(
             Ok(stmts)
         }
         MapOp::Clone => {
-            let (recv, _) = receiver_access(cx)?;
+            let (recv, recv_is_ident) = receiver_access(cx)?;
             let (map_ty, _) = collection_ty_from_sig(cx, op)?;
             if cx.table.peeled(cx.sig.result) != cx.table.peeled(map_ty) {
                 return Err(SemanticDecline::WrongReturnType);
             }
             if is_set {
-                return Ok(vec![jsast::ret(emit_rt_call(
+                let mut stmts = Vec::new();
+                let map_expr = bind_receiver(recv, recv_is_ident, &mut stmts);
+                stmts.push(jsast::if_(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(map_expr.clone(), "size"),
+                        jsast::num(0),
+                    ),
+                    vec![jsast::ret(emit_rt_call(
+                        helpers,
+                        ShimHelper::T1New,
+                        vec![k_code.clone(), v_code.clone(), jsast::num(0)],
+                    ))],
+                ));
+                stmts.push(jsast::ret(emit_rt_call(
                     helpers,
                     ShimHelper::T1Clone,
-                    vec![recv, k_code, v_code],
-                ))]);
+                    vec![map_expr, k_code, v_code],
+                )));
+                return Ok(stmts);
             }
             let Some((_, v_desc)) = validated.val else {
                 return Err(SemanticDecline::UnknownElementLayout);
@@ -348,8 +363,8 @@ pub(super) fn emit_tier1_op(
                     jsast::const_("$om", recv),
                     jsast::if_(
                         jsast::binary(
-                            BinOp::Lt,
-                            jsast::member(jsast::id("$om"), "m"),
+                            BinOp::StrictEq,
+                            jsast::member(jsast::id("$om"), "size"),
                             jsast::num(0),
                         ),
                         vec![jsast::ret(emit_rt_call(
@@ -451,8 +466,22 @@ pub(super) fn emit_tier1_op(
                 ])));
                 return Ok(stmts);
             }
+            let mut stmts = Vec::new();
+            let map_expr = bind_receiver(recv, recv_is_ident, &mut stmts);
+            stmts.push(jsast::if_(
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(map_expr.clone(), "size"),
+                    jsast::num(0),
+                ),
+                vec![jsast::ret(emit_rt_call(
+                    helpers,
+                    ShimHelper::T1New,
+                    vec![k_code.clone(), v_code.clone(), jsast::num(0)],
+                ))],
+            ));
             let args = match val_kind {
-                CloneValKind::Zst | CloneValKind::DirectCopy => vec![recv, k_code, v_code],
+                CloneValKind::Zst | CloneValKind::DirectCopy => vec![map_expr, k_code, v_code],
                 CloneValKind::NativeString => {
                     let clone_str = jsast::arrow(
                         vec!["$nv".to_owned()],
@@ -464,7 +493,7 @@ pub(super) fn emit_tier1_op(
                             ),
                         ]),
                     );
-                    vec![recv, k_code, v_code, clone_str]
+                    vec![map_expr, k_code, v_code, clone_str]
                 }
                 CloneValKind::Plan(_) => {
                     if layout.val != Tier1ValKind::JsArray {
@@ -478,14 +507,11 @@ pub(super) fn emit_tier1_op(
                         body.push(jsast::ret(expr));
                         jsast::arrow_block(vec!["$nv".to_owned()], body)
                     };
-                    vec![recv, k_code, v_code, clone_fn]
+                    vec![map_expr, k_code, v_code, clone_fn]
                 }
             };
-            Ok(vec![jsast::ret(emit_rt_call(
-                helpers,
-                ShimHelper::T1Clone,
-                args,
-            ))])
+            stmts.push(jsast::ret(emit_rt_call(helpers, ShimHelper::T1Clone, args)));
+            Ok(stmts)
         }
         MapOp::Len => {
             check_usize_ty(cx.table, cx.sig.result)?;

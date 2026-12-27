@@ -1371,6 +1371,16 @@ impl Intrinsic<'_, '_> {
                     None
                 };
 
+                let a_numeric_only = const_a.is_some()
+                    || lane_pointee.is_some_and(|pt| {
+                        type_id_operand_is_pure_numeric(self.cx, self.args[0], pt)
+                    });
+                let b_numeric_only = const_b.is_some()
+                    || lane_pointee.is_some_and(|pt| {
+                        type_id_operand_is_pure_numeric(self.cx, self.args[1], pt)
+                    });
+                let numeric_only_eq = lane_pointee.is_none() || (a_numeric_only && b_numeric_only);
+
                 let not_number = |e: Expr| {
                     jsast::binary(
                         BinOp::StrictNe,
@@ -1385,7 +1395,7 @@ impl Intrinsic<'_, '_> {
                             let x = jsast::index(aa.clone(), jsast::num(i as f64));
                             let c = jsast::num(f64::from(wb[i]));
                             let direct = jsast::binary(BinOp::StrictEq, x.clone(), c.clone());
-                            if let Some(pointee) = lane_pointee {
+                            if let Some(pointee) = lane_pointee.filter(|_| !numeric_only_eq) {
                                 let addr_eq = jsast::binary(
                                     BinOp::StrictEq,
                                     jsast::u32_wrap(self.cx.ptr_addr(pointee, x.clone())),
@@ -1404,7 +1414,7 @@ impl Intrinsic<'_, '_> {
                             let y = jsast::index(bb.clone(), jsast::num(i as f64));
                             let c = jsast::num(f64::from(wa[i]));
                             let direct = jsast::binary(BinOp::StrictEq, y.clone(), c.clone());
-                            if let Some(pointee) = lane_pointee {
+                            if let Some(pointee) = lane_pointee.filter(|_| !numeric_only_eq) {
                                 let addr_eq = jsast::binary(
                                     BinOp::StrictEq,
                                     jsast::u32_wrap(self.cx.ptr_addr(pointee, y.clone())),
@@ -1423,7 +1433,7 @@ impl Intrinsic<'_, '_> {
                             let x = jsast::index(aa.clone(), jsast::num(i as f64));
                             let y = jsast::index(bb.clone(), jsast::num(i as f64));
                             let direct = jsast::binary(BinOp::StrictEq, x.clone(), y.clone());
-                            if let Some(pointee) = lane_pointee {
+                            if let Some(pointee) = lane_pointee.filter(|_| !numeric_only_eq) {
                                 let addr_eq = jsast::binary(
                                     BinOp::StrictEq,
                                     jsast::u32_wrap(self.cx.ptr_addr(pointee, x.clone())),
@@ -2884,6 +2894,49 @@ fn apply_field_keys(
         expr = value::field_expr(interns, expr, key);
     }
     expr
+}
+
+/// Returns `true` when closed-world pointer-world facts prove that every lane of `TypeId` operand
+/// `val` is a plain numeric hash word (produced by `TypeId::of::<T>()`), so `type_id_eq` can emit
+/// direct `===` without a cold `typeof !== "number" && __rt.addr(...)` provenance fallback.
+///
+/// Fails closed whenever unoptimized, when the lane pointee is non-ZST, when `val` is locally
+/// constructed via `Aggregate`/`Repeat`/`Transmute`/`PointerWithExposedProvenance`/non-u32 `Const`,
+/// or when `ptr_summary_of_val(Some(val))` allows raw-byte reinterpretation, int-to-ptr, raw
+/// allocations, or non-`World1Managed` pointers (including conservative global fallback when no
+/// per-function `ptr_world` summary is available).
+fn type_id_operand_is_pure_numeric(cx: &JsCx<'_>, mut val: ValueId, lane_pointee: TypeId) -> bool {
+    if !cx.opts.is_optimized() || !cx.table.is_zst(lane_pointee) {
+        return false;
+    }
+    for _ in 0..8 {
+        let Some(op) = cx.def_of(val) else {
+            break;
+        };
+        match &op.kind {
+            OpKind::Copy(inner)
+            | OpKind::Move(inner)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: inner,
+                ..
+            } if *inner != val => val = *inner,
+            OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Const(_)
+            | OpKind::Cast {
+                kind: CastKind::Transmute | CastKind::PointerWithExposedProvenance,
+                ..
+            } => return false,
+            _ => break,
+        }
+    }
+    let summary = cx.ptr_summary_of_val(Some(val));
+    summary.world == crate::analysis::ptr_world::PtrWorldKind::World1Managed
+        && !summary.has_int_to_ptr
+        && !summary.may_be_raw_alloc
+        && !summary.touches_raw_bytes
+        && !summary.byte_view.raw_byte_derefs()
 }
 
 fn const_type_id_u32_words(
@@ -5345,6 +5398,315 @@ mod tests {
             output.status.success(),
             "Node execution failed: {}\nJS:\n{js}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests closed-world numeric TypeId eq fast path and fail-closed checks for has_int_to_ptr, RawByteDerefs, and local Aggregate"
+    )]
+    fn type_id_eq_closed_world_numeric_elides_typeof_addr_and_fails_closed() {
+        let mut interns = Interns::new();
+        let eq_name = interns.intern_str("type_id_eq");
+        let data_key = interns.intern_str("data");
+        let tid_name = interns.intern_str("TypeId");
+
+        let unit = TypeId(1);
+        let bool_ty = TypeId(2);
+        let raw_unit = TypeId(4);
+        let ptr_arr = TypeId(5);
+        let type_id_ty = TypeId(6);
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0));
+        interns.types.insert(mk_desc(2, TypeKind::Bool, 1));
+        let mut raw_d = mk_desc(
+            4,
+            TypeKind::RawPointer {
+                pointee: unit,
+                mutable: false,
+            },
+            4,
+        );
+        raw_d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
+        interns.types.insert(raw_d);
+
+        let mut arr_d = mk_desc(
+            5,
+            TypeKind::Array {
+                element: raw_unit,
+                length: 4,
+            },
+            16,
+        );
+        arr_d.js.is_indirect = true;
+        arr_d.js.needs_clone = true;
+        interns.types.insert(arr_d);
+
+        let mut tid_d = mk_desc(
+            6,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 42,
+                },
+                args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: tid_name,
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(data_key),
+                        ty: ptr_arr,
+                        offset: 0,
+                    }]),
+                    meta: mires_object::jir::types::StructMeta::default(),
+                },
+            },
+            16,
+        );
+        tid_d.js.is_indirect = true;
+        tid_d.js.needs_clone = true;
+        interns.types.insert(tid_d);
+
+        let lower_with = |fn_name: &str,
+                          func: &Func,
+                          byte_views: ByteViewPlan,
+                          has_int_to_ptr: bool|
+         -> String {
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(fn_name), None);
+            let js_name = JsName::new(fn_name.to_owned());
+            let opts = crate::opts::Opts::default()
+                .with_optimizer(crate::opts::OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSpeed));
+            let items = host::ItemIndex::new();
+            let vtables = unsize::VtableIndex::new();
+            let heap = crate::analysis::heap::HeapPlan::default()
+                .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None);
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                heap: &heap,
+                byte_views,
+                has_int_to_ptr,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .clone()
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func_probe(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
+        };
+
+        // 1. Dynamic `TypeId` vs `TypeId::of` const.
+        let mut f_dyn_const = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![type_id_ty],
+                result: bool_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::new(),
+            blocks: IndexVec::new(),
+        };
+        let p_a = f_dyn_const.values.push(ValueDef {
+            ty: type_id_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+        let v_c = f_dyn_const.values.push(ValueDef {
+            ty: type_id_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+        let v_res = f_dyn_const.values.push(ValueDef {
+            ty: bool_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+        f_dyn_const.blocks.push(RBlock {
+            params: vec![p_a],
+            plain_ops: vec![
+                Op {
+                    result: Some(v_c),
+                    kind: OpKind::Const(type_id_const(bool_ty, [11, 22, 33, 44])),
+                    origin: OriginId(0),
+                },
+                Op {
+                    result: Some(v_res),
+                    kind: OpKind::Intrinsic {
+                        name: eq_name,
+                        args: vec![p_a, v_c],
+                        types: Vec::new(),
+                        fallback: None,
+                        track_caller: CallerLocation::None,
+                    },
+                    origin: OriginId(0),
+                },
+            ],
+            term: RTerm::Return(Some(v_res)),
+        });
+
+        let js_fast = lower_with(
+            "tid_fast",
+            &f_dyn_const,
+            ByteViewPlan::ProxyFreeElideScalar,
+            false,
+        );
+        assert!(
+            !js_fast.contains("typeof") && !js_fast.contains("__rt.addr"),
+            "closed-world numeric TypeId eq must emit direct === without typeof/__rt.addr:\n{js_fast}"
+        );
+        assert!(
+            js_fast.contains("=== 11") && js_fast.contains("=== 44"),
+            "expected direct word comparison:\n{js_fast}"
+        );
+
+        // Fail closed on `has_int_to_ptr = true`.
+        let js_int2ptr = lower_with(
+            "tid_int2ptr",
+            &f_dyn_const,
+            ByteViewPlan::ProxyFreeElideScalar,
+            true,
+        );
+        assert!(
+            js_int2ptr.contains("typeof") && js_int2ptr.contains("__rt.addr"),
+            "has_int_to_ptr=true MUST fail closed and keep typeof/__rt.addr fallback:\n{js_int2ptr}"
+        );
+
+        // Fail closed on `ByteViewPlan::RawByteDerefs`.
+        let js_raw_bytes = lower_with(
+            "tid_raw_bytes",
+            &f_dyn_const,
+            ByteViewPlan::RawByteDerefs,
+            false,
+        );
+        assert!(
+            js_raw_bytes.contains("typeof") && js_raw_bytes.contains("__rt.addr"),
+            "RawByteDerefs MUST fail closed and keep typeof/__rt.addr fallback:\n{js_raw_bytes}"
+        );
+
+        // Fail closed on local `Transmute` producing a `TypeId` even when byte_views is clean.
+        let mut f_transmute = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 2,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![ptr_arr],
+                result: bool_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::new(),
+            blocks: IndexVec::new(),
+        };
+        let p_arr = f_transmute.values.push(ValueDef {
+            ty: ptr_arr,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+        let v_tid = f_transmute.values.push(ValueDef {
+            ty: type_id_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+        let v_c2 = f_transmute.values.push(ValueDef {
+            ty: type_id_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+        let v_res2 = f_transmute.values.push(ValueDef {
+            ty: bool_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+        f_transmute.blocks.push(RBlock {
+            params: vec![p_arr],
+            plain_ops: vec![
+                Op {
+                    result: Some(v_tid),
+                    kind: OpKind::Aggregate {
+                        ty: type_id_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![p_arr],
+                    },
+                    origin: OriginId(0),
+                },
+                Op {
+                    result: Some(v_c2),
+                    kind: OpKind::Const(type_id_const(bool_ty, [11, 22, 33, 44])),
+                    origin: OriginId(0),
+                },
+                Op {
+                    result: Some(v_res2),
+                    kind: OpKind::Intrinsic {
+                        name: eq_name,
+                        args: vec![v_tid, v_c2],
+                        types: Vec::new(),
+                        fallback: None,
+                        track_caller: CallerLocation::None,
+                    },
+                    origin: OriginId(0),
+                },
+            ],
+            term: RTerm::Return(Some(v_res2)),
+        });
+        let js_agg = lower_with(
+            "tid_agg",
+            &f_transmute,
+            ByteViewPlan::ProxyFreeElideScalar,
+            false,
+        );
+        assert!(
+            js_agg.contains("typeof") && js_agg.contains("__rt.addr"),
+            "locally Aggregate-constructed TypeId MUST fail closed and keep typeof/__rt.addr:\n{js_agg}"
         );
     }
 }

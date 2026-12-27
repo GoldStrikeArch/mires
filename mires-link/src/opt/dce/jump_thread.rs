@@ -8,6 +8,8 @@ use mires_object::index_vec::IndexVec;
 use crate::jir::repr::{
     BlockTarget, Carrier, Func, FuncMut, Op, OpKind, RBlock, RBlockId, RTerm, ValueId,
 };
+use crate::jir::semantic::ConstTree;
+use crate::jir::types::TypeKind;
 use crate::jir::TypeTable;
 
 use super::super::cfg::mask;
@@ -152,7 +154,7 @@ pub(super) fn thread_one_merge(
         if threadable.is_empty() {
             continue;
         }
-        if !localize_merge_values(func, merge_id, cfg) {
+        if !localize_merge_values(func, merge_id, cfg, true) {
             continue;
         }
 
@@ -253,26 +255,294 @@ fn merge_candidate(func: &Func, table: &TypeTable, block: RBlockId) -> Option<(u
     Some((position, width))
 }
 
+/// Constant-parameter switch jump-threading: an empty merge block that immediately switches on
+/// one of its own scalar parameters has each reachable non-`Invoke` incoming edge passing a
+/// statically known `ConstTree::Scalar` retargeted straight to its taken arm.
+///
+/// This collapses 2-level scalarized tag switches left behind after PEA scalarizes nested
+/// `Option`/`Result` merges (such as `if (k === 0) { m = 0; n = undef } else { m = 1; n = p };
+/// if (m === 0) break; goto hdr(n)` -> direct edges to exit and `hdr(p)`), exposing loop-invariant
+/// parameters to `remove_trivial_params` while emitting a [`ClosedWitness::BranchFold`] per
+/// retargeted edge.
+pub(super) fn thread_constant_param_switches(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    witnesses: &mut Vec<ClosedWitness>,
+    cfg: &mut CfgCache,
+    cache: &mut RoundCache,
+) -> bool {
+    let mut changed = false;
+    for _ in 0..8 {
+        if !thread_one_constant_param_merge(func, table, witnesses, cfg, cache) {
+            break;
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn const_switch_width(
+    table: &TypeTable,
+    scrut_ty: crate::jir::semantic::TypeId,
+) -> Option<IntBytes> {
+    if let Some((_, bits)) = table.int_info(scrut_ty) {
+        return IntBytes::from_bits(bits);
+    }
+    match table.get(table.peeled(scrut_ty)).map(|d| &d.kind) {
+        Some(TypeKind::Bool) => Some(IntBytes::B1),
+        Some(TypeKind::Char) => Some(IntBytes::B4),
+        _ => None,
+    }
+}
+
+fn const_param_merge_candidate(
+    func: &Func,
+    table: &TypeTable,
+    block: RBlockId,
+) -> Option<(usize, IntBytes, crate::jir::semantic::TypeId)> {
+    let merge = &func.blocks[block];
+    if !merge.plain_ops.is_empty() || merge.params.is_empty() {
+        return None;
+    }
+    let RTerm::Switch {
+        scrut, scrut_ty, ..
+    } = &merge.term
+    else {
+        return None;
+    };
+    let position = merge.params.iter().position(|param| param == scrut)?;
+    if func.values[*scrut].carrier != Carrier::Baseline {
+        return None;
+    }
+    let width = const_switch_width(table, *scrut_ty)?;
+    Some((position, width, *scrut_ty))
+}
+
+fn thread_one_constant_param_merge(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    witnesses: &mut Vec<ClosedWitness>,
+    cfg: &mut CfgCache,
+    cache: &mut RoundCache,
+) -> bool {
+    let n_blocks = func.blocks.len();
+    let mut candidates: Vec<(RBlockId, usize, IntBytes, crate::jir::semantic::TypeId)> = Vec::new();
+    for merge_index in 1..n_blocks {
+        let merge_id = RBlockId(merge_index as u32);
+        if let Some((position, width, scrut_ty)) =
+            const_param_merge_candidate(func, table, merge_id)
+        {
+            candidates.push((merge_id, position, width, scrut_ty));
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+
+    let n_values = func.values.len();
+    let mut const_scalar: IndexVec<ValueId, Option<(u128, IntBytes)>> =
+        IndexVec::from_elem(None, n_values);
+    let mut copy_move_src: IndexVec<ValueId, Option<ValueId>> = IndexVec::from_elem(None, n_values);
+    let mut any_const = false;
+    for block in &func.blocks {
+        for op in &block.plain_ops {
+            let Some(res) = op.result else {
+                continue;
+            };
+            if func.values[res].carrier != Carrier::Baseline {
+                continue;
+            }
+            match op.kind {
+                OpKind::Const(ConstTree::Scalar { bits, width }) => {
+                    if let Some(ib) = IntBytes::from_bytes(width.bytes()) {
+                        const_scalar[res] = Some((bits, ib));
+                        any_const = true;
+                    }
+                }
+                OpKind::Copy(src) | OpKind::Move(src) => {
+                    copy_move_src[res] = Some(src);
+                }
+                _ => {}
+            }
+        }
+    }
+    if !any_const {
+        return false;
+    }
+
+    let resolve_const = |mut v: ValueId| -> Option<(u128, IntBytes)> {
+        for _ in 0..4 {
+            if let Some(found) = const_scalar[v] {
+                return Some(found);
+            }
+            v = copy_move_src[v]?;
+        }
+        None
+    };
+
+    let mut is_candidate: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n_blocks);
+    for &(merge_id, ..) in &candidates {
+        is_candidate[merge_id] = true;
+    }
+
+    let mut incoming: IndexVec<RBlockId, Vec<(RBlockId, usize)>> =
+        IndexVec::from_elem(Vec::new(), n_blocks);
+    {
+        let doms = cfg.doms(func);
+        for (pred_id, pred) in func.blocks.iter_enumerated() {
+            if !doms.is_reachable(pred_id) || matches!(pred.term, RTerm::Invoke { .. }) {
+                continue;
+            }
+            let mut edge = 0usize;
+            pred.term.for_each_target(|target| {
+                if target.block != pred_id && is_candidate[target.block] {
+                    incoming[target.block].push((pred_id, edge));
+                }
+                edge += 1;
+            });
+        }
+    }
+
+    for (merge_id, position, width, scrut_ty) in candidates {
+        // Require a genuine merge of >= 2 non-self incoming edges; single-entry loop headers are
+        // handled cleanly by `remove_trivial_params` without altering block structure.
+        if incoming[merge_id].len() < 2 {
+            continue;
+        }
+        let mut threadable: Vec<(RBlockId, usize, u128, IntBytes)> = Vec::new();
+        for &(pred_id, edge) in &incoming[merge_id] {
+            let Some(args) = term_edge_args(&func.blocks[pred_id].term, edge) else {
+                continue;
+            };
+            let Some(&arg) = args.get(position) else {
+                continue;
+            };
+            if table.peeled(func.values[arg].ty) != table.peeled(scrut_ty) {
+                continue;
+            }
+            let Some((bits, bytes)) = resolve_const(arg) else {
+                continue;
+            };
+            if bytes != width {
+                continue;
+            }
+            let RTerm::Switch { cases, default, .. } = &func.blocks[merge_id].term else {
+                break;
+            };
+            let value = mask(bits, bytes.as_u8());
+            let taken = cases
+                .iter()
+                .find(|case| mask(case.value, bytes.as_u8()) == value)
+                .map_or(default.block, |case| case.target.block);
+            if taken == merge_id {
+                continue;
+            }
+            threadable.push((pred_id, edge, bits, bytes));
+        }
+        if threadable.is_empty() {
+            continue;
+        }
+        if !localize_merge_values(func, merge_id, cfg, false) {
+            continue;
+        }
+
+        let mut retargets: Vec<(RBlockId, usize, RBlockId, Vec<ValueId>)> = Vec::new();
+        for (pred, edge, bits, bytes) in threadable {
+            let Some(args) = term_edge_args(&func.blocks[pred].term, edge).map(<[ValueId]>::to_vec)
+            else {
+                continue;
+            };
+            let merge = &func.blocks[merge_id];
+            let RTerm::Switch { cases, default, .. } = &merge.term else {
+                break;
+            };
+            let value = mask(bits, bytes.as_u8());
+            let (taken, taken_args) = cases
+                .iter()
+                .find(|case| mask(case.value, bytes.as_u8()) == value)
+                .map(|case| (case.target.block, &case.target.args))
+                .unwrap_or((default.block, &default.args));
+            if taken == merge_id {
+                continue;
+            }
+            let mapped: Option<Vec<ValueId>> = taken_args
+                .iter()
+                .map(|v| match merge.params.iter().position(|param| param == v) {
+                    Some(at) => args.get(at).copied(),
+                    None => Some(*v),
+                })
+                .collect();
+            let Some(mapped) = mapped else {
+                continue;
+            };
+            witnesses.push(ClosedWitness::BranchFold {
+                scrut: bits,
+                bytes,
+                cases: cases
+                    .iter()
+                    .map(|case| (case.value, case.target.block))
+                    .collect(),
+                default: default.block,
+                taken,
+            });
+            retargets.push((pred, edge, taken, mapped));
+        }
+        if retargets.is_empty() {
+            cache.record_ops(true, OpPresence::NON_ENTRY_PARAMS);
+            continue;
+        }
+        for (pred, edge, target, args) in retargets {
+            let mut args = Some(args);
+            let mut idx = 0usize;
+            func.term_mut(pred).edges_mut(|t, a| {
+                if idx == edge {
+                    *t = target;
+                    if let Some(new_args) = args.take() {
+                        *a = new_args;
+                    }
+                }
+                idx += 1;
+            });
+        }
+        cache.record_ops(true, OpPresence::NON_ENTRY_PARAMS);
+        return cfg.record(CfgMutation::CfgChanged);
+    }
+    false
+}
+
 /// Rewrites every use of a merge-defined value outside the merge to flow through an arm
 /// parameter, so an edge retargeted past the merge leaves no use the merge no longer dominates.
 ///
 /// A use is coverable when its block sits under a switch arm whose only predecessor is the merge:
 /// the arm gains a parameter, every edge from the merge into it passes the value, and the uses it
-/// dominates read the parameter. A use of the discriminant itself, or one no arm covers, refuses
-/// the merge (the caller skips it). Reports whether the merge is threadable afterwards.
-fn localize_merge_values(func: &mut FuncMut<'_>, merge_id: RBlockId, cfg: &mut CfgCache) -> bool {
-    let discr = func.blocks[merge_id]
-        .plain_ops
-        .first()
-        .and_then(|op| op.result)
-        .expect("a merge candidate has the discriminant op");
+/// dominates read the parameter. A use of the merge's own discriminant op, or one no arm covers,
+/// refuses the merge (the caller skips it). Reports whether the merge is threadable afterwards.
+fn localize_merge_values(
+    func: &mut FuncMut<'_>,
+    merge_id: RBlockId,
+    cfg: &mut CfgCache,
+    has_discr_op: bool,
+) -> bool {
+    let discr = if has_discr_op {
+        Some(
+            func.blocks[merge_id]
+                .plain_ops
+                .first()
+                .and_then(|op| op.result)
+                .expect("a discriminant merge candidate has the discriminant op"),
+        )
+    } else {
+        None
+    };
     let n_values = func.values.len();
     let n_blocks = func.blocks.len();
     let mut is_defined: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
     for &p in &func.blocks[merge_id].params {
         is_defined[p] = true;
     }
-    is_defined[discr] = true;
+    if let Some(d) = discr {
+        is_defined[d] = true;
+    }
 
     // Every outside use, by using block (in ascending RBlockId order).
     let mut use_blocks: Vec<(RBlockId, Vec<ValueId>)> = Vec::new();
@@ -294,9 +564,11 @@ fn localize_merge_values(func: &mut FuncMut<'_>, merge_id: RBlockId, cfg: &mut C
     if use_blocks.is_empty() {
         return true;
     }
-    if use_blocks.iter().any(|(_, used)| used.contains(&discr)) {
-        // Threading an edge cannot supply the discriminant the arm reads.
-        return false;
+    if let Some(d) = discr {
+        if use_blocks.iter().any(|(_, used)| used.contains(&d)) {
+            // Threading an edge cannot supply the discriminant the arm reads.
+            return false;
+        }
     }
 
     // Reuse the cached dominators and predecessor/successor adjacency lists to hold arms to

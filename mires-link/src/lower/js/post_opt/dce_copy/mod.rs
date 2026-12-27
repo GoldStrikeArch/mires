@@ -32,9 +32,9 @@ use super::fold::{
 
 pub(super) use dce::{
     cleanup_dead_local_assigns, collapse_overwritten_ephemeral_rt_box, drop_dead_pure_expr_stmts,
-    drop_redundant_entry_undef_assigns,
+    drop_redundant_entry_undef_assigns, propagate_straight_line_copy_chains,
 };
-pub(super) use same_key::fold_identical_key_member_access;
+pub(super) use same_key::{cse_straight_line_index_loads, fold_identical_key_member_access};
 pub(super) use sink_offset::sink_guarded_byte_offset_allocs;
 pub(super) use slot_deref::{
     fuse_local_slot_offset_derefs_with_slices, fuse_nullable_field_ref_slots, sink_cold_slot_allocs,

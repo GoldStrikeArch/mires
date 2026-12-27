@@ -58,6 +58,15 @@ pub(super) const BUDGET_FLOOR: u64 = 384;
 pub(super) const SPEED_SHARED_CALLEE_FOOTPRINT: u64 = 320;
 pub(super) const SPEED_TRACK_CALLER_SHARED_FOOTPRINT: u64 = 384;
 pub(super) const SPEED_LOOP_CALLEE_FOOTPRINT: u64 = 1_280;
+/// Wider hot-loop footprint for compact single-loop inline leaves (`callee_loop_shape == (1, 1)`
+/// and `callee_is_inline_leaf`, e.g. an inlined binary search leaf) under `ReleaseSpeed`.
+pub(super) const SPEED_SINGLE_LOOP_LEAF_IN_LOOP_FOOTPRINT: u64 = 2_048;
+/// Maximum JS byte footprint for a tiny single-block `#[inline(always)]` wrapper (e.g. a 1–2 op
+/// host intrinsic forwarding wrapper) exempt from caller-size caps via [`is_speed_tiny_exempt`].
+pub(super) const SPEED_TINY_INLINE_ALWAYS_WRAPPER_FOOTPRINT: u64 = 96;
+/// Maximum JS byte footprint for a small call-free acyclic leaf called inside a loop, protected
+/// from being stranded out-of-line by recursive caller-size caps after outer inlining.
+pub(super) const SPEED_SMALL_IN_LOOP_LEAF_FOOTPRINT: u64 = 256;
 /// Wider hot-loop footprint for acyclic loop-nested helpers (sole-caller, intra-SCC, or
 /// closure-taking helpers such as `OnceCell::get_or_init`) under `ReleaseSpeed`.
 pub(super) const SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT: u64 = 1_536;
@@ -749,6 +758,44 @@ fn is_tiny_native_map_leaf(callee_func: &Func, callee_bytes: u64) -> bool {
     })
 }
 
+/// Whether `callee_func` is a tiny single-block acyclic `#[inline(always)]` wrapper (`<= 96 B`,
+/// `1` block, no invokes, `<= 4` non-nop ops, at most `1` call op — e.g. a 1–2 op host intrinsic
+/// forwarding wrapper like `Object.assign(b, a); return b`) that should bypass `SPEED_CALLER_CAP` /
+/// `SPEED_HOT_LOOP_CALLER_CAP` via [`is_speed_tiny_exempt`].
+fn is_tiny_inline_always_wrapper(callee_func: &Func, callee_bytes: u64) -> bool {
+    if !callee_func.sig.abi.inline.is_always()
+        || callee_bytes > SPEED_TINY_INLINE_ALWAYS_WRAPPER_FOOTPRINT
+        || callee_func.blocks.len() != 1
+        || callee_func.has_invoke()
+    {
+        return false;
+    }
+    let block = &callee_func.blocks[RBlockId(0)];
+    if !matches!(block.term, crate::jir::repr::RTerm::Return(_)) || block.plain_ops.len() > 8 {
+        return false;
+    }
+    let mut non_nop_ops = 0usize;
+    let mut call_ops = 0usize;
+    for op in &block.plain_ops {
+        if matches!(
+            op.kind,
+            OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Drop {
+                    glue: mires_object::jir::semantic::DropGlue::None,
+                    ..
+                }
+        ) {
+            continue;
+        }
+        non_nop_ops += 1;
+        if matches!(op.kind, OpKind::Call { .. }) {
+            call_ops += 1;
+        }
+    }
+    non_nop_ops <= 4 && call_ops <= 1
+}
+
 /// Whether a callee qualifies for the `ReleaseSpeed` cap- and budget-exempt tiny-leaf fast path.
 pub(super) fn is_speed_tiny_exempt(
     callee_func: &Func,
@@ -757,6 +804,7 @@ pub(super) fn is_speed_tiny_exempt(
 ) -> bool {
     trivial_leaf
         || is_tiny_native_map_leaf(callee_func, callee_bytes)
+        || is_tiny_inline_always_wrapper(callee_func, callee_bytes)
         || (callee_is_inline_leaf(callee_func)
             && (callee_bytes <= 120
                 || (callee_func.blocks.len() <= 2

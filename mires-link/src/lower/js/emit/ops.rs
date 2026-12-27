@@ -2664,13 +2664,6 @@ impl<'a> JsCx<'a> {
         if enum_ty != self.table.peeled(ty_b) {
             return Ok(None);
         }
-        let Some(tu) = self
-            .table
-            .enum_repr(enum_ty)
-            .and_then(|repr| repr.typeof_union())
-        else {
-            return Ok(None);
-        };
         if self.func.values[src_a.val()].carrier != Carrier::Baseline
             || self.func.values[src_b.val()].carrier != Carrier::Baseline
             || self.state.special_value(src_a.val()).is_some()
@@ -2685,32 +2678,79 @@ impl<'a> JsCx<'a> {
             BinOp::StrictNe
         };
 
-        if super::super::rvalue::typeof_union_is_disjoint_non_float_primitives(
-            self.table,
-            enum_ty,
-            tu,
-            self.bstr_enabled(),
-        ) && self.typeof_union_discr_cmp_guards_pure_eq(result, bin, src_a, src_b, enum_ty, tu)
+        if let Some(tu) = self
+            .table
+            .enum_repr(enum_ty)
+            .and_then(|repr| repr.typeof_union())
         {
-            let lhs = self.emit_typeof_union_src(src_a, enum_ty)?;
-            let rhs = self.emit_typeof_union_src(src_b, enum_ty)?;
-            return Ok(Some(jsast::binary(js_op, lhs, rhs)));
+            if super::super::rvalue::typeof_union_is_disjoint_non_float_primitives(
+                self.table,
+                enum_ty,
+                tu,
+                self.bstr_enabled(),
+            ) && self
+                .typeof_union_discr_cmp_guards_pure_eq(result, bin, src_a, src_b, enum_ty, tu)
+            {
+                let lhs = self.emit_typeof_union_src(src_a, enum_ty)?;
+                let rhs = self.emit_typeof_union_src(src_b, enum_ty)?;
+                return Ok(Some(jsast::binary(js_op, lhs, rhs)));
+            }
+
+            if super::super::rvalue::typeof_union_has_unique_typeof_tags(tu) {
+                let lhs = self.emit_typeof_union_src(src_a, enum_ty)?;
+                let rhs = self.emit_typeof_union_src(src_b, enum_ty)?;
+                return Ok(Some(jsast::binary(
+                    js_op,
+                    jsast::unary(mires_jsast::jsast::UnOp::TypeOf, lhs),
+                    jsast::unary(mires_jsast::jsast::UnOp::TypeOf, rhs),
+                )));
+            }
+            return Ok(None);
         }
 
-        if super::super::rvalue::typeof_union_has_unique_typeof_tags(tu) {
-            let lhs = self.emit_typeof_union_src(src_a, enum_ty)?;
-            let rhs = self.emit_typeof_union_src(src_b, enum_ty)?;
-            return Ok(Some(jsast::binary(
-                js_op,
-                jsast::unary(mires_jsast::jsast::UnOp::TypeOf, lhs),
-                jsast::unary(mires_jsast::jsast::UnOp::TypeOf, rhs),
-            )));
+        // Extend `===` fusion to `NullNiche` over pairwise-disjoint non-null, non-float JS
+        // primitives or `TypeofUnion` (`Option<Key>` over `{null, u32/i32, &str}`): ONLY when
+        // `result` solely guards a pure structural `PartialEq` diamond (never standalone
+        // `mem::discriminant` equality, where `Some(1)` and `Some(2)` share one discriminant).
+        if let Some((none_variant, some_variant, some_field)) =
+            super::super::rvalue::null_niche_of_disjoint_non_float_primitives(
+                self.table,
+                enum_ty,
+                self.bstr_enabled(),
+            )
+        {
+            if self.null_niche_discr_cmp_guards_pure_eq(
+                result,
+                bin,
+                src_a,
+                src_b,
+                enum_ty,
+                none_variant.as_u32(),
+                some_variant.as_u32(),
+                some_field,
+            ) {
+                let lhs = self.emit_typeof_union_src(src_a, enum_ty)?;
+                let rhs = self.emit_typeof_union_src(src_b, enum_ty)?;
+                return Ok(Some(jsast::binary(js_op, lhs, rhs)));
+            }
         }
 
         Ok(None)
     }
 
     fn typeof_union_discr_source(&self, mut v: ValueId) -> Option<(TypeofUnionDiscrSrc, TypeId)> {
+        let peel_to_non_inline = |mut x: ValueId| -> Option<ValueId> {
+            for _ in 0..4 {
+                if !self.is_inline(x) {
+                    return Some(x);
+                }
+                match self.def_of(x)?.kind {
+                    OpKind::Copy(inner) | OpKind::Move(inner) => x = inner,
+                    _ => return None,
+                }
+            }
+            None
+        };
         for _ in 0..4 {
             let def = self.def_of(v)?;
             match &def.kind {
@@ -2721,8 +2761,12 @@ impl<'a> JsCx<'a> {
                     v = *inner;
                 }
                 OpKind::Discriminant(base) => {
-                    if !self.is_inline(v) && self.is_inline(*base) {
-                        return None;
+                    // Trace LICM-hoisted `Discriminant(base)` even when `v` is a non-inline local
+                    // defined outside the loop, as long as `base` (or its `Copy`/`Move` root) is
+                    // itself a non-inline local (or `v` is inline in the current block).
+                    if !self.is_inline(v) {
+                        let root = peel_to_non_inline(*base)?;
+                        return Some((TypeofUnionDiscrSrc::Value(root), self.func.values[root].ty));
                     }
                     return Some((
                         TypeofUnionDiscrSrc::Value(*base),
@@ -2731,11 +2775,13 @@ impl<'a> JsCx<'a> {
                 }
                 OpKind::Intrinsic {
                     name, types, args, ..
-                } if self.interns.str(*name) == Some("discriminant_value") && self.is_inline(v) => {
+                } if self.interns.str(*name) == Some("discriminant_value") => {
                     let &enum_ty = types.first()?;
                     let &ptr_v = args.first()?;
-                    // If `ptr_v` is a direct `BorrowView(Value(val), [])`, read `val` directly;
-                    // otherwise dereference `ptr_v` only when `ptr_v` is already materialized.
+                    // If `ptr_v` is a direct `BorrowView(Value(val), [])`, read `val` directly
+                    // (even when `v` was LICM-hoisted out of a loop, provided `val` is a bound
+                    // non-inline SSA local); dereferencing `ptr_v` requires `self.is_inline(v)`
+                    // so we never re-read mutable memory across a loop boundary.
                     if let Some(pdef) = self.def_of(ptr_v) {
                         if let OpKind::BorrowView {
                             root: Root::Value(val),
@@ -2743,13 +2789,20 @@ impl<'a> JsCx<'a> {
                             ..
                         } = &pdef.kind
                         {
-                            if path.is_empty() && (!self.is_inline(ptr_v) || !self.is_inline(*val))
-                            {
-                                return Some((TypeofUnionDiscrSrc::Value(*val), enum_ty));
+                            if path.is_empty() {
+                                if !self.is_inline(v) {
+                                    if let Some(root) = peel_to_non_inline(*val) {
+                                        return Some((TypeofUnionDiscrSrc::Value(root), enum_ty));
+                                    }
+                                    return None;
+                                }
+                                if !self.is_inline(ptr_v) || !self.is_inline(*val) {
+                                    return Some((TypeofUnionDiscrSrc::Value(*val), enum_ty));
+                                }
                             }
                         }
                     }
-                    if !self.is_inline(ptr_v) {
+                    if self.is_inline(v) && !self.is_inline(ptr_v) {
                         return Some((TypeofUnionDiscrSrc::RefDeref(ptr_v), enum_ty));
                     }
                     return None;
@@ -2849,12 +2902,40 @@ impl<'a> JsCx<'a> {
             }
         };
 
-        // Resolve where the mismatch arm exits (`Return(const)` or `Goto(join, [const])`).
+        // Resolve where the mismatch arm exits: `Return(const)`, `Goto(join, [const])`, or a
+        // direct-branch mismatch block `DirectBranch(false_bb)` (e.g. an inlined `is_match`
+        // guard where `else` branches straight to `break f` while the match arm checks `n === f`
+        // and branches to that same `false_bb` on failure).
         #[derive(Clone, Copy, Eq, PartialEq)]
         enum ExitKind {
             Return,
             GotoJoin(RBlockId),
+            DirectBranch(RBlockId),
         }
+        let follow_empty_goto = |mut bb: RBlockId| -> RBlockId {
+            for _ in 0..4 {
+                let blk = &self.func.blocks[bb];
+                if !blk.plain_ops.iter().all(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        }
+                    )
+                }) {
+                    break;
+                }
+                if let RTerm::Goto(t) = &blk.term {
+                    if t.args.is_empty() && t.block != bb {
+                        bb = t.block;
+                        continue;
+                    }
+                }
+                break;
+            }
+            bb
+        };
         let mismatch_exit = if !mismatch_target.args.is_empty() {
             if mismatch_target.args.len() != 1
                 || const_bool_of(mismatch_target.args[0]) != Some(mismatch_bool)
@@ -2864,7 +2945,7 @@ impl<'a> JsCx<'a> {
             ExitKind::GotoJoin(mismatch_target.block)
         } else {
             let mb = &self.func.blocks[mismatch_target.block];
-            if !mb.plain_ops.iter().all(|op| {
+            let pure_const_block = mb.plain_ops.iter().all(|op| {
                 matches!(
                     op.kind,
                     OpKind::Const(_)
@@ -2875,19 +2956,21 @@ impl<'a> JsCx<'a> {
                             ..
                         }
                 )
-            }) {
-                return false;
-            }
+            });
             match &mb.term {
-                RTerm::Return(Some(v)) if const_bool_of(*v) == Some(mismatch_bool) => {
+                RTerm::Return(Some(v))
+                    if pure_const_block && const_bool_of(*v) == Some(mismatch_bool) =>
+                {
                     ExitKind::Return
                 }
                 RTerm::Goto(t)
-                    if t.args.len() == 1 && const_bool_of(t.args[0]) == Some(mismatch_bool) =>
+                    if pure_const_block
+                        && t.args.len() == 1
+                        && const_bool_of(t.args[0]) == Some(mismatch_bool) =>
                 {
                     ExitKind::GotoJoin(t.block)
                 }
-                _ => return false,
+                _ => ExitKind::DirectBranch(follow_empty_goto(mismatch_target.block)),
             }
         };
 
@@ -2993,12 +3076,60 @@ impl<'a> JsCx<'a> {
             false
         };
 
+        let switch_mismatches_to =
+            |sw_bb: RBlockId, expected_scrut: ValueId, false_bb: RBlockId| -> bool {
+                let RTerm::Switch {
+                    scrut,
+                    cases: sc,
+                    default: sd,
+                    ..
+                } = &self.func.blocks[sw_bb].term
+                else {
+                    return false;
+                };
+                if *scrut != expected_scrut || sc.len() != 1 {
+                    return false;
+                }
+                let sc0 = &sc[0];
+                let mismatch_arm = match (mismatch_bool, sc0.value) {
+                    (false, 0) | (true, 1) => &sc0.target,
+                    (false, 1) | (true, 0) => sd,
+                    _ => return false,
+                };
+                mismatch_arm.args.is_empty() && follow_empty_goto(mismatch_arm.block) == false_bb
+            };
+
         let is_pure_arm_eq = |arm_bb: RBlockId, variant: Option<u32>| -> bool {
             let blk = &self.func.blocks[arm_bb];
             let yielded = match (&blk.term, mismatch_exit) {
                 (RTerm::Return(Some(v)), ExitKind::Return) => *v,
                 (RTerm::Goto(t), ExitKind::GotoJoin(join))
                     if t.block == join && t.args.len() == 1 =>
+                {
+                    t.args[0]
+                }
+                (RTerm::Switch { scrut, .. }, ExitKind::DirectBranch(false_bb))
+                    if switch_mismatches_to(arm_bb, *scrut, false_bb) =>
+                {
+                    *scrut
+                }
+                (RTerm::Goto(t), ExitKind::DirectBranch(false_bb))
+                    if t.args.len() == 1
+                        && self.func.blocks[t.block].params.len() == 1
+                        && self.func.blocks[t.block].plain_ops.iter().all(|op| {
+                            matches!(
+                                op.kind,
+                                OpKind::Drop {
+                                    glue: DropGlue::None,
+                                    ..
+                                }
+                            )
+                        })
+                        && switch_mismatches_to(
+                            t.block,
+                            self.func.blocks[t.block].params[0],
+                            false_bb,
+                        ) =>
                 {
                     t.args[0]
                 }
@@ -3127,6 +3258,411 @@ impl<'a> JsCx<'a> {
             return is_pure_arm_eq(m_def.block, Some(v_idx));
         }
         false
+    }
+
+    /// Structural verifier for `Discriminant(opt_a) == Discriminant(opt_b)` (or `!=`) on a
+    /// `NullNiche` enum whose payload is a disjoint non-null non-float primitive or `TypeofUnion`:
+    /// returns `true` iff `cmp_val` solely guards a pure structural `PartialEq` diamond whose
+    /// `none_variant` arm yields `!mismatch_bool` and whose `some_variant` arm purely compares the
+    /// unwrapped payloads (either directly via `==`/`!=`/`StrEq`/`BstrEq` or via an inner
+    /// `TypeofUnion` `PartialEq` diamond on those same unwrapped payloads).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "fail-closed structural verifier for NullNiche(TypeofUnion | primitive) PartialEq diamonds"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies single-use Switch, mismatch exit, none arm, and some-arm payload equality or nested TypeofUnion diamond"
+    )]
+    fn null_niche_discr_cmp_guards_pure_eq(
+        &self,
+        cmp_val: ValueId,
+        bin: BinaryOp,
+        src_a: TypeofUnionDiscrSrc,
+        src_b: TypeofUnionDiscrSrc,
+        enum_ty: TypeId,
+        none_variant: u32,
+        some_variant: u32,
+        some_field: u32,
+    ) -> bool {
+        use mires_jir_ssa::repr::{RBlockId, RTerm};
+        use mires_object::jir::semantic::{CallSemantic, ConstTree, DropGlue, StandardOperation};
+
+        let mut switch_bb: Option<RBlockId> = None;
+        let mut total_uses = 0usize;
+        for (bb, block) in self.func.blocks.iter_enumerated() {
+            for op in block.all_ops() {
+                op.kind.for_each_use(|u| {
+                    if u == cmp_val {
+                        total_uses += 1;
+                    }
+                });
+            }
+            block.term.for_each_use(|u| {
+                if u == cmp_val {
+                    total_uses += 1;
+                }
+            });
+            if matches!(block.term, RTerm::Switch { scrut, .. } if scrut == cmp_val) {
+                switch_bb = Some(bb);
+            }
+        }
+        if total_uses != 1 {
+            return false;
+        }
+        let Some(bb0) = switch_bb else {
+            return false;
+        };
+        let RTerm::Switch { cases, default, .. } = &self.func.blocks[bb0].term else {
+            return false;
+        };
+        if cases.len() != 1 {
+            return false;
+        }
+        let c0 = &cases[0];
+        let (mismatch_target, match_target) = match (bin, c0.value) {
+            (BinaryOp::Eq, 0) => (&c0.target, default),
+            (BinaryOp::Eq, 1) => (default, &c0.target),
+            (BinaryOp::Ne, 0) => (default, &c0.target),
+            (BinaryOp::Ne, 1) => (&c0.target, default),
+            _ => return false,
+        };
+        if !match_target.args.is_empty() {
+            return false;
+        }
+        let mismatch_bool = bin == BinaryOp::Ne;
+        let expected_bin = if bin == BinaryOp::Eq {
+            BinaryOp::Eq
+        } else {
+            BinaryOp::Ne
+        };
+        let const_bool_of = |v: ValueId| -> Option<bool> {
+            match self.def_of(v)?.kind {
+                OpKind::Const(ConstTree::Scalar { bits, .. }) => Some(bits != 0),
+                _ => None,
+            }
+        };
+
+        #[derive(Clone, Copy, Eq, PartialEq)]
+        enum ExitKind {
+            Return,
+            GotoJoin(RBlockId),
+        }
+        let mismatch_exit = if !mismatch_target.args.is_empty() {
+            if mismatch_target.args.len() != 1
+                || const_bool_of(mismatch_target.args[0]) != Some(mismatch_bool)
+            {
+                return false;
+            }
+            ExitKind::GotoJoin(mismatch_target.block)
+        } else {
+            let mb = &self.func.blocks[mismatch_target.block];
+            if !mb.plain_ops.iter().all(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Const(_)
+                        | OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        }
+                )
+            }) {
+                return false;
+            }
+            match &mb.term {
+                RTerm::Return(Some(v)) if const_bool_of(*v) == Some(mismatch_bool) => {
+                    ExitKind::Return
+                }
+                RTerm::Goto(t)
+                    if t.args.len() == 1 && const_bool_of(t.args[0]) == Some(mismatch_bool) =>
+                {
+                    ExitKind::GotoJoin(t.block)
+                }
+                _ => return false,
+            }
+        };
+
+        // Match block must switch on `Discriminant(opt_a)` or `Discriminant(opt_b)` with
+        // separate `none_variant` and `some_variant` arms.
+        let mb = &self.func.blocks[match_target.block];
+        if !mb.plain_ops.iter().all(|op| {
+            matches!(
+                op.kind,
+                OpKind::Discriminant(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Deref(_)
+                    | OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+            )
+        }) {
+            return false;
+        }
+        let RTerm::Switch {
+            scrut,
+            cases: m_cases,
+            default: m_def,
+            ..
+        } = &mb.term
+        else {
+            return false;
+        };
+        let Some((sw_src, sw_ty)) = self.typeof_union_discr_source(*scrut) else {
+            return false;
+        };
+        if self.table.peeled(sw_ty) != enum_ty || (sw_src != src_a && sw_src != src_b) {
+            return false;
+        }
+        let mut none_bb: Option<RBlockId> = None;
+        let mut some_bb: Option<RBlockId> = None;
+        for c in m_cases {
+            if !c.target.args.is_empty() {
+                return false;
+            }
+            let Some(v_idx) = self.typeof_union_variant_for_discr(enum_ty, c.value) else {
+                return false;
+            };
+            if v_idx == none_variant {
+                none_bb = Some(c.target.block);
+            } else if v_idx == some_variant {
+                some_bb = Some(c.target.block);
+            } else {
+                return false;
+            }
+        }
+        if none_bb.is_none() && m_def.args.is_empty() {
+            none_bb = Some(m_def.block);
+        } else if some_bb.is_none() && m_def.args.is_empty() {
+            some_bb = Some(m_def.block);
+        }
+        let (Some(none_bb), Some(some_bb)) = (none_bb, some_bb) else {
+            return false;
+        };
+
+        // Verify `none_bb` purely yields `!mismatch_bool`.
+        let nb = &self.func.blocks[none_bb];
+        if !nb.plain_ops.iter().all(|op| {
+            matches!(
+                op.kind,
+                OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+            )
+        }) {
+            return false;
+        }
+        let none_yielded = match (&nb.term, mismatch_exit) {
+            (RTerm::Return(Some(v)), ExitKind::Return) => *v,
+            (RTerm::Goto(t), ExitKind::GotoJoin(join)) if t.block == join && t.args.len() == 1 => {
+                t.args[0]
+            }
+            _ => return false,
+        };
+        if const_bool_of(none_yielded) != Some(!mismatch_bool) {
+            return false;
+        }
+
+        // Helper: trace a value to the unwrapped `some_variant`/`some_field` payload of `src`.
+        let matches_unwrapped = |mut v: ValueId, src: TypeofUnionDiscrSrc| -> bool {
+            let mut saw_unwrap = false;
+            for _ in 0..8 {
+                if saw_unwrap {
+                    if let TypeofUnionDiscrSrc::Value(target) = src {
+                        if v == target {
+                            return true;
+                        }
+                    }
+                }
+                let Some(def) = self.def_of(v) else {
+                    return false;
+                };
+                match &def.kind {
+                    OpKind::Copy(inner) | OpKind::Move(inner) => v = *inner,
+                    OpKind::Field {
+                        base,
+                        variant,
+                        field,
+                    } if !saw_unwrap && *variant == Some(some_variant) && *field == some_field => {
+                        saw_unwrap = true;
+                        v = *base;
+                    }
+                    OpKind::Deref(ptr) => {
+                        if let TypeofUnionDiscrSrc::RefDeref(target_ptr) = src {
+                            if saw_unwrap && *ptr == target_ptr {
+                                return true;
+                            }
+                        }
+                        if let Some(pdef) = self.def_of(*ptr) {
+                            if let OpKind::BorrowView {
+                                root: Root::Value(base),
+                                path,
+                                mutable: false,
+                            } = &pdef.kind
+                            {
+                                if path.is_empty() {
+                                    v = *base;
+                                    continue;
+                                }
+                                if !saw_unwrap
+                                    && matches!(
+                                        path.as_slice(),
+                                        [
+                                            mires_jir_ssa::repr::Proj::Downcast { variant: dv },
+                                            mires_jir_ssa::repr::Proj::Field { field: pf, .. }
+                                        ] if *dv == some_variant && *pf == some_field
+                                    )
+                                {
+                                    saw_unwrap = true;
+                                    v = *base;
+                                    continue;
+                                }
+                                if !saw_unwrap
+                                    && matches!(
+                                        path.as_slice(),
+                                        [
+                                            mires_jir_ssa::repr::Proj::Deref,
+                                            mires_jir_ssa::repr::Proj::Downcast { variant: dv },
+                                            mires_jir_ssa::repr::Proj::Field { field: pf, .. }
+                                        ] if *dv == some_variant && *pf == some_field
+                                    )
+                                {
+                                    if let TypeofUnionDiscrSrc::RefDeref(target_ptr) = src {
+                                        if *base == target_ptr {
+                                            return true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                    _ => return false,
+                }
+            }
+            false
+        };
+
+        let sb = &self.func.blocks[some_bb];
+        if !sb.plain_ops.iter().all(|op| {
+            matches!(
+                op.kind,
+                OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Field { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::Deref(_)
+                    | OpKind::BorrowView { mutable: false, .. }
+                    | OpKind::Binary {
+                        op: BinaryOp::Eq | BinaryOp::Ne,
+                        ..
+                    }
+                    | OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+            ) || matches!(
+                &op.kind,
+                OpKind::Call {
+                    semantic: CallSemantic::Standard(
+                        StandardOperation::StrEq | StandardOperation::BstrEq
+                    ),
+                    ..
+                }
+            )
+        }) {
+            return false;
+        }
+
+        // Case 1: `some_bb` directly yields `unwrapped_a == unwrapped_b` (primitive or collapsed).
+        let direct_yielded = match (&sb.term, mismatch_exit) {
+            (RTerm::Return(Some(v)), ExitKind::Return) => Some(*v),
+            (RTerm::Goto(t), ExitKind::GotoJoin(join)) if t.block == join && t.args.len() == 1 => {
+                Some(t.args[0])
+            }
+            _ => None,
+        };
+        if let Some(y) = direct_yielded {
+            let Some(ydef) = self.def_of(y) else {
+                return false;
+            };
+            return match &ydef.kind {
+                OpKind::Binary {
+                    op: b,
+                    l: al,
+                    r: ar,
+                    ..
+                } if *b == expected_bin => {
+                    (matches_unwrapped(*al, src_a) && matches_unwrapped(*ar, src_b))
+                        || (matches_unwrapped(*al, src_b) && matches_unwrapped(*ar, src_a))
+                }
+                OpKind::Call {
+                    args,
+                    semantic: CallSemantic::Standard(std_op),
+                    ..
+                } if args.len() == 2
+                    && matches!(std_op, StandardOperation::StrEq | StandardOperation::BstrEq)
+                    && expected_bin == BinaryOp::Eq =>
+                {
+                    (matches_unwrapped(args[0], src_a) && matches_unwrapped(args[1], src_b))
+                        || (matches_unwrapped(args[0], src_b) && matches_unwrapped(args[1], src_a))
+                }
+                _ => false,
+            };
+        }
+
+        // Case 2: `some_bb` switches on an inner `TypeofUnion` `Discriminant(ua) == Discriminant(ub)`
+        // that itself guards a pure `PartialEq` diamond over `ua` and `ub` (e.g. `Option<Key>`).
+        let RTerm::Switch { scrut, .. } = sb.term else {
+            return false;
+        };
+        let Some(sdef) = self.def_of(scrut) else {
+            return false;
+        };
+        let OpKind::Binary {
+            op: inner_bin,
+            l: il,
+            r: ir,
+            ..
+        } = sdef.kind
+        else {
+            return false;
+        };
+        if inner_bin != expected_bin {
+            return false;
+        }
+        let Some((in_a, in_ty_a)) = self.typeof_union_discr_source(il) else {
+            return false;
+        };
+        let Some((in_b, in_ty_b)) = self.typeof_union_discr_source(ir) else {
+            return false;
+        };
+        let inner_ty = self.table.peeled(in_ty_a);
+        if inner_ty != self.table.peeled(in_ty_b) {
+            return false;
+        }
+        let Some(inner_tu) = self
+            .table
+            .enum_repr(inner_ty)
+            .and_then(|repr| repr.typeof_union())
+        else {
+            return false;
+        };
+        let unwrapped_match = (matches_unwrapped(in_a.val(), src_a)
+            && matches_unwrapped(in_b.val(), src_b))
+            || (matches_unwrapped(in_a.val(), src_b) && matches_unwrapped(in_b.val(), src_a));
+        unwrapped_match
+            && self.typeof_union_discr_cmp_guards_pure_eq(
+                scrut, inner_bin, in_a, in_b, inner_ty, inner_tu,
+            )
     }
 
     fn typeof_union_variant_for_discr(&self, enum_ty: TypeId, raw_case: u128) -> Option<u32> {
@@ -5677,6 +6213,576 @@ mod tests {
                     && !js_peq.contains("if (")
                     && !js_peq.contains("switch ("),
                 "disjoint non-float TypeofUnion PartialEq must collapse directly to `$v0 === $v1`:\n{js_peq}"
+            );
+
+            // LICM-hoisted `Discriminant(a)` in a loop with direct-branch `break f` mismatch
+            // (exact `preact` `find_matching_index` shape) fuses to `a === b` with zero `typeof`!
+            let mut bl = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 34,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_key, t_key, t_u32],
+                    result: t_bool,
+                },
+            );
+            let le = FuncBuilder::ENTRY;
+            let l_hdr = bl.block();
+            let l_match = bl.block();
+            let l_join = bl.block();
+            let l_hit = bl.block();
+            let l_miss = bl.block();
+            let la = bl.param(t_key, origin);
+            let lb = bl.param(t_key, origin);
+            let ln = bl.param(t_u32, origin);
+            // Hoisted out of the loop!
+            let lda_hoisted = bl.op(le, OpKind::Discriminant(la), t_discr, origin);
+            let lc0 = bl.op(
+                le,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                origin,
+            );
+            let lc1 = bl.op(
+                le,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                origin,
+            );
+            let li = bl.block_param(l_hdr, t_u32, origin);
+            bl.terminate(le, RTerm::Goto(BlockTarget::new(l_hdr, vec![lc0])));
+
+            let ldb = bl.op(l_hdr, OpKind::Discriminant(lb), t_discr, origin);
+            let lcmp = bl.op(
+                l_hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: lda_hoisted,
+                    r: ldb,
+                    ty: t_discr,
+                },
+                t_bool,
+                origin,
+            );
+            bl.terminate(
+                l_hdr,
+                RTerm::Switch {
+                    scrut: lcmp,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::bare(0, l_miss)],
+                    default: BlockTarget::bare(l_match),
+                },
+            );
+            let l_num = bl.block();
+            let l_flag = bl.block();
+            bl.terminate(
+                l_match,
+                RTerm::Switch {
+                    scrut: lda_hoisted,
+                    scrut_ty: t_discr,
+                    cases: vec![SwitchCase::bare(0, l_num)],
+                    default: BlockTarget::bare(l_flag),
+                },
+            );
+            let lna = bl.op(
+                l_num,
+                OpKind::Field {
+                    base: la,
+                    variant: Some(0),
+                    field: 0,
+                },
+                t_u32,
+                origin,
+            );
+            let lnb = bl.op(
+                l_num,
+                OpKind::Field {
+                    base: lb,
+                    variant: Some(0),
+                    field: 0,
+                },
+                t_u32,
+                origin,
+            );
+            let lneq = bl.op(
+                l_num,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: lna,
+                    r: lnb,
+                    ty: t_u32,
+                },
+                t_bool,
+                origin,
+            );
+            bl.terminate(l_num, RTerm::Goto(BlockTarget::new(l_join, vec![lneq])));
+            let lfa = bl.op(
+                l_flag,
+                OpKind::Field {
+                    base: la,
+                    variant: Some(1),
+                    field: 0,
+                },
+                t_bool,
+                origin,
+            );
+            let lfb = bl.op(
+                l_flag,
+                OpKind::Field {
+                    base: lb,
+                    variant: Some(1),
+                    field: 0,
+                },
+                t_bool,
+                origin,
+            );
+            let lfeq = bl.op(
+                l_flag,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: lfa,
+                    r: lfb,
+                    ty: t_bool,
+                },
+                t_bool,
+                origin,
+            );
+            bl.terminate(l_flag, RTerm::Goto(BlockTarget::new(l_join, vec![lfeq])));
+
+            let l_joined = bl.block_param(l_join, t_bool, origin);
+            bl.terminate(
+                l_join,
+                RTerm::Switch {
+                    scrut: l_joined,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::bare(1, l_hit)],
+                    default: BlockTarget::bare(l_miss),
+                },
+            );
+            let l_true = bl.op(
+                l_hit,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W8,
+                }),
+                t_bool,
+                origin,
+            );
+            bl.terminate(l_hit, RTerm::Return(Some(l_true)));
+
+            let l_next = bl.op(
+                l_miss,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: li,
+                    r: lc1,
+                    ty: t_u32,
+                },
+                t_u32,
+                origin,
+            );
+            let l_more = bl.op(
+                l_miss,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: l_next,
+                    r: ln,
+                    ty: t_u32,
+                },
+                t_bool,
+                origin,
+            );
+            let l_done = bl.block();
+            bl.terminate(
+                l_miss,
+                RTerm::Switch {
+                    scrut: l_more,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::new(1, BlockTarget::new(l_hdr, vec![l_next]))],
+                    default: BlockTarget::bare(l_done),
+                },
+            );
+            let l_false = bl.op(
+                l_done,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W8,
+                }),
+                t_bool,
+                origin,
+            );
+            bl.terminate(l_done, RTerm::Return(Some(l_false)));
+
+            let js_licm = lower_func("tu_licm_loop_eq", &interns, bl.finish(), &clean);
+            let loop_body = js_licm
+                .split("for (;;)")
+                .nth(1)
+                .expect("tu_licm_loop_eq must emit a loop");
+            assert!(
+                loop_body.contains("$v0 === $v1")
+                    && !loop_body.contains("typeof")
+                    && !loop_body.contains("? 0 : 1")
+                    && !loop_body.contains("switch"),
+                "LICM-hoisted Discriminant in loop with direct-branch mismatch must fuse loop body to `$v0 === $v1` without `typeof`/`? 0 : 1`/`switch`:\n{js_licm}"
+            );
+
+            // `NullNiche(TypeofUnion(u32, bool))` PartialEq fuses to `$v0 === $v1`, while
+            // `NullNiche(TypeofUnion(f64, bool))` and standalone discriminant eq MUST fail closed!
+            let s_opt = interns.intern_str("Option");
+            let s_none = interns.intern_str("None");
+            let s_some = interns.intern_str("Some");
+            let t_opt_key = TypeId(40);
+            let t_opt_f64_key = TypeId(41);
+            let mk_opt = |id: TypeId, hash: u64, inner: TypeId| TypeDescriptor {
+                id,
+                name: Some(s_opt),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: hash,
+                    },
+                    args: vec![inner],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: s_none,
+                                logical_discr: 0,
+                                fields: IndexVec::new(),
+                            },
+                            VariantDescriptor {
+                                name: s_some,
+                                logical_discr: 1,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: inner,
+                                    offset: 0,
+                                }]),
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::None,
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    is_indirect: false,
+                    needs_clone: false,
+                    shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                    ..JsFacts::plain(id)
+                },
+            };
+            interns.types.insert(mk_opt(t_opt_key, 40, t_key));
+            interns.types.insert(mk_opt(t_opt_f64_key, 41, t_key_f64));
+            for opt_ty in [t_opt_key, t_opt_f64_key] {
+                interns.types.set_specialized_enum_repr(
+                    opt_ty,
+                    SpecializedEnumRepr::NullNiche {
+                        none_variant: VariantIdx(0),
+                        some_variant: VariantIdx(1),
+                    },
+                );
+            }
+            assert!(
+                crate::lower::js::rvalue::null_niche_of_disjoint_non_float_primitives(
+                    &interns.types,
+                    t_opt_key,
+                    false,
+                )
+                .is_some()
+            );
+            assert!(
+                crate::lower::js::rvalue::null_niche_of_disjoint_non_float_primitives(
+                    &interns.types,
+                    t_opt_f64_key,
+                    false,
+                )
+                .is_none(),
+                "NullNiche(TypeofUnion(f64, bool)) must fail closed (NaN/-0)"
+            );
+
+            // Positive: full `Option<Key>` PartialEq diamond emits `$v0 === $v1` directly!
+            let mut bo = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 42,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_opt_key, t_opt_key],
+                    result: t_bool,
+                },
+            );
+            let oe = FuncBuilder::ENTRY;
+            let o_match = bo.block();
+            let o_none = bo.block();
+            let o_some = bo.block();
+            let o_false = bo.block();
+            let o_join = bo.block();
+            let o_inner_match = bo.block();
+            let o_inner_num = bo.block();
+            let o_inner_flag = bo.block();
+            let o_inner_false = bo.block();
+            let oa = bo.param(t_opt_key, origin);
+            let ob = bo.param(t_opt_key, origin);
+            let oda = bo.op(oe, OpKind::Discriminant(oa), t_discr, origin);
+            let odb = bo.op(oe, OpKind::Discriminant(ob), t_discr, origin);
+            let oeq = bo.op(
+                oe,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: oda,
+                    r: odb,
+                    ty: t_discr,
+                },
+                t_bool,
+                origin,
+            );
+            bo.terminate(
+                oe,
+                RTerm::Switch {
+                    scrut: oeq,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::bare(0, o_false)],
+                    default: BlockTarget::bare(o_match),
+                },
+            );
+            bo.terminate(
+                o_match,
+                RTerm::Switch {
+                    scrut: oda,
+                    scrut_ty: t_discr,
+                    cases: vec![SwitchCase::bare(0, o_none)],
+                    default: BlockTarget::bare(o_some),
+                },
+            );
+            let o_true = bo.op(
+                o_none,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W8,
+                }),
+                t_bool,
+                origin,
+            );
+            bo.terminate(o_none, RTerm::Goto(BlockTarget::new(o_join, vec![o_true])));
+            let o_cf = bo.op(
+                o_false,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W8,
+                }),
+                t_bool,
+                origin,
+            );
+            bo.terminate(o_false, RTerm::Goto(BlockTarget::new(o_join, vec![o_cf])));
+
+            let ua = bo.op(
+                o_some,
+                OpKind::Field {
+                    base: oa,
+                    variant: Some(1),
+                    field: 0,
+                },
+                t_key,
+                origin,
+            );
+            let ub = bo.op(
+                o_some,
+                OpKind::Field {
+                    base: ob,
+                    variant: Some(1),
+                    field: 0,
+                },
+                t_key,
+                origin,
+            );
+            let uda = bo.op(o_some, OpKind::Discriminant(ua), t_discr, origin);
+            let udb = bo.op(o_some, OpKind::Discriminant(ub), t_discr, origin);
+            let ueq = bo.op(
+                o_some,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: uda,
+                    r: udb,
+                    ty: t_discr,
+                },
+                t_bool,
+                origin,
+            );
+            bo.terminate(
+                o_some,
+                RTerm::Switch {
+                    scrut: ueq,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::bare(0, o_inner_false)],
+                    default: BlockTarget::bare(o_inner_match),
+                },
+            );
+            let o_icf = bo.op(
+                o_inner_false,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W8,
+                }),
+                t_bool,
+                origin,
+            );
+            bo.terminate(
+                o_inner_false,
+                RTerm::Goto(BlockTarget::new(o_join, vec![o_icf])),
+            );
+            bo.terminate(
+                o_inner_match,
+                RTerm::Switch {
+                    scrut: uda,
+                    scrut_ty: t_discr,
+                    cases: vec![SwitchCase::bare(0, o_inner_num)],
+                    default: BlockTarget::bare(o_inner_flag),
+                },
+            );
+            let una = bo.op(
+                o_inner_num,
+                OpKind::Field {
+                    base: ua,
+                    variant: Some(0),
+                    field: 0,
+                },
+                t_u32,
+                origin,
+            );
+            let unb = bo.op(
+                o_inner_num,
+                OpKind::Field {
+                    base: ub,
+                    variant: Some(0),
+                    field: 0,
+                },
+                t_u32,
+                origin,
+            );
+            let uneq = bo.op(
+                o_inner_num,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: una,
+                    r: unb,
+                    ty: t_u32,
+                },
+                t_bool,
+                origin,
+            );
+            bo.terminate(
+                o_inner_num,
+                RTerm::Goto(BlockTarget::new(o_join, vec![uneq])),
+            );
+            let ufa = bo.op(
+                o_inner_flag,
+                OpKind::Field {
+                    base: ua,
+                    variant: Some(1),
+                    field: 0,
+                },
+                t_bool,
+                origin,
+            );
+            let ufb = bo.op(
+                o_inner_flag,
+                OpKind::Field {
+                    base: ub,
+                    variant: Some(1),
+                    field: 0,
+                },
+                t_bool,
+                origin,
+            );
+            let ufeq = bo.op(
+                o_inner_flag,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: ufa,
+                    r: ufb,
+                    ty: t_bool,
+                },
+                t_bool,
+                origin,
+            );
+            bo.terminate(
+                o_inner_flag,
+                RTerm::Goto(BlockTarget::new(o_join, vec![ufeq])),
+            );
+            let o_res = bo.block_param(o_join, t_bool, origin);
+            bo.terminate(o_join, RTerm::Return(Some(o_res)));
+
+            let js_opt_peq = lower_func("null_niche_tu_partial_eq", &interns, bo.finish(), &clean);
+            assert!(
+                js_opt_peq.contains("$v0 === $v1") && !js_opt_peq.contains("typeof"),
+                "NullNiche(TypeofUnion(u32, bool)) PartialEq must fuse to `$v0 === $v1`:\n{js_opt_peq}"
+            );
+
+            // Negative: standalone `Discriminant(opt_a) == Discriminant(opt_b)` MUST NOT fuse
+            // to `$v0 === $v1` (`Some(1)` and `Some(2)` share the same discriminant!).
+            let mut bs = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 43,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_opt_key, t_opt_key],
+                    result: t_bool,
+                },
+            );
+            let se = FuncBuilder::ENTRY;
+            let sa = bs.param(t_opt_key, origin);
+            let sbv = bs.param(t_opt_key, origin);
+            let sda = bs.op(se, OpKind::Discriminant(sa), t_discr, origin);
+            let sdb = bs.op(se, OpKind::Discriminant(sbv), t_discr, origin);
+            let seq = bs.op(
+                se,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: sda,
+                    r: sdb,
+                    ty: t_discr,
+                },
+                t_bool,
+                origin,
+            );
+            bs.terminate(se, RTerm::Return(Some(seq)));
+            let js_opt_discr = lower_func("null_niche_discr_only", &interns, bs.finish(), &clean);
+            assert!(
+                !js_opt_discr.contains("$v0 === $v1") && js_opt_discr.contains("null"),
+                "standalone NullNiche discriminant eq must compare nullness, not `$v0 === $v1`:\n{js_opt_discr}"
             );
         }
     }

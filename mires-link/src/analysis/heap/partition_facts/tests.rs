@@ -461,11 +461,26 @@ fn wire_round_trip_and_fail_closed_corruption() {
         )]),
         slot_to_zst_edges: BTreeSet::from([(FieldSlotKey::Char, ZstKey::Unit)]),
         observed_slot_ptrs: BTreeSet::from([
-            FieldSlotKey::Adt(def_a),
+            FieldSlotKey::Adt(def_a, super::super::boxes::SlotArgKey::None),
+            FieldSlotKey::Adt(
+                def_a,
+                super::super::boxes::SlotArgKey::Adt(def_b, Some(def_c)),
+            ),
             FieldSlotKey::PtrStr,
             FieldSlotKey::PtrSlice,
             FieldSlotKey::PtrDyn,
-            FieldSlotKey::PtrAdt(def_b),
+            FieldSlotKey::PtrAdt(def_b, super::super::boxes::SlotArgKey::None),
+            FieldSlotKey::PtrAdt(
+                def_b,
+                super::super::boxes::SlotArgKey::Adt(def_a, Some(def_c)),
+            ),
+            FieldSlotKey::PtrAdt(
+                def_b,
+                super::super::boxes::SlotArgKey::Int(IntWidth::W32, false),
+            ),
+            FieldSlotKey::PtrAdt(def_b, super::super::boxes::SlotArgKey::Str),
+            FieldSlotKey::PtrAdt(def_b, super::super::boxes::SlotArgKey::Dyn(Some(def_c))),
+            FieldSlotKey::PtrAdt(def_b, super::super::boxes::SlotArgKey::Opaque),
             FieldSlotKey::PtrInt(IntWidth::W32, false),
             FieldSlotKey::PtrInt(IntWidth::W64, true),
             FieldSlotKey::PtrFloat(FloatWidth::F64),

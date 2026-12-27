@@ -259,6 +259,7 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
     //     slot-offset derefs (`u === 0 ? s : { $b, $o: ... + u }; v.$b[v.$o]` -> `B[O + u]`).
     changed |= crate::profile::time("post_opt.same_key", || {
         dce_copy::fold_identical_key_member_access(body, &local_names)
+            | dce_copy::cse_straight_line_index_loads(body, &local_names)
     });
     let slot_deref_changed = crate::profile::time("post_opt.slot_deref", || {
         dce_copy::fuse_local_slot_offset_derefs_with_slices(
@@ -318,7 +319,8 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
     // 3. Clean up dead pure expression statements, redundant entry `x = void 0;` assignments,
     //    and dead pure local assignments / single-write copies inside loops.
     changed |= crate::profile::time("post_opt.dead_pure_stmts", || {
-        dce_copy::drop_dead_pure_expr_stmts(body, &local_names)
+        dce_copy::propagate_straight_line_copy_chains(body, &local_names)
+            | dce_copy::drop_dead_pure_expr_stmts(body, &local_names)
             | dce_copy::drop_redundant_entry_undef_assigns(body, &uninit_locals)
     });
     let mut ran_post_fold = false;
@@ -361,6 +363,11 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
     if (slot_deref_changed || hoisted || post_licm_slot_changed) && !ran_post_fold {
         changed |= crate::profile::time("post_opt.fold_post_licm", || {
             fold::fold_stmt_list_with_slices(body, &local_names, None, &slice_facts.descriptors)
+        });
+    }
+    if hoisted || post_licm_slot_changed {
+        changed |= crate::profile::time("post_opt.same_key_post_licm", || {
+            dce_copy::cse_straight_line_index_loads(body, &local_names)
         });
     }
     changed |= crate::profile::time("post_opt.ephemeral_box", || {

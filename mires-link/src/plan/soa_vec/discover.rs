@@ -1969,9 +1969,11 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V: Re
         return;
     }
 
-    // 2d. Disqualify any candidate mentioned in `SliceSort` / `SliceSortCmp` bodies.
+    // 2d. Disqualify any candidate whose container/slice/array/pointer representation appears in
+    //     `SliceSort` / `SliceSortCmp` bodies. By-value `T` (e.g. an unrelated `(usize, usize)`
+    //     local inside a sort of `&mut [Other]`) keeps its canonical JS tuple/object shape.
     for (name, func, types) in slice_sort_fns {
-        state.disqualify_func_mentions(name, func, types, "slice_sort_body");
+        state.disqualify_func_container_or_ptr_mentions(name, func, types, "slice_sort_body");
         if state.candidates.is_empty() {
             return;
         }

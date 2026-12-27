@@ -738,7 +738,7 @@ fn prune_constant_cfg_tracked(func: &mut FuncMut<'_>, table: &TypeTable) -> bool
             .has(OpPresence::NON_ENTRY_PARAMS)
         {
             round |= cache.record_ops(
-                cleanup::remove_trivial_params(func, table, true, &mut scratch),
+                cleanup::remove_trivial_params(func, table, true, &mut cfg, &mut scratch),
                 OpPresence::SCALAR_CONST
                     | OpPresence::CONST_COMPOUND
                     | OpPresence::ENUM_CTOR
@@ -1238,6 +1238,7 @@ fn run_dce_round_folds(
             let step = copy_elide::elide_redundant_copies_with(
                 func,
                 table,
+                interns,
                 ctx.cfg,
                 ctx.scratch,
                 ctx.fresh_cache,
@@ -1319,6 +1320,23 @@ fn run_dce_round_folds(
             && p.has(OpPresence::ENUM_CTOR)
         {
             let step = jump_thread::thread_variant_switches(
+                func,
+                table,
+                ctx.witnesses,
+                ctx.cfg,
+                ctx.cache,
+            );
+            if step {
+                cfg_mutated = true;
+            }
+            round |= ctx.cache.record_ops(step, OpPresence::NON_ENTRY_PARAMS);
+        }
+        let p = ctx.cache.presence(func, table);
+        if p.has(OpPresence::SWITCH)
+            && p.has(OpPresence::NON_ENTRY_PARAMS)
+            && p.has(OpPresence::SCALAR_CONST)
+        {
+            let step = jump_thread::thread_constant_param_switches(
                 func,
                 table,
                 ctx.witnesses,
@@ -1465,6 +1483,7 @@ pub(crate) fn run_scoped_with_workspace_and_interns_tracked(
                         func,
                         table,
                         ctx.policy.fold_constant_params,
+                        ctx.cfg,
                         ctx.scratch,
                     ),
                     OpPresence::SCALAR_CONST

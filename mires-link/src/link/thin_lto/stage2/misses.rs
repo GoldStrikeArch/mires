@@ -915,13 +915,28 @@ impl<'a> ThinLtoMissRunner<'a> {
             if utf16_plan.enabled {
                 work.eff_heap.snapshot.heap.set_utf16_str_enabled(true);
                 if PassConfig::from_opts(self.opts).native_representations() {
-                    let repr_live = crate::analysis::heap::filter_live_for_repr(
+                    let mut repr_live = crate::analysis::heap::filter_live_for_repr(
                         self.table,
                         &all_refs,
                         &self.live,
                         self.opts,
                         &work.eff_heap.snapshot.heap,
                     );
+                    // Preserve already-committed `repr` items that Phase O (`inline`,
+                    // `prune_drops`, `react_memo`) made unreachable from root SSA bodies so
+                    // `plan_and_commit_post_o` does not drop them and trigger a false rollback.
+                    for name in repr
+                        .bodies
+                        .keys()
+                        .chain(repr.ssa_bodies.keys())
+                        .chain(repr.noop_drop_glues.iter())
+                        .chain(repr.rc_cell_ops.keys())
+                        .chain(repr.map_inline_ops.keys())
+                    {
+                        if self.live.contains(name) {
+                            repr_live.insert(name.clone());
+                        }
+                    }
                     let repr_cx = crate::plan::native_types::ReprCx {
                         opts: self.opts,
                         drop_glue: &work.drop_glue_index,
@@ -931,7 +946,22 @@ impl<'a> ThinLtoMissRunner<'a> {
                         self.table, &all_refs, &repr_live, &repr_cx, repr,
                     );
                     if !repr.is_compatible_post_o_upgrade(&new_repr) {
-                        work.eff_heap.snapshot.heap.disable_utf16_str();
+                        if crate::analysis::utf16_str::repr_needs_utf16_str_upgrade(
+                            self.table,
+                            repr,
+                            &utf16_plan,
+                        ) {
+                            if crate::analysis::utf16_str::debug_enabled() {
+                                eprintln!(
+                                    "[utf16_str] rolled back: incompatible post-O repr upgrade with [u16] repr deps"
+                                );
+                            }
+                            work.eff_heap.snapshot.heap.disable_utf16_str();
+                        } else if crate::analysis::utf16_str::debug_enabled() {
+                            eprintln!(
+                                "[utf16_str] kept prior repr (no [u16] repr deps) after post-O repr mismatch"
+                            );
+                        }
                     } else {
                         let new_ssa: Vec<(JsName, VerifiedFunc<PreAbi>)> = new_repr
                             .ssa_bodies

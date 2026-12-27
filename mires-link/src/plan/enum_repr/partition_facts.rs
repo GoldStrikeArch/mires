@@ -54,15 +54,15 @@ use super::scan::{
     bits_to_flags, classify_opaque_host_intrinsic, collect_identity_mutated_local_types,
     collect_interns_enum_key_shapes, collect_interns_map_entry_options, compute_local_only_deref,
     flags_to_bits, is_host_opaque_boundary, is_offered_typed_alloc_hook, is_offered_vec_drop_item,
-    is_representation_opaque_runtime, reachable_mir_blocks, scan_tagged_int_call_intrinsic,
-    scan_tagged_int_cast, scan_tagged_int_ref_place, OpaqueHostMarker, RefPlaceMode,
-    TaggedIntScanSink,
+    is_representation_opaque_runtime, nullable_extern_option_inner, reachable_mir_blocks,
+    scan_tagged_int_call_intrinsic, scan_tagged_int_cast, scan_tagged_int_ref_place,
+    OpaqueHostMarker, RefPlaceMode, TaggedIntScanSink,
 };
 use super::universe::{apply_newtype_erasures_in, TypeLookup, TypeLookupMut, TypeUniverse};
 use super::EnumReprPlan;
 
 /// Wire schema version embedded in [`PartitionReprFacts::to_wire_bytes`].
-pub const PARTITION_REPR_FACTS_SCHEMA: u32 = 8;
+pub const PARTITION_REPR_FACTS_SCHEMA: u32 = 9;
 
 /// One step of a `ConstTree::StaticField` / `StaticSlice` path with crate-local `StrId`s resolved
 /// to plain field names.
@@ -1968,7 +1968,23 @@ where
             for arg in &call.arguments {
                 self.seed_closure(arg.ty, TypeEscapeFlags::HOST_BOUNDARY, interns);
             }
-            self.seed_closure(call.destination.ty, TypeEscapeFlags::HOST_BOUNDARY, interns);
+            if item_is_offered {
+                if let Some(inner) = nullable_extern_option_inner(
+                    host_payload,
+                    call.destination.ty,
+                    local,
+                    &self.empty_global,
+                    interns,
+                ) {
+                    self.record_sig_edges(interns);
+                    self.mark_peeled_direct(call.destination.ty, TypeEscapeFlags::EXPORTED);
+                    self.seed_closure(inner, TypeEscapeFlags::HOST_BOUNDARY, interns);
+                } else {
+                    self.seed_closure(call.destination.ty, TypeEscapeFlags::HOST_BOUNDARY, interns);
+                }
+            } else {
+                self.seed_closure(call.destination.ty, TypeEscapeFlags::HOST_BOUNDARY, interns);
+            }
             if let Some(host) = host_payload {
                 for (_, helper) in host.helpers() {
                     if let Some(helper_name) = self.item_name_by_id(&helper.item) {

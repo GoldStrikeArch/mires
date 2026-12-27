@@ -380,6 +380,7 @@ pub(super) fn build_large_enum_clone_lowering(
             split_i64_fields: plans.split_i64_fields,
             soa: None,
             native_map_iters: None,
+            committed_collections: plans.committed_collections,
             string_capacity_observed: plans.string_capacity_observed,
         };
         let cx = CloneCx {
@@ -493,6 +494,7 @@ pub(super) fn build_large_enum_clone_lowering(
                             split_i64_fields: plans.split_i64_fields,
                             soa: None,
                             native_map_iters: None,
+                            committed_collections: plans.committed_collections,
                             string_capacity_observed: plans.string_capacity_observed,
                         },
                     )
@@ -682,6 +684,7 @@ pub fn needed_enum_clone_lowerings_with_pod_flat(
             split_i64_fields: None,
             soa: None,
             native_map_iters: None,
+            committed_collections: None,
             string_capacity_observed: None,
         },
     )

@@ -98,12 +98,142 @@ pub(crate) fn install_utf16_str_stub_bodies<F: Borrow<Func>>(
     }
 }
 
+/// Returns `true` when any decision already committed in `repr` depends on
+/// `HeapPlan::utf16_str_enabled` (so enabling `Utf16StrPlan` requires a compatible post-O
+/// `plan_and_commit_post_o` upgrade), or when any referenced item/type cannot be resolved
+/// (fail closed).
+///
+/// Dependencies across `plan::native_types`, `plan::rc_cell`, and `lower::semantic_ops::map`:
+/// - `Rc<[u16], Global>` / `Arc<[u16], Global>` (`is_u16_rc_slice_ty`), which `rc_cell` and
+///   `native_rc` yield to `Utf16StrPlan` once enabled;
+/// - committed native collections whose key type (`args[0]`) mentions any `[u16]` container or
+///   `EncodeUtf16`, or whose value type (`args[1]`) is a `[u16]` slice/box/rc handle or mentions
+///   `Rc<[u16]>` / `Arc<[u16]>`;
+/// - non-noop `DropGlue` bodies in `repr.bodies` (not in `repr.noop_drop_glues` and not in
+///   `utf16_plan.noop_u16_drops`) whose dropped type mentions a `[u16]` container or `EncodeUtf16`.
+pub(crate) fn repr_needs_utf16_str_upgrade(
+    table: &BTreeMap<JsName, LinkItem>,
+    repr: &ReprOutcome,
+    utf16_plan: &Utf16StrPlan,
+) -> bool {
+    let ty_mentions_u16_rc_slice = |types: &TypeTable, root: TypeId| {
+        ty_contains_matching(types, root, |ty| is_u16_rc_slice_ty(types, ty))
+    };
+
+    for name in repr
+        .bodies
+        .keys()
+        .chain(repr.ssa_bodies.keys())
+        .chain(repr.rc_cell_ops.keys())
+        .chain(repr.map_inline_ops.keys())
+    {
+        let Some(item) = table.get(name) else {
+            return true;
+        };
+        let Some(interns) = item.jir.interns() else {
+            return true;
+        };
+        let types = &interns.types;
+        if let Some(sig) = item.jir.fn_signature() {
+            if sig
+                .arguments
+                .iter()
+                .copied()
+                .chain(std::iter::once(sig.result))
+                .any(|ty| ty_mentions_u16_rc_slice(types, ty))
+            {
+                return true;
+            }
+        }
+        if repr.bodies.contains_key(name) {
+            if let Some(BodySemantic::DropGlue { ty, .. }) = item.jir.semantic() {
+                if ty_mentions_u16_rc_slice(types, ty) {
+                    return true;
+                }
+                if !repr.noop_drop_glues.contains(name)
+                    && !utf16_plan.noop_u16_drops.contains(name)
+                    && (ty_contains_u16_container(types, ty)
+                        || ty_contains_encode_utf16(types, interns, ty))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    let mut seen_tables: BTreeSet<TypeTableKey<'_>> = BTreeSet::new();
+    let mut distinct_interns: Vec<&Interns> = Vec::new();
+    for item in table.values() {
+        if let Some(interns) = item.jir.interns() {
+            if seen_tables.insert(TypeTableKey::of(&interns.types)) {
+                distinct_interns.push(interns);
+            }
+        }
+    }
+    let find_ty = |ty: TypeId| -> Option<&Interns> {
+        distinct_interns
+            .iter()
+            .copied()
+            .find(|interns| interns.types.get(ty).is_some())
+    };
+
+    for &map_ty in repr
+        .committed_collections()
+        .keys()
+        .chain(repr.committed_map_configs.keys())
+    {
+        let Some(interns) = find_ty(map_ty) else {
+            return true;
+        };
+        let types = &interns.types;
+        let Some(desc) = types.get(map_ty) else {
+            return true;
+        };
+        let TypeKind::Adt { args, .. } = &desc.kind else {
+            return true;
+        };
+        let Some(&key_ty) = args.first() else {
+            return true;
+        };
+        if ty_contains_u16_container(types, key_ty)
+            || ty_contains_encode_utf16(types, interns, key_ty)
+        {
+            return true;
+        }
+        if let Some(&val_ty) = args.get(1) {
+            if is_u16_shared_slice_ref(types, val_ty)
+                || is_u16_box_slice_ty(types, val_ty)
+                || ty_mentions_u16_rc_slice(types, val_ty)
+            {
+                return true;
+            }
+        }
+    }
+
+    for &ty in repr
+        .committed_rc_cell_types
+        .iter()
+        .chain(repr.committed_rcfree_types.iter())
+        .chain(repr.committed_rc_counted_types.iter())
+        .chain(repr.committed_native_types.iter())
+    {
+        let Some(interns) = find_ty(ty) else {
+            return true;
+        };
+        if ty_mentions_u16_rc_slice(&interns.types, ty) {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Env kill-switch (`MIRES_UTF16_STR=0|false|off|no` disables).
 pub fn env_enabled() -> bool {
     crate::env::read_bool_knob(crate::env::EnvKnob::Utf16Str) != Some(false)
 }
 
-fn debug_enabled() -> bool {
+pub(crate) fn debug_enabled() -> bool {
     crate::env::read_bool_knob(crate::env::EnvKnob::Utf16StrDebug) == Some(true)
 }
 
@@ -16724,6 +16854,535 @@ mod tests {
         assert!(
             chains_bad.illegal_reason.is_some(),
             "BorrowView into EncodeUtf16.chars through Map wrapper MUST fail closed"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs Rc, HashMap, and DropGlue repr fixtures verifying utf16_str_enabled upgrade detection and fail-closed checks"
+    )]
+    fn repr_needs_utf16_str_upgrade_discriminates_u16_deps_and_fails_closed() {
+        use crate::item::{ItemKind, ItemMap, LinkJir, Linkage};
+        use crate::lower::semantic_ops::map::{JsMapIterMode, JsMapValueMode, MapStorage};
+        use crate::lower::semantic_ops::MapLowerConfig;
+        use crate::plan::native_types::NativeBody;
+        use mires_object::item::{AllocatorProvider, OptimizationInfo};
+        use mires_object::jir::semantic::FnBody;
+        use mires_object::jir::summary::ItemSummary;
+        use mires_object::jir::types::FieldDescriptor;
+        use std::sync::Arc;
+
+        let mut interns = Interns::default();
+        let (u16_ty, _usize_ty, _bool_ty, slice_u16, _ref_slice_u16, _ptr_u16) =
+            make_u16_types(&mut interns);
+        let vec_u16 = TypeId(40);
+        let state_ty = TypeId(41);
+        let rc_state = TypeId(42);
+        let rc_slice_u16 = TypeId(43);
+        let string_ty = TypeId(44);
+        let map_str_state = TypeId(45);
+        let map_vec_u16 = TypeId(46);
+        let unit_ty = TypeId(47);
+
+        let s_vec = interns.intern_str("Vec");
+        let s_state = interns.intern_str("State");
+        let s_rc = interns.intern_str("Rc");
+        let s_str = interns.intern_str("String");
+        let s_map = interns.intern_str("HashMap");
+        let s_f0 = interns.intern_str("label");
+
+        interns.types.insert(mk_desc(
+            unit_ty,
+            TypeKind::Tuple(Vec::new()),
+            0,
+            false,
+            None,
+        ));
+        let mut vec_d = mk_desc(
+            vec_u16,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                args: vec![u16_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            12,
+            true,
+            None,
+        );
+        vec_d.name = Some(s_vec);
+        interns.types.insert(vec_d);
+
+        interns.types.insert(mk_desc(
+            state_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_state,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: vec_u16,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            12,
+            true,
+            None,
+        ));
+        let mk_rc = |id: TypeId, inner: TypeId| {
+            let mut d = mk_desc(
+                id,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 3,
+                    },
+                    args: vec![inner],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_rc,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Rc(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                4,
+                false,
+                None,
+            );
+            d.name = Some(s_rc);
+            d
+        };
+        interns.types.insert(mk_rc(rc_state, state_ty));
+        interns.types.insert(mk_rc(rc_slice_u16, slice_u16));
+        interns.types.insert(mk_desc(
+            string_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 4,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_str,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            12,
+            true,
+            None,
+        ));
+        let mk_map = |id: TypeId, k: TypeId, v: TypeId| {
+            mk_desc(
+                id,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 5,
+                    },
+                    args: vec![k, v],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_map,
+                        fields: IndexVec::new(),
+                        meta: StructMeta::default(),
+                    },
+                },
+                16,
+                true,
+                None,
+            )
+        };
+        interns
+            .types
+            .insert(mk_map(map_str_state, string_ty, state_ty));
+        interns.types.insert(mk_map(map_vec_u16, vec_u16, u16_ty));
+
+        let shared = Arc::new(interns);
+        let mk_item = |name: &str, hash: u64, semantic: BodySemantic| -> LinkItem {
+            let id = test_item(hash);
+            let summary = ItemSummary::synthetic_available(JsName::from(name), Some(id));
+            LinkItem {
+                name: JsName::new(name.to_owned()),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: String::new(),
+                crate_name: "test".to_owned(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: OptimizationInfo::default(),
+                allocator_provider: AllocatorProvider::Default,
+                jir: LinkJir::from_decoded(
+                    summary,
+                    Body::Function(FnBody {
+                        item: id,
+                        locals: IndexVec::new(),
+                        blocks: IndexVec::new(),
+                        semantic,
+                        signature: test_sig(vec![], unit_ty),
+                    }),
+                    crate::jir::origin::OriginTable::empty(mires_object::jir::interns::StrId(0)),
+                    Arc::clone(&shared),
+                ),
+            }
+        };
+
+        let n_drop_vec = JsName::new("drop_vec_u16".to_owned());
+        let n_drop_state = JsName::new("drop_state".to_owned());
+        let table = BTreeMap::from([
+            (
+                n_drop_vec.clone(),
+                mk_item(
+                    "drop_vec_u16",
+                    10,
+                    BodySemantic::DropGlue {
+                        ty: vec_u16,
+                        loop_bound: mires_object::jir::semantic::DropGlueLoop::General,
+                    },
+                ),
+            ),
+            (
+                n_drop_state.clone(),
+                mk_item(
+                    "drop_state",
+                    11,
+                    BodySemantic::DropGlue {
+                        ty: state_ty,
+                        loop_bound: mires_object::jir::semantic::DropGlueLoop::General,
+                    },
+                ),
+            ),
+        ]);
+        let noop_body = NativeBody {
+            parameters: vec!["p0".to_owned()],
+            statements: Vec::new(),
+        };
+        let utf16_plan = Utf16StrPlan {
+            enabled: true,
+            reachable: BTreeSet::new(),
+            noop_u16_drops: BTreeSet::from([n_drop_vec.clone()]),
+        };
+        let storage = MapStorage::JsMap {
+            values: JsMapValueMode::BoxedSlot,
+            iter: JsMapIterMode::Live,
+        };
+
+        // Positive: `Rc<StateWithVecU16>`, `HashMap<String, StateWithVecU16>`, and a `noop_u16_drops`
+        // `DropGlue(Vec<u16>)` have ZERO `utf16_str_enabled` repr dependencies -> `false`.
+        let mut repr_ok = ReprOutcome::default();
+        repr_ok.committed_rcfree_types.insert(rc_state);
+        repr_ok
+            .committed_map_configs
+            .insert(map_str_state, (storage, MapLowerConfig::default()));
+        repr_ok.bodies.insert(n_drop_vec, noop_body.clone());
+        assert!(
+            !repr_needs_utf16_str_upgrade(&table, &repr_ok, &utf16_plan),
+            "unrelated Rc<StateWithVecU16> + HashMap<String, StateWithVecU16> must NOT require repr upgrade"
+        );
+
+        // Negative 1: `Rc<[u16]>` committed to `rcfree` MUST require upgrade (`true`).
+        let mut repr_rc_u16 = ReprOutcome::default();
+        repr_rc_u16.committed_rcfree_types.insert(rc_slice_u16);
+        assert!(repr_needs_utf16_str_upgrade(
+            &table,
+            &repr_rc_u16,
+            &utf16_plan
+        ));
+
+        // Negative 2: `HashMap<Vec<u16>, u16>` key MUST require upgrade (`true`).
+        let mut repr_map_u16 = ReprOutcome::default();
+        repr_map_u16
+            .committed_map_configs
+            .insert(map_vec_u16, (storage, MapLowerConfig::default()));
+        assert!(repr_needs_utf16_str_upgrade(
+            &table,
+            &repr_map_u16,
+            &utf16_plan
+        ));
+
+        // Negative 3: non-noop `DropGlue(StateWithVecU16)` in `repr.bodies` MUST require upgrade.
+        let mut repr_drop_state = ReprOutcome::default();
+        repr_drop_state
+            .bodies
+            .insert(n_drop_state, noop_body.clone());
+        assert!(repr_needs_utf16_str_upgrade(
+            &table,
+            &repr_drop_state,
+            &utf16_plan
+        ));
+
+        // Negative 4 (fail closed): missing item in `table` MUST return `true`.
+        let mut repr_missing = ReprOutcome::default();
+        repr_missing
+            .bodies
+            .insert(JsName::new("missing_fn".to_owned()), noop_body);
+        assert!(repr_needs_utf16_str_upgrade(
+            &table,
+            &repr_missing,
+            &utf16_plan
+        ));
+    }
+
+    #[test]
+    fn encode_utf16_collect_readonly_stays_utf16_str_and_mut_slice_fails_closed() {
+        let mut interns = Interns::default();
+        let (u16_ty, usize_ty, _bool_ty, slice_u16, ref_slice_u16, _ptr_u16) =
+            make_u16_types(&mut interns);
+        let mut_slice_u16 = make_mut_ref_slice_u16(&mut interns, slice_u16);
+        let str_ty = TypeId(50);
+        let ref_str = TypeId(51);
+        let enc_ty = TypeId(52);
+        let vec_u16 = TypeId(53);
+        let ref_vec_u16 = TypeId(54);
+        let mut_vec_u16 = TypeId(55);
+
+        let s_vec = interns.intern_str("Vec");
+        let s_enc = interns.intern_str("EncodeUtf16");
+        let s_chars = interns.intern_str("chars");
+        let s_extra = interns.intern_str("extra");
+        let sym_enc = interns.intern_str("str::encode_utf16");
+        let sym_collect = interns.intern_str("vec_from_encode_utf16");
+        let sym_len = interns.intern_str("vec_len");
+        let sym_as_slice = interns.intern_str("vec_as_slice");
+        let sym_as_mut_slice = interns.intern_str("vec_as_mut_slice");
+
+        let mut str_d = mk_desc(str_ty, TypeKind::Str, 0, true, None);
+        str_d.layout = LayoutFacts::unknown(false);
+        interns.types.insert(str_d);
+        interns.types.insert(mk_desc(
+            ref_str,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: str_ty,
+            },
+            8,
+            false,
+            Some(PointerForm::Str),
+        ));
+        interns.types.insert(mk_desc(
+            enc_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 60,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_enc,
+                    fields: IndexVec::from(vec![
+                        mires_object::jir::types::FieldDescriptor {
+                            key: FieldKey::Name(s_chars),
+                            ty: ref_str,
+                            offset: 0,
+                        },
+                        mires_object::jir::types::FieldDescriptor {
+                            key: FieldKey::Name(s_extra),
+                            ty: u16_ty,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            16,
+            true,
+            None,
+        ));
+        let mut vec_d = mk_desc(
+            vec_u16,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 61,
+                },
+                args: vec![u16_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            12,
+            true,
+            None,
+        );
+        vec_d.name = Some(s_vec);
+        interns.types.insert(vec_d);
+        interns.types.insert(mk_desc(
+            ref_vec_u16,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: vec_u16,
+            },
+            4,
+            false,
+            Some(PointerForm::Thin),
+        ));
+        interns.types.insert(mk_desc(
+            mut_vec_u16,
+            TypeKind::Reference {
+                mutable: true,
+                pointee: vec_u16,
+            },
+            4,
+            false,
+            Some(PointerForm::Thin),
+        ));
+
+        // Positive: `s.encode_utf16().collect::<Vec<u16>>()` read via `.len()` and `.as_slice()`
+        // stays on `Utf16Str` (not demoted to `typed_array_u16_values` and zero illegal reasons).
+        let f_ro = {
+            let mut fb = FuncBuilder::new(test_item(70), test_sig(vec![ref_str], usize_ty));
+            let p_s = fb.param(ref_str, OriginId(0));
+            let e = FuncBuilder::ENTRY;
+            let enc = fb.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: test_item(71),
+                        link_name: sym_enc,
+                    },
+                    args: vec![p_s],
+                    semantic: CallSemantic::Standard(StandardOperation::StrEncodeUtf16),
+                    track_caller: CallerLocation::None,
+                },
+                enc_ty,
+                OriginId(0),
+            );
+            let vec_v = fb.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: test_item(72),
+                        link_name: sym_collect,
+                    },
+                    args: vec![enc],
+                    semantic: CallSemantic::Standard(StandardOperation::VecFromEncodeUtf16),
+                    track_caller: CallerLocation::None,
+                },
+                vec_u16,
+                OriginId(0),
+            );
+            let ref_v = fb.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(vec_v),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                ref_vec_u16,
+                OriginId(0),
+            );
+            let _sl = fb.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: test_item(73),
+                        link_name: sym_as_slice,
+                    },
+                    args: vec![ref_v],
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+                    track_caller: CallerLocation::None,
+                },
+                ref_slice_u16,
+                OriginId(0),
+            );
+            let len_v = fb.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: test_item(74),
+                        link_name: sym_len,
+                    },
+                    args: vec![ref_v],
+                    semantic: CallSemantic::Standard(StandardOperation::VecLen),
+                    track_caller: CallerLocation::None,
+                },
+                usize_ty,
+                OriginId(0),
+            );
+            fb.terminate(e, RTerm::Return(Some(len_v)));
+            fb.finish()
+        };
+        let chains_ro = analyze_func_utf16_chains(&f_ro, &interns.types, &interns);
+        assert!(
+            chains_ro.illegal_reason.is_none(),
+            "read-only encode_utf16().collect::<Vec<u16>>() must be legal under Utf16Str, got {:?}",
+            chains_ro.illegal_reason
+        );
+        assert!(
+            chains_ro.typed_array_u16_values.is_empty(),
+            "read-only encode_utf16().collect::<Vec<u16>>() must stay Utf16Str, not TypedArray(U16)"
+        );
+
+        // Negative: escaping `&mut [u16]` via `NativeVecAsMutSlice` MUST fail closed.
+        let f_mut = {
+            let mut fb =
+                FuncBuilder::new(test_item(75), test_sig(vec![mut_vec_u16], mut_slice_u16));
+            let p_v = fb.param(mut_vec_u16, OriginId(0));
+            let e = FuncBuilder::ENTRY;
+            let ms = fb.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: test_item(76),
+                        link_name: sym_as_mut_slice,
+                    },
+                    args: vec![p_v],
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutSlice),
+                    track_caller: CallerLocation::None,
+                },
+                mut_slice_u16,
+                OriginId(0),
+            );
+            fb.terminate(e, RTerm::Return(Some(ms)));
+            fb.finish()
+        };
+        let chains_mut = analyze_func_utf16_chains(&f_mut, &interns.types, &interns);
+        assert!(
+            chains_mut.illegal_reason.is_some(),
+            "escaping &mut [u16] from Vec<u16> MUST fail closed under Utf16Str"
         );
     }
 }

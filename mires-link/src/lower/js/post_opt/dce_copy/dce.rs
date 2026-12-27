@@ -1333,6 +1333,536 @@ pub(in super::super) fn collapse_overwritten_ephemeral_rt_box(
     changed
 }
 
+// =================================================================================================
+// Straight-line copy-chain propagation & dead pure copy cleanup (`select_unpredictable` chains)
+// =================================================================================================
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CopyEntry {
+    root: String,
+    /// `1` for direct `k = f`; `>= 2` for chained `p = k` (where `k -> f`).
+    depth: u8,
+}
+
+type CopyMap = HashMap<String, CopyEntry>;
+
+fn invalidate_copy_ident(copies: &mut CopyMap, ident: &str) {
+    copies.remove(ident);
+    copies.retain(|_, entry| entry.root != ident);
+}
+
+fn intersect_copy_maps(a: &CopyMap, b: &CopyMap) -> CopyMap {
+    let mut out = CopyMap::new();
+    for (k, v) in a {
+        if let Some(bv) = b.get(k) {
+            if bv.root == v.root {
+                out.insert(
+                    k.clone(),
+                    CopyEntry {
+                        root: v.root.clone(),
+                        depth: v.depth.min(bv.depth),
+                    },
+                );
+            }
+        }
+    }
+    out
+}
+
+fn copy_stmts_always_exit(stmts: &[Stmt]) -> bool {
+    matches!(
+        stmts.last(),
+        Some(Stmt::Return(_) | Stmt::Throw(_) | Stmt::Break(_) | Stmt::Continue(_))
+    )
+}
+
+struct CopyChainProp<'a> {
+    trackable: &'a HashSet<String>,
+    changed: bool,
+}
+
+impl CopyChainProp<'_> {
+    fn record_assign(&mut self, lhs: &str, rhs: &mut Expr, copies: &mut CopyMap, in_loop: bool) {
+        let chained_entry = if let Expr::Ident(src) = rhs {
+            if let Some(entry) = copies.get(src).cloned() {
+                if self.trackable.contains(lhs) && entry.root != lhs {
+                    *src = entry.root.clone();
+                    self.changed = true;
+                    Some(CopyEntry {
+                        root: entry.root,
+                        depth: entry.depth.saturating_add(1),
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            self.rewrite_expr(rhs, copies, in_loop);
+            None
+        };
+        invalidate_copy_ident(copies, lhs);
+        if let Some(entry) = chained_entry {
+            copies.insert(lhs.to_owned(), entry);
+        } else if self.trackable.contains(lhs) {
+            if let Expr::Ident(src) = rhs {
+                if src != lhs && self.trackable.contains(src) {
+                    copies.insert(
+                        lhs.to_owned(),
+                        CopyEntry {
+                            root: src.clone(),
+                            depth: 1,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn rewrite_expr(&mut self, expr: &mut Expr, copies: &mut CopyMap, in_loop: bool) {
+        match expr {
+            Expr::Ident(id) => {
+                // Inside loops, propagate all straight-line copies (`depth >= 1`). Outside loops,
+                // propagate multi-hop copy chains (`depth >= 2`, e.g. `k = f; p = k; r = o ? p : q`)
+                // while leaving deliberate single-hop bindings (`y = x; return [y, acc]`) intact.
+                if let Some(entry) = copies.get(id) {
+                    if in_loop || entry.depth >= 2 {
+                        *id = entry.root.clone();
+                        self.changed = true;
+                    }
+                }
+            }
+            Expr::Num(_)
+            | Expr::Str(_)
+            | Expr::Bool(_)
+            | Expr::Null
+            | Expr::Undefined
+            | Expr::BigInt(_)
+            | Expr::Arrow(..) => {}
+            Expr::Raw(_) => {
+                copies.clear();
+            }
+            Expr::Unary(_, inner) => self.rewrite_expr(inner, copies, in_loop),
+            Expr::Member(obj, _) => self.rewrite_expr(obj, copies, in_loop),
+            Expr::Index(obj, idx) => {
+                self.rewrite_expr(obj, copies, in_loop);
+                self.rewrite_expr(idx, copies, in_loop);
+            }
+            Expr::Binary(BinOp::And | BinOp::Or, l, r) => {
+                self.rewrite_expr(l, copies, in_loop);
+                let mut r_copies = copies.clone();
+                self.rewrite_expr(r, &mut r_copies, in_loop);
+                *copies = intersect_copy_maps(copies, &r_copies);
+            }
+            Expr::Binary(_, l, r) => {
+                self.rewrite_expr(l, copies, in_loop);
+                self.rewrite_expr(r, copies, in_loop);
+            }
+            Expr::Cond(c, t, e) => {
+                self.rewrite_expr(c, copies, in_loop);
+                let mut t_copies = copies.clone();
+                let mut e_copies = copies.clone();
+                self.rewrite_expr(t, &mut t_copies, in_loop);
+                self.rewrite_expr(e, &mut e_copies, in_loop);
+                *copies = intersect_copy_maps(&t_copies, &e_copies);
+            }
+            Expr::Assign(lhs, rhs) => match lhs {
+                AssignTarget::Ident(dst) => {
+                    self.record_assign(dst.as_str(), rhs, copies, in_loop);
+                }
+                AssignTarget::Member { object, .. } => {
+                    self.rewrite_expr(object, copies, in_loop);
+                    self.rewrite_expr(rhs, copies, in_loop);
+                }
+                AssignTarget::Index(obj, idx) => {
+                    self.rewrite_expr(obj, copies, in_loop);
+                    self.rewrite_expr(idx, copies, in_loop);
+                    self.rewrite_expr(rhs, copies, in_loop);
+                }
+            },
+            Expr::CompoundAssign(_, lhs, rhs) => match lhs {
+                AssignTarget::Ident(dst) => {
+                    self.rewrite_expr(rhs, copies, in_loop);
+                    invalidate_copy_ident(copies, dst);
+                }
+                AssignTarget::Member { object, .. } => {
+                    self.rewrite_expr(object, copies, in_loop);
+                    self.rewrite_expr(rhs, copies, in_loop);
+                }
+                AssignTarget::Index(obj, idx) => {
+                    self.rewrite_expr(obj, copies, in_loop);
+                    self.rewrite_expr(idx, copies, in_loop);
+                    self.rewrite_expr(rhs, copies, in_loop);
+                }
+            },
+            Expr::Seq(items) => {
+                for it in items {
+                    self.rewrite_expr(it, copies, in_loop);
+                }
+            }
+            Expr::Call(callee, args) | Expr::New(callee, args) => {
+                self.rewrite_expr(callee, copies, in_loop);
+                for arg in args {
+                    match arg {
+                        jsast::ArgOrElem::Value(e) | jsast::ArgOrElem::Spread(e) => {
+                            self.rewrite_expr(e, copies, in_loop);
+                        }
+                    }
+                }
+            }
+            Expr::Array(items) => {
+                for it in items {
+                    match it {
+                        jsast::ArgOrElem::Value(e) | jsast::ArgOrElem::Spread(e) => {
+                            self.rewrite_expr(e, copies, in_loop);
+                        }
+                    }
+                }
+            }
+            Expr::Object(entries) => {
+                for (_, v) in entries {
+                    self.rewrite_expr(v, copies, in_loop);
+                }
+            }
+        }
+    }
+
+    fn rewrite_stmts(&mut self, stmts: &mut [Stmt], copies: &mut CopyMap, in_loop: bool) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::FunctionDecl { .. }
+                | Stmt::Import { .. }
+                | Stmt::Comment(_)
+                | Stmt::Loc(_) => {}
+                Stmt::ExprStmt(e) => self.rewrite_expr(e, copies, in_loop),
+                Stmt::Return(opt) => {
+                    if let Some(e) = opt {
+                        self.rewrite_expr(e, copies, in_loop);
+                    }
+                    copies.clear();
+                }
+                Stmt::Throw(e) => {
+                    self.rewrite_expr(e, copies, in_loop);
+                    copies.clear();
+                }
+                Stmt::Break(_) | Stmt::Continue(_) => copies.clear(),
+                Stmt::Let(n, Some(rhs)) | Stmt::Const(n, rhs) => {
+                    self.record_assign(n.as_str(), rhs, copies, in_loop);
+                }
+                Stmt::Let(n, None) => invalidate_copy_ident(copies, n),
+                Stmt::Lets(decls) => {
+                    for (n, init) in decls {
+                        if let Some(rhs) = init {
+                            self.record_assign(n.as_str(), rhs, copies, in_loop);
+                        } else {
+                            invalidate_copy_ident(copies, n);
+                        }
+                    }
+                }
+                Stmt::Block(b) => self.rewrite_stmts(b, copies, in_loop),
+                Stmt::If(cond, tb, eb) => {
+                    self.rewrite_expr(cond, copies, in_loop);
+                    let mut t_copies = copies.clone();
+                    let mut e_copies = copies.clone();
+                    self.rewrite_stmts(tb, &mut t_copies, in_loop);
+                    if let Some(e) = eb {
+                        self.rewrite_stmts(e, &mut e_copies, in_loop);
+                    }
+                    let t_exits = copy_stmts_always_exit(tb);
+                    let e_exits = eb.as_deref().is_some_and(copy_stmts_always_exit);
+                    *copies = match (t_exits, e_exits) {
+                        (true, true) => CopyMap::new(),
+                        (true, false) => e_copies,
+                        (false, true) => t_copies,
+                        (false, false) => intersect_copy_maps(&t_copies, &e_copies),
+                    };
+                }
+                Stmt::While(cond, b) => {
+                    copies.clear();
+                    let mut cond_c = CopyMap::new();
+                    self.rewrite_expr(cond, &mut cond_c, true);
+                    let mut body_c = CopyMap::new();
+                    self.rewrite_stmts(b, &mut body_c, true);
+                    copies.clear();
+                }
+                Stmt::LoopForever(b) => {
+                    copies.clear();
+                    let mut body_c = CopyMap::new();
+                    self.rewrite_stmts(b, &mut body_c, true);
+                    copies.clear();
+                }
+                Stmt::Labeled(_, inner) => {
+                    copies.clear();
+                    let mut inner_c = CopyMap::new();
+                    self.rewrite_stmts(std::slice::from_mut(inner.as_mut()), &mut inner_c, in_loop);
+                    copies.clear();
+                }
+                Stmt::Switch(disc, cases) => {
+                    self.rewrite_expr(disc, copies, in_loop);
+                    for case in cases {
+                        let mut case_c = CopyMap::new();
+                        self.rewrite_stmts(case.body_mut(), &mut case_c, in_loop);
+                    }
+                    copies.clear();
+                }
+                Stmt::TryCatch { body, handler, .. } => {
+                    copies.clear();
+                    let mut b_c = CopyMap::new();
+                    self.rewrite_stmts(body, &mut b_c, in_loop);
+                    let mut h_c = CopyMap::new();
+                    self.rewrite_stmts(handler, &mut h_c, in_loop);
+                    copies.clear();
+                }
+            }
+        }
+    }
+}
+
+fn visit_ident_reads_expr(expr: &Expr, mut f: impl FnMut(&str)) {
+    struct Reader<F>(F);
+    impl<F: FnMut(&str)> Visit for Reader<F> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Arrow(..) => {}
+                Expr::Ident(id) => (self.0)(id),
+                Expr::Assign(lhs, rhs) => {
+                    jsast::walk_assign_target(self, lhs);
+                    self.visit_expr(rhs);
+                }
+                Expr::CompoundAssign(_, lhs, rhs) => {
+                    if let AssignTarget::Ident(id) = lhs {
+                        (self.0)(id);
+                    } else {
+                        jsast::walk_assign_target(self, lhs);
+                    }
+                    self.visit_expr(rhs);
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    Reader(&mut f).visit_expr(expr);
+}
+
+fn strip_dead_pure_copy_assigns_in_block(
+    stmts: &mut Vec<Stmt>,
+    dead_locals: &HashSet<String>,
+    trackable: &HashSet<String>,
+    in_try_body: bool,
+) -> bool {
+    let mut changed = false;
+    // Recurse into child blocks first.
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            Stmt::FunctionDecl { .. } => {}
+            Stmt::Block(b) | Stmt::While(_, b) | Stmt::LoopForever(b) => {
+                changed |=
+                    strip_dead_pure_copy_assigns_in_block(b, dead_locals, trackable, in_try_body);
+            }
+            Stmt::If(_, tb, eb) => {
+                changed |=
+                    strip_dead_pure_copy_assigns_in_block(tb, dead_locals, trackable, in_try_body);
+                if let Some(e) = eb {
+                    changed |= strip_dead_pure_copy_assigns_in_block(
+                        e,
+                        dead_locals,
+                        trackable,
+                        in_try_body,
+                    );
+                }
+            }
+            Stmt::Labeled(_, inner) => {
+                let mut tmp = vec![std::mem::replace(inner.as_mut(), Stmt::Block(Vec::new()))];
+                changed |= strip_dead_pure_copy_assigns_in_block(
+                    &mut tmp,
+                    dead_locals,
+                    trackable,
+                    in_try_body,
+                );
+                **inner = if tmp.len() == 1 {
+                    tmp.pop().expect("single inner")
+                } else {
+                    Stmt::Block(tmp)
+                };
+            }
+            Stmt::Switch(_, cases) => {
+                for c in cases {
+                    changed |= strip_dead_pure_copy_assigns_in_block(
+                        c.body_mut(),
+                        dead_locals,
+                        trackable,
+                        in_try_body,
+                    );
+                }
+            }
+            Stmt::TryCatch { body, handler, .. } => {
+                changed |=
+                    strip_dead_pure_copy_assigns_in_block(body, dead_locals, trackable, true);
+                changed |= strip_dead_pure_copy_assigns_in_block(
+                    handler,
+                    dead_locals,
+                    trackable,
+                    in_try_body,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    // Backwards straight-line dead-overwrite + global-0-read + self-assign cleanup.
+    // Inside a `try` body, never drop overwritten-before-read assignments because an intervening
+    // throwing statement could transfer control to `catch` where the earlier value is live.
+    let mut overwritten: HashSet<String> = HashSet::new();
+    let mut keep = vec![true; stmts.len()];
+    for i in (0..stmts.len()).rev() {
+        let is_pure_dead_item = |expr: &Expr, overwritten: &HashSet<String>| -> bool {
+            let Expr::Assign(AssignTarget::Ident(dst), rhs) = expr else {
+                return false;
+            };
+            if !trackable.contains(dst) || !is_trivially_pure_rhs(rhs) {
+                return false;
+            }
+            if let Expr::Ident(src) = rhs.as_ref() {
+                if src == dst {
+                    return true;
+                }
+            }
+            dead_locals.contains(dst) || (!in_try_body && overwritten.contains(dst))
+        };
+        let update_overwritten_expr = |expr: &Expr, overwritten: &mut HashSet<String>| {
+            if let Expr::Assign(AssignTarget::Ident(dst), rhs) = expr {
+                if trackable.contains(dst) {
+                    overwritten.insert(dst.clone());
+                }
+                visit_ident_reads_expr(rhs, |r| {
+                    overwritten.remove(r);
+                });
+            } else {
+                visit_ident_reads_expr(expr, |r| {
+                    overwritten.remove(r);
+                });
+            }
+        };
+        match &mut stmts[i] {
+            Stmt::ExprStmt(e @ Expr::Assign(AssignTarget::Ident(_), _)) => {
+                if is_pure_dead_item(e, &overwritten) {
+                    keep[i] = false;
+                    changed = true;
+                } else {
+                    update_overwritten_expr(e, &mut overwritten);
+                }
+            }
+            Stmt::ExprStmt(Expr::Seq(items)) => {
+                let mut item_keep = vec![true; items.len()];
+                let mut dropped_any = false;
+                for j in (0..items.len()).rev() {
+                    if is_pure_dead_item(&items[j], &overwritten) {
+                        item_keep[j] = false;
+                        dropped_any = true;
+                    } else {
+                        update_overwritten_expr(&items[j], &mut overwritten);
+                    }
+                }
+                if dropped_any {
+                    changed = true;
+                    let mut kept_items = Vec::with_capacity(items.len());
+                    for (it, k) in std::mem::take(items).into_iter().zip(item_keep) {
+                        if k {
+                            kept_items.push(it);
+                        }
+                    }
+                    if kept_items.is_empty() {
+                        keep[i] = false;
+                    } else if kept_items.len() == 1 {
+                        stmts[i] = Stmt::ExprStmt(kept_items.pop().expect("sole item"));
+                    } else {
+                        *items = kept_items;
+                    }
+                }
+            }
+            Stmt::ExprStmt(e) => {
+                if matches!(e, Expr::Raw(_)) {
+                    overwritten.clear();
+                } else {
+                    visit_ident_reads_stmt(&stmts[i], |r| {
+                        overwritten.remove(r);
+                    });
+                }
+            }
+            _ => {
+                overwritten.clear();
+            }
+        }
+    }
+    if keep.iter().any(|&k| !k) {
+        let mut out = Vec::with_capacity(stmts.len());
+        for (s, k) in std::mem::take(stmts).into_iter().zip(keep) {
+            if k {
+                out.push(s);
+            }
+        }
+        *stmts = out;
+    }
+    changed
+}
+
+/// Propagates straight-line local-to-local copy chains (`k = f; l = j; p = k; q = l; r = o ? p : q`
+/// -> `r = o ? f : j`) across statements, `Expr::Seq`, and `if/else` joins (both inside and
+/// outside loops, including multi-write locals), then removes newly dead pure copy assignments.
+pub(in super::super) fn propagate_straight_line_copy_chains(
+    body: &mut Vec<Stmt>,
+    local_names: &HashSet<String>,
+) -> bool {
+    if local_names.is_empty() {
+        return false;
+    }
+    let rw = scan_local_rw_usage(body, Some(local_names));
+    if rw.has_raw {
+        return false;
+    }
+    let trackable: HashSet<String> = local_names
+        .iter()
+        .filter(|name| {
+            *name != "arguments"
+                && rw
+                    .usage
+                    .get(*name)
+                    .is_none_or(|u| !u.in_closure && !u.shadowed)
+        })
+        .cloned()
+        .collect();
+    if trackable.is_empty() {
+        return false;
+    }
+    let mut prop = CopyChainProp {
+        trackable: &trackable,
+        changed: false,
+    };
+    let mut copies = CopyMap::new();
+    prop.rewrite_stmts(body, &mut copies, false);
+    if !prop.changed {
+        return false;
+    }
+
+    let post_rw = scan_local_rw_usage(body, Some(&trackable));
+    if !post_rw.has_raw {
+        let dead_locals: HashSet<String> = post_rw
+            .usage
+            .iter()
+            .filter(|(_, u)| u.reads == 0 && u.writes > 0 && !u.in_closure && !u.shadowed)
+            .map(|(n, _)| n.clone())
+            .collect();
+        strip_dead_pure_copy_assigns_in_block(body, &dead_locals, &trackable, false);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1449,5 +1979,130 @@ mod tests {
             &params_this,
             &mut body_this
         ));
+    }
+
+    #[test]
+    fn propagate_straight_line_copy_chains_collapses_select_and_fails_closed() {
+        let run_prop = |params: &[&str], body: Vec<Stmt>| -> String {
+            let mut decl = Stmt::FunctionDecl {
+                name: "f".to_owned(),
+                params: params.iter().map(|s| (*s).to_owned()).collect(),
+                body,
+            };
+            if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
+                let (locals, _) = crate::lower::js::ast_util::collect_fn_locals(params, body);
+                propagate_straight_line_copy_chains(body, &locals);
+            }
+            jsast::stmt_to_string(&decl)
+        };
+
+        // 1. Positive: `k=f; l=j; p=k; q=l; r=o?p:q;` -> `r = o ? f : j;` with dead copies removed.
+        let js_chain = run_prop(
+            &["f", "j", "o"],
+            vec![
+                jsast::lets(vec![
+                    ("k".to_owned(), None),
+                    ("l".to_owned(), None),
+                    ("p".to_owned(), None),
+                    ("q".to_owned(), None),
+                    ("r".to_owned(), None),
+                ]),
+                jsast::assign_stmt(AssignTarget::ident("k"), jsast::id("f")),
+                jsast::assign_stmt(AssignTarget::ident("l"), jsast::id("j")),
+                jsast::assign_stmt(AssignTarget::ident("p"), jsast::id("k")),
+                jsast::assign_stmt(AssignTarget::ident("q"), jsast::id("l")),
+                jsast::assign_stmt(
+                    AssignTarget::ident("r"),
+                    jsast::cond(jsast::id("o"), jsast::id("p"), jsast::id("q")),
+                ),
+                Stmt::Return(Some(jsast::id("r"))),
+            ],
+        );
+        assert!(
+            js_chain.contains("r = o ? f : j;")
+                && !js_chain.contains("p =")
+                && !js_chain.contains("q =")
+                && !js_chain.contains("k =")
+                && !js_chain.contains("l ="),
+            "expected select_unpredictable copy chain collapsed cleanly:\n{js_chain}"
+        );
+
+        // 2. Positive: works inside `Expr::Seq` AND with multi-write locals inside a loop.
+        let js_seq = run_prop(
+            &["f", "j", "o", "cond"],
+            vec![
+                jsast::lets(vec![
+                    ("k".to_owned(), None),
+                    ("p".to_owned(), None),
+                    ("r".to_owned(), None),
+                ]),
+                Stmt::While(
+                    jsast::id("cond"),
+                    vec![
+                        Stmt::ExprStmt(jsast::seq(vec![
+                            jsast::assign(AssignTarget::ident("k"), jsast::id("f")),
+                            jsast::assign(AssignTarget::ident("p"), jsast::id("k")),
+                            jsast::assign(
+                                AssignTarget::ident("r"),
+                                jsast::cond(jsast::id("o"), jsast::id("p"), jsast::id("j")),
+                            ),
+                        ])),
+                        jsast::assign_stmt(AssignTarget::ident("k"), jsast::id("r")),
+                        Stmt::Return(Some(jsast::id("k"))),
+                    ],
+                ),
+            ],
+        );
+        assert!(
+            js_seq.contains("r = o ? f : j") && !js_seq.contains("p ="),
+            "expected Expr::Seq + multi-write copy chain collapsed:\n{js_seq}"
+        );
+
+        // 3. Negative: overwriting root source `f` before reading `k` MUST keep `k`.
+        let js_overwrite = run_prop(
+            &["f", "x"],
+            vec![
+                jsast::lets(vec![("k".to_owned(), None)]),
+                jsast::assign_stmt(AssignTarget::ident("k"), jsast::id("f")),
+                jsast::assign_stmt(AssignTarget::ident("f"), jsast::id("x")),
+                Stmt::Return(Some(jsast::id("k"))),
+            ],
+        );
+        assert!(
+            js_overwrite.contains("return k;") && js_overwrite.contains("k = f;"),
+            "overwriting source `f` must invalidate `k -> f` copy:\n{js_overwrite}"
+        );
+
+        // 4. Negative: inside a `try` body, an assignment overwritten after a throwing call MUST
+        //    NOT be dropped because `catch` observes the earlier value!
+        let js_try = run_prop(
+            &["f", "g", "o"],
+            vec![
+                jsast::lets(vec![
+                    ("k".to_owned(), None),
+                    ("p".to_owned(), None),
+                    ("r".to_owned(), None),
+                ]),
+                Stmt::TryCatch {
+                    body: vec![
+                        jsast::assign_stmt(AssignTarget::ident("k"), jsast::id("f")),
+                        jsast::assign_stmt(AssignTarget::ident("p"), jsast::id("k")),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("r"),
+                            jsast::cond(jsast::id("o"), jsast::id("p"), jsast::id("g")),
+                        ),
+                        jsast::expr_stmt(jsast::call(jsast::id("may_throw"), vec![])),
+                        jsast::assign_stmt(AssignTarget::ident("k"), jsast::id("g")),
+                    ],
+                    binding: "e".to_owned(),
+                    handler: vec![Stmt::Return(Some(jsast::id("k")))],
+                },
+                Stmt::Return(Some(jsast::id("r"))),
+            ],
+        );
+        assert!(
+            js_try.contains("k = f;") && js_try.contains("k = g;"),
+            "SOUNDNESS: assignment before throwing call in try body must NOT be dropped:\n{js_try}"
+        );
     }
 }
