@@ -10264,6 +10264,7 @@ struct BackwardDepGraph {
     mut_addr_taken_cells: Vec<bool>,
     escaped_cells: Vec<bool>,
     escaped_allocs: Vec<bool>,
+    escaped_ptr_vals: Vec<bool>,
     store_throughs: Vec<(ValueId, ValueId)>,
     deref_results: Vec<ValueId>,
 }
@@ -10327,6 +10328,7 @@ impl BackwardDepGraph {
         let mut val_addr_val: Vec<Option<ValueId>> = vec![None; n_vals];
         let mut val_ptr_parents: Vec<Vec<ValueId>> = vec![Vec::new(); n_vals];
         let mut val_def_is_fresh_alloc: Vec<bool> = vec![false; n_vals];
+        let mut val_is_const: Vec<bool> = vec![false; n_vals];
         let mut cell_stores: Vec<Vec<ValueId>> = vec![Vec::new(); n_cells];
         let mut mut_addr_taken_cells: Vec<bool> = vec![false; n_cells];
         let mut store_throughs: Vec<(ValueId, ValueId)> = Vec::new();
@@ -10512,8 +10514,12 @@ impl BackwardDepGraph {
                             }
                         }
                         OpKind::Deref(_) => deref_results.push(res),
-                        OpKind::Const(_)
-                        | OpKind::SetField { .. }
+                        OpKind::Const(_) => {
+                            if let Some(slot) = val_is_const.get_mut(ri) {
+                                *slot = true;
+                            }
+                        }
+                        OpKind::SetField { .. }
                         | OpKind::Discriminant(_)
                         | OpKind::SetDiscriminant { .. }
                         | OpKind::CellAlloc(_)
@@ -10631,6 +10637,7 @@ impl BackwardDepGraph {
 
         let mut escaped_cells = vec![false; n_cells];
         let mut escaped_allocs = vec![false; n_vals];
+        let mut escaped_ptr_vals = vec![false; n_vals];
 
         // Mark conservative pointer escapes so `propagate_back_str` only spares a `StoreThrough`
         // into a local `Cell` or fresh `GlobalAllocator` buffer when its pointer never escaped to
@@ -10638,6 +10645,7 @@ impl BackwardDepGraph {
         if !store_throughs.is_empty() {
             let mut cell_escape_seeds: Vec<ValueId> = Vec::new();
             let mut alloc_escape_seeds: Vec<ValueId> = Vec::new();
+            let mut ptr_escape_seeds: Vec<ValueId> = Vec::new();
             for block in &func.blocks {
                 for op in block.all_ops() {
                     match &op.kind {
@@ -10649,14 +10657,44 @@ impl BackwardDepGraph {
                         } => {
                             let is_safe_result_std =
                                 is_safe_result_std_call(func, interns, op, callee, args, semantic);
+                            let is_non_mutating_host_intr =
+                                matches!(semantic, CallSemantic::Host(_))
+                                    && matches!(
+                                        call_host_intrinsic(op, interns),
+                                        Some(
+                                            HostIntrinsic::Erase
+                                                | HostIntrinsic::Read
+                                                | HostIntrinsic::RawToJs
+                                                | HostIntrinsic::OpaqueToJs
+                                                | HostIntrinsic::RawFromJs
+                                                | HostIntrinsic::OpaqueFromJs
+                                                | HostIntrinsic::ArrLit
+                                                | HostIntrinsic::ObjLit
+                                                | HostIntrinsic::PropGet
+                                                | HostIntrinsic::PropSet
+                                                | HostIntrinsic::SlotGet
+                                                | HostIntrinsic::SlotSet
+                                                | HostIntrinsic::BoxNew
+                                                | HostIntrinsic::BoxVal
+                                                | HostIntrinsic::BoxRef
+                                                | HostIntrinsic::BoxMut
+                                                | HostIntrinsic::BoxTake
+                                                | HostIntrinsic::BoxDrop
+                                                | HostIntrinsic::BoxAlive
+                                        )
+                                    );
                             callee.for_each_use(|u| {
                                 cell_escape_seeds.push(u);
                                 alloc_escape_seeds.push(u);
+                                ptr_escape_seeds.push(u);
                             });
                             for &a in args {
                                 cell_escape_seeds.push(a);
                                 if !is_safe_result_std {
                                     alloc_escape_seeds.push(a);
+                                    if !is_non_mutating_host_intr {
+                                        ptr_escape_seeds.push(a);
+                                    }
                                 }
                             }
                         }
@@ -10666,9 +10704,11 @@ impl BackwardDepGraph {
                             if intr == IntrinsicId::CopyNonOverlapping && args.len() == 3 {
                                 cell_escape_seeds.push(args[0]);
                                 alloc_escape_seeds.push(args[0]);
+                                ptr_escape_seeds.push(args[0]);
                             } else if intr == IntrinsicId::WriteViaMove && args.len() == 2 {
                                 cell_escape_seeds.push(args[1]);
                                 alloc_escape_seeds.push(args[1]);
+                                ptr_escape_seeds.push(args[1]);
                             } else if matches!(intr_str, Some("offset" | "arith_offset"))
                                 && op.result.is_some()
                             {
@@ -10678,6 +10718,7 @@ impl BackwardDepGraph {
                                 for &a in args {
                                     cell_escape_seeds.push(a);
                                     alloc_escape_seeds.push(a);
+                                    ptr_escape_seeds.push(a);
                                 }
                             }
                         }
@@ -10685,12 +10726,14 @@ impl BackwardDepGraph {
                             for &a in args {
                                 cell_escape_seeds.push(a);
                                 alloc_escape_seeds.push(a);
+                                ptr_escape_seeds.push(a);
                             }
                         }
                         OpKind::NativeMap(m) => {
                             m.action.for_each_use(|u| {
                                 cell_escape_seeds.push(u);
                                 alloc_escape_seeds.push(u);
+                                ptr_escape_seeds.push(u);
                             });
                         }
                         OpKind::StoreThrough { v, .. }
@@ -10699,16 +10742,19 @@ impl BackwardDepGraph {
                         | OpKind::SpillWrite { v, .. } => {
                             cell_escape_seeds.push(*v);
                             alloc_escape_seeds.push(*v);
+                            ptr_escape_seeds.push(*v);
                         }
                         OpKind::Aggregate { fields, .. } => {
                             for &f in fields {
                                 cell_escape_seeds.push(f);
                                 alloc_escape_seeds.push(f);
+                                ptr_escape_seeds.push(f);
                             }
                         }
                         OpKind::Repeat { v, .. } => {
                             cell_escape_seeds.push(*v);
                             alloc_escape_seeds.push(*v);
+                            ptr_escape_seeds.push(*v);
                         }
                         OpKind::Const(_)
                         | OpKind::Copy(_)
@@ -10735,6 +10781,7 @@ impl BackwardDepGraph {
                     RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) => {
                         cell_escape_seeds.push(*v);
                         alloc_escape_seeds.push(*v);
+                        ptr_escape_seeds.push(*v);
                     }
                     RTerm::Goto(_)
                     | RTerm::Switch { .. }
@@ -10780,6 +10827,23 @@ impl BackwardDepGraph {
                     }
                 }
             }
+
+            let mut ptr_vis = vec![false; n_vals];
+            while let Some(v) = ptr_escape_seeds.pop() {
+                let vi = v.0 as usize;
+                if vi >= n_vals || ptr_vis[vi] {
+                    continue;
+                }
+                ptr_vis[vi] = true;
+                if !val_is_const.get(vi).copied().unwrap_or(false) {
+                    escaped_ptr_vals[vi] = true;
+                }
+                for &p in &val_ptr_parents[vi] {
+                    if !ptr_vis.get(p.0 as usize).copied().unwrap_or(true) {
+                        ptr_escape_seeds.push(p);
+                    }
+                }
+            }
         }
 
         Self {
@@ -10796,6 +10860,7 @@ impl BackwardDepGraph {
             mut_addr_taken_cells,
             escaped_cells,
             escaped_allocs,
+            escaped_ptr_vals,
             store_throughs,
             deref_results,
         }
@@ -11032,6 +11097,11 @@ impl BackwardDepGraph {
                 .deref_results
                 .iter()
                 .any(|&d| val_sens.get(d.0 as usize).copied().unwrap_or(false));
+            let any_escaped_ptr_sens = val_sens
+                .iter()
+                .zip(self.escaped_ptr_vals.iter())
+                .any(|(&vs, &esc)| vs && esc);
+            let any_opaque_alias_sens = any_mut_cell_sens || any_deref_sens || any_escaped_ptr_sens;
             let mut changed = false;
             for &(ptr, v) in &self.store_throughs {
                 if val_sens.get(v.0 as usize).copied().unwrap_or(true) {
@@ -11059,6 +11129,10 @@ impl BackwardDepGraph {
                         continue;
                     }
                     vis_stamp[ci] = stamp;
+                    if val_sens.get(ci).copied().unwrap_or(true) {
+                        is_sens = true;
+                        break;
+                    }
                     if let Some(Some(c)) = self.val_addr_cell.get(ci) {
                         saw_known_origin = true;
                         let cell_i = c.0 as usize;
@@ -11071,6 +11145,34 @@ impl BackwardDepGraph {
                         }
                         continue;
                     }
+                    if let Some(Some(c)) = self.val_load_cell.get(ci) {
+                        let cell_i = c.0 as usize;
+                        if cell_sens.get(cell_i).copied().unwrap_or(true)
+                            || (self.escaped_cells.get(cell_i).copied().unwrap_or(true)
+                                && any_deref_sens)
+                        {
+                            is_sens = true;
+                            break;
+                        }
+                        let stores = self
+                            .cell_stores
+                            .get(cell_i)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        if (stores.is_empty()
+                            || self
+                                .mut_addr_taken_cells
+                                .get(cell_i)
+                                .copied()
+                                .unwrap_or(true))
+                            && any_opaque_alias_sens
+                        {
+                            is_sens = true;
+                            break;
+                        }
+                        ptr_work.extend(stores.iter().copied());
+                        continue;
+                    }
                     if self
                         .val_def_is_fresh_alloc
                         .get(ci)
@@ -11078,10 +11180,7 @@ impl BackwardDepGraph {
                         .unwrap_or(false)
                     {
                         saw_known_origin = true;
-                        if val_sens.get(ci).copied().unwrap_or(true)
-                            || (self.escaped_allocs.get(ci).copied().unwrap_or(true)
-                                && any_deref_sens)
-                        {
+                        if self.escaped_allocs.get(ci).copied().unwrap_or(true) && any_deref_sens {
                             is_sens = true;
                             break;
                         }
@@ -11089,7 +11188,7 @@ impl BackwardDepGraph {
                     }
                     let parents = &self.val_ptr_parents[ci];
                     if parents.is_empty() {
-                        if any_mut_cell_sens || any_deref_sens {
+                        if any_opaque_alias_sens {
                             is_sens = true;
                             break;
                         }
@@ -11097,7 +11196,7 @@ impl BackwardDepGraph {
                         ptr_work.extend(parents.iter().copied());
                     }
                 }
-                if !is_sens && !saw_known_origin && (any_mut_cell_sens || any_deref_sens) {
+                if !is_sens && !saw_known_origin && any_opaque_alias_sens {
                     is_sens = true;
                 }
                 if is_sens {
@@ -12075,9 +12174,9 @@ fn compute_non_react_equiv_hash_inner(
 
     let mut hasher = Hasher128::new();
     match scalar_mode {
-        ScalarEquivMode::Standard => hasher.write(b"mires.post_o_cache.fn_equiv.v4\0"),
-        ScalarEquivMode::DsoStaticAware => hasher.write(b"mires.post_o_cache.fn_equiv_dso.v3\0"),
-        ScalarEquivMode::PreserveAll => hasher.write(b"mires.post_o_cache.fn_equiv_str_only.v3\0"),
+        ScalarEquivMode::Standard => hasher.write(b"mires.post_o_cache.fn_equiv.v5\0"),
+        ScalarEquivMode::DsoStaticAware => hasher.write(b"mires.post_o_cache.fn_equiv_dso.v4\0"),
+        ScalarEquivMode::PreserveAll => hasher.write(b"mires.post_o_cache.fn_equiv_str_only.v4\0"),
     }
     hasher.write(&exe_fingerprint().to_bytes());
     hasher.write(&type_table_digest.to_bytes());
@@ -12284,7 +12383,7 @@ pub(crate) fn compute_react_equiv_hash(
     deps.propagate_back_str(&mut str_sensitive, &mut str_cell_sens);
 
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.post_o_cache.react_fn_equiv.v1\0");
+    hasher.write(b"mires.post_o_cache.react_fn_equiv.v2\0");
     hasher.write(&exe_fingerprint().to_bytes());
     hasher.write(&type_table_digest.to_bytes());
     hash_item_metadata(&mut hasher, name, item);
@@ -22321,6 +22420,431 @@ mod tests {
                 "react equiv must fail closed on {label}"
             );
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "pins CellLoad, Aggregate-in-Cell, mut-addr-taken Cell, and precision checks in propagate_back_str"
+    )]
+    fn propagate_back_str_fails_closed_on_cell_load_and_mut_cell_aliases() {
+        let (mut interns, t_u32, _t_f64, _t_str, t_ref_str) = mk_basic_interns();
+        let s_alloc = interns.intern_str("__rust_alloc");
+        let s_opaque = interns.intern_str("opaque_init_ptr");
+        let s_copy = interns.intern_str("copy_nonoverlapping");
+        let s_obj_lit = interns.intern_str("mires.host.objlit");
+        let s_key_a = interns.intern_str("className");
+        let s_key_b = interns.intern_str("onKeyDown");
+        let s_disp_a = interns.intern_str("hello display alpha");
+        let s_disp_b = interns.intern_str("hello display beta");
+        let ext_bytes = interns.intern_bytes(b"console.log");
+        let interns = Arc::new(interns);
+        let tt = hash_single_interns(&interns, false).0;
+        let item = mk_item("p1_cell_load_fn", Arc::clone(&interns));
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 996,
+            },
+            instantiation: 0,
+        };
+        let mk_obj_lit = CallSemantic::Host(HostPayload::Marker {
+            section: s_obj_lit,
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 997,
+            },
+            helpers: Vec::new(),
+        });
+
+        #[derive(Clone, Copy)]
+        enum Case {
+            /// CellLoad(c_buf) -> StoreThrough; second CellLoad(c_buf) -> Host(Extern)
+            CellLoadSiblingSens,
+            /// CellLoad(c_buf) -> StoreThrough; stored v_alloc -> Host(Extern) directly
+            CellLoadStoredAllocSens,
+            /// Aggregate([v_alloc]) in c_buf; Field(CellLoad(c_buf), 0) -> CopyNonOverlapping
+            AggregateInCellFieldCopy,
+            /// StoreThrough(&mut c_buf, v_alloc) (empty cell_stores, mut_addr_taken); CellLoad(c_buf) -> StoreThrough
+            MutAddrTakenStoreThroughAlias,
+            /// init_ptr(&mut c_buf, p_ext); CellLoad(c_buf) -> StoreThrough; Host(Extern, [p_ext])
+            MutAddrTakenCallInitParamAlias,
+            /// Negative precision check: unescaped local cell holding fresh alloc + unrelated ObjLit
+            UnescapedCellFreshAllocPrecision,
+        }
+
+        let build = |lit_sid: StrId, case: Case| {
+            let mut b = FuncBuilder::new(
+                item_id,
+                Signature {
+                    arguments: vec![t_ref_str],
+                    result: t_ref_str,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let p_ext = b.param(t_ref_str, OriginId(0));
+            let size = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 16,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let lit = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Str(lit_sid)),
+                t_ref_str,
+                OriginId(0),
+            );
+            let v_alloc = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id,
+                        link_name: s_alloc,
+                    },
+                    args: vec![size],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::GlobalAllocator,
+                },
+                t_ref_str,
+                OriginId(0),
+            );
+            let c_buf = b.cell(t_ref_str, false, OriginId(0));
+            let ret = match case {
+                Case::CellLoadSiblingSens => {
+                    b.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::CellStore {
+                            cell: c_buf,
+                            v: v_alloc,
+                        },
+                        OriginId(0),
+                    );
+                    let p1 = b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::CellLoad(c_buf),
+                        t_ref_str,
+                        OriginId(0),
+                    );
+                    b.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::StoreThrough { ptr: p1, v: lit },
+                        OriginId(0),
+                    );
+                    let p2 = b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::CellLoad(c_buf),
+                        t_ref_str,
+                        OriginId(0),
+                    );
+                    b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item_id,
+                                link_name: s_opaque,
+                            },
+                            args: vec![p2],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Host(HostPayload::Extern(ext_bytes)),
+                        },
+                        t_ref_str,
+                        OriginId(0),
+                    )
+                }
+                Case::CellLoadStoredAllocSens => {
+                    b.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::CellStore {
+                            cell: c_buf,
+                            v: v_alloc,
+                        },
+                        OriginId(0),
+                    );
+                    let p1 = b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::CellLoad(c_buf),
+                        t_ref_str,
+                        OriginId(0),
+                    );
+                    b.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::StoreThrough { ptr: p1, v: lit },
+                        OriginId(0),
+                    );
+                    b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item_id,
+                                link_name: s_opaque,
+                            },
+                            args: vec![v_alloc],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Host(HostPayload::Extern(ext_bytes)),
+                        },
+                        t_ref_str,
+                        OriginId(0),
+                    )
+                }
+                Case::AggregateInCellFieldCopy => {
+                    let agg = b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Aggregate {
+                            ty: t_ref_str,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![v_alloc],
+                        },
+                        t_ref_str,
+                        OriginId(0),
+                    );
+                    b.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::CellStore {
+                            cell: c_buf,
+                            v: agg,
+                        },
+                        OriginId(0),
+                    );
+                    let loaded = b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::CellLoad(c_buf),
+                        t_ref_str,
+                        OriginId(0),
+                    );
+                    let p1 = b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Field {
+                            base: loaded,
+                            variant: None,
+                            field: 0,
+                        },
+                        t_ref_str,
+                        OriginId(0),
+                    );
+                    b.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::Intrinsic {
+                            name: s_copy,
+                            types: Vec::new(),
+                            fallback: None,
+                            args: vec![lit, p1, size],
+                            track_caller: CallerLocation::None,
+                        },
+                        OriginId(0),
+                    );
+                    b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item_id,
+                                link_name: s_opaque,
+                            },
+                            args: vec![v_alloc],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Host(HostPayload::Extern(ext_bytes)),
+                        },
+                        t_ref_str,
+                        OriginId(0),
+                    )
+                }
+                Case::MutAddrTakenStoreThroughAlias => {
+                    let c_addr = b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::BorrowView {
+                            root: Root::Cell(c_buf),
+                            path: Vec::new(),
+                            mutable: true,
+                        },
+                        t_ref_str,
+                        OriginId(0),
+                    );
+                    b.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::StoreThrough {
+                            ptr: c_addr,
+                            v: v_alloc,
+                        },
+                        OriginId(0),
+                    );
+                    let p1 = b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::CellLoad(c_buf),
+                        t_ref_str,
+                        OriginId(0),
+                    );
+                    b.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::StoreThrough { ptr: p1, v: lit },
+                        OriginId(0),
+                    );
+                    b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item_id,
+                                link_name: s_opaque,
+                            },
+                            args: vec![v_alloc],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Host(HostPayload::Extern(ext_bytes)),
+                        },
+                        t_ref_str,
+                        OriginId(0),
+                    )
+                }
+                Case::MutAddrTakenCallInitParamAlias => {
+                    let c_addr = b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::BorrowView {
+                            root: Root::Cell(c_buf),
+                            path: Vec::new(),
+                            mutable: true,
+                        },
+                        t_ref_str,
+                        OriginId(0),
+                    );
+                    b.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item_id,
+                                link_name: s_opaque,
+                            },
+                            args: vec![c_addr, p_ext],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        OriginId(0),
+                    );
+                    let p1 = b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::CellLoad(c_buf),
+                        t_ref_str,
+                        OriginId(0),
+                    );
+                    b.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::StoreThrough { ptr: p1, v: lit },
+                        OriginId(0),
+                    );
+                    b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item_id,
+                                link_name: s_opaque,
+                            },
+                            args: vec![p_ext],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Host(HostPayload::Extern(ext_bytes)),
+                        },
+                        t_ref_str,
+                        OriginId(0),
+                    )
+                }
+                Case::UnescapedCellFreshAllocPrecision => {
+                    let prop_key = b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Const(ConstTree::Str(s_key_a)),
+                        t_ref_str,
+                        OriginId(0),
+                    );
+                    let _obj = b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item_id,
+                                link_name: s_obj_lit,
+                            },
+                            args: vec![prop_key, size],
+                            track_caller: CallerLocation::None,
+                            semantic: mk_obj_lit.clone(),
+                        },
+                        t_ref_str,
+                        OriginId(0),
+                    );
+                    b.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::CellStore {
+                            cell: c_buf,
+                            v: v_alloc,
+                        },
+                        OriginId(0),
+                    );
+                    let p1 = b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::CellLoad(c_buf),
+                        t_ref_str,
+                        OriginId(0),
+                    );
+                    b.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::StoreThrough { ptr: p1, v: lit },
+                        OriginId(0),
+                    );
+                    b.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::CellLoad(c_buf),
+                        t_ref_str,
+                        OriginId(0),
+                    )
+                }
+            };
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(ret)));
+            b.finish()
+        };
+
+        for (label, case) in [
+            ("CellLoad sibling sens", Case::CellLoadSiblingSens),
+            ("CellLoad stored alloc sens", Case::CellLoadStoredAllocSens),
+            (
+                "Aggregate-in-Cell Field copy",
+                Case::AggregateInCellFieldCopy,
+            ),
+            (
+                "mut_addr_taken StoreThrough alias",
+                Case::MutAddrTakenStoreThroughAlias,
+            ),
+            (
+                "mut_addr_taken Call init param alias",
+                Case::MutAddrTakenCallInitParamAlias,
+            ),
+        ] {
+            let fa = build(s_key_a, case);
+            let fb = build(s_key_b, case);
+            assert_ne!(
+                compute_non_react_equiv_hash(&item.name, &item, &fa, &interns, tt),
+                compute_non_react_equiv_hash(&item.name, &item, &fb, &interns, tt),
+                "non-react equiv must fail closed on {label}"
+            );
+            assert_ne!(
+                compute_react_equiv_hash(&item.name, &item, &fa, &interns, tt),
+                compute_react_equiv_hash(&item.name, &item, &fb, &interns, tt),
+                "react equiv must fail closed on {label}"
+            );
+        }
+
+        // Unescaped local cell holding fresh alloc alongside unrelated ObjLit still erases display text.
+        let fa = build(s_disp_a, Case::UnescapedCellFreshAllocPrecision);
+        let fb = build(s_disp_b, Case::UnescapedCellFreshAllocPrecision);
+        assert_eq!(
+            compute_non_react_equiv_hash(&item.name, &item, &fa, &interns, tt),
+            compute_non_react_equiv_hash(&item.name, &item, &fb, &interns, tt),
+            "non-react equiv should preserve display-text erasure for unescaped CellLoad of fresh alloc"
+        );
+        assert_eq!(
+            compute_react_equiv_hash(&item.name, &item, &fa, &interns, tt),
+            compute_react_equiv_hash(&item.name, &item, &fb, &interns, tt),
+            "react equiv should preserve display-text erasure for unescaped CellLoad of fresh alloc"
+        );
     }
 
     #[test]

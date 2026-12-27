@@ -4298,9 +4298,19 @@ mod transport {
                     .set_read_timeout(Some(client_io_timeout))
                     .and_then(|()| stream.set_write_timeout(Some(client_io_timeout)))
                 {
-                    eprintln!(
-                        "warning: mires-link daemon failed to configure client socket timeout: {err}"
-                    );
+                    // On macOS (XNU), `setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)` returns `EINVAL` when
+                    // the peer closed before `accept()` (e.g. a liveness probe); drop quietly.
+                    if !matches!(
+                        err.kind(),
+                        io::ErrorKind::InvalidInput
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::NotConnected
+                    ) {
+                        eprintln!(
+                            "warning: mires-link daemon failed to configure client socket timeout: {err}"
+                        );
+                    }
                     last_activity = std::time::Instant::now();
                     continue;
                 }
@@ -5122,11 +5132,25 @@ mod tests {
         fs::remove_file(&sock).expect("remove regular placeholder");
 
         // Stale non-listening Unix socket file at `sock` must be cleaned up automatically on bind.
+        // On macOS, `std` sets `FD_CLOEXEC` in a second syscall after `socket()`, so a parallel
+        // test spawning `node` can briefly inherit the fd until that child exits. Wait until the
+        // kernel actually reports `ConnectionRefused` so `sock` is genuinely stale before testing
+        // `BoundDaemonServer::bind`'s stale-socket recovery.
         {
             let _dead_listener =
                 std::os::unix::net::UnixListener::bind(&sock).expect("create stale test socket");
         }
         assert!(sock.exists(), "dropping UnixListener leaves stale socket");
+        let stale_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < stale_deadline {
+            if matches!(
+                std::os::unix::net::UnixStream::connect(&sock),
+                Err(err) if err.kind() == io::ErrorKind::ConnectionRefused
+            ) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         let server = transport::BoundDaemonServer::bind(&sock, Arc::new(LinkCaches::new()))
             .expect("bind daemon socket over stale Unix socket");
