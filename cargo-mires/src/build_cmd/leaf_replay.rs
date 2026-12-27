@@ -41,7 +41,7 @@ use crate::wrapper::{
 /// Environment variable disabling the direct `rustc` leaf replay fast path (`1` / `true`).
 pub(crate) const ENV_NO_LEAF_FASTPATH: &str = "MIRES_NO_LEAF_FASTPATH";
 
-const LEAF_PLAN_SCHEMA: u32 = 4;
+const LEAF_PLAN_SCHEMA: u32 = 5;
 const LEAF_CACHE_DIR_NAME: &str = "mires-leaf-cache";
 const CARGO_LOCK_FILE_NAME: &str = ".cargo-lock";
 const RACY_MTIME_WINDOW: Duration = Duration::from_secs(2);
@@ -2303,6 +2303,9 @@ impl<'a> TomlScanner<'a> {
                     return None;
                 }
                 let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + n]).ok()?;
+                if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
                 self.pos += n;
                 let code = u32::from_str_radix(hex, 16).ok()?;
                 out.push(char::from_u32(code)?);

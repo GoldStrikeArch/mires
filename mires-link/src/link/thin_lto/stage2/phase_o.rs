@@ -370,12 +370,16 @@ pub(super) fn hash_opt_abi_signature(hasher: &mut Hasher128, abi: Option<AbiSign
     }
 }
 
-fn is_drop_glue_item(name: &JsName, table: &BTreeMap<JsName, LinkItem>) -> bool {
-    name.as_str().starts_with("core$ptr$drop_glue$")
+fn is_drop_glue_sym(sym: &str, table: &BTreeMap<JsName, LinkItem>) -> bool {
+    sym.starts_with("core$ptr$drop_glue$")
         || table
-            .get(name)
+            .get(sym)
             .and_then(|it| it.jir.semantic())
             .is_some_and(|sem| matches!(sem, BodySemantic::DropGlue { .. }))
+}
+
+fn is_drop_glue_item(name: &JsName, table: &BTreeMap<JsName, LinkItem>) -> bool {
+    is_drop_glue_sym(name.as_str(), table)
 }
 
 fn is_drop_glue_or_std_container_drop(name: &JsName, table: &BTreeMap<JsName, LinkItem>) -> bool {
@@ -2122,24 +2126,162 @@ impl PartitionPhaseOState {
                         }
                     }
                     if mode.speed_profile {
-                        let closure_vec_glues: BTreeSet<&JsName> = work_drop_closure
+                        let mut closure_vec_glues: BTreeSet<JsName> = work_drop_closure
                             .iter()
                             .filter(|g| {
                                 drop_glue_pointee_ty(g, table, cfg.built_funcs).is_some_and(
                                     |(ins, pt)| is_dropping_elem_global_vec_ty(&ins.types, pt),
                                 )
                             })
+                            .cloned()
                             .collect();
+                        // Also scan direct `OpKind::Call` and `OpKind::Const` references to
+                        // `Vec<NeedsDrop, Global>` drop glues across `self.own_fn_set` and
+                        // `work_drop_closure`, matching `opt::drop_inline::collect_sole_caller_vec_drop_callees`'s
+                        // `non_drop_refs` disqualification.
+                        let scan_non_drop_vec_refs =
+                            |func: &Func, interns: &Interns, out: &mut BTreeSet<JsName>| {
+                                for block in &func.blocks {
+                                    for op in block.all_ops() {
+                                        match &op.kind {
+                                            OpKind::Call {
+                                                callee: RCallee::Direct { link_name, .. },
+                                                ..
+                                            } => {
+                                                if let Some(sym) = interns.str(*link_name) {
+                                                    if is_drop_glue_sym(sym, table) {
+                                                        let cand = JsName::new(sym.to_owned());
+                                                        collect_vec_drop_targets(
+                                                            &cand,
+                                                            table,
+                                                            cfg.built_funcs,
+                                                            out,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            OpKind::Const(tree) => {
+                                                crate::analysis::std_index::visit_const_fn_names(
+                                                    tree,
+                                                    interns,
+                                                    &mut |sym| {
+                                                        if is_drop_glue_sym(sym, table) {
+                                                            let cand = JsName::new(sym.to_owned());
+                                                            collect_vec_drop_targets(
+                                                                &cand,
+                                                                table,
+                                                                cfg.built_funcs,
+                                                                out,
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            };
+                        for cur in self.own_fn_set.iter().chain(work_drop_closure.iter()) {
+                            if let Some(Ok(vf)) = self.funcs.get(cur) {
+                                if let Some(interns) = self
+                                    .interns
+                                    .get(cur)
+                                    .map(Arc::as_ref)
+                                    .or_else(|| table.get(cur).and_then(|it| it.jir.interns()))
+                                {
+                                    scan_non_drop_vec_refs(
+                                        vf.as_func(),
+                                        interns,
+                                        &mut closure_vec_glues,
+                                    );
+                                }
+                            }
+                            if ctx.read_only_callees.contains(cur) {
+                                if let Some((p7_func, p7_interns)) =
+                                    lookup_keep_func_and_interns(ctx.prev, cfg, cur, p7_boundary)
+                                {
+                                    scan_non_drop_vec_refs(
+                                        p7_func,
+                                        p7_interns,
+                                        &mut closure_vec_glues,
+                                    );
+                                }
+                            }
+                        }
                         if !closure_vec_glues.is_empty() {
+                            // Inspect `keep_set` items mutated in `[post_inline_boundary..PrePostPass)`
+                            // at exact `p6c_boundary` so references exposed during R0/R1 inlining or
+                            // Pass 6a/6b and later removed before `item_post_inline_refs` are never
+                            // missed.
+                            let need_boundary_check: LookupSet<&str> = closure_vec_glues
+                                .iter()
+                                .filter(|g| {
+                                    !mutated_dropped_glues.is_empty()
+                                        || !ctx.saturated_work_vec_glues.contains(*g)
+                                })
+                                .map(JsName::as_str)
+                                .collect();
+                            let mut p6c_boundary_keep_glues: BTreeSet<&JsName> = BTreeSet::new();
+                            if !need_boundary_check.is_empty() {
+                                let mut p6c_changed_keep: BTreeSet<&JsName> = BTreeSet::new();
+                                for b in p6a_boundary.index()..PhaseOBoundary::PrePostPass.index() {
+                                    for name in ctx.prev.boundary_snapshots[b].keys() {
+                                        if ctx.keep_set.contains(name)
+                                            && !mutated_dropped_glues.contains(name)
+                                        {
+                                            p6c_changed_keep.insert(name);
+                                        }
+                                    }
+                                }
+                                for k in p6c_changed_keep {
+                                    let Some((func, interns)) = lookup_keep_func_and_interns(
+                                        ctx.prev,
+                                        cfg,
+                                        k,
+                                        p6c_boundary,
+                                    ) else {
+                                        ctx.bail("ro_drop_glue_r0_p6");
+                                        return;
+                                    };
+                                    if func_may_reference_any(func, interns, |s| {
+                                        need_boundary_check.contains(s)
+                                    }) {
+                                        for g in &closure_vec_glues {
+                                            if need_boundary_check.contains(g.as_str())
+                                                && func_may_reference_any(func, interns, |s| {
+                                                    s == g.as_str()
+                                                })
+                                            {
+                                                p6c_boundary_keep_glues.insert(g);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if !mutated_dropped_glues.is_empty() {
-                                let has_keep_vec_conflict = ctx.keep_set.iter().any(|k| {
-                                    !mutated_dropped_glues.contains(k)
-                                        && (ctx.prev.item_vec_drop_callees.get(k).is_some_and(
-                                            |vds| vds.iter().any(|v| closure_vec_glues.contains(v)),
-                                        ) || table.get(k).is_some_and(|it| {
-                                            it.refs.iter().any(|r| closure_vec_glues.contains(r))
-                                        }))
-                                });
+                                let has_keep_vec_conflict = !p6c_boundary_keep_glues.is_empty()
+                                    || ctx.keep_set.iter().any(|k| {
+                                        !mutated_dropped_glues.contains(k)
+                                            && (ctx.prev.item_vec_drop_callees.get(k).is_some_and(
+                                                |vds| {
+                                                    vds.iter()
+                                                        .any(|v| closure_vec_glues.contains(v))
+                                                },
+                                            ) || ctx
+                                                .prev
+                                                .item_post_inline_refs
+                                                .get(k)
+                                                .is_some_and(|refs| {
+                                                    refs.iter()
+                                                        .any(|r| closure_vec_glues.contains(r))
+                                                })
+                                                || table.get(k).is_some_and(|it| {
+                                                    it.refs
+                                                        .iter()
+                                                        .any(|r| closure_vec_glues.contains(r))
+                                                }))
+                                    });
                                 if has_keep_vec_conflict {
                                     ctx.bail("ro_drop_glue_r0_p6");
                                     return;
@@ -2152,29 +2294,32 @@ impl PartitionPhaseOState {
                             // references it: attach a clean saturated witness (`>= 3` guaranteed
                             // live `keep_set` callers) or fail closed.
                             let mut vec_glue_cache: LookupMap<&JsName, bool> = LookupMap::default();
-                            for &g in &closure_vec_glues {
+                            for g in &closure_vec_glues {
                                 if ctx.saturated_work_vec_glues.contains(g) {
                                     continue;
                                 }
-                                let keep_references_g = ctx.keep_set.iter().any(|k| {
-                                    !mutated_dropped_glues.contains(k)
-                                        && (ctx
-                                            .prev
-                                            .item_vec_drop_callees
-                                            .get(k)
-                                            .is_some_and(|vds| vds.contains(g))
-                                            || ctx
+                                let keep_references_g = p6c_boundary_keep_glues.contains(g)
+                                    || ctx.keep_set.iter().any(|k| {
+                                        !mutated_dropped_glues.contains(k)
+                                            && (ctx
                                                 .prev
-                                                .item_live_vec_drops
+                                                .item_vec_drop_callees
                                                 .get(k)
                                                 .is_some_and(|vds| vds.contains(g))
-                                            || ctx
-                                                .prev
-                                                .item_post_inline_refs
-                                                .get(k)
-                                                .is_some_and(|refs| refs.contains(g))
-                                            || table.get(k).is_some_and(|it| it.refs.contains(g)))
-                                });
+                                                || ctx
+                                                    .prev
+                                                    .item_live_vec_drops
+                                                    .get(k)
+                                                    .is_some_and(|vds| vds.contains(g))
+                                                || ctx
+                                                    .prev
+                                                    .item_post_inline_refs
+                                                    .get(k)
+                                                    .is_some_and(|refs| refs.contains(g))
+                                                || table
+                                                    .get(k)
+                                                    .is_some_and(|it| it.refs.contains(g)))
+                                    });
                                 if !keep_references_g {
                                     continue;
                                 }
@@ -2211,9 +2356,7 @@ impl PartitionPhaseOState {
                                             let safe_refs = item.refs.iter().all(|r| {
                                                 if r == g
                                                     || ctx.saturated_work_vec_glues.contains(r)
-                                                    || !r
-                                                        .as_str()
-                                                        .starts_with("core$ptr$drop_glue$")
+                                                    || !is_drop_glue_item(r, table)
                                                 {
                                                     return true;
                                                 }
@@ -3267,7 +3410,7 @@ fn collect_vec_drop_targets(
             } = &op.kind
             {
                 if let Some(sym) = interns.str(target.link_name) {
-                    if sym.starts_with("core$ptr$drop_glue$") {
+                    if is_drop_glue_sym(sym, table) {
                         let next = JsName::new(sym.to_owned());
                         if visited.insert(next.clone()) {
                             queue.push_back((next, depth + 1));
@@ -3298,7 +3441,7 @@ fn scan_direct_live_vec_drops(
             } = &op.kind
             {
                 if let Some(sym) = interns.str(target.link_name) {
-                    if sym != caller_name.as_str() && sym.starts_with("core$ptr$drop_glue$") {
+                    if sym != caller_name.as_str() && is_drop_glue_sym(sym, table) {
                         let target_js = JsName::new(sym.to_owned());
                         let is_vec = if let Some(&cached) = vec_glue_cache.get(&target_js) {
                             cached
@@ -3440,7 +3583,7 @@ fn scan_pre_o_func_edges(
                 } => {
                     if let Some(sym) = interns.str(*link_name) {
                         let name = JsName::new(sym.to_owned());
-                        if sym.starts_with("core$ptr$drop_glue$") {
+                        if is_drop_glue_sym(sym, table) {
                             collect_vec_drop_targets(&name, table, built_funcs, &mut vec_drops);
                         }
                         callees.insert(name);
@@ -3448,7 +3591,7 @@ fn scan_pre_o_func_edges(
                 }
                 OpKind::Const(tree) => {
                     crate::analysis::std_index::visit_const_fn_names(tree, interns, &mut |sym| {
-                        if sym.starts_with("core$ptr$drop_glue$") {
+                        if is_drop_glue_sym(sym, table) {
                             let name = JsName::new(sym.to_owned());
                             collect_vec_drop_targets(&name, table, built_funcs, &mut vec_drops);
                         }
@@ -3461,7 +3604,7 @@ fn scan_pre_o_func_edges(
                     if let Some(sym) = interns.str(target.link_name) {
                         let name = JsName::new(sym.to_owned());
                         callees.insert(name.clone());
-                        if name.as_str().starts_with("core$ptr$drop_glue$") {
+                        if is_drop_glue_sym(sym, table) {
                             collect_vec_drop_targets(&name, table, built_funcs, &mut vec_drops);
                         }
                     }
@@ -4650,9 +4793,7 @@ fn compute_dirty_closure_plan(
                     continue;
                 }
                 let safe_refs = item.refs.iter().all(|r| {
-                    if saturated_work_vec_glues.contains(r)
-                        || !r.as_str().starts_with("core$ptr$drop_glue$")
-                    {
+                    if saturated_work_vec_glues.contains(r) || !is_drop_glue_item(r, cfg.table) {
                         return true;
                     }
                     let is_vec = if let Some(&cached) = vec_glue_cache.get(r) {
@@ -8492,6 +8633,7 @@ fn advance_inline_round_state(
     inc_ctx: &mut Option<&mut IncrementalInlineCtx<'_>>,
     cg_cache: &mut callgraph::IncrementalCallgraph,
     cg_dirty: &mut BTreeSet<JsName>,
+    verified_inner_sole: &mut [bool],
 ) -> AdvanceInlineRoundOutcome {
     let DeferredInlineAdvance {
         round,
@@ -8661,6 +8803,9 @@ fn advance_inline_round_state(
                     imported_sole: ni.clone(),
                     candidate_liveness,
                 });
+            }
+            if let Some(slot) = verified_inner_sole.get_mut(next_round) {
+                *slot = true;
             }
         }
         if next_eligible.is_empty() {
@@ -9062,6 +9207,7 @@ fn run_partition_inline(
     let mut eligible = state.own_fn_set.clone();
     let mut total_stats = InlineStats::default();
     let mut ran_inner = [false; MAX_INLINE_ROUNDS];
+    let mut verified_inner_sole = [false; MAX_INLINE_ROUNDS];
     let mut round = 0usize;
 
     // Two-level epoch loop: `metadata` borrows `&state.interns/origins/summaries` immutably while
@@ -9473,6 +9619,7 @@ fn run_partition_inline(
                 &mut inc_ctx,
                 cg_cache,
                 cg_dirty,
+                &mut verified_inner_sole,
             ) {
                 AdvanceInlineRoundOutcome::Done => {
                     done_all_rounds = true;
@@ -9552,6 +9699,7 @@ fn run_partition_inline(
                 &mut inc_ctx,
                 cg_cache,
                 cg_dirty,
+                &mut verified_inner_sole,
             ) {
                 AdvanceInlineRoundOutcome::Done => break,
                 AdvanceInlineRoundOutcome::Bailed => return total_stats,
@@ -9615,57 +9763,61 @@ fn run_partition_inline(
                 if did_run {
                     continue;
                 }
-                if let Some(prev_sole) = ctx.prev.inner_round_sole[outer_round][ir - 1].as_ref() {
-                    if inner_sole_touches_keep(prev_sole, ctx.keep_set) {
-                        let enter_boundary = match (outer_round, ir) {
-                            (0, 1) => PhaseOBoundary::PostR0I0,
-                            (0, 2) => PhaseOBoundary::PostR0I1,
-                            (1, 1) => PhaseOBoundary::PostR1I0,
-                            _ => PhaseOBoundary::PostR1I1,
-                        };
-                        if !merge_keep_refs_for_inline_round(
-                            slice,
-                            cfg,
-                            &empty_renames,
-                            ctx,
-                            &state.own_fn_set,
-                            &mut own_refs,
-                            Some(enter_boundary),
-                            true,
-                            true,
-                            true,
-                        ) {
-                            return total_stats;
-                        }
-                        let (live_items, next_local, next_imported) = {
-                            let _prof = crate::profile::scope("phase_o.inline.sole_maps");
-                            let live = compute_live_partition_items(slice, &own_refs, cfg.table);
-                            let (nl, ni) = compute_partition_sole_maps(
+                if !verified_inner_sole[ir] {
+                    if let Some(prev_sole) = ctx.prev.inner_round_sole[outer_round][ir - 1].as_ref()
+                    {
+                        if inner_sole_touches_keep(prev_sole, ctx.keep_set) {
+                            let enter_boundary = match (outer_round, ir) {
+                                (0, 1) => PhaseOBoundary::PostR0I0,
+                                (0, 2) => PhaseOBoundary::PostR0I1,
+                                (1, 1) => PhaseOBoundary::PostR1I0,
+                                _ => PhaseOBoundary::PostR1I1,
+                            };
+                            if !merge_keep_refs_for_inline_round(
                                 slice,
-                                &own_refs,
-                                cfg.table,
-                                Some(&live),
-                            );
-                            (live, nl, ni)
-                        };
-                        if !verify_inner_round_sole_for_keep(
-                            prev_sole,
-                            &live_items,
-                            &next_local,
-                            &next_imported,
-                            slice,
-                            ctx.keep_set,
-                        ) {
-                            ctx.bail("sole_ref_changed");
-                            return total_stats;
-                        }
-                        if let Some(cap) = capture.as_deref_mut() {
-                            cap.inner_round_sole[outer_round][ir - 1] =
-                                Some(CachedInnerRoundSole {
-                                    local_referrers: next_local,
-                                    imported_sole: next_imported,
-                                    candidate_liveness: BTreeMap::new(),
-                                });
+                                cfg,
+                                &empty_renames,
+                                ctx,
+                                &state.own_fn_set,
+                                &mut own_refs,
+                                Some(enter_boundary),
+                                true,
+                                true,
+                                true,
+                            ) {
+                                return total_stats;
+                            }
+                            let (live_items, next_local, next_imported) = {
+                                let _prof = crate::profile::scope("phase_o.inline.sole_maps");
+                                let live =
+                                    compute_live_partition_items(slice, &own_refs, cfg.table);
+                                let (nl, ni) = compute_partition_sole_maps(
+                                    slice,
+                                    &own_refs,
+                                    cfg.table,
+                                    Some(&live),
+                                );
+                                (live, nl, ni)
+                            };
+                            if !verify_inner_round_sole_for_keep(
+                                prev_sole,
+                                &live_items,
+                                &next_local,
+                                &next_imported,
+                                slice,
+                                ctx.keep_set,
+                            ) {
+                                ctx.bail("sole_ref_changed");
+                                return total_stats;
+                            }
+                            if let Some(cap) = capture.as_deref_mut() {
+                                cap.inner_round_sole[outer_round][ir - 1] =
+                                    Some(CachedInnerRoundSole {
+                                        local_referrers: next_local,
+                                        imported_sole: next_imported,
+                                        candidate_liveness: BTreeMap::new(),
+                                    });
+                            }
                         }
                     }
                 }
@@ -14635,6 +14787,307 @@ mod tests {
                 run_round(0, &prev_ir_live_drift),
                 Some("sole_ref_changed"),
                 "skipped inner round keep_set liveness flip must bail"
+            );
+        }
+
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "regression test verifying dead work_set candidate_liveness survives Done exit when prev also has a keep_set candidate"
+        )]
+        fn dead_work_candidate_liveness_preserved_when_advance_exits_done() {
+            use super::super::{PreAbiFuncMap, ThinLtoLowerEnv, ZERO_HASH};
+            use super::{
+                run_partition_inline, IncInlineFlags, IncrementalInlineCtx, InlineCapture,
+                PartitionPhaseOState, PhaseOConfig,
+            };
+            use crate::analysis::byte_views::ByteViewPlan;
+            use crate::analysis::callgraph;
+            use crate::analysis::heap::HeapPlan;
+            use crate::daemon::{CachedInnerRoundSole, CachedPartitionPhaseO, PhaseODirtyFlags};
+            use crate::item::LinkItem;
+            use crate::link::partition::cache::FullKey;
+            use crate::link::thin_lto::stage1::{
+                solve_stage1_with_str_prov_mode, ThinLtoPartitionSlice,
+            };
+            use crate::lower::js::host::{DropGlueIndex, ItemIndex, VecOobAssertIndex};
+            use crate::lower::js::unsize::VtableIndex;
+            use crate::opt::devirtualize::DevirtStats;
+            use crate::opt::inline::InlineStats;
+            use crate::plan::enum_repr::EnumReprPlan;
+            use crate::plan::flat_fields::FlatFieldsPlan;
+            use crate::plan::flat_i64_array::FlatI64ArrayPlan;
+            use crate::plan::pod_flat::PodFlatPlan;
+            use mires_object::item::read_object;
+            use std::sync::Arc;
+
+            let j = |s: &str| JsName::new(s.to_owned());
+            let opts = make_profile_opts(Profile::ReleaseSpeed, None);
+
+            // `dead_work` is in `local_only_callees` with zero live callers (`live_items == false`).
+            // In inner round 0, `dead_work` inlines `mid_always` and exposes a brand-new direct
+            // call to `imp_leaf` (in `slice.inline_imports`), so `advance_inline_round_state`
+            // enters inner round 1 with `next_candidates = { dead_work }`, records
+            // `candidate_liveness = { dead_work: false }`, and exits `Done` (`next_eligible` empty).
+            // The post-loop skipped-inner-round check MUST NOT overwrite `candidate_liveness` with
+            // empty even when `prev.inner_round_sole[0][0]` contains `keep_cand: true`!
+            let mut ins = Interns::new();
+            ins.intern_type(u32_desc());
+            let imp_leaf = mk_add_chain_fn(
+                42,
+                1,
+                "imp_leaf",
+                1,
+                9,
+                InlineHint::Always,
+                Linkage::exported(j("imp_leaf")),
+                &mut ins,
+            );
+            let mid_always = mk_caller_fn(
+                42,
+                2,
+                "mid_always",
+                &[(1, "imp_leaf")],
+                InlineHint::Always,
+                Linkage::internal(),
+                &mut ins,
+            );
+            let dead_work = mk_caller_fn(
+                42,
+                3,
+                "dead_work",
+                &[(2, "mid_always")],
+                InlineHint::None,
+                Linkage::internal(),
+                &mut ins,
+            );
+            let keep_cand = mk_add_chain_fn(
+                42,
+                4,
+                "keep_cand",
+                2,
+                11,
+                InlineHint::None,
+                Linkage::exported(j("keep_cand")),
+                &mut ins,
+            );
+            let obj_bytes = write_object(
+                &[imp_leaf, mid_always, dead_work, keep_cand],
+                "crate_dead_cand",
+                &ObjectIdentity::default(),
+                ins,
+                &BTreeMap::new(),
+            );
+            let ro = read_object(&obj_bytes).expect("read").expect("obj");
+            let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+            let mut built_funcs: PreAbiFuncMap = BTreeMap::new();
+            for mut it in ro.items {
+                it.jir.decode().expect("decode");
+                let interns = it.jir.interns().unwrap();
+                let vf = crate::lower::ssa::build(
+                    it.jir.body().unwrap(),
+                    it.jir.origins(),
+                    &interns.types,
+                    interns,
+                )
+                .expect("ssa");
+                built_funcs.insert(it.name.clone(), Ok(vf));
+                table.insert(it.name.clone(), it);
+            }
+
+            let plan = solve_stage1_with_str_prov_mode(
+                &BTreeMap::new(),
+                &[],
+                &opts,
+                None,
+                crate::analysis::str_provenance::StrProvenanceMode::Auto,
+            );
+            let env_items = ItemIndex::default();
+            let drop_glue = DropGlueIndex::default();
+            let vec_oob = VecOobAssertIndex::default();
+            let vtables = VtableIndex::default();
+            let heap = HeapPlan::default();
+            let pod_flat = PodFlatPlan::default();
+            let flat_i64 = FlatI64ArrayPlan::default();
+            let flat_fields = FlatFieldsPlan::default();
+            let enum_repr = EnumReprPlan::default();
+            let env = ThinLtoLowerEnv {
+                opts: &opts,
+                items: &env_items,
+                drop_glue: &drop_glue,
+                vec_oob_asserts: &vec_oob,
+                vtables: &vtables,
+                byte_views: ByteViewPlan::default(),
+                heap: &heap,
+                pod_flat: &pod_flat,
+                flat_i64_array: &flat_i64,
+                flat_fields: &flat_fields,
+                erased_cast_facts: None,
+                enum_repr: &enum_repr,
+                fat_str: false,
+                track_panic_unwind: false,
+            };
+            let skip_repr_bodies = BTreeSet::new();
+            let cfg = PhaseOConfig {
+                table: &table,
+                built_funcs: &built_funcs,
+                skip_repr_bodies: &skip_repr_bodies,
+                plan: &plan,
+                env: &env,
+                has_custom_allocator: false,
+                run_partition_fmt_kernel: false,
+                cache: None,
+            };
+            let slice = ThinLtoPartitionSlice {
+                partition: PartitionId {
+                    crate_name: "crate_dead_cand".to_owned(),
+                    bucket: 0,
+                },
+                items: vec![j("dead_work"), j("keep_cand")],
+                inline_imports: BTreeSet::from([j("mid_always"), j("imp_leaf")]),
+                local_only_callees: BTreeSet::from([j("dead_work")]),
+                imported_sole_callers: BTreeMap::new(),
+                relevant_cha: BTreeMap::new(),
+                external_deps: BTreeSet::new(),
+                narrow_key: FullKey::from_hash(ZERO_HASH),
+                full_key: FullKey::from_hash(ZERO_HASH),
+            };
+            let own_fn_set = BTreeSet::from([j("dead_work")]);
+            let keep_set = BTreeSet::from([j("keep_cand")]);
+            let read_only_callees = BTreeSet::new();
+
+            let mut prev_inner_sole: [[Option<CachedInnerRoundSole>; 2]; 2] =
+                std::array::from_fn(|_| [None, None]);
+            prev_inner_sole[0][0] = Some(CachedInnerRoundSole {
+                local_referrers: BTreeMap::new(),
+                imported_sole: BTreeMap::new(),
+                candidate_liveness: BTreeMap::from([(j("keep_cand"), true)]),
+            });
+            let prev = CachedPartitionPhaseO {
+                funcs: BTreeMap::new(),
+                interns_pool: Vec::new(),
+                item_interns: BTreeMap::new(),
+                origins: BTreeMap::new(),
+                summaries: BTreeMap::new(),
+                inline_stats: InlineStats::default(),
+                devirt_stats: DevirtStats::default(),
+                dce_items: BTreeSet::new(),
+                fmt_touched: BTreeSet::new(),
+                witnesses_recorded: 0,
+                witnesses_failed: 0,
+                env_key: ZERO_HASH,
+                item_fn_keys: BTreeMap::new(),
+                import_fn_keys: BTreeMap::new(),
+                ext_dep_keys: BTreeMap::new(),
+                local_only_callees: slice.local_only_callees.clone(),
+                imported_sole_callers: BTreeMap::new(),
+                item_local_referrers: BTreeMap::new(),
+                r1_local_referrers: None,
+                inner_round_sole: prev_inner_sole,
+                item_pre_inline_bytes: BTreeMap::from([(j("keep_cand"), 64)]),
+                item_post_inline_bytes: BTreeMap::new(),
+                item_r1_pre_inline_bytes: BTreeMap::new(),
+                item_r1_post_inline_bytes: BTreeMap::new(),
+                import_pre_inline_bytes: BTreeMap::new(),
+                import_r1_inline_bytes: BTreeMap::new(),
+                import_jir_deps: BTreeMap::new(),
+                item_pre_inline_refs: BTreeMap::from([(j("keep_cand"), Arc::new(BTreeSet::new()))]),
+                item_post_inline_refs: BTreeMap::from([(
+                    j("keep_cand"),
+                    Arc::new(BTreeSet::new()),
+                )]),
+                item_pre_o_callees: BTreeMap::new(),
+                item_devirt_callees: BTreeMap::new(),
+                item_vec_drop_callees: BTreeMap::new(),
+                item_live_vec_drops: BTreeMap::new(),
+                modified_items: BTreeSet::new(),
+                boundary_snapshots: std::array::from_fn(|_| BTreeMap::new()),
+                r0_inline_items: BTreeSet::new(),
+                r0_trigger_items: BTreeSet::new(),
+                r1_modified_items: BTreeSet::new(),
+                pre_devirt_items: BTreeSet::new(),
+                r0_post_devirt_items: BTreeSet::new(),
+                inline_round_traces: std::array::from_fn(|_| [None, None, None]),
+                item_round_direct_callees: [BTreeMap::new(), BTreeMap::new()],
+                item_inner_round_direct_callees: std::array::from_fn(|_| {
+                    [BTreeMap::new(), BTreeMap::new()]
+                }),
+                part_budget: 24_576,
+                r1_part_budget: None,
+                max_site_charge: 0,
+                inline_growth: 0,
+                dirty_flags: PhaseODirtyFlags::empty(),
+            };
+
+            let mut state = PartitionPhaseOState {
+                own_fn_set: own_fn_set.clone(),
+                part_scope: BTreeSet::from([j("dead_work"), j("mid_always"), j("imp_leaf")]),
+                funcs: BTreeMap::from([
+                    (j("dead_work"), built_funcs[&j("dead_work")].clone()),
+                    (j("mid_always"), built_funcs[&j("mid_always")].clone()),
+                    (j("imp_leaf"), built_funcs[&j("imp_leaf")].clone()),
+                ]),
+                interns: BTreeMap::new(),
+                origins: BTreeMap::new(),
+                summaries: BTreeMap::new(),
+                inline_stats: InlineStats::default(),
+                devirt_stats: DevirtStats::default(),
+                dce_items: BTreeSet::new(),
+                fmt_touched: BTreeSet::new(),
+                witnesses_recorded: 0,
+                witnesses_failed: 0,
+                pre_inline_mutated: BTreeSet::new(),
+                ran_pre_inline_prune_invoke: false,
+                pre_inline_invoke_modified: false,
+            };
+            let empty_set = BTreeSet::new();
+            let empty_deps = BTreeMap::new();
+            let empty_bytes = BTreeMap::new();
+            let empty_refs = BTreeMap::new();
+            let mut inc_ctx = IncrementalInlineCtx {
+                prev: &prev,
+                keep_set: &keep_set,
+                read_only_callees: &read_only_callees,
+                changed_imports: &empty_set,
+                dirty_seeds: &own_fn_set,
+                reaching_imports: &empty_set,
+                replay_work_set: &own_fn_set,
+                cur_import_jir_deps: &empty_deps,
+                cur_pre_bytes: &empty_bytes,
+                cur_pre_refs: &empty_refs,
+                saturated_vec_drop_witnesses: &empty_set,
+                saturated_work_vec_glues: &empty_set,
+                same_partition_scope: true,
+                actual_part_bytes: [None, None],
+                actual_part_budget: [None, None],
+                flags: IncInlineFlags::default(),
+                round_outcomes: std::array::from_fn(|_| [None, None, None]),
+                bail_reason: None,
+                budget_replay_fail: None,
+            };
+            let mut cap = InlineCapture::default();
+            let mut cg_cache = callgraph::IncrementalCallgraph::default();
+            let mut cg_dirty = BTreeSet::new();
+            let _ = run_partition_inline(
+                &slice,
+                &cfg,
+                false,
+                &mut state,
+                0,
+                Some(&mut inc_ctx),
+                Some(&mut cap),
+                &mut cg_cache,
+                &mut cg_dirty,
+            );
+            assert_eq!(inc_ctx.bail_reason, None);
+            let captured = cap.inner_round_sole[0][0]
+                .as_ref()
+                .expect("advance_inline_round_state must record inner_round_sole[0][0]");
+            assert_eq!(
+                captured.candidate_liveness.get(&j("dead_work")),
+                Some(&false),
+                "post-loop skipped-inner-round check must preserve dead_work -> false in candidate_liveness: {:?}",
+                captured.candidate_liveness
             );
         }
     }

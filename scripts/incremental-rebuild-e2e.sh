@@ -9,7 +9,7 @@
 #   scrubbing, and concurrent leaf-replay vs Cargo builds sharing a target dir.
 
 set -euo pipefail
-unset CARGO_INCREMENTAL
+unset CARGO_INCREMENTAL MIRES_DAEMON_DISABLE MIRES_CACHE_DISABLE MIRES_CACHE_DIR MIRES_NO_LEAF_FASTPATH
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/.." && pwd)
@@ -29,8 +29,16 @@ fi
 tmp=$(mktemp -d)
 daemon_pid=""
 daemon_sock="/tmp/mires-inc-e2e-$$.sock"
+conc_pids=()
 
 cleanup() {
+	local pid
+	for pid in "${conc_pids[@]:-}"; do
+		if [ -n "$pid" ]; then
+			kill "$pid" 2>/dev/null || true
+			wait "$pid" 2>/dev/null || true
+		fi
+	done
 	if [ -n "$daemon_pid" ]; then
 		kill "$daemon_pid" 2>/dev/null || true
 		wait "$daemon_pid" 2>/dev/null || true
@@ -379,6 +387,7 @@ for round in 1 2 3 4; do
 			--out-dir "$tmp/out-conc-a-$round" >/dev/null
 	) &
 	pid_a=$!
+	conc_pids+=("$pid_a")
 
 	(
 		cd "$proj"
@@ -388,9 +397,11 @@ for round in 1 2 3 4; do
 			--out-dir "$tmp/out-conc-b-$round" >/dev/null
 	) &
 	pid_b=$!
+	conc_pids+=("$pid_b")
 
 	wait "$pid_a"
 	wait "$pid_b"
+	conc_pids=()
 	va=$(run_js_check "$tmp/out-conc-a-$round/app.mjs")
 	vb=$(run_js_check "$tmp/out-conc-b-$round/app.mjs")
 	if [ "$va" != "$val_opt" ] || [ "$vb" != "$val_opt" ]; then
