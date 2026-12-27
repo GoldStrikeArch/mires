@@ -1165,10 +1165,12 @@ impl<'a> JsCx<'a> {
     }
 
     /// Lowers a raw array pointer (`*const/mut [E; N]`) to a JS array reference (`&[E; N]` /
-    /// `&mut [E; N]`). When `opts.is_optimized()`, `!byte_views.raw_byte_derefs`, `E` is a
-    /// TypedArray-eligible scalar, and the array reference SSA value(s) at this site (falling back
-    /// to all `&[E; N]` references in `self.func`) are provably identity-free, emits a zero-Proxy
-    /// `buf.subarray(off, off + N)` fast path with `__rt.array_ref` fallback.
+    /// `&mut [E; N]`). When `opts.is_optimized()`, `!byte_views.raw_byte_derefs`, and the array
+    /// reference SSA value(s) at this site (falling back to all `&[E; N]` references in
+    /// `self.func`) are provably identity-free, emits a zero-Proxy fast path with `__rt.array_ref`
+    /// fallback: `buf.subarray(off, off + N)` for TypedArray-eligible scalars and direct plain JS
+    /// `Array` reuse (eliding `__rt.unref` / `__rt.box` / `__rt.unwindow` / `__rt.array_ref`) for
+    /// non-TypedArray elements.
     pub(in crate::lower::js) fn raw_array_to_ref(
         &mut self,
         pointee: TypeId,
@@ -1212,9 +1214,6 @@ impl<'a> JsCx<'a> {
         {
             return fallback_args(raw);
         }
-        let Some((ctor, _)) = rvalue::typed_array_ctor(self.table, element) else {
-            return fallback_args(raw);
-        };
         let identity_free = if let Some(seeds) = seed_vals {
             !seeds.is_empty() && self.array_ref_values_identity_free(seeds)
         } else if let Some(inferred) = self.infer_raw_array_ref_seeds(pointee, &raw) {
@@ -1225,6 +1224,9 @@ impl<'a> JsCx<'a> {
         if !identity_free {
             return fallback_args(raw);
         }
+        let Some((ctor, _)) = rvalue::typed_array_ctor(self.table, element) else {
+            return self.raw_plain_array_to_ref(pointee, element, length, raw, &fallback_args);
+        };
         let and = |a: Expr, b: Expr| jsast::binary(BinOp::And, a, b);
         if let Some((mut seq, buf_raw, off_raw)) = extract_window_slot(&raw, length) {
             let buf = if matches!(buf_raw, Expr::Ident(_)) {
@@ -1387,6 +1389,356 @@ impl<'a> JsCx<'a> {
         );
         let fb = fallback_args(p);
         sequenced(p_setup, jsast::cond(cond, sub, fb))
+    }
+
+    /// Identity-free, non-byte-view fast path for plain JS `Array` `[E; N]` references (where `E`
+    /// has no TypedArray representation, e.g. structs/enums/references). Reuses an existing plain
+    /// `Array` of exact length `N` directly — eliding `__rt.unref`, `__rt.box`, `__rt.unwindow`,
+    /// and `__rt.array_ref` — while failing closed to `fallback_args` on scaled pointers,
+    /// non-zero offsets, mismatched lengths, or nested-array/TypedArray/`undefined` element 0
+    /// (where `array_ref`'s `held = p.$b[p.$o]` path returns `p.$b[0]` rather than `p.$b`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles 5 exact plain-Array pointer shapes matching runtime/shim/04_views_arrays.js::array_ref and 05_pod_views.js::unwindow"
+    )]
+    fn raw_plain_array_to_ref(
+        &mut self,
+        pointee: TypeId,
+        element: TypeId,
+        length: u64,
+        raw: Expr,
+        fallback_args: &dyn Fn(Expr) -> Expr,
+    ) -> Expr {
+        if self.table.is_zst(element)
+            || length > u64::from(u32::MAX)
+            || self.pod_flat_layout(pointee).is_some()
+            || self.flat_i64_array_info(pointee).is_some()
+        {
+            return fallback_args(raw);
+        }
+        let and = |a: Expr, b: Expr| jsast::binary(BinOp::And, a, b);
+        let or = |a: Expr, b: Expr| jsast::binary(BinOp::Or, a, b);
+        let is_obj = |e: &Expr| {
+            and(
+                jsast::binary(BinOp::StrictNe, e.clone(), jsast::null()),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::unary(UnOp::TypeOf, e.clone()),
+                    jsast::string("object"),
+                ),
+            )
+        };
+        let is_js_array =
+            |e: &Expr| jsast::method_call(jsast::id("Array"), "isArray", vec![e.clone()]);
+        let is_js_array_len = |e: &Expr| {
+            and(
+                is_js_array(e),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(e.clone(), "length"),
+                    jsast::num(length as f64),
+                ),
+            )
+        };
+        // Evaluates `arr[0]` once inside a short-circuit `&&` guard and verifies it is neither
+        // `undefined` nor an `Array`/`TypedArray` (so `array_ref`'s `held = p.$b[0]` branch does
+        // not hijack the array itself).
+        // 1. `__rt.unref(q)` (e.g. `Any::downcast_ref::<[T; N]>`): a bare JS Array of length `N`
+        //    is boxed by `unref` and unwrapped straight back to `q` by `array_ref`, and an
+        //    unscaled zero-offset slot/slice/window over an `N`-element Array passes through `unref`
+        //    unchanged to `array_ref`.
+        let (prefix, tail) = super::super::peel_seq(raw);
+        let raw = match tail {
+            Expr::Call(callee, mut args)
+                if matches!(args.as_slice(), [jsast::ArgOrElem::Value(_)])
+                    && super::super::super::match_shim_member(&callee)
+                        == Some(ShimHelper::Unref) =>
+            {
+                let mut seq = prefix;
+                let arg = args
+                    .pop()
+                    .and_then(jsast::ArgOrElem::into_value)
+                    .expect("1 value arg");
+                let q = if matches!(arg, Expr::Ident(_)) {
+                    arg
+                } else {
+                    let (q_stmt, q_id) = self.temp(arg);
+                    if let Stmt::ExprStmt(e) = q_stmt {
+                        seq.push(e);
+                    }
+                    q_id
+                };
+                let cond_bare = is_js_array_len(&q);
+                let q_buf = ptr::slot_buf(q.clone());
+                let flat_elem0 = self.is_flat_array_elem0(q_buf.clone());
+                let flat_or_win = or(
+                    jsast::binary(
+                        BinOp::StrictNe,
+                        ptr::slot_window(q.clone()),
+                        jsast::undefined(),
+                    ),
+                    flat_elem0,
+                );
+                let cond_slot = and(
+                    and(
+                        and(
+                            is_obj(&q),
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                ptr::slot_scale(q.clone()),
+                                jsast::undefined(),
+                            ),
+                        ),
+                        and(
+                            jsast::binary(
+                                BinOp::StrictNe,
+                                ptr::prop(q.clone(), ptr::PtrProp::FieldOwned),
+                                jsast::num(1),
+                            ),
+                            jsast::binary(BinOp::StrictEq, ptr::slot_off(q.clone()), jsast::num(0)),
+                        ),
+                    ),
+                    and(is_js_array_len(&q_buf), flat_or_win),
+                );
+                let fb = fallback_args(shim_call(ShimHelper::Unref, vec![q.clone()]));
+                return sequenced_vec(
+                    seq,
+                    jsast::cond(cond_bare, q, jsast::cond(cond_slot, q_buf, fb)),
+                );
+            }
+            // 2. `__rt.box(q)`: `array_ref(__rt.box(q), N, es)` returns `q` directly whenever `q`
+            //    is an `N`-element Array.
+            Expr::Call(callee, mut args)
+                if matches!(args.as_slice(), [jsast::ArgOrElem::Value(_)])
+                    && super::super::super::match_shim_member(&callee) == Some(ShimHelper::Box) =>
+            {
+                let mut seq = prefix;
+                let arg = args
+                    .pop()
+                    .and_then(jsast::ArgOrElem::into_value)
+                    .expect("1 value arg");
+                let q = if matches!(arg, Expr::Ident(_)) {
+                    arg
+                } else {
+                    let (q_stmt, q_id) = self.temp(arg);
+                    if let Stmt::ExprStmt(e) = q_stmt {
+                        seq.push(e);
+                    }
+                    q_id
+                };
+                let cond = is_js_array_len(&q);
+                let fb = fallback_args(shim_call(ShimHelper::Box, vec![q.clone()]));
+                return sequenced_vec(seq, jsast::cond(cond, q, fb));
+            }
+            // 3. `__rt.unwindow(q[, w])`: a bare `N`-element Array (with non-array/defined elem 0)
+            //    or a zero-offset unscaled window slot `{ $b, $o: 0, $w }` over one resolves
+            //    directly to `q` / `q.$b`. Non-windowed slots are deliberately left to the
+            //    fallback because `unwindow` unwraps `buf[0]` for length-1 buffers.
+            Expr::Call(callee, mut args)
+                if matches!(
+                    args.as_slice(),
+                    [jsast::ArgOrElem::Value(_)]
+                        | [jsast::ArgOrElem::Value(_), jsast::ArgOrElem::Value(_)]
+                ) && super::super::super::match_shim_member(&callee)
+                    == Some(ShimHelper::Unwindow) =>
+            {
+                let mut seq = prefix;
+                let width_arg = if args.len() == 2 {
+                    let raw_w = args
+                        .pop()
+                        .and_then(jsast::ArgOrElem::into_value)
+                        .expect("2nd value arg");
+                    if matches!(raw_w, Expr::Ident(_) | Expr::Num(_)) {
+                        Some(raw_w)
+                    } else {
+                        let (w_stmt, w_id) = self.temp(raw_w);
+                        if let Stmt::ExprStmt(e) = w_stmt {
+                            seq.push(e);
+                        }
+                        Some(w_id)
+                    }
+                } else {
+                    None
+                };
+                let raw_q = args
+                    .pop()
+                    .and_then(jsast::ArgOrElem::into_value)
+                    .expect("1st value arg");
+                let q = if matches!(raw_q, Expr::Ident(_)) {
+                    raw_q
+                } else {
+                    let (q_stmt, q_id) = self.temp(raw_q);
+                    if let Stmt::ExprStmt(e) = q_stmt {
+                        seq.push(e);
+                    }
+                    q_id
+                };
+                let flat_q = self.is_flat_array_elem0(q.clone());
+                let cond_bare = and(is_js_array_len(&q), flat_q);
+                let q_buf = ptr::slot_buf(q.clone());
+                let flat_q_buf = self.is_flat_array_elem0(q_buf.clone());
+                let cond_win = and(
+                    and(
+                        and(
+                            is_obj(&q),
+                            jsast::binary(
+                                BinOp::StrictNe,
+                                ptr::slot_window(q.clone()),
+                                jsast::undefined(),
+                            ),
+                        ),
+                        and(
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                ptr::slot_scale(q.clone()),
+                                jsast::undefined(),
+                            ),
+                            jsast::binary(BinOp::StrictEq, ptr::slot_off(q.clone()), jsast::num(0)),
+                        ),
+                    ),
+                    and(is_js_array_len(&q_buf), flat_q_buf),
+                );
+                let mut unwin_args = vec![q.clone()];
+                if let Some(w) = width_arg {
+                    unwin_args.push(w);
+                }
+                let fb = fallback_args(shim_call(ShimHelper::Unwindow, unwin_args));
+                return sequenced_vec(
+                    seq,
+                    jsast::cond(cond_bare, q, jsast::cond(cond_win, q_buf, fb)),
+                );
+            }
+            other => sequenced_vec(prefix, other),
+        };
+
+        // 4. Literal window slot `{ $b: buf, $o: off, $w: length }`: `array_ref` skips `held`
+        //    and returns `buf` directly whenever `off === 0 && Array.isArray(buf) && buf.length === N`.
+        if let Some((mut seq, buf_raw, off_raw)) = extract_window_slot(&raw, length) {
+            let buf = if matches!(buf_raw, Expr::Ident(_)) {
+                buf_raw
+            } else {
+                let (b_stmt, b_id) = self.temp(buf_raw);
+                if let Stmt::ExprStmt(e) = b_stmt {
+                    seq.push(e);
+                }
+                b_id
+            };
+            let off = if matches!(off_raw, Expr::Ident(_) | Expr::Num(_)) {
+                off_raw
+            } else {
+                let (o_stmt, o_id) = self.temp(off_raw);
+                if let Stmt::ExprStmt(e) = o_stmt {
+                    seq.push(e);
+                }
+                o_id
+            };
+            let cond = if matches!(off, Expr::Num(n) if n == 0.0) {
+                is_js_array_len(&buf)
+            } else {
+                and(
+                    jsast::binary(BinOp::StrictEq, off.clone(), jsast::num(0)),
+                    is_js_array_len(&buf),
+                )
+            };
+            let fb = fallback_args(ptr::window_slot(buf.clone(), off, length));
+            return sequenced_vec(seq, jsast::cond(cond, buf, fb));
+        }
+
+        // 5. General pointer / fat slice / field slot `p`:
+        //    - Full-buffer slice / window / thin array pointer (`p.$o === 0`, `p.$s === void 0`,
+        //      `Array.isArray(p.$b) && p.$b.length === N`, windowed or flat elem 0) -> `p.$b`;
+        //    - Plain slot holding an `N`-element Array (`p.$w === void 0`, `p.$s === void 0`,
+        //      `h = p.$b[p.$o]`, `Array.isArray(h) && h.length === N`) -> `h`;
+        //    - Else fall back to `__rt.array_ref(p, N, es)`.
+        let (p_setup, p) = self.reread(raw, &[BUF, OFF, ptr::WINDOW, ptr::SCALE]);
+        let p_buf = ptr::slot_buf(p.clone());
+        let flat_p_buf = self.is_flat_array_elem0(p_buf.clone());
+        let flat_or_win = or(
+            jsast::binary(
+                BinOp::StrictNe,
+                ptr::slot_window(p.clone()),
+                jsast::undefined(),
+            ),
+            flat_p_buf,
+        );
+        let cond_buf = and(
+            and(
+                and(
+                    is_obj(&p),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        ptr::slot_scale(p.clone()),
+                        jsast::undefined(),
+                    ),
+                ),
+                jsast::binary(BinOp::StrictEq, ptr::slot_off(p.clone()), jsast::num(0)),
+            ),
+            and(is_js_array_len(&p_buf), flat_or_win),
+        );
+        let (h_stmt, h_id) = self.temp(jsast::index(p_buf.clone(), ptr::slot_off(p.clone())));
+        let h_assign = match h_stmt {
+            Stmt::ExprStmt(e) => e,
+            _ => unreachable!("invariant: JsCx::temp always returns Stmt::ExprStmt"),
+        };
+        let cond_held = and(
+            and(
+                and(
+                    is_obj(&p),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        ptr::slot_window(p.clone()),
+                        jsast::undefined(),
+                    ),
+                ),
+                and(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        ptr::slot_scale(p.clone()),
+                        jsast::undefined(),
+                    ),
+                    is_obj(&p_buf),
+                ),
+            ),
+            and(
+                jsast::method_call(jsast::id("Array"), "isArray", vec![h_assign]),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(h_id.clone(), "length"),
+                    jsast::num(length as f64),
+                ),
+            ),
+        );
+        let fb = fallback_args(p);
+        sequenced(
+            p_setup,
+            jsast::cond(cond_buf, p_buf, jsast::cond(cond_held, h_id, fb)),
+        )
+    }
+
+    /// Evaluates `arr[0]` once inside a short-circuit `&&` guard and verifies it is neither
+    /// `undefined` nor an `Array`/`TypedArray` (so `array_ref`'s `held = p.$b[0]` branch cannot
+    /// hijack the array itself).
+    fn is_flat_array_elem0(&mut self, arr: Expr) -> Expr {
+        let (e0_stmt, e0_id) = self.temp(jsast::index(arr, jsast::num(0)));
+        let e0_assign = match e0_stmt {
+            Stmt::ExprStmt(e) => e,
+            _ => unreachable!("invariant: JsCx::temp always returns Stmt::ExprStmt"),
+        };
+        jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::StrictNe, e0_assign, jsast::undefined()),
+                jsast::unary(
+                    UnOp::Not,
+                    jsast::method_call(jsast::id("Array"), "isArray", vec![e0_id.clone()]),
+                ),
+            ),
+            jsast::unary(
+                UnOp::Not,
+                jsast::method_call(jsast::id("ArrayBuffer"), "isView", vec![e0_id]),
+            ),
+        )
     }
 
     /// Whether the current cast originates in `core/src/slice/mod.rs` (`align_to` /
@@ -2149,5 +2501,277 @@ impl<'a> JsCx<'a> {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lower::plan::Plan;
+    use mires_jir_ssa::repr::{
+        Func, Op, OpKind, Proj, RBlock, RBlockId, RTerm, Root, ValueDef, ValueId,
+    };
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::JsName;
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::OriginId;
+    use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+    use mires_object::jir::summary::ItemSummary;
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, IntWidth, JsFacts, LayoutFacts, NominalAbi,
+        PinnedBoundary, StructMeta, TypeDescriptor, TypeKind,
+    };
+    use mires_object::opts::Opts;
+    use std::num::NonZeroU64;
+
+    #[test]
+    fn raw_array_to_ref_elides_array_ref_for_identity_free_plain_arrays_and_fails_closed() {
+        let mut interns = Interns::default();
+        let t_unit = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_dep = TypeId(3);
+        let t_arr1 = TypeId(4);
+        let t_raw_arr1 = TypeId(5);
+        let t_ref_arr1 = TypeId(6);
+        let s_dep = interns.intern_str("Dep");
+        let s_tag = interns.intern_str("tag");
+
+        interns.intern_type(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(t_u32),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_dep,
+            name: Some(s_dep),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_dep,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_tag),
+                        ty: t_u32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_dep)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_arr1,
+            name: None,
+            kind: TypeKind::Array {
+                element: t_dep,
+                length: 1,
+            },
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_arr1)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_raw_arr1,
+            name: None,
+            kind: TypeKind::RawPointer {
+                mutable: false,
+                pointee: t_arr1,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(t_raw_arr1),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_ref_arr1,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_arr1,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(t_ref_arr1),
+        });
+
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 99,
+            },
+            instantiation: 1,
+        };
+        let vdef = |ty| ValueDef {
+            ty,
+            origin: OriginId(0),
+            carrier: mires_jir_ssa::repr::Carrier::Baseline,
+        };
+        let mk_op = |result: Option<u32>, kind: OpKind| Op {
+            result: result.map(ValueId),
+            kind,
+            origin: OriginId(0),
+        };
+        let func_local = Func {
+            item,
+            sig: Signature {
+                arguments: vec![t_raw_arr1],
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![vdef(t_raw_arr1), vdef(t_ref_arr1)]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![mk_op(
+                    Some(1),
+                    OpKind::BorrowView {
+                        root: Root::Value(ValueId(0)),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                )],
+                term: RTerm::Return(None),
+            }]),
+        };
+
+        let table = interns.types.clone();
+        let plan = Plan::default();
+        let opts = Opts::default().with_optimized();
+        let summary = ItemSummary::synthetic_available(JsName::from("test_plain_arr"), None);
+        let clean_bv_plans = crate::lower::WholeProgramPlans {
+            byte_views: crate::analysis::byte_views::ByteViewPlan::DirectInline,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let clean_cfg = crate::lower::js::TestLowerConfig {
+            plans: &clean_bv_plans,
+            ..crate::lower::js::TestLowerConfig::default()
+        };
+
+        let mut cx = JsCx::for_test(
+            &func_local,
+            &plan,
+            &table,
+            &interns,
+            &opts,
+            &summary,
+            clean_cfg,
+        );
+
+        // 1. `__rt.unref(q)` fast path (e.g. `Any::downcast_ref::<[Dep; 1]>`)
+        let unref_expr = cx.raw_array_to_ref(
+            t_arr1,
+            t_dep,
+            1,
+            shim_call(ShimHelper::Unref, vec![jsast::id("q")]),
+        );
+        let unref_js = jsast::expr_to_string(&unref_expr);
+        assert!(
+            unref_js.starts_with("Array.isArray(q) && q.length === 1 ? q :")
+                && unref_js.contains("__rt.array_ref(__rt.unref(q), 1, 12)"),
+            "identity-free unref([Dep; 1]) must fast-path bare array and fall back to array_ref(unref): {unref_js}"
+        );
+
+        // 2. `__rt.unwindow(q, 1)` fast path
+        let unwin_expr = cx.raw_array_to_ref(
+            t_arr1,
+            t_dep,
+            1,
+            shim_call(ShimHelper::Unwindow, vec![jsast::id("q"), jsast::num(1)]),
+        );
+        let unwin_js = jsast::expr_to_string(&unwin_expr);
+        assert!(
+            unwin_js.contains("Array.isArray(q) && q.length === 1")
+                && unwin_js.contains("q.$w !== undefined")
+                && unwin_js.contains("__rt.array_ref(__rt.unwindow(q, 1), 1, 12)"),
+            "identity-free unwindow([Dep; 1]) must fast-path bare array & window slot and preserve fallback: {unwin_js}"
+        );
+
+        // 3. Literal window slot `{ $b: buf, $o: 0, $w: 1 }`
+        let win_expr = cx.raw_array_to_ref(
+            t_arr1,
+            t_dep,
+            1,
+            ptr::window_slot(jsast::id("buf"), jsast::num(0), 1),
+        );
+        let win_js = jsast::expr_to_string(&win_expr);
+        assert!(
+            win_js.starts_with("Array.isArray(buf) && buf.length === 1 ? buf :"),
+            "zero-offset window slot over plain [Dep; 1] must elide array_ref and omit 0 === 0: {win_js}"
+        );
+
+        // 4. General flat slice / slot `q` (`{ $b, $o, $l }` or `{ $b: obj, $o: "deps" }`)
+        let slice_expr = cx.raw_array_to_ref(t_arr1, t_dep, 1, jsast::id("q"));
+        let slice_js = jsast::expr_to_string(&slice_expr);
+        assert!(
+            slice_js.contains("q.$s === undefined")
+                && slice_js.contains("q.$o === 0")
+                && slice_js.contains("Array.isArray(q.$b) && q.$b.length === 1")
+                && slice_js.contains("? q.$b :")
+                && slice_js.contains("__rt.array_ref(q, 1, 12)"),
+            "identity-free flat slice/slot [Dep; 1] must fast-path q.$b and held q.$b[q.$o] with $s guard: {slice_js}"
+        );
+
+        // 5. Fail closed when `&[Dep; 1]` escapes to `Return` (`!identity_free`)
+        let mut func_esc = func_local.clone();
+        func_esc.sig.result = t_ref_arr1;
+        func_esc.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(1)));
+        let mut cx_esc = JsCx::for_test(
+            &func_esc, &plan, &table, &interns, &opts, &summary, clean_cfg,
+        );
+        let esc_expr = cx_esc.raw_array_to_ref(
+            t_arr1,
+            t_dep,
+            1,
+            shim_call(ShimHelper::Unref, vec![jsast::id("q")]),
+        );
+        assert_eq!(
+            jsast::expr_to_string(&esc_expr),
+            "__rt.array_ref(__rt.unref(q), 1, 12)",
+            "escaping &[Dep; 1] MUST fail closed to __rt.array_ref"
+        );
+
+        // 6. Fail closed when `raw_byte_derefs` is active
+        let bv_active_plans = crate::lower::WholeProgramPlans {
+            byte_views: crate::analysis::byte_views::ByteViewPlan::RawByteDerefs,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx_bv = JsCx::for_test(
+            &func_local,
+            &plan,
+            &table,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &bv_active_plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let bv_expr = cx_bv.raw_array_to_ref(t_arr1, t_dep, 1, jsast::id("q"));
+        assert_eq!(
+            jsast::expr_to_string(&bv_expr),
+            "__rt.array_ref(q, 1, 12)",
+            "raw_byte_derefs active MUST fail closed to __rt.array_ref"
+        );
     }
 }

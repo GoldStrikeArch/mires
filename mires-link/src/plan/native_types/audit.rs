@@ -7475,6 +7475,13 @@ fn entry_uses_outcome(
             let term = &func.blocks[b_id].term;
             match term {
                 RTerm::Goto(_) | RTerm::Switch { .. } | RTerm::Invoke { .. } => {
+                    // At `depth == 0`, Phase-C `ScalarEntryPlan` (`lower/js/map_entry.rs`)
+                    // requires `Entry`/`OccupiedEntry`/`VacantEntry` handles never to cross a CFG
+                    // terminator edge; fail closed so we never promote to `UnboxedDirect` and fall
+                    // back to out-of-line `Object.defineProperty` accessors.
+                    if depth == 0 {
+                        return EntryCalleeOutcome::Escapes;
+                    }
                     if let RTerm::Switch { scrut, .. } = *term {
                         if scrut == v {
                             return EntryCalleeOutcome::Escapes;
@@ -7626,22 +7633,18 @@ fn entry_uses_outcome(
                             return EntryCalleeOutcome::Escapes;
                         }
                         match info.op {
+                            // Only accept `Entry` auxiliary operations that Phase-C
+                            // `ScalarEntryPlan` (`lower/js/map_entry.rs`) scalarizes without
+                            // falling back to out-of-line `Object.defineProperty` wrappers.
+                            // `OccupiedKey`, `OccupiedRemoveEntry`, and `VacantInsertEntry` stay
+                            // fail-closed (`BoxedSlot`).
                             CollectionItemOp::HashAux(
-                                HashAuxOp::OccupiedKey
-                                | HashAuxOp::VacantKey
+                                HashAuxOp::VacantKey
                                 | HashAuxOp::VacantIntoKey
                                 | HashAuxOp::VacantDrop
                                 | HashAuxOp::OccupiedInsert
-                                | HashAuxOp::OccupiedRemove
-                                | HashAuxOp::OccupiedRemoveEntry,
+                                | HashAuxOp::OccupiedRemove,
                             ) => {}
-                            CollectionItemOp::HashAux(HashAuxOp::VacantInsertEntry) => {
-                                if let Some(res) = op.result {
-                                    if visited.insert((res, EntryAuditRole::Inner)) {
-                                        stack.push((res, EntryAuditRole::Inner));
-                                    }
-                                }
-                            }
                             CollectionItemOp::HashAux(HashAuxOp::OccupiedGet) => {
                                 if let Some(res) = op.result {
                                     let mut vc = BTreeSet::new();
@@ -7708,6 +7711,15 @@ fn entry_uses_outcome(
                             .map_or(
                                 EntryCalleeOutcome::Escapes,
                                 |(callee_fn, callee_interns)| {
+                                    // Only look through small inlinable Entry combinators (such as
+                                    // `Entry::or_insert`, `or_insert_with`, `or_default`,
+                                    // `and_modify`); huge non-inlinable callees would miss Phase-C
+                                    // scalarization and hit out-of-line `Object.defineProperty`.
+                                    let op_count: usize =
+                                        callee_fn.blocks.iter().map(|b| b.all_ops().count()).sum();
+                                    if op_count > 64 {
+                                        return EntryCalleeOutcome::Escapes;
+                                    }
                                     let Some(param0) = callee_fn.blocks[RBlockId(0)].params.first()
                                     else {
                                         return EntryCalleeOutcome::Escapes;
@@ -13608,7 +13620,9 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
             } else if matches!(
                 op_kind,
                 CollectionItemOp::Basic(MapOp::Get)
-                    | CollectionItemOp::HashAux(HashAuxOp::IterNext(HashIterFamily::MapValues))
+                    | CollectionItemOp::HashAux(HashAuxOp::IterNext(
+                        HashIterFamily::MapValues | HashIterFamily::SetIter
+                    ))
             ) && self.shared.active_maps.contains(&map_ty)
             {
                 if let Some(res) = op.result {
@@ -15086,6 +15100,7 @@ pub(super) fn prove_map_extensions<F: std::borrow::Borrow<Func>>(
                     newtype_key,
                     value_clone,
                     obj_id_raw_ptr,
+                    string_key_cap_unobserved: false,
                 },
             );
         }

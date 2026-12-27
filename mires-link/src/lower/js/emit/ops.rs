@@ -66,6 +66,9 @@ impl<'a> JsCx<'a> {
             }
         }
         if self.has_i64_ops() {
+            if self.opts.is_optimized() && self.try_emit_f64_total_cmp_fast_path(op, out)? {
+                return Ok(());
+            }
             if let Some(stmts) = self.try_i64_op_stmts(op)? {
                 out.extend(stmts);
                 return Ok(());
@@ -114,6 +117,9 @@ impl<'a> JsCx<'a> {
                 out.extend(stmts);
                 return Ok(());
             }
+        }
+        if self.opts.is_optimized() && self.try_emit_direct_native_rc_deref(op, out)? {
+            return Ok(());
         }
         // A call, an intrinsic, a host operation and a drop are lowered as statements plus a
         // value (`call.rs`): whatever the lowering has to run before the result is bound.
@@ -2696,7 +2702,10 @@ impl<'a> JsCx<'a> {
                 return Ok(Some(jsast::binary(js_op, lhs, rhs)));
             }
 
-            if super::super::rvalue::typeof_union_has_unique_typeof_tags(tu) {
+            if super::super::rvalue::typeof_union_has_unique_typeof_tags(tu)
+                && self.typeof_union_src_safe_for_standalone_typeof(l, src_a)
+                && self.typeof_union_src_safe_for_standalone_typeof(r, src_b)
+            {
                 let lhs = self.emit_typeof_union_src(src_a, enum_ty)?;
                 let rhs = self.emit_typeof_union_src(src_b, enum_ty)?;
                 return Ok(Some(jsast::binary(
@@ -2738,18 +2747,153 @@ impl<'a> JsCx<'a> {
         Ok(None)
     }
 
-    fn typeof_union_discr_source(&self, mut v: ValueId) -> Option<(TypeofUnionDiscrSrc, TypeId)> {
-        let peel_to_non_inline = |mut x: ValueId| -> Option<ValueId> {
-            for _ in 0..4 {
-                if !self.is_inline(x) {
-                    return Some(x);
-                }
-                match self.def_of(x)?.kind {
-                    OpKind::Copy(inner) | OpKind::Move(inner) => x = inner,
-                    _ => return None,
-                }
+    /// Follows zero-cost JS-identity `BorrowView` projections from `cur_ty`:
+    /// - single-field transparent wrappers (`desc.js.transparent`), and
+    /// - `NullNiche`/`SentinelNiche` `[Downcast(some_variant), Field(some_field)]` unwraps (whose
+    ///   runtime JS representation on the `Some` arm IS the enum value itself).
+    fn peel_identity_borrow_path(
+        &self,
+        mut cur_ty: TypeId,
+        mut path: &[mires_jir_ssa::repr::Proj],
+    ) -> Option<TypeId> {
+        use mires_jir_ssa::repr::Proj;
+        use mires_object::jir::types::SpecializedEnumRepr;
+
+        while !path.is_empty() {
+            let desc = self.table.get(cur_ty)?;
+            if desc.js.is_indirect || desc.js.crosses_transparent_union {
+                return None;
             }
-            None
+            if let [Proj::Field { field, ty }, rest @ ..] = path {
+                let tf = desc.js.transparent?;
+                if tf.field.as_u32() != *field || tf.ty != *ty || tf.ty == cur_ty {
+                    return None;
+                }
+                cur_ty = tf.ty;
+                path = rest;
+                continue;
+            }
+            if let [Proj::Downcast { variant }, Proj::Field { field, ty }, rest @ ..] = path {
+                let peeled = self.table.peeled(cur_ty);
+                let some_v = match self.table.enum_repr(peeled) {
+                    Some(EnumRepr::Specialized(
+                        SpecializedEnumRepr::NullNiche { some_variant, .. }
+                        | SpecializedEnumRepr::SentinelNiche { some_variant, .. },
+                    )) => some_variant,
+                    _ => return None,
+                };
+                if some_v.as_u32() != *variant {
+                    return None;
+                }
+                let variants = self.table.variants(peeled);
+                let sv = variants.get(some_v.as_usize())?;
+                let mut payload: Option<(u32, TypeId)> = None;
+                for (idx, f) in sv.fields.iter().enumerate() {
+                    if self.table.is_zst(f.ty) {
+                        continue;
+                    }
+                    if payload.is_some() {
+                        return None;
+                    }
+                    payload = Some((idx as u32, f.ty));
+                }
+                let (pf, pty) = payload?;
+                if pf != *field || pty != *ty || self.table.is_indirect(pty) {
+                    return None;
+                }
+                cur_ty = pty;
+                path = rest;
+                continue;
+            }
+            return None;
+        }
+        Some(cur_ty)
+    }
+
+    fn val_name_is_exclusive(&self, val: ValueId) -> bool {
+        let Some(name) = self.name_of(val) else {
+            return false;
+        };
+        for (v, _) in self.func.values.iter_enumerated() {
+            if v != val && self.name_of(v) == Some(name) {
+                return false;
+            }
+        }
+        !self.plan.cell_names.values().any(|n| n == name)
+            && !self.plan.copy_temps.iter().any(|n| n == name)
+    }
+
+    fn typeof_union_src_safe_for_standalone_typeof(
+        &self,
+        discr_val: ValueId,
+        src: TypeofUnionDiscrSrc,
+    ) -> bool {
+        if self.is_inline(discr_val) {
+            return true;
+        }
+        match src {
+            TypeofUnionDiscrSrc::Value(root) => {
+                self.func.params().contains(&root) || self.val_name_is_exclusive(root)
+            }
+            TypeofUnionDiscrSrc::RefDeref(_) => false,
+        }
+    }
+
+    fn typeof_union_discr_source(&self, mut v: ValueId) -> Option<(TypeofUnionDiscrSrc, TypeId)> {
+        use mires_jir_ssa::repr::Proj;
+        use mires_object::jir::semantic::CastKind;
+
+        let peel_identity_chain = |mut x: ValueId, require_non_inline: bool| -> Option<ValueId> {
+            for _ in 0..4 {
+                let can_step = match self.def_of(x).map(|d| &d.kind) {
+                    Some(OpKind::Copy(inner) | OpKind::Move(inner)) => Some(*inner),
+                    Some(OpKind::Field {
+                        base,
+                        variant,
+                        field,
+                    }) => {
+                        let base_ty = self.func.values[*base].ty;
+                        let field_ty = self.func.values[x].ty;
+                        let proj_ok = match *variant {
+                            None => self
+                                .peel_identity_borrow_path(
+                                    base_ty,
+                                    &[Proj::Field {
+                                        field: *field,
+                                        ty: field_ty,
+                                    }],
+                                )
+                                .is_some(),
+                            Some(var) => self
+                                .peel_identity_borrow_path(
+                                    base_ty,
+                                    &[
+                                        Proj::Downcast { variant: var },
+                                        Proj::Field {
+                                            field: *field,
+                                            ty: field_ty,
+                                        },
+                                    ],
+                                )
+                                .is_some(),
+                        };
+                        proj_ok.then_some(*base)
+                    }
+                    _ => None,
+                };
+                if let Some(next) = can_step {
+                    if !require_non_inline || self.is_inline(x) || !self.is_inline(next) {
+                        x = next;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if require_non_inline && self.is_inline(x) {
+                None
+            } else {
+                Some(x)
+            }
         };
         for _ in 0..4 {
             let def = self.def_of(v)?;
@@ -2761,49 +2905,89 @@ impl<'a> JsCx<'a> {
                     v = *inner;
                 }
                 OpKind::Discriminant(base) => {
-                    // Trace LICM-hoisted `Discriminant(base)` even when `v` is a non-inline local
-                    // defined outside the loop, as long as `base` (or its `Copy`/`Move` root) is
-                    // itself a non-inline local (or `v` is inline in the current block).
-                    if !self.is_inline(v) {
-                        let root = peel_to_non_inline(*base)?;
-                        return Some((TypeofUnionDiscrSrc::Value(root), self.func.values[root].ty));
-                    }
-                    return Some((
-                        TypeofUnionDiscrSrc::Value(*base),
-                        self.func.values[*base].ty,
-                    ));
+                    // Trace `Discriminant(base)` through JS-identity `Copy`/`Move` and
+                    // transparent / `NullNiche` `Field` unwraps (including LICM-hoisted non-inline
+                    // discriminants whose unwrapped source resolves to a bound non-inline local).
+                    let base_ty = self.func.values[*base].ty;
+                    let root = peel_identity_chain(*base, !self.is_inline(v))?;
+                    return Some((TypeofUnionDiscrSrc::Value(root), base_ty));
                 }
                 OpKind::Intrinsic {
                     name, types, args, ..
                 } if self.interns.str(*name) == Some("discriminant_value") => {
                     let &enum_ty = types.first()?;
-                    let &ptr_v = args.first()?;
-                    // If `ptr_v` is a direct `BorrowView(Value(val), [])`, read `val` directly
-                    // (even when `v` was LICM-hoisted out of a loop, provided `val` is a bound
-                    // non-inline SSA local); dereferencing `ptr_v` requires `self.is_inline(v)`
-                    // so we never re-read mutable memory across a loop boundary.
+                    let &orig_ptr_v = args.first()?;
+                    let mut ptr_v = orig_ptr_v;
+                    for _ in 0..4 {
+                        let Some(pdef) = self.def_of(ptr_v) else {
+                            break;
+                        };
+                        match &pdef.kind {
+                            OpKind::Copy(inner)
+                            | OpKind::Move(inner)
+                            | OpKind::Cast {
+                                kind: CastKind::Subtype,
+                                v: inner,
+                                ..
+                            } => ptr_v = *inner,
+                            OpKind::BorrowView {
+                                root: Root::Value(inner),
+                                path,
+                                mutable: false,
+                            } if matches!(path.as_slice(), [Proj::Deref]) => ptr_v = *inner,
+                            _ => break,
+                        }
+                    }
+                    // If `ptr_v` is an immutable `BorrowView(Value(val), path)` where `path` is
+                    // empty or peels exclusively through JS-identity transparent / `NullNiche` /
+                    // `SentinelNiche` projections (`[Downcast(Some), Field(0)]`), read `val`
+                    // directly — including when `v` was LICM-hoisted out of a loop, provided `val`
+                    // resolves to a bound non-inline SSA local.
                     if let Some(pdef) = self.def_of(ptr_v) {
                         if let OpKind::BorrowView {
                             root: Root::Value(val),
                             path,
-                            ..
+                            mutable: false,
                         } = &pdef.kind
                         {
-                            if path.is_empty() {
+                            let val_ty = self.func.values[*val].ty;
+                            if self
+                                .peel_identity_borrow_path(val_ty, path)
+                                .is_some_and(|reached| {
+                                    self.table.peeled(reached) == self.table.peeled(enum_ty)
+                                })
+                            {
                                 if !self.is_inline(v) {
-                                    if let Some(root) = peel_to_non_inline(*val) {
+                                    if let Some(root) = peel_identity_chain(*val, true) {
                                         return Some((TypeofUnionDiscrSrc::Value(root), enum_ty));
                                     }
                                     return None;
                                 }
                                 if !self.is_inline(ptr_v) || !self.is_inline(*val) {
-                                    return Some((TypeofUnionDiscrSrc::Value(*val), enum_ty));
+                                    let root = peel_identity_chain(*val, false).unwrap_or(*val);
+                                    return Some((TypeofUnionDiscrSrc::Value(root), enum_ty));
+                                }
+                            }
+                            if let [Proj::Deref, rest @ ..] = path.as_slice() {
+                                if let Some(pointee) = self.table.pointee(val_ty) {
+                                    if self.peel_identity_borrow_path(pointee, rest).is_some_and(
+                                        |reached| {
+                                            self.table.peeled(reached) == self.table.peeled(enum_ty)
+                                        },
+                                    ) && self.is_inline(v)
+                                        && !self.is_inline(*val)
+                                    {
+                                        return Some((
+                                            TypeofUnionDiscrSrc::RefDeref(*val),
+                                            enum_ty,
+                                        ));
+                                    }
                                 }
                             }
                         }
                     }
-                    if self.is_inline(v) && !self.is_inline(ptr_v) {
-                        return Some((TypeofUnionDiscrSrc::RefDeref(ptr_v), enum_ty));
+                    if self.is_inline(v) && !self.is_inline(orig_ptr_v) {
+                        return Some((TypeofUnionDiscrSrc::RefDeref(orig_ptr_v), enum_ty));
                     }
                     return None;
                 }
@@ -2974,13 +3158,17 @@ impl<'a> JsCx<'a> {
             }
         };
 
-        // Helper: trace a value to `src_a` or `src_b` (through `Copy`/`Move`/`Deref`/`Field`).
+        // Helper: trace a value to `src_a` or `src_b` (through `Copy`/`Move`/`Subtype`/`Deref`/
+        // `Field`, peeling JS-identity transparent and `NullNiche`/`SentinelNiche` wrappers).
         let matches_src = |mut v: ValueId,
                            src: TypeofUnionDiscrSrc,
                            variant: Option<u32>|
          -> bool {
+            use mires_jir_ssa::repr::Proj;
+            use mires_object::jir::semantic::CastKind;
+
             let mut saw_field = false;
-            for _ in 0..8 {
+            for _ in 0..12 {
                 match src {
                     TypeofUnionDiscrSrc::Value(target) if v == target => {
                         return variant.is_none() || saw_field;
@@ -2991,82 +3179,161 @@ impl<'a> JsCx<'a> {
                     return false;
                 };
                 match &def.kind {
-                    OpKind::Copy(inner) | OpKind::Move(inner) => v = *inner,
+                    OpKind::Copy(inner)
+                    | OpKind::Move(inner)
+                    | OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: inner,
+                        ..
+                    } => v = *inner,
                     OpKind::Field {
                         base,
                         variant: fv,
                         field,
                     } => {
-                        if let Some(want_v) = variant {
-                            if *fv != Some(want_v) {
-                                return false;
+                        if !saw_field {
+                            if let Some(want_v) = variant {
+                                let want_fi = tu
+                                    .variant(mires_object::jir::types::VariantIdx(want_v))
+                                    .and_then(|tv| tv.field_idx())
+                                    .map(|fi| fi.as_u32());
+                                if *fv == Some(want_v)
+                                    && want_fi == Some(*field)
+                                    && self.table.peeled(self.func.values[*base].ty) == enum_ty
+                                {
+                                    saw_field = true;
+                                    v = *base;
+                                    continue;
+                                }
                             }
-                            let want_fi = tu
-                                .variant(mires_object::jir::types::VariantIdx(want_v))
-                                .and_then(|tv| tv.field_idx())
-                                .map(|fi| fi.as_u32());
-                            if want_fi != Some(*field) {
-                                return false;
-                            }
-                            saw_field = true;
                         }
-                        v = *base;
+                        // Allow peeling a transparent or `NullNiche`/`SentinelNiche` identity
+                        // `Field` wrapper above `enum_ty` (e.g. `Option<Key>.Some.0`).
+                        let base_ty = self.func.values[*base].ty;
+                        let field_ty = self.func.values[v].ty;
+                        let id_step = match fv {
+                            None => self.peel_identity_borrow_path(
+                                base_ty,
+                                &[Proj::Field {
+                                    field: *field,
+                                    ty: field_ty,
+                                }],
+                            ),
+                            Some(dv) => self.peel_identity_borrow_path(
+                                base_ty,
+                                &[
+                                    Proj::Downcast { variant: *dv },
+                                    Proj::Field {
+                                        field: *field,
+                                        ty: field_ty,
+                                    },
+                                ],
+                            ),
+                        };
+                        if id_step.is_some() {
+                            v = *base;
+                            continue;
+                        }
+                        return false;
                     }
                     OpKind::Deref(ptr) => {
-                        if let TypeofUnionDiscrSrc::RefDeref(target_ptr) = src {
-                            if *ptr == target_ptr {
-                                return variant.is_none() || saw_field;
+                        let mut cur_ptr = *ptr;
+                        let mut resolved_val: Option<ValueId> = None;
+                        for _ in 0..6 {
+                            if let TypeofUnionDiscrSrc::RefDeref(target_ptr) = src {
+                                if cur_ptr == target_ptr {
+                                    return variant.is_none() || saw_field;
+                                }
                             }
-                        }
-                        if let Some(pdef) = self.def_of(*ptr) {
+                            let Some(pdef) = self.def_of(cur_ptr) else {
+                                return false;
+                            };
                             match &pdef.kind {
+                                OpKind::Copy(inner)
+                                | OpKind::Move(inner)
+                                | OpKind::Cast {
+                                    kind: CastKind::Subtype,
+                                    v: inner,
+                                    ..
+                                } => cur_ptr = *inner,
                                 OpKind::BorrowView {
                                     root: Root::Value(base),
                                     path,
                                     mutable: false,
                                 } => {
                                     if path.is_empty() {
-                                        v = *base;
+                                        resolved_val = Some(*base);
+                                        break;
+                                    }
+                                    if matches!(path.as_slice(), [Proj::Deref]) {
+                                        cur_ptr = *base;
                                         continue;
                                     }
-                                    if let (
-                                        Some(want_v),
-                                        [mires_jir_ssa::repr::Proj::Downcast { variant: dv, .. }, mires_jir_ssa::repr::Proj::Field { field: pf, .. }],
-                                    ) = (variant, path.as_slice())
-                                    {
-                                        let want_fi = tu
-                                            .variant(mires_object::jir::types::VariantIdx(want_v))
-                                            .and_then(|tv| tv.field_idx())
-                                            .map(|fi| fi.as_u32());
-                                        if *dv == want_v && want_fi == Some(*pf) {
-                                            saw_field = true;
-                                            v = *base;
-                                            continue;
-                                        }
-                                    }
-                                    if let (
-                                        Some(want_v),
-                                        [mires_jir_ssa::repr::Proj::Deref, mires_jir_ssa::repr::Proj::Downcast { variant: dv, .. }, mires_jir_ssa::repr::Proj::Field { field: pf, .. }],
-                                    ) = (variant, path.as_slice())
-                                    {
-                                        if let TypeofUnionDiscrSrc::RefDeref(target_ptr) = src {
+                                    if !saw_field {
+                                        if let (
+                                            Some(want_v),
+                                            [Proj::Deref, Proj::Downcast { variant: dv, .. }, Proj::Field { field: pf, .. }],
+                                        ) = (variant, path.as_slice())
+                                        {
                                             let want_fi = tu
                                                 .variant(mires_object::jir::types::VariantIdx(
                                                     want_v,
                                                 ))
                                                 .and_then(|tv| tv.field_idx())
                                                 .map(|fi| fi.as_u32());
-                                            if *base == target_ptr
-                                                && *dv == want_v
+                                            if *dv == want_v && want_fi == Some(*pf) {
+                                                saw_field = true;
+                                                cur_ptr = *base;
+                                                continue;
+                                            }
+                                        }
+                                        if let (
+                                            Some(want_v),
+                                            [prefix @ .., Proj::Downcast { variant: dv, .. }, Proj::Field { field: pf, .. }],
+                                        ) = (variant, path.as_slice())
+                                        {
+                                            let want_fi = tu
+                                                .variant(mires_object::jir::types::VariantIdx(
+                                                    want_v,
+                                                ))
+                                                .and_then(|tv| tv.field_idx())
+                                                .map(|fi| fi.as_u32());
+                                            if *dv == want_v
                                                 && want_fi == Some(*pf)
+                                                && self
+                                                    .peel_identity_borrow_path(
+                                                        self.func.values[*base].ty,
+                                                        prefix,
+                                                    )
+                                                    .is_some_and(|r| {
+                                                        self.table.peeled(r) == enum_ty
+                                                    })
                                             {
-                                                return true;
+                                                saw_field = true;
+                                                resolved_val = Some(*base);
+                                                break;
                                             }
                                         }
                                     }
+                                    if (variant.is_none() || saw_field)
+                                        && self
+                                            .peel_identity_borrow_path(
+                                                self.func.values[*base].ty,
+                                                path,
+                                            )
+                                            .is_some()
+                                    {
+                                        resolved_val = Some(*base);
+                                        break;
+                                    }
+                                    return false;
                                 }
                                 _ => return false,
                             }
+                        }
+                        if let Some(next_v) = resolved_val {
+                            v = next_v;
+                            continue;
                         }
                         return false;
                     }
@@ -3141,6 +3408,10 @@ impl<'a> JsCx<'a> {
                     OpKind::Const(_)
                     | OpKind::Copy(_)
                     | OpKind::Move(_)
+                    | OpKind::Cast {
+                        kind: mires_object::jir::semantic::CastKind::Subtype,
+                        ..
+                    }
                     | OpKind::Field { .. }
                     | OpKind::Deref(_)
                     | OpKind::BorrowView { mutable: false, .. }
@@ -3211,11 +3482,20 @@ impl<'a> JsCx<'a> {
                 OpKind::Discriminant(_)
                     | OpKind::Copy(_)
                     | OpKind::Move(_)
+                    | OpKind::Cast {
+                        kind: mires_object::jir::semantic::CastKind::Subtype,
+                        ..
+                    }
                     | OpKind::Deref(_)
+                    | OpKind::BorrowView { mutable: false, .. }
                     | OpKind::Drop {
                         glue: DropGlue::None,
                         ..
                     }
+            ) || matches!(
+                &op.kind,
+                OpKind::Intrinsic { name, .. }
+                    if self.interns.str(*name) == Some("discriminant_value")
             )
         }) {
             return false;
@@ -3347,7 +3627,54 @@ impl<'a> JsCx<'a> {
         enum ExitKind {
             Return,
             GotoJoin(RBlockId),
+            DirectBranch(RBlockId),
         }
+        let follow_empty_goto = |mut bb: RBlockId| -> RBlockId {
+            for _ in 0..4 {
+                let blk = &self.func.blocks[bb];
+                if !blk.plain_ops.iter().all(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        }
+                    )
+                }) {
+                    break;
+                }
+                if let RTerm::Goto(t) = &blk.term {
+                    if t.args.is_empty() && t.block != bb {
+                        bb = t.block;
+                        continue;
+                    }
+                }
+                break;
+            }
+            bb
+        };
+        let switch_mismatches_to =
+            |sw_bb: RBlockId, expected_scrut: ValueId, false_bb: RBlockId| -> bool {
+                let RTerm::Switch {
+                    scrut,
+                    cases: sc,
+                    default: sd,
+                    ..
+                } = &self.func.blocks[sw_bb].term
+                else {
+                    return false;
+                };
+                if *scrut != expected_scrut || sc.len() != 1 {
+                    return false;
+                }
+                let sc0 = &sc[0];
+                let mismatch_arm = match (mismatch_bool, sc0.value) {
+                    (false, 0) | (true, 1) => &sc0.target,
+                    (false, 1) | (true, 0) => sd,
+                    _ => return false,
+                };
+                mismatch_arm.args.is_empty() && follow_empty_goto(mismatch_arm.block) == false_bb
+            };
         let mismatch_exit = if !mismatch_target.args.is_empty() {
             if mismatch_target.args.len() != 1
                 || const_bool_of(mismatch_target.args[0]) != Some(mismatch_bool)
@@ -3357,7 +3684,7 @@ impl<'a> JsCx<'a> {
             ExitKind::GotoJoin(mismatch_target.block)
         } else {
             let mb = &self.func.blocks[mismatch_target.block];
-            if !mb.plain_ops.iter().all(|op| {
+            let pure_const_block = mb.plain_ops.iter().all(|op| {
                 matches!(
                     op.kind,
                     OpKind::Const(_)
@@ -3368,19 +3695,21 @@ impl<'a> JsCx<'a> {
                             ..
                         }
                 )
-            }) {
-                return false;
-            }
+            });
             match &mb.term {
-                RTerm::Return(Some(v)) if const_bool_of(*v) == Some(mismatch_bool) => {
+                RTerm::Return(Some(v))
+                    if pure_const_block && const_bool_of(*v) == Some(mismatch_bool) =>
+                {
                     ExitKind::Return
                 }
                 RTerm::Goto(t)
-                    if t.args.len() == 1 && const_bool_of(t.args[0]) == Some(mismatch_bool) =>
+                    if pure_const_block
+                        && t.args.len() == 1
+                        && const_bool_of(t.args[0]) == Some(mismatch_bool) =>
                 {
                     ExitKind::GotoJoin(t.block)
                 }
-                _ => return false,
+                _ => ExitKind::DirectBranch(follow_empty_goto(mismatch_target.block)),
             }
         };
 
@@ -3393,11 +3722,20 @@ impl<'a> JsCx<'a> {
                 OpKind::Discriminant(_)
                     | OpKind::Copy(_)
                     | OpKind::Move(_)
+                    | OpKind::Cast {
+                        kind: mires_object::jir::semantic::CastKind::Subtype,
+                        ..
+                    }
                     | OpKind::Deref(_)
+                    | OpKind::BorrowView { mutable: false, .. }
                     | OpKind::Drop {
                         glue: DropGlue::None,
                         ..
                     }
+            ) || matches!(
+                &op.kind,
+                OpKind::Intrinsic { name, .. }
+                    if self.interns.str(*name) == Some("discriminant_value")
             )
         }) {
             return false;
@@ -3443,30 +3781,74 @@ impl<'a> JsCx<'a> {
             return false;
         };
 
-        // Verify `none_bb` purely yields `!mismatch_bool`.
+        // Verify `none_bb` purely yields `!mismatch_bool` (or branches directly past `false_bb`).
         let nb = &self.func.blocks[none_bb];
-        if !nb.plain_ops.iter().all(|op| {
-            matches!(
-                op.kind,
-                OpKind::Const(_)
-                    | OpKind::Copy(_)
-                    | OpKind::Move(_)
-                    | OpKind::Drop {
-                        glue: DropGlue::None,
-                        ..
+        let none_ok = match mismatch_exit {
+            ExitKind::Return | ExitKind::GotoJoin(_) => {
+                nb.plain_ops.iter().all(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::Const(_)
+                            | OpKind::Copy(_)
+                            | OpKind::Move(_)
+                            | OpKind::Drop {
+                                glue: DropGlue::None,
+                                ..
+                            }
+                    )
+                }) && match (&nb.term, mismatch_exit) {
+                    (RTerm::Return(Some(v)), ExitKind::Return) => {
+                        const_bool_of(*v) == Some(!mismatch_bool)
                     }
-            )
-        }) {
-            return false;
-        }
-        let none_yielded = match (&nb.term, mismatch_exit) {
-            (RTerm::Return(Some(v)), ExitKind::Return) => *v,
-            (RTerm::Goto(t), ExitKind::GotoJoin(join)) if t.block == join && t.args.len() == 1 => {
-                t.args[0]
+                    (RTerm::Goto(t), ExitKind::GotoJoin(join))
+                        if t.block == join && t.args.len() == 1 =>
+                    {
+                        const_bool_of(t.args[0]) == Some(!mismatch_bool)
+                    }
+                    _ => false,
+                }
             }
-            _ => return false,
+            ExitKind::DirectBranch(false_bb) => {
+                let nb_pure_const = nb.plain_ops.iter().all(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::Const(_)
+                            | OpKind::Copy(_)
+                            | OpKind::Move(_)
+                            | OpKind::Drop {
+                                glue: DropGlue::None,
+                                ..
+                            }
+                    )
+                });
+                match &nb.term {
+                    RTerm::Goto(t)
+                        if nb_pure_const
+                            && t.args.len() == 1
+                            && const_bool_of(t.args[0]) == Some(!mismatch_bool)
+                            && self.func.blocks[t.block].params.len() == 1
+                            && self.func.blocks[t.block].plain_ops.iter().all(|op| {
+                                matches!(
+                                    op.kind,
+                                    OpKind::Drop {
+                                        glue: DropGlue::None,
+                                        ..
+                                    }
+                                )
+                            })
+                            && switch_mismatches_to(
+                                t.block,
+                                self.func.blocks[t.block].params[0],
+                                false_bb,
+                            ) =>
+                    {
+                        true
+                    }
+                    _ => follow_empty_goto(none_bb) != false_bb,
+                }
+            }
         };
-        if const_bool_of(none_yielded) != Some(!mismatch_bool) {
+        if !none_ok {
             return false;
         }
 
@@ -3557,6 +3939,10 @@ impl<'a> JsCx<'a> {
                 OpKind::Const(_)
                     | OpKind::Copy(_)
                     | OpKind::Move(_)
+                    | OpKind::Cast {
+                        kind: mires_object::jir::semantic::CastKind::Subtype,
+                        ..
+                    }
                     | OpKind::Field { .. }
                     | OpKind::Discriminant(_)
                     | OpKind::Deref(_)
@@ -3577,6 +3963,10 @@ impl<'a> JsCx<'a> {
                     ),
                     ..
                 }
+            ) || matches!(
+                &op.kind,
+                OpKind::Intrinsic { name, .. }
+                    if self.interns.str(*name) == Some("discriminant_value")
             )
         }) {
             return false;
@@ -3588,13 +3978,38 @@ impl<'a> JsCx<'a> {
             (RTerm::Goto(t), ExitKind::GotoJoin(join)) if t.block == join && t.args.len() == 1 => {
                 Some(t.args[0])
             }
+            (RTerm::Switch { scrut, .. }, ExitKind::DirectBranch(false_bb))
+                if switch_mismatches_to(some_bb, *scrut, false_bb) =>
+            {
+                Some(*scrut)
+            }
+            (RTerm::Goto(t), ExitKind::DirectBranch(false_bb))
+                if t.args.len() == 1
+                    && self.func.blocks[t.block].params.len() == 1
+                    && self.func.blocks[t.block].plain_ops.iter().all(|op| {
+                        matches!(
+                            op.kind,
+                            OpKind::Drop {
+                                glue: DropGlue::None,
+                                ..
+                            }
+                        )
+                    })
+                    && switch_mismatches_to(
+                        t.block,
+                        self.func.blocks[t.block].params[0],
+                        false_bb,
+                    ) =>
+            {
+                Some(t.args[0])
+            }
             _ => None,
         };
         if let Some(y) = direct_yielded {
             let Some(ydef) = self.def_of(y) else {
                 return false;
             };
-            return match &ydef.kind {
+            let direct_ok = match &ydef.kind {
                 OpKind::Binary {
                     op: b,
                     l: al,
@@ -3617,6 +4032,9 @@ impl<'a> JsCx<'a> {
                 }
                 _ => false,
             };
+            if direct_ok {
+                return true;
+            }
         }
 
         // Case 2: `some_bb` switches on an inner `TypeofUnion` `Discriminant(ua) == Discriminant(ub)`
@@ -3656,9 +4074,11 @@ impl<'a> JsCx<'a> {
         else {
             return false;
         };
-        let unwrapped_match = (matches_unwrapped(in_a.val(), src_a)
-            && matches_unwrapped(in_b.val(), src_b))
-            || (matches_unwrapped(in_a.val(), src_b) && matches_unwrapped(in_b.val(), src_a));
+        let matches_inner_src = |in_src: TypeofUnionDiscrSrc, opt_src: TypeofUnionDiscrSrc| {
+            in_src == opt_src || matches_unwrapped(in_src.val(), opt_src)
+        };
+        let unwrapped_match = (matches_inner_src(in_a, src_a) && matches_inner_src(in_b, src_b))
+            || (matches_inner_src(in_a, src_b) && matches_inner_src(in_b, src_a));
         unwrapped_match
             && self.typeof_union_discr_cmp_guards_pure_eq(
                 scrut, inner_bin, in_a, in_b, inner_ty, inner_tu,
@@ -3673,6 +4093,740 @@ impl<'a> JsCx<'a> {
             }
         }
         None
+    }
+
+    /// Direct unboxed lowering for `StandardOperation::NativeRcDeref` on sized indirect `NativeRc`
+    /// payloads (`{ $rc, $wc, $v }`) when the `&Rc<T>` receiver is either:
+    /// 1. An immutable `BorrowView(Value(val), path)` with an identity path (`[]`, transparent
+    ///    field, or `NullNiche`/`SentinelNiche` `[Downcast(Some), Field(0)]`), emitting `val.$v`
+    ///    with zero `[val]` cell box or `{ $b, $o }` slot allocation; or
+    /// 2. An inline single-use World-1 `Slot` `Offset(base_ptr, idx)` (optionally wrapped in
+    ///    `[Proj::Deref, ...identity]`), emitting `base_ptr.$b[base_ptr.$o + idx].$v` without
+    ///    allocating `{ $b, $o }`.
+    fn try_emit_direct_native_rc_deref(&mut self, op: &Op, out: &mut Vec<Stmt>) -> Res<bool> {
+        use mires_jir_ssa::repr::Proj;
+        use mires_object::jir::semantic::{CallSemantic, CastKind, StandardOperation};
+        use mires_object::jir::types::PointerForm;
+
+        let OpKind::Call {
+            semantic: CallSemantic::Standard(StandardOperation::NativeRcDeref),
+            args,
+            ..
+        } = &op.kind
+        else {
+            return Ok(false);
+        };
+        let [recv] = args.as_slice() else {
+            return Ok(false);
+        };
+        let Some(result) = op.result else {
+            return Ok(false);
+        };
+        if self.state.special_value(result).is_some()
+            || self.plan.physical_slices.contains(&result)
+            || self.plan.physical_slots.contains(&result)
+            || self.is_i64_pair_value(result)
+            || self.is_i128_limbs_value(result)
+            || self.byte_view(result).is_some()
+        {
+            return Ok(false);
+        }
+        let recv_ty = self.ty_of(*recv)?;
+        let Some(rc_ty) = value::pointee_of(self.table, recv_ty) else {
+            return Ok(false);
+        };
+        if self.table.is_indirect(rc_ty)
+            || !self.heap().is_native_rc_ty(self.table, rc_ty)
+            || self.plans.repr.rc_cell_ops.is_some_and(|ops| {
+                if let OpKind::Call {
+                    callee: mires_jir_ssa::repr::RCallee::Direct { link_name, .. },
+                    ..
+                } = &op.kind
+                {
+                    self.interns
+                        .str(*link_name)
+                        .and_then(|s| ops.get(s))
+                        .is_some()
+                } else {
+                    false
+                }
+            })
+        {
+            return Ok(false);
+        }
+        let Some(pointee_ty) = self.heap().native_rc_or_weak_pointee(self.table, rc_ty) else {
+            return Ok(false);
+        };
+        let peeled_pt = self.table.peeled(pointee_ty);
+        let Some(pt_desc) = self.table.get(peeled_pt) else {
+            return Ok(false);
+        };
+        if !pt_desc.layout.is_sized()
+            || pt_desc.layout.is_zst()
+            || !pt_desc.js.is_indirect
+            || self.table.unsized_tail(peeled_pt).is_some()
+            || matches!(pt_desc.kind, TypeKind::Str | TypeKind::Slice(_))
+        {
+            return Ok(false);
+        }
+
+        // Peel `Copy`/`Move`/`Subtype`/`BorrowView(Value, [Deref], false)` on `*recv`.
+        let mut cur = *recv;
+        let mut all_inline = self.is_inline(*recv);
+        for _ in 0..6 {
+            let Some(def) = self.def_of(cur) else {
+                break;
+            };
+            match &def.kind {
+                OpKind::Copy(inner)
+                | OpKind::Move(inner)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: inner,
+                    ..
+                } => {
+                    all_inline &= self.is_inline(*inner);
+                    cur = *inner;
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(inner),
+                    path,
+                    mutable: false,
+                } if matches!(path.as_slice(), [Proj::Deref]) => {
+                    all_inline &= self.is_inline(*inner);
+                    cur = *inner;
+                }
+                _ => break,
+            }
+        }
+
+        let mut prelude: Vec<Stmt> = Vec::new();
+        let carrier_expr: Option<Expr> = if let Some(cdef) = self.def_of(cur) {
+            match &cdef.kind {
+                // Case 1: immutable `BorrowView(Value(val), identity_path)` (e.g. from
+                // `forward_dominated_slot_rc_derefs` on `u = Deref(slot_ptr)`).
+                OpKind::BorrowView {
+                    root: Root::Value(val),
+                    path,
+                    mutable: false,
+                } if self
+                    .peel_identity_borrow_path(self.func.values[*val].ty, path)
+                    .is_some_and(|reached| {
+                        self.table.peeled(reached) == self.table.peeled(rc_ty)
+                    }) =>
+                {
+                    let safe = self.is_inline(cur)
+                        || (!self.is_inline(*val) && self.val_name_is_exclusive(*val));
+                    if safe {
+                        Some(self.expr_of(*val)?)
+                    } else {
+                        None
+                    }
+                }
+                // Case 2: inline World-1 `Slot` `BorrowView(Value(off_ptr), [Deref, ...identity])`
+                // or direct inline `Slot` `Offset(base_ptr, idx)`.
+                OpKind::BorrowView {
+                    root: Root::Value(src_ptr),
+                    path,
+                    mutable: false,
+                } if self.is_inline(*recv)
+                    && all_inline
+                    && matches!(path.first(), Some(Proj::Deref)) =>
+                {
+                    let src_pt = value::pointee_of(self.table, self.ty_of(*src_ptr)?);
+                    if src_pt.is_some_and(|pt| {
+                        self.peel_identity_borrow_path(pt, &path[1..])
+                            .is_some_and(|r| self.table.peeled(r) == self.table.peeled(rc_ty))
+                    }) {
+                        self.try_inline_slot_offset_elem(*src_ptr, &mut prelude)?
+                    } else {
+                        None
+                    }
+                }
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    ..
+                }
+                | OpKind::Cast {
+                    kind: CastKind::Transmute | CastKind::PtrToPtr,
+                    ..
+                } if self.is_inline(*recv)
+                    && all_inline
+                    && self.table.pointer_form(self.table.peeled(recv_ty))
+                        == Some(PointerForm::Slot) =>
+                {
+                    self.try_inline_slot_offset_elem(cur, &mut prelude)?
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let Some(carrier) = carrier_expr else {
+            return Ok(false);
+        };
+        let val = jsast::member(carrier, "$v");
+        out.extend(prelude);
+        if self.is_inline(result) {
+            let (bind, name) = self.temp(val);
+            out.push(bind);
+            self.cache_expr(result, name);
+            return Ok(true);
+        }
+        if let Some(name) = self.name_of(result) {
+            let name = name.to_owned();
+            out.push(jsast::assign_stmt(jsast::AssignTarget::ident(name), val));
+        } else if !jsast::is_droppable(&val) {
+            out.push(jsast::expr_stmt(val));
+        }
+        Ok(true)
+    }
+
+    fn try_inline_slot_offset_elem(
+        &mut self,
+        mut ptr_v: ValueId,
+        prelude: &mut Vec<Stmt>,
+    ) -> Res<Option<Expr>> {
+        use mires_object::jir::semantic::CastKind;
+        use mires_object::jir::types::PointerForm;
+
+        for _ in 0..6 {
+            if !self.is_inline(ptr_v) {
+                return Ok(None);
+            }
+            let sum = self.ptr_summary_of_val(Some(ptr_v));
+            if sum.world.is_world2_linear()
+                || sum.world.needs_w2_guard()
+                || sum.byte_view.raw_byte_derefs()
+            {
+                return Ok(None);
+            }
+            let Some(def) = self.def_of(ptr_v) else {
+                return Ok(None);
+            };
+            match def.kind {
+                OpKind::Copy(inner)
+                | OpKind::Move(inner)
+                | OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::Subtype | CastKind::Transmute,
+                    v: inner,
+                    ..
+                } => ptr_v = inner,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l,
+                    r,
+                    ty,
+                } => {
+                    if self.table.pointer_form(self.table.peeled(ty)) != Some(PointerForm::Slot) {
+                        return Ok(None);
+                    }
+                    let base = self.expr_of(l)?;
+                    let base_id = self.bind_temp_if_needed(base, prelude);
+                    let idx = self.expr_of(r)?;
+                    let off = jsast::binary(
+                        BinOp::Add,
+                        jsast::member(base_id.clone(), mires_jsast::ptr::OFF),
+                        idx,
+                    );
+                    return Ok(Some(jsast::index(
+                        jsast::member(base_id, mires_jsast::ptr::BUF),
+                        off,
+                    )));
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Fast path for inlined IEEE-754 `f64::total_cmp` (`bits = transmute(x: f64 -> u64/i64);
+    /// key = bits ^ (((bits >> 63) as u64) >> 1) as i64; Cmp(key_a, key_b)`):
+    /// skips eager `$__mires_i64_f64_to_bits` + 64-bit XOR on the hot path and evaluates
+    /// `a < b ? Less : a > b ? Greater : a === b ? ((a !== 0 || 1/a === 1/b) ? Equal : (1/a < 1/b
+    /// ? Less : Greater)) : <exact f64_to_bits + sign-magnitude XOR slow path for NaN>`.
+    ///
+    /// Preserves 100% of IEEE-754 `total_cmp` semantics including `-0.0 < +0.0`, `±Infinity`,
+    /// and NaN sign/payload ordering via the exact bit-level fallback when either operand is NaN.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fail-closed matcher and exact fast/slow emitter for IEEE-754 f64::total_cmp"
+    )]
+    fn try_emit_f64_total_cmp_fast_path(&mut self, op: &Op, out: &mut Vec<Stmt>) -> Res<bool> {
+        use mires_jir_ssa::repr::Carrier;
+        use mires_object::jir::semantic::{CastKind, ConstTree};
+        use mires_object::jir::types::FloatWidth;
+
+        let Some((bb, cur_oi_u32)) = self.state.cur_op_loc else {
+            return Ok(false);
+        };
+        let cur_oi = cur_oi_u32 as usize;
+        // Fast O(1) pre-filter: only scan blocks that actually contain a signed 64-bit `Cmp`.
+        let dominated_by_i64_cmp = matches!(
+            &op.kind,
+            OpKind::Binary {
+                op: BinaryOp::Cmp | BinaryOp::Shr | BinaryOp::ShrUnchecked | BinaryOp::BitXor,
+                ..
+            } | OpKind::Cast {
+                kind: CastKind::Transmute | CastKind::IntToInt,
+                ..
+            } | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Intrinsic { .. }
+        );
+        if !dominated_by_i64_cmp {
+            return Ok(false);
+        }
+        let plain_ops = &self.func.blocks[bb].plain_ops;
+        let cmp_candidates: Vec<(usize, ValueId, ValueId, ValueId)> = plain_ops
+            .iter()
+            .enumerate()
+            .filter_map(|(oi, o)| {
+                let res = o.result?;
+                if let OpKind::Binary {
+                    op: BinaryOp::Cmp,
+                    l,
+                    r,
+                    ty,
+                } = o.kind
+                {
+                    if self.table.int_info(ty) == Some((true, 64))
+                        && self.func.values[res].carrier == Carrier::Baseline
+                        && self.state.special_value(res).is_none()
+                        && !self.plan.physical_slots.contains(&res)
+                        && !self.plan.physical_slices.contains(&res)
+                        && !self.is_i64_pair_value(res)
+                        && !self.is_i128_limbs_value(res)
+                    {
+                        return Some((oi, res, l, r));
+                    }
+                }
+                None
+            })
+            .collect();
+        if cmp_candidates.is_empty() {
+            return Ok(false);
+        }
+
+        // Helper: resolve a value defined in `bb` to its `(op_index, &Op)`.
+        let def_in_bb = |v: ValueId| -> Option<(usize, &Op)> {
+            plain_ops
+                .iter()
+                .enumerate()
+                .find(|(_, o)| o.result == Some(v))
+        };
+        let is_const_u64 = |v: ValueId, want: u128| -> bool {
+            let mut cur = v;
+            for _ in 0..4 {
+                let Some(def) = self.def_of(cur) else {
+                    return false;
+                };
+                match def.kind {
+                    OpKind::Const(ConstTree::Scalar { bits, .. }) => return bits == want,
+                    OpKind::Copy(inner) | OpKind::Move(inner) => cur = inner,
+                    _ => return false,
+                }
+            }
+            false
+        };
+
+        // Match `key = bits_i ^ (((bits_i >> 63) as u64) >> 1) as i64` where `bits_i` is
+        // `transmute(f: f64 -> u64/i64)` (possibly via `IntToInt`/`Copy`/`Move`).
+        // Returns `(f64_val, bits_def_oi, collected_op_indices)`.
+        let match_total_cmp_side = |key_v: ValueId| -> Option<(ValueId, usize, Vec<usize>)> {
+            let mut ops_set: Vec<usize> = Vec::new();
+            let mut cur = key_v;
+            // Peel optional Copy/Move on `key_v`.
+            for _ in 0..4 {
+                let (oi, o) = def_in_bb(cur)?;
+                match o.kind {
+                    OpKind::Copy(inner) | OpKind::Move(inner) => {
+                        ops_set.push(oi);
+                        cur = inner;
+                    }
+                    _ => break,
+                }
+            }
+            let (xor_oi, xor_op) = def_in_bb(cur)?;
+            let OpKind::Binary {
+                op: BinaryOp::BitXor,
+                l: xl,
+                r: xr,
+                ty: xor_ty,
+            } = xor_op.kind
+            else {
+                return None;
+            };
+            if self.table.int_info(xor_ty) != Some((true, 64)) {
+                return None;
+            }
+            ops_set.push(xor_oi);
+
+            // Try `(bits_cand, mask_cand)` in both orders (BitXor is commutative).
+            for (bits_cand, mask_cand) in [(xl, xr), (xr, xl)] {
+                let mut side_ops = ops_set.clone();
+                // Unwrap `mask_cand`: optional `Cast(IntToInt, u64 -> i64)` / `Copy` / `Move`,
+                // then `Shr(_, 1)` on `u64`, then optional `Cast(IntToInt, i64 -> u64)` / `Copy` /
+                // `Move`, then `Shr(bits_src, 63)` on `i64`.
+                let mut m = mask_cand;
+                for _ in 0..4 {
+                    let (oi, o) = def_in_bb(m)?;
+                    match o.kind {
+                        OpKind::Copy(inner) | OpKind::Move(inner) => {
+                            side_ops.push(oi);
+                            m = inner;
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::IntToInt,
+                            v: inner,
+                            from,
+                            to,
+                        } if self.table.int_info(from) == Some((false, 64))
+                            && self.table.int_info(to) == Some((true, 64)) =>
+                        {
+                            side_ops.push(oi);
+                            m = inner;
+                        }
+                        _ => break,
+                    }
+                }
+                let Some((ushr_oi, ushr_op)) = def_in_bb(m) else {
+                    continue;
+                };
+                let OpKind::Binary {
+                    op: BinaryOp::Shr | BinaryOp::ShrUnchecked,
+                    l: ushr_l,
+                    r: ushr_r,
+                    ty: ushr_ty,
+                } = ushr_op.kind
+                else {
+                    continue;
+                };
+                if self.table.int_info(ushr_ty) != Some((false, 64)) || !is_const_u64(ushr_r, 1) {
+                    continue;
+                }
+                side_ops.push(ushr_oi);
+
+                let mut s = ushr_l;
+                for _ in 0..4 {
+                    let (oi, o) = def_in_bb(s)?;
+                    match o.kind {
+                        OpKind::Copy(inner) | OpKind::Move(inner) => {
+                            side_ops.push(oi);
+                            s = inner;
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::IntToInt,
+                            v: inner,
+                            from,
+                            to,
+                        } if self.table.int_info(from) == Some((true, 64))
+                            && self.table.int_info(to) == Some((false, 64)) =>
+                        {
+                            side_ops.push(oi);
+                            s = inner;
+                        }
+                        _ => break,
+                    }
+                }
+                let Some((ashr_oi, ashr_op)) = def_in_bb(s) else {
+                    continue;
+                };
+                let OpKind::Binary {
+                    op: BinaryOp::Shr | BinaryOp::ShrUnchecked,
+                    l: ashr_l,
+                    r: ashr_r,
+                    ty: ashr_ty,
+                } = ashr_op.kind
+                else {
+                    continue;
+                };
+                if self.table.int_info(ashr_ty) != Some((true, 64)) || !is_const_u64(ashr_r, 63) {
+                    continue;
+                }
+                side_ops.push(ashr_oi);
+
+                // Peel `bits_cand` and `ashr_l` to verify they share the exact same `f64 -> u64/i64`
+                // transmute root!
+                let peel_to_f64_transmute = |start: ValueId,
+                                             acc: &mut Vec<usize>|
+                 -> Option<(ValueId, usize)> {
+                    let mut x = start;
+                    for _ in 0..6 {
+                        let (oi, o) = def_in_bb(x)?;
+                        match &o.kind {
+                            OpKind::Copy(inner) | OpKind::Move(inner) => {
+                                acc.push(oi);
+                                x = *inner;
+                            }
+                            OpKind::Cast {
+                                kind: CastKind::IntToInt,
+                                v: inner,
+                                from,
+                                to,
+                            } if self.table.int_info(*from).is_some_and(|(_, b)| b == 64)
+                                && self.table.int_info(*to).is_some_and(|(_, b)| b == 64) =>
+                            {
+                                acc.push(oi);
+                                x = *inner;
+                            }
+                            OpKind::Cast {
+                                kind: CastKind::Transmute,
+                                v: inner,
+                                from,
+                                to,
+                            } if matches!(
+                                self.table.get(self.table.peeled(*from)).map(|d| &d.kind),
+                                Some(TypeKind::Float(FloatWidth::F64))
+                            ) && self.table.int_info(*to).is_some_and(|(_, b)| b == 64) =>
+                            {
+                                acc.push(oi);
+                                return Some((*inner, oi));
+                            }
+                            OpKind::Intrinsic { name, args, .. }
+                                if args.len() == 1
+                                    && matches!(
+                                        self.interns.str(*name),
+                                        Some("transmute" | "transmute_unchecked")
+                                    )
+                                    && matches!(
+                                        self.table
+                                            .get(self.table.peeled(self.func.values[args[0]].ty))
+                                            .map(|d| &d.kind),
+                                        Some(TypeKind::Float(FloatWidth::F64))
+                                    )
+                                    && self
+                                        .table
+                                        .int_info(self.func.values[x].ty)
+                                        .is_some_and(|(_, b)| b == 64) =>
+                            {
+                                acc.push(oi);
+                                return Some((args[0], oi));
+                            }
+                            _ => return None,
+                        }
+                    }
+                    None
+                };
+
+                let Some((f_a, oi_a)) = peel_to_f64_transmute(bits_cand, &mut side_ops) else {
+                    continue;
+                };
+                let Some((f_b, oi_b)) = peel_to_f64_transmute(ashr_l, &mut side_ops) else {
+                    continue;
+                };
+                if f_a == f_b && oi_a == oi_b {
+                    side_ops.sort_unstable();
+                    side_ops.dedup();
+                    return Some((f_a, oi_a, side_ops));
+                }
+            }
+            None
+        };
+
+        for (cmp_oi, cmp_res, l_key, r_key) in cmp_candidates {
+            if cur_oi > cmp_oi {
+                continue;
+            }
+            let Some((lhs_f, lhs_bits_oi, mut skipped_ois)) = match_total_cmp_side(l_key) else {
+                continue;
+            };
+            let Some((rhs_f, rhs_bits_oi, rhs_ops)) = match_total_cmp_side(r_key) else {
+                continue;
+            };
+            skipped_ois.extend(rhs_ops);
+            skipped_ois.sort_unstable();
+            skipped_ois.dedup();
+            if cur_oi != cmp_oi && !skipped_ois.contains(&cur_oi) {
+                continue;
+            }
+            if skipped_ois.iter().any(|&oi| oi >= cmp_oi) {
+                continue;
+            }
+
+            // Collect every ValueId produced by `skipped_ois` and verify ZERO uses exist anywhere
+            // outside `skipped_ois ∪ {cmp_oi}` in the entire function!
+            let skipped_vals: Vec<ValueId> = skipped_ois
+                .iter()
+                .filter_map(|&oi| plain_ops[oi].result)
+                .collect();
+            let mut leaked = false;
+            for (b_id, blk) in self.func.blocks.iter_enumerated() {
+                for (oi, o) in blk.plain_ops.iter().enumerate() {
+                    if b_id == bb && (oi == cmp_oi || skipped_ois.contains(&oi)) {
+                        continue;
+                    }
+                    o.kind.for_each_use(|u| {
+                        if skipped_vals.contains(&u) {
+                            leaked = true;
+                        }
+                    });
+                }
+                if let Some(inv) = blk.invoke_op() {
+                    inv.kind.for_each_use(|u| {
+                        if skipped_vals.contains(&u) {
+                            leaked = true;
+                        }
+                    });
+                }
+                blk.term.for_each_use(|u| {
+                    if skipped_vals.contains(&u) {
+                        leaked = true;
+                    }
+                });
+                if leaked {
+                    break;
+                }
+            }
+            if leaked {
+                continue;
+            }
+
+            // Verify moving evaluation of `lhs_f` / `rhs_f` to `cmp_oi` cannot cross any effect
+            // (if inline) or register-coalescing clobber of `name_of(lhs_f)` / `name_of(rhs_f)`.
+            let operand_safe = |f_val: ValueId, bits_oi: usize| -> bool {
+                if self.is_inline(f_val) {
+                    return (bits_oi + 1..cmp_oi).all(|mid| {
+                        skipped_ois.contains(&mid)
+                            || matches!(
+                                plain_ops[mid].kind,
+                                OpKind::Const(_)
+                                    | OpKind::Copy(_)
+                                    | OpKind::Move(_)
+                                    | OpKind::Cast { .. }
+                                    | OpKind::Unary { .. }
+                                    | OpKind::Binary { .. }
+                                    | OpKind::Field { .. }
+                                    | OpKind::Discriminant(_)
+                            )
+                    });
+                }
+                let Some(fname) = self.name_of(f_val) else {
+                    return false;
+                };
+                (bits_oi + 1..cmp_oi).all(|mid| {
+                    skipped_ois.contains(&mid)
+                        || plain_ops[mid]
+                            .result
+                            .is_none_or(|r| self.name_of(r) != Some(fname))
+                })
+            };
+            if !operand_safe(lhs_f, lhs_bits_oi) || !operand_safe(rhs_f, rhs_bits_oi) {
+                continue;
+            }
+
+            // Pattern verified! Skip intermediate ops; emit fast/slow branch at `cmp_oi`.
+            if cur_oi != cmp_oi {
+                return Ok(true);
+            }
+
+            let result_ty = self.ty_of(cmp_res)?;
+            let ordering =
+                super::super::value::OrderingExprs::from_type(self.table, self.interns, result_ty)
+                    .ok_or_else(|| {
+                        decline(
+                            OpClass::Rvalue,
+                            "Cmp returned a type that is not `Ordering`",
+                        )
+                    })?;
+            let a_expr = self.expr_of(lhs_f)?;
+            let ta = self.bind_temp_if_needed(a_expr, out);
+            let b_expr = self.expr_of(rhs_f)?;
+            let tb = self.bind_temp_if_needed(b_expr, out);
+
+            let res_var = if self.is_inline(cmp_res) {
+                self.alloc_temp()
+            } else if let Some(name) = self.name_of(cmp_res) {
+                name.to_owned()
+            } else {
+                // Unused `total_cmp` result: operands are already evaluated above.
+                return Ok(true);
+            };
+            let assign_res =
+                |expr: Expr| jsast::assign_stmt(jsast::AssignTarget::ident(res_var.clone()), expr);
+
+            // Slow path (only executed when at least one of `ta`, `tb` is NaN): exact IEEE-754
+            // `f64_to_bits` + sign-magnitude-to-two's-complement XOR + signed 64-bit `Ordering`.
+            let mut slow: Vec<Stmt> = Vec::new();
+            let a_bits = super::super::i64_pair::f64_to_bits_pair(self, &mut slow, ta.clone())
+                .settle(self, &mut slow);
+            let b_bits = super::super::i64_pair::f64_to_bits_pair(self, &mut slow, tb.clone())
+                .settle(self, &mut slow);
+            let sign_mag_key = |cx: &mut Self,
+                                stmts: &mut Vec<Stmt>,
+                                pair: super::super::i64_pair::I64PairExpr|
+             -> super::super::i64_pair::I64PairExpr {
+                let (lo, hi) = pair.into_pair();
+                let (s_stmt, s_id) = cx.temp(jsast::binary(BinOp::Shr, hi.clone(), jsast::num(31)));
+                stmts.push(s_stmt);
+                let (klo_stmt, klo_name) =
+                    cx.temp_var(jsast::binary(BinOp::BitXor, lo, s_id.clone()));
+                stmts.push(klo_stmt);
+                let (khi_stmt, khi_name) = cx.temp_var(jsast::binary(
+                    BinOp::BitXor,
+                    hi,
+                    jsast::binary(BinOp::UShr, s_id, jsast::num(1)),
+                ));
+                stmts.push(khi_stmt);
+                super::super::i64_pair::I64PairExpr::from_names(klo_name, khi_name)
+            };
+            let key_a = sign_mag_key(self, &mut slow, a_bits);
+            let key_b = sign_mag_key(self, &mut slow, b_bits);
+            let slow_ord = super::super::i64_pair::three_way_ordering(
+                self,
+                &mut slow,
+                true,
+                key_a,
+                key_b,
+                ordering.clone(),
+            );
+            slow.push(assign_res(slow_ord));
+
+            // Fast path:
+            //   if (ta < tb) res = less;
+            //   else if (ta > tb) res = greater;
+            //   else if (ta === tb)
+            //     res = (ta !== 0 || 1 / ta === 1 / tb) ? equal : (1 / ta < 1 / tb ? less : greater);
+            //   else { <slow NaN path> }
+            let inv_a = jsast::binary(BinOp::Div, jsast::num(1), ta.clone());
+            let inv_b = jsast::binary(BinOp::Div, jsast::num(1), tb.clone());
+            let eq_expr = jsast::cond(
+                jsast::binary(
+                    BinOp::Or,
+                    jsast::binary(BinOp::StrictNe, ta.clone(), jsast::num(0)),
+                    jsast::binary(BinOp::StrictEq, inv_a.clone(), inv_b.clone()),
+                ),
+                ordering.equal.clone(),
+                jsast::cond(
+                    jsast::binary(BinOp::Lt, inv_a, inv_b),
+                    ordering.less.clone(),
+                    ordering.greater.clone(),
+                ),
+            );
+            let eq_branch = jsast::if_else(
+                jsast::binary(BinOp::StrictEq, ta.clone(), tb.clone()),
+                vec![assign_res(eq_expr)],
+                slow,
+            );
+            let gt_branch = jsast::if_else(
+                jsast::binary(BinOp::Gt, ta.clone(), tb.clone()),
+                vec![assign_res(ordering.greater)],
+                vec![eq_branch],
+            );
+            out.push(jsast::if_else(
+                jsast::binary(BinOp::Lt, ta, tb),
+                vec![assign_res(ordering.less)],
+                vec![gt_branch],
+            ));
+
+            if self.is_inline(cmp_res) {
+                self.cache_expr(cmp_res, jsast::id(res_var));
+            }
+            return Ok(true);
+        }
+
+        Ok(false)
     }
 
     fn plain_indirect_struct_ref_to_raw(&self, mut v: ValueId) -> Option<(ValueId, TypeId)> {
@@ -7616,6 +8770,1364 @@ mod tests {
             assert!(
                 js.contains("issues:"),
                 "SOUNDNESS: Copy of BorrowView surviving after Copy(CellLoad) MUST keep structural clone:\n{js}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests Wave 6 NullNiche(TypeofUnion) LICM BorrowView fusion, direct NativeRcDeref/SlotOffset, and f64::total_cmp fast path"
+    )]
+    fn wave6_null_niche_licm_borrow_view_native_rc_deref_and_f64_total_cmp_fast_path() {
+        use std::num::NonZeroU64;
+
+        use mires_jir_ssa::repr::{
+            BlockTarget, FuncBuilder, OpKind, Proj, RCallee, RTerm, Root, SwitchCase,
+        };
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::{ItemSummary, JsName};
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, BinaryOp, Body, BodySemantic, CallSemantic, CastKind, ConstTree,
+            DefinitionId, FnBody, ItemId, Signature, StandardOperation, TypeId,
+        };
+        use mires_object::jir::types::{
+            AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldIdx, FieldKey, FloatWidth,
+            HeapAllocator, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+            PinnedBoundary, PointerForm, SpecializedEnumRepr, StructCandidate, StructMeta,
+            TypeDescriptor, TypeKind, TypeofTag, TypeofUnionRepr, TypeofVariant, VariantDescriptor,
+            VariantIdx, WireEnumRepr,
+        };
+
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::analysis::heap::HeapPlan;
+        use crate::opts::{Opts, Profile};
+
+        let origin = OriginId(0);
+        let opts = Opts::for_profile(Profile::ReleaseSpeed);
+        let clean = HeapPlan::default().with_native_rc(true);
+        let def = |h| DefinitionId {
+            crate_id: 5,
+            local_hash: h,
+        };
+        let item = |h| ItemId {
+            definition: def(h),
+            instantiation: 0,
+        };
+
+        let lower_func =
+            |name: &str, interns: &Interns, func: mires_jir_ssa::repr::Func| -> String {
+                let items = host::ItemIndex::new();
+                let vtables = unsize::VtableIndex::new();
+                let plans = crate::lower::WholeProgramPlans {
+                    items: &items,
+                    drop_glue: host::EMPTY_DROP_GLUE,
+                    vtables: &vtables,
+                    byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                    heap: &clean,
+                    ..crate::lower::WholeProgramPlans::default()
+                };
+                let fn_name = JsName::new(name.to_owned());
+                let summary = ItemSummary::synthetic_available(fn_name.clone(), Some(func.item))
+                    .with_abi(Some(func.sig.abi));
+                let body = Body::Function(FnBody {
+                    item: func.item,
+                    signature: func.sig.clone(),
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                    semantic: BodySemantic::Ordinary,
+                });
+                let input = LowerInput {
+                    name: &fn_name,
+                    summary: &summary,
+                    body: crate::item::BodyRef::Decoded(&body),
+                    origins: None,
+                    origin_object: None,
+                    interns,
+                    table: &interns.types,
+                    opts: &opts,
+                    plans: &plans,
+                    str_repr: crate::lower::StrWireRepr::Bytes,
+                    call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                    ascii: None,
+                };
+                let verified = func
+                    .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                    .expect("func verifies");
+                let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
+                jsast::stmt_to_string(&lowered.decl)
+            };
+
+        // 1. Task 4 (`preact` `find_matching_index` shape):
+        //    LICM-hoisted non-inline `discriminant_value(BorrowView(Value(opt_a), [Downcast(Some), Field(0)]))`
+        //    on `Option<Key>` (`NullNiche(TypeofUnion(u32, bool))`) with `DirectBranch` mismatch
+        //    fuses to `===` with ZERO `typeof` and ZERO `switch` inside the loop; AND end-to-end
+        //    nested `Switch(Discr(a)) -> Switch(Discr(b))` normalizes + lowers to single `===`!
+        //    `Option<KeyF64>` (`NullNiche(TypeofUnion(f64, bool))`) MUST fail closed!
+        {
+            let mut interns = Interns::new();
+            let s_num = interns.intern_str("Num");
+            let s_flag = interns.intern_str("Flag");
+            let s_key = interns.intern_str("Key");
+            let s_opt = interns.intern_str("Option");
+            let s_none = interns.intern_str("None");
+            let s_some = interns.intern_str("Some");
+            let s_discr_val = interns.intern_str("discriminant_value");
+
+            let t_bool = TypeId(1);
+            let t_u8 = TypeId(2);
+            let t_u32 = TypeId(3);
+            let t_f64 = TypeId(4);
+            let t_key = TypeId(5);
+            let t_key_f64 = TypeId(6);
+            let t_opt_key = TypeId(7);
+            let t_opt_f64 = TypeId(8);
+            let t_ref_key = TypeId(9);
+            let t_ref_f64 = TypeId(10);
+
+            let a4 = NonZeroU64::new(4).unwrap();
+            let a8 = NonZeroU64::new(8).unwrap();
+
+            interns.types.insert(TypeDescriptor {
+                id: t_bool,
+                name: None,
+                kind: TypeKind::Bool,
+                layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+                js: JsFacts::plain(t_bool),
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_u8,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W8,
+                },
+                layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+                js: JsFacts {
+                    shape: JsShape::Int(IntFacts {
+                        signed: false,
+                        width: IntWidth::W8,
+                    }),
+                    ..JsFacts::plain(t_u8)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_u32,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, a4),
+                js: JsFacts {
+                    shape: JsShape::Int(IntFacts {
+                        signed: false,
+                        width: IntWidth::W32,
+                    }),
+                    ..JsFacts::plain(t_u32)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_f64,
+                name: None,
+                kind: TypeKind::Float(FloatWidth::F64),
+                layout: LayoutFacts::sized(8, a8),
+                js: JsFacts::plain(t_f64),
+            });
+            let mk_tu = |id: TypeId, h: u64, num_ty: TypeId| TypeDescriptor {
+                id,
+                name: Some(s_key),
+                kind: TypeKind::Adt {
+                    def: def(h),
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: s_num,
+                                logical_discr: 0,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: num_ty,
+                                    offset: 0,
+                                }]),
+                            },
+                            VariantDescriptor {
+                                name: s_flag,
+                                logical_discr: 1,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: t_bool,
+                                    offset: 0,
+                                }]),
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(8, a4),
+                js: JsFacts {
+                    is_indirect: false,
+                    needs_clone: false,
+                    shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                    ..JsFacts::plain(id)
+                },
+            };
+            interns.types.insert(mk_tu(t_key, 10, t_u32));
+            interns.types.insert(mk_tu(t_key_f64, 11, t_f64));
+            let tu_repr = TypeofUnionRepr::try_new(&[
+                TypeofVariant::payload(TypeofTag::Number, FieldIdx(0)).expect("num"),
+                TypeofVariant::payload(TypeofTag::Boolean, FieldIdx(0)).expect("bool"),
+            ])
+            .expect("tu repr");
+            interns
+                .types
+                .set_specialized_enum_repr(t_key, SpecializedEnumRepr::TypeofUnion(tu_repr));
+            interns
+                .types
+                .set_specialized_enum_repr(t_key_f64, SpecializedEnumRepr::TypeofUnion(tu_repr));
+
+            let mk_opt = |id: TypeId, h: u64, inner: TypeId| TypeDescriptor {
+                id,
+                name: Some(s_opt),
+                kind: TypeKind::Adt {
+                    def: def(h),
+                    args: vec![inner],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: s_none,
+                                logical_discr: 0,
+                                fields: IndexVec::new(),
+                            },
+                            VariantDescriptor {
+                                name: s_some,
+                                logical_discr: 1,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: inner,
+                                    offset: 0,
+                                }]),
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(8, a4),
+                js: JsFacts {
+                    is_indirect: false,
+                    needs_clone: false,
+                    shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                    ..JsFacts::plain(id)
+                },
+            };
+            interns.types.insert(mk_opt(t_opt_key, 12, t_key));
+            interns.types.insert(mk_opt(t_opt_f64, 13, t_key_f64));
+            for opt_ty in [t_opt_key, t_opt_f64] {
+                interns.types.set_specialized_enum_repr(
+                    opt_ty,
+                    SpecializedEnumRepr::NullNiche {
+                        none_variant: VariantIdx(0),
+                        some_variant: VariantIdx(1),
+                    },
+                );
+            }
+            for (rid, pty) in [(t_ref_key, t_key), (t_ref_f64, t_key_f64)] {
+                interns.types.insert(TypeDescriptor {
+                    id: rid,
+                    name: None,
+                    kind: TypeKind::Reference {
+                        pointee: pty,
+                        mutable: false,
+                    },
+                    layout: LayoutFacts::sized(8, a8),
+                    js: JsFacts {
+                        shape: JsShape::Pointer(PointerForm::Slot),
+                        ..JsFacts::plain(rid)
+                    },
+                });
+            }
+
+            let build_licm_loop =
+                |hash: u64, opt_ty: TypeId, key_ty: TypeId, ref_key_ty: TypeId, num_ty: TypeId| {
+                    let mut b = FuncBuilder::new(
+                        item(hash),
+                        Signature {
+                            abi: AbiSignature {
+                                parameters: 3,
+                                ..AbiSignature::default()
+                            },
+                            arguments: vec![opt_ty, opt_ty, t_u32],
+                            result: t_bool,
+                        },
+                    );
+                    let e = FuncBuilder::ENTRY;
+                    let hdr = b.block();
+                    let outer_match = b.block();
+                    let outer_none = b.block();
+                    let outer_some = b.block();
+                    let inner_match = b.block();
+                    let inner_num = b.block();
+                    let inner_flag = b.block();
+                    let join_eq = b.block();
+                    let hit = b.block();
+                    let miss = b.block();
+                    let done = b.block();
+
+                    let oa = b.param(opt_ty, origin);
+                    let ob = b.param(opt_ty, origin);
+                    let n = b.param(t_u32, origin);
+                    let c0 = b.op(
+                        e,
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 0,
+                            width: IntWidth::W32,
+                        }),
+                        t_u32,
+                        origin,
+                    );
+                    let c1 = b.op(
+                        e,
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 1,
+                            width: IntWidth::W32,
+                        }),
+                        t_u32,
+                        origin,
+                    );
+                    // LICM-hoisted outer `Discriminant(oa)` AND LICM-hoisted non-inline inner
+                    // `Discriminant(Field(oa, Some, 0))` (exact `find_matching_index` `K` shape)!
+                    let oda = b.op(e, OpKind::Discriminant(oa), t_u8, origin);
+                    let wa = b.op(
+                        e,
+                        OpKind::Field {
+                            base: oa,
+                            variant: Some(1),
+                            field: 0,
+                        },
+                        key_ty,
+                        origin,
+                    );
+                    let ida = b.op(e, OpKind::Discriminant(wa), t_u8, origin);
+                    b.terminate(e, RTerm::Goto(BlockTarget::new(hdr, vec![c0])));
+
+                    let i = b.block_param(hdr, t_u32, origin);
+                    let odb = b.op(hdr, OpKind::Discriminant(ob), t_u8, origin);
+                    let oeq = b.op(
+                        hdr,
+                        OpKind::Binary {
+                            op: BinaryOp::Eq,
+                            l: oda,
+                            r: odb,
+                            ty: t_u8,
+                        },
+                        t_bool,
+                        origin,
+                    );
+                    b.terminate(
+                        hdr,
+                        RTerm::Switch {
+                            scrut: oeq,
+                            scrut_ty: t_bool,
+                            cases: vec![SwitchCase::bare(0, miss)],
+                            default: BlockTarget::bare(outer_match),
+                        },
+                    );
+                    b.terminate(
+                        outer_match,
+                        RTerm::Switch {
+                            scrut: oda,
+                            scrut_ty: t_u8,
+                            cases: vec![SwitchCase::bare(0, outer_none)],
+                            default: BlockTarget::bare(outer_some),
+                        },
+                    );
+                    b.terminate(outer_none, RTerm::Goto(BlockTarget::bare(hit)));
+
+                    let wb = b.op(
+                        outer_some,
+                        OpKind::Field {
+                            base: ob,
+                            variant: Some(1),
+                            field: 0,
+                        },
+                        key_ty,
+                        origin,
+                    );
+                    let idb = b.op(outer_some, OpKind::Discriminant(wb), t_u8, origin);
+                    let _ = (ref_key_ty, s_discr_val);
+                    let ieq = b.op(
+                        outer_some,
+                        OpKind::Binary {
+                            op: BinaryOp::Eq,
+                            l: ida,
+                            r: idb,
+                            ty: t_u8,
+                        },
+                        t_bool,
+                        origin,
+                    );
+                    b.terminate(
+                        outer_some,
+                        RTerm::Switch {
+                            scrut: ieq,
+                            scrut_ty: t_bool,
+                            cases: vec![SwitchCase::bare(0, miss)],
+                            default: BlockTarget::bare(inner_match),
+                        },
+                    );
+                    b.terminate(
+                        inner_match,
+                        RTerm::Switch {
+                            scrut: ida,
+                            scrut_ty: t_u8,
+                            cases: vec![SwitchCase::bare(0, inner_num)],
+                            default: BlockTarget::bare(inner_flag),
+                        },
+                    );
+                    let ua = b.op(
+                        inner_num,
+                        OpKind::Field {
+                            base: oa,
+                            variant: Some(1),
+                            field: 0,
+                        },
+                        key_ty,
+                        origin,
+                    );
+                    let ub = b.op(
+                        inner_num,
+                        OpKind::Field {
+                            base: ob,
+                            variant: Some(1),
+                            field: 0,
+                        },
+                        key_ty,
+                        origin,
+                    );
+                    let na = b.op(
+                        inner_num,
+                        OpKind::Field {
+                            base: ua,
+                            variant: Some(0),
+                            field: 0,
+                        },
+                        num_ty,
+                        origin,
+                    );
+                    let nb = b.op(
+                        inner_num,
+                        OpKind::Field {
+                            base: ub,
+                            variant: Some(0),
+                            field: 0,
+                        },
+                        num_ty,
+                        origin,
+                    );
+                    let neq = b.op(
+                        inner_num,
+                        OpKind::Binary {
+                            op: BinaryOp::Eq,
+                            l: na,
+                            r: nb,
+                            ty: num_ty,
+                        },
+                        t_bool,
+                        origin,
+                    );
+                    b.terminate(inner_num, RTerm::Goto(BlockTarget::new(join_eq, vec![neq])));
+                    let ua2 = b.op(
+                        inner_flag,
+                        OpKind::Field {
+                            base: oa,
+                            variant: Some(1),
+                            field: 0,
+                        },
+                        key_ty,
+                        origin,
+                    );
+                    let ub2 = b.op(
+                        inner_flag,
+                        OpKind::Field {
+                            base: ob,
+                            variant: Some(1),
+                            field: 0,
+                        },
+                        key_ty,
+                        origin,
+                    );
+                    let fa = b.op(
+                        inner_flag,
+                        OpKind::Field {
+                            base: ua2,
+                            variant: Some(1),
+                            field: 0,
+                        },
+                        t_bool,
+                        origin,
+                    );
+                    let fb = b.op(
+                        inner_flag,
+                        OpKind::Field {
+                            base: ub2,
+                            variant: Some(1),
+                            field: 0,
+                        },
+                        t_bool,
+                        origin,
+                    );
+                    let feq = b.op(
+                        inner_flag,
+                        OpKind::Binary {
+                            op: BinaryOp::Eq,
+                            l: fa,
+                            r: fb,
+                            ty: t_bool,
+                        },
+                        t_bool,
+                        origin,
+                    );
+                    b.terminate(
+                        inner_flag,
+                        RTerm::Goto(BlockTarget::new(join_eq, vec![feq])),
+                    );
+
+                    let eq_res = b.block_param(join_eq, t_bool, origin);
+                    b.terminate(
+                        join_eq,
+                        RTerm::Switch {
+                            scrut: eq_res,
+                            scrut_ty: t_bool,
+                            cases: vec![SwitchCase::bare(1, hit)],
+                            default: BlockTarget::bare(miss),
+                        },
+                    );
+                    let c_true = b.op(
+                        hit,
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 1,
+                            width: IntWidth::W8,
+                        }),
+                        t_bool,
+                        origin,
+                    );
+                    b.terminate(hit, RTerm::Return(Some(c_true)));
+                    let next_i = b.op(
+                        miss,
+                        OpKind::Binary {
+                            op: BinaryOp::Add,
+                            l: i,
+                            r: c1,
+                            ty: t_u32,
+                        },
+                        t_u32,
+                        origin,
+                    );
+                    let more = b.op(
+                        miss,
+                        OpKind::Binary {
+                            op: BinaryOp::Lt,
+                            l: next_i,
+                            r: n,
+                            ty: t_u32,
+                        },
+                        t_bool,
+                        origin,
+                    );
+                    b.terminate(
+                        miss,
+                        RTerm::Switch {
+                            scrut: more,
+                            scrut_ty: t_bool,
+                            cases: vec![SwitchCase::new(1, BlockTarget::new(hdr, vec![next_i]))],
+                            default: BlockTarget::bare(done),
+                        },
+                    );
+                    let c_false = b.op(
+                        done,
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 0,
+                            width: IntWidth::W8,
+                        }),
+                        t_bool,
+                        origin,
+                    );
+                    b.terminate(done, RTerm::Return(Some(c_false)));
+                    b.finish()
+                };
+
+            let js_ok = lower_func(
+                "wave6_opt_key_licm_bv",
+                &interns,
+                build_licm_loop(20, t_opt_key, t_key, t_ref_key, t_u32),
+            );
+            let loop_body = js_ok
+                .split("for (;;)")
+                .nth(1)
+                .expect("LICM loop must emit for (;;)");
+            assert!(
+                loop_body.contains("$v0 === $v1")
+                    && !loop_body.contains("typeof")
+                    && !loop_body.contains("switch"),
+                "NullNiche(TypeofUnion(u32, bool)) LICM BorrowView([Downcast(Some), Field(0)]) must fuse loop body to `$v0 === $v1`:\n{js_ok}"
+            );
+
+            // Fail-closed negative: `Option<KeyF64>` MUST NOT fuse to `$v0 === $v1`!
+            let js_f64 = lower_func(
+                "wave6_opt_key_f64_fail_closed",
+                &interns,
+                build_licm_loop(21, t_opt_f64, t_key_f64, t_ref_f64, t_f64),
+            );
+            let f64_loop = js_f64
+                .split("for (;;)")
+                .nth(1)
+                .expect("f64 loop must emit for (;;)");
+            assert!(
+                f64_loop.contains("typeof $v0 === typeof $v1") && f64_loop.contains("$v1 === null"),
+                "SOUNDNESS: Option<KeyF64> MUST fail closed and preserve null + typeof guards (NaN/-0 semantics):\n{js_f64}"
+            );
+
+            // End-to-end nested `Switch(Discr(a)) -> Switch(Discr(b))` on `Option<Key>` ->
+            // `switch_collapse` + `emit/ops.rs` lowers to a SINGLE `$v0 === $v1`!
+            let mut bn = FuncBuilder::new(
+                item(22),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_opt_key, t_opt_key],
+                    result: t_bool,
+                },
+            );
+            let ne = FuncBuilder::ENTRY;
+            let n_none = bn.block();
+            let n_some = bn.block();
+            let n_both = bn.block();
+            let n_inner_match = bn.block();
+            let n_num = bn.block();
+            let n_flag = bn.block();
+            let n_true = bn.block();
+            let n_false = bn.block();
+            let n_join = bn.block();
+            let na = bn.param(t_opt_key, origin);
+            let nb = bn.param(t_opt_key, origin);
+            let nda = bn.op(ne, OpKind::Discriminant(na), t_u8, origin);
+            bn.terminate(
+                ne,
+                RTerm::Switch {
+                    scrut: nda,
+                    scrut_ty: t_u8,
+                    cases: vec![SwitchCase::bare(0, n_none)],
+                    default: BlockTarget::bare(n_some),
+                },
+            );
+            let ndb0 = bn.op(n_none, OpKind::Discriminant(nb), t_u8, origin);
+            bn.terminate(
+                n_none,
+                RTerm::Switch {
+                    scrut: ndb0,
+                    scrut_ty: t_u8,
+                    cases: vec![SwitchCase::bare(0, n_true)],
+                    default: BlockTarget::bare(n_false),
+                },
+            );
+            let ndb1 = bn.op(n_some, OpKind::Discriminant(nb), t_u8, origin);
+            bn.terminate(
+                n_some,
+                RTerm::Switch {
+                    scrut: ndb1,
+                    scrut_ty: t_u8,
+                    cases: vec![SwitchCase::bare(0, n_false)],
+                    default: BlockTarget::bare(n_both),
+                },
+            );
+            let ua = bn.op(
+                n_both,
+                OpKind::Field {
+                    base: na,
+                    variant: Some(1),
+                    field: 0,
+                },
+                t_key,
+                origin,
+            );
+            let ub = bn.op(
+                n_both,
+                OpKind::Field {
+                    base: nb,
+                    variant: Some(1),
+                    field: 0,
+                },
+                t_key,
+                origin,
+            );
+            let uda = bn.op(n_both, OpKind::Discriminant(ua), t_u8, origin);
+            let udb = bn.op(n_both, OpKind::Discriminant(ub), t_u8, origin);
+            let ueq = bn.op(
+                n_both,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: uda,
+                    r: udb,
+                    ty: t_u8,
+                },
+                t_bool,
+                origin,
+            );
+            bn.terminate(
+                n_both,
+                RTerm::Switch {
+                    scrut: ueq,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::bare(0, n_false)],
+                    default: BlockTarget::bare(n_inner_match),
+                },
+            );
+            bn.terminate(
+                n_inner_match,
+                RTerm::Switch {
+                    scrut: uda,
+                    scrut_ty: t_u8,
+                    cases: vec![SwitchCase::bare(0, n_num)],
+                    default: BlockTarget::bare(n_flag),
+                },
+            );
+            let una = bn.op(
+                n_num,
+                OpKind::Field {
+                    base: ua,
+                    variant: Some(0),
+                    field: 0,
+                },
+                t_u32,
+                origin,
+            );
+            let unb = bn.op(
+                n_num,
+                OpKind::Field {
+                    base: ub,
+                    variant: Some(0),
+                    field: 0,
+                },
+                t_u32,
+                origin,
+            );
+            let uneq = bn.op(
+                n_num,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: una,
+                    r: unb,
+                    ty: t_u32,
+                },
+                t_bool,
+                origin,
+            );
+            bn.terminate(n_num, RTerm::Goto(BlockTarget::new(n_join, vec![uneq])));
+            let ufa = bn.op(
+                n_flag,
+                OpKind::Field {
+                    base: ua,
+                    variant: Some(1),
+                    field: 0,
+                },
+                t_bool,
+                origin,
+            );
+            let ufb = bn.op(
+                n_flag,
+                OpKind::Field {
+                    base: ub,
+                    variant: Some(1),
+                    field: 0,
+                },
+                t_bool,
+                origin,
+            );
+            let ufeq = bn.op(
+                n_flag,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: ufa,
+                    r: ufb,
+                    ty: t_bool,
+                },
+                t_bool,
+                origin,
+            );
+            bn.terminate(n_flag, RTerm::Goto(BlockTarget::new(n_join, vec![ufeq])));
+            let ct = bn.op(
+                n_true,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W8,
+                }),
+                t_bool,
+                origin,
+            );
+            bn.terminate(n_true, RTerm::Goto(BlockTarget::new(n_join, vec![ct])));
+            let cf = bn.op(
+                n_false,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W8,
+                }),
+                t_bool,
+                origin,
+            );
+            bn.terminate(n_false, RTerm::Goto(BlockTarget::new(n_join, vec![cf])));
+            let nres = bn.block_param(n_join, t_bool, origin);
+            bn.terminate(n_join, RTerm::Return(Some(nres)));
+            let mut fn_nested = bn.finish();
+            let mut w = Vec::new();
+            let normalized = crate::opt::dce::run_with(
+                &mut fn_nested,
+                &interns.types,
+                &crate::opt::dce::Options::default(),
+                &mut w,
+            );
+            assert!(normalized, "nested Option<Key> eq switch must normalize");
+            let js_nested = lower_func("wave6_opt_key_nested_e2e", &interns, fn_nested);
+            let outer_hit = js_nested
+                .find("if ($v0 === $v1)")
+                .expect("end-to-end nested Option<Key> eq must emit outer `if ($v0 === $v1)`");
+            assert!(
+                !js_nested[..outer_hit].contains("typeof") && !js_nested.contains("switch"),
+                "end-to-end nested Option<Key> eq must check `$v0 === $v1` directly with zero `typeof` before match and zero `switch`:\n{js_nested}"
+            );
+        }
+
+        // 2. Task 5a (`fuse::try_fold` shape): `off = Intrinsic(offset, [ptr, idx])` -> `u = Deref(off)`
+        //    -> `bv = BorrowView(Value(u), [Downcast(Some), Field(0)])` -> `NativeRcDeref(bv)`
+        //    emits direct `ptr.$b[ptr.$o + idx]` and `u.$v` with ZERO `{ $b, $o }` object literal!
+        {
+            let mut interns = Interns::new();
+            let s_data = interns.intern_str("Data");
+            let s_x = interns.intern_str("x");
+            let s_rc = interns.intern_str("Rc");
+            let s_opt = interns.intern_str("Option");
+            let s_none = interns.intern_str("None");
+            let s_some = interns.intern_str("Some");
+            let s_offset = interns.intern_str("offset");
+            let s_native_rc_deref = interns.intern_str("native_rc_deref");
+
+            let t_u32 = TypeId(1);
+            let t_usize = TypeId(2);
+            let t_data = TypeId(3);
+            let t_ref_data = TypeId(4);
+            let t_rc = TypeId(5);
+            let t_ref_rc = TypeId(6);
+            let t_opt_rc = TypeId(7);
+            let t_raw_opt = TypeId(8);
+            let a4 = NonZeroU64::new(4).unwrap();
+            let a8 = NonZeroU64::new(8).unwrap();
+
+            for id in [t_u32, t_usize] {
+                interns.types.insert(TypeDescriptor {
+                    id,
+                    name: None,
+                    kind: TypeKind::Integer {
+                        signed: false,
+                        width: IntWidth::W32,
+                    },
+                    layout: LayoutFacts::sized(4, a4),
+                    js: JsFacts {
+                        shape: JsShape::Int(IntFacts {
+                            signed: false,
+                            width: IntWidth::W32,
+                        }),
+                        ..JsFacts::plain(id)
+                    },
+                });
+            }
+            interns.types.insert(TypeDescriptor {
+                id: t_data,
+                name: Some(s_data),
+                kind: TypeKind::Adt {
+                    def: def(30),
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_data,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_x),
+                            ty: t_u32,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(4, a4),
+                js: JsFacts {
+                    is_indirect: true,
+                    needs_clone: true,
+                    ..JsFacts::plain(t_data)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_ref_data,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: t_data,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, a8),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Thin),
+                    ..JsFacts::plain(t_ref_data)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_rc,
+                name: Some(s_rc),
+                kind: TypeKind::Adt {
+                    def: def(31),
+                    args: vec![t_data],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_rc,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: t_ref_data,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Rc(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(8, a8),
+                js: JsFacts {
+                    is_indirect: false,
+                    needs_clone: false,
+                    ..JsFacts::plain(t_rc)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_ref_rc,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: t_rc,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, a8),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Slot),
+                    ..JsFacts::plain(t_ref_rc)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_opt_rc,
+                name: Some(s_opt),
+                kind: TypeKind::Adt {
+                    def: def(32),
+                    args: vec![t_rc],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: s_none,
+                                logical_discr: 0,
+                                fields: IndexVec::new(),
+                            },
+                            VariantDescriptor {
+                                name: s_some,
+                                logical_discr: 1,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: t_rc,
+                                    offset: 0,
+                                }]),
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::None,
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(8, a8),
+                js: JsFacts {
+                    is_indirect: false,
+                    needs_clone: false,
+                    shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                    ..JsFacts::plain(t_opt_rc)
+                },
+            });
+            interns.types.set_specialized_enum_repr(
+                t_opt_rc,
+                SpecializedEnumRepr::NullNiche {
+                    none_variant: VariantIdx(0),
+                    some_variant: VariantIdx(1),
+                },
+            );
+            interns.types.insert(TypeDescriptor {
+                id: t_raw_opt,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: t_opt_rc,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, a8),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Slot),
+                    ..JsFacts::plain(t_raw_opt)
+                },
+            });
+
+            let mut b = FuncBuilder::new(
+                item(35),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_raw_opt, t_usize],
+                    result: t_u32,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let ptr = b.param(t_raw_opt, origin);
+            let idx = b.param(t_usize, origin);
+            let off = b.op(
+                e,
+                OpKind::Intrinsic {
+                    name: s_offset,
+                    types: vec![t_raw_opt],
+                    args: vec![ptr, idx],
+                    fallback: None,
+                    track_caller: CallerLocation::None,
+                },
+                t_raw_opt,
+                origin,
+            );
+            let u = b.op(e, OpKind::Deref(off), t_opt_rc, origin);
+            let bv = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(u),
+                    path: vec![
+                        Proj::Downcast { variant: 1 },
+                        Proj::Field { field: 0, ty: t_rc },
+                    ],
+                    mutable: false,
+                },
+                t_ref_rc,
+                origin,
+            );
+            let r = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(36),
+                        link_name: s_native_rc_deref,
+                    },
+                    args: vec![bv],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDeref),
+                },
+                t_ref_data,
+                origin,
+            );
+            let d = b.op(e, OpKind::Deref(r), t_data, origin);
+            let x = b.op(
+                e,
+                OpKind::Field {
+                    base: d,
+                    variant: None,
+                    field: 0,
+                },
+                t_u32,
+                origin,
+            );
+            b.terminate(e, RTerm::Return(Some(x)));
+            let js = lower_func(
+                "wave6_direct_slot_offset_native_rc_deref",
+                &interns,
+                b.finish(),
+            );
+            assert!(
+                !js.contains("$b:") && !js.contains("$o:"),
+                "direct Offset->Deref + NativeRcDeref(BorrowView(Value(u), [Downcast(Some), Field(0)])) must allocate ZERO `{{$b, $o}}` objects:\n{js}"
+            );
+            assert!(
+                js.contains(".$b[") && js.contains(".$v"),
+                "must index `ptr.$b[ptr.$o + idx]` directly and deref `.$v`:\n{js}"
+            );
+        }
+
+        // 3. Task 6 (`cmdk` `f64::total_cmp` fast path + fail-closed controls):
+        {
+            let mut interns = Interns::new();
+            let s_ord = interns.intern_str("Ordering");
+            let s_less = interns.intern_str("Less");
+            let s_eq = interns.intern_str("Equal");
+            let s_greater = interns.intern_str("Greater");
+
+            let t_f64 = TypeId(1);
+            let t_u64 = TypeId(2);
+            let t_i64 = TypeId(3);
+            let t_u32 = TypeId(4);
+            let t_ord = TypeId(5);
+            let a4 = NonZeroU64::new(4).unwrap();
+            let a8 = NonZeroU64::new(8).unwrap();
+
+            interns.types.insert(TypeDescriptor {
+                id: t_f64,
+                name: None,
+                kind: TypeKind::Float(FloatWidth::F64),
+                layout: LayoutFacts::sized(8, a8),
+                js: JsFacts::plain(t_f64),
+            });
+            for (id, signed, width, size, align) in [
+                (t_u64, false, IntWidth::W64, 8, a8),
+                (t_i64, true, IntWidth::W64, 8, a8),
+                (t_u32, false, IntWidth::W32, 4, a4),
+            ] {
+                interns.types.insert(TypeDescriptor {
+                    id,
+                    name: None,
+                    kind: TypeKind::Integer { signed, width },
+                    layout: LayoutFacts::sized(size, align),
+                    js: JsFacts {
+                        shape: JsShape::Int(IntFacts { signed, width }),
+                        ..JsFacts::plain(id)
+                    },
+                });
+            }
+            interns.types.insert(TypeDescriptor {
+                id: t_ord,
+                name: Some(s_ord),
+                kind: TypeKind::Adt {
+                    def: def(50),
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: s_less,
+                                logical_discr: -1,
+                                fields: IndexVec::new(),
+                            },
+                            VariantDescriptor {
+                                name: s_eq,
+                                logical_discr: 0,
+                                fields: IndexVec::new(),
+                            },
+                            VariantDescriptor {
+                                name: s_greater,
+                                logical_discr: 1,
+                                fields: IndexVec::new(),
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+                js: JsFacts {
+                    shape: JsShape::Enum(WireEnumRepr::Number {
+                        width: IntWidth::W8,
+                        signed: true,
+                    }),
+                    ..JsFacts::plain(t_ord)
+                },
+            });
+
+            let build_total_cmp = |hash: u64, shift_bits: u128, extra_bits_use: bool| {
+                let mut b = FuncBuilder::new(
+                    item(hash),
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 2,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![t_f64, t_f64],
+                        result: if extra_bits_use { t_i64 } else { t_ord },
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let fa = b.param(t_f64, origin);
+                let fb = b.param(t_f64, origin);
+                let c_sh = b.op(
+                    e,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: shift_bits,
+                        width: IntWidth::W32,
+                    }),
+                    t_u32,
+                    origin,
+                );
+                let c1 = b.op(
+                    e,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: IntWidth::W32,
+                    }),
+                    t_u32,
+                    origin,
+                );
+                let mut mk_key = |f: mires_jir_ssa::repr::ValueId| {
+                    let u = b.op(
+                        e,
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: f,
+                            from: t_f64,
+                            to: t_u64,
+                        },
+                        t_u64,
+                        origin,
+                    );
+                    let i = b.op(
+                        e,
+                        OpKind::Cast {
+                            kind: CastKind::IntToInt,
+                            v: u,
+                            from: t_u64,
+                            to: t_i64,
+                        },
+                        t_i64,
+                        origin,
+                    );
+                    let s1 = b.op(
+                        e,
+                        OpKind::Binary {
+                            op: BinaryOp::Shr,
+                            l: i,
+                            r: c_sh,
+                            ty: t_i64,
+                        },
+                        t_i64,
+                        origin,
+                    );
+                    let su = b.op(
+                        e,
+                        OpKind::Cast {
+                            kind: CastKind::IntToInt,
+                            v: s1,
+                            from: t_i64,
+                            to: t_u64,
+                        },
+                        t_u64,
+                        origin,
+                    );
+                    let s2 = b.op(
+                        e,
+                        OpKind::Binary {
+                            op: BinaryOp::Shr,
+                            l: su,
+                            r: c1,
+                            ty: t_u64,
+                        },
+                        t_u64,
+                        origin,
+                    );
+                    let mask_i = b.op(
+                        e,
+                        OpKind::Cast {
+                            kind: CastKind::IntToInt,
+                            v: s2,
+                            from: t_u64,
+                            to: t_i64,
+                        },
+                        t_i64,
+                        origin,
+                    );
+                    let key = b.op(
+                        e,
+                        OpKind::Binary {
+                            op: BinaryOp::BitXor,
+                            l: i,
+                            r: mask_i,
+                            ty: t_i64,
+                        },
+                        t_i64,
+                        origin,
+                    );
+                    (i, key)
+                };
+                let (ia, ka) = mk_key(fa);
+                let (_ib, kb) = mk_key(fb);
+                let cmp = b.op(
+                    e,
+                    OpKind::Binary {
+                        op: BinaryOp::Cmp,
+                        l: ka,
+                        r: kb,
+                        ty: t_i64,
+                    },
+                    t_ord,
+                    origin,
+                );
+                if extra_bits_use {
+                    let _ = cmp;
+                    b.terminate(e, RTerm::Return(Some(ia)));
+                } else {
+                    b.terminate(e, RTerm::Return(Some(cmp)));
+                }
+                b.finish()
+            };
+
+            // Positive: emits fast `<` / `>` / `===` (`1 /`) branch + slow `f64_to_bits` inside `else`!
+            let js_fast = lower_func(
+                "wave6_f64_total_cmp_fast",
+                &interns,
+                build_total_cmp(60, 63, false),
+            );
+            let else_idx = js_fast
+                .find("else {")
+                .expect("fast total_cmp must have NaN slow else branch");
+            let bits_idx = js_fast
+                .find("f64_to_bits")
+                .expect("NaN slow branch must preserve exact f64_to_bits fallback");
+            assert!(
+                js_fast[..else_idx].contains("<")
+                    && js_fast[..else_idx].contains(">")
+                    && js_fast[..else_idx].contains("===")
+                    && js_fast[..else_idx].contains("1 /")
+                    && bits_idx > else_idx,
+                "f64::total_cmp fast path must compare floats inline before NaN slow branch:\n{js_fast}"
+            );
+
+            // Negatives: wrong shift (62) or extra use of `bits` MUST fail closed!
+            let js_bad_shift = lower_func(
+                "wave6_f64_total_cmp_bad_shift",
+                &interns,
+                build_total_cmp(61, 62, false),
+            );
+            assert!(
+                !js_bad_shift.contains("1 /"),
+                "SOUNDNESS: non-63 shift MUST NOT trigger f64::total_cmp fast path:\n{js_bad_shift}"
+            );
+            let js_extra_use = lower_func(
+                "wave6_f64_total_cmp_extra_use",
+                &interns,
+                build_total_cmp(62, 63, true),
+            );
+            assert!(
+                !js_extra_use.contains("1 /"),
+                "SOUNDNESS: extra use of intermediate bits MUST fail closed:\n{js_extra_use}"
             );
         }
     }

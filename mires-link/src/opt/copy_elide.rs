@@ -1252,6 +1252,7 @@ fn is_pure_between_take_and_store(kind: &OpKind) -> bool {
 
 fn peel_ptr_in_func(
     func: &Func,
+    table: &TypeTable,
     def_site: &[Option<(RBlockId, usize)>],
     mut v: ValueId,
 ) -> ValueId {
@@ -1259,14 +1260,38 @@ fn peel_ptr_in_func(
         let Some((bb, oi)) = def_site.get(v.0 as usize).copied().flatten() else {
             break;
         };
-        match func.blocks[bb].plain_ops[oi].kind {
+        match &func.blocks[bb].plain_ops[oi].kind {
             OpKind::Copy(inner)
             | OpKind::Move(inner)
             | OpKind::Cast {
                 kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
                 v: inner,
                 ..
-            } => v = inner,
+            } => v = *inner,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: inner,
+                from,
+                to,
+            } if table.pointee(*from).is_some()
+                && table.pointee(*to).is_some()
+                && table.peeled(table.pointee(*from).unwrap_or(*from))
+                    == table.peeled(table.pointee(*to).unwrap_or(*to)) =>
+            {
+                v = *inner;
+            }
+            OpKind::BorrowView {
+                root: Root::Value(inner),
+                path,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Value(inner),
+                path,
+                ..
+            } if matches!(path.as_slice(), [Proj::Deref]) => {
+                v = *inner;
+            }
             _ => break,
         }
     }
@@ -1275,12 +1300,13 @@ fn peel_ptr_in_func(
 
 fn same_ptr_in_func(
     func: &Func,
+    table: &TypeTable,
     def_site: &[Option<(RBlockId, usize)>],
     a: ValueId,
     b: ValueId,
 ) -> bool {
-    let pa = peel_ptr_in_func(func, def_site, a);
-    let pb = peel_ptr_in_func(func, def_site, b);
+    let pa = peel_ptr_in_func(func, table, def_site, a);
+    let pb = peel_ptr_in_func(func, table, def_site, b);
     if pa == pb {
         return true;
     }
@@ -1299,14 +1325,22 @@ fn same_ptr_in_func(
     )
 }
 
-/// Elides same-block slot-take / field-replace copies (`Option::take`, `mem::replace`):
+/// Elides same-block slot-take / field-replace / cell-take copies (`Option::take`, `mem::replace`):
 /// - Form A: `old = Deref(ptr); cp = Copy(old); <pure non-mem>; StoreThrough { ptr: ptr2, v: repl }`
-///   when `!table.is_indirect(ty)` and `ptr` is a mutable `PointerForm::Slot` pointer (so JS
-///   lowering always emits a direct slot rebinding `target = repl`, never `overwrite_indirect`).
+///   when `!table.is_indirect(ty)` and `ptr`/`ptr2` are `PointerForm::Slot` pointers to the same
+///   slot (including `*const T` read + `*mut T` write from `mem::replace` / `Option::take` when
+///   `ty` is move-only `needs_drop` or the peeled root is `&mut T`).
 /// - Form B: `old = Field(base, v, f); cp = Copy(old); <pure non-mem>; SetField { base, v, f, v: repl }`
 ///   when `base` is a non-union aggregate, `(v, f)` is a non-transparent field, and either
 ///   `!table.is_indirect(ty)` or `ty` is move-only (`needs_drop`), with no sibling read of the
 ///   same `(base, v, f)` in `func`.
+/// - Form C: `old = CellLoad(cell); cp = Copy(old); <pure non-mem>; CellStore { cell, v: repl }`
+///   when `!table.is_indirect(ty)` and either `ty` is move-only (`needs_drop`) or `cell` is never
+///   borrowed in `func`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "audits same-block slot, field, and cell take-and-replace patterns with fail-closed aliasing checks"
+)]
 fn elide_same_block_slot_take_copies(
     func: &mut Func,
     table: &TypeTable,
@@ -1316,11 +1350,40 @@ fn elide_same_block_slot_take_copies(
 ) -> bool {
     let n_values = func.values.len();
     let mut def_site: Vec<Option<(RBlockId, usize)>> = vec![None; n_values];
+    let mut cell_borrowed: Vec<bool> = vec![false; func.cells.len()];
     for (bb, block) in func.blocks.iter_enumerated() {
         for (oi, op) in block.plain_ops.iter().enumerate() {
             if let Some(res) = op.result {
                 if let Some(slot) = def_site.get_mut(res.0 as usize) {
                     *slot = Some((bb, oi));
+                }
+            }
+            if let OpKind::BorrowView {
+                root: Root::Cell(c),
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Cell(c),
+                ..
+            } = op.kind
+            {
+                if let Some(slot) = cell_borrowed.get_mut(c.0 as usize) {
+                    *slot = true;
+                }
+            }
+        }
+        if let Some(inv) = block.invoke_op() {
+            if let OpKind::BorrowView {
+                root: Root::Cell(c),
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Cell(c),
+                ..
+            } = inv.kind
+            {
+                if let Some(slot) = cell_borrowed.get_mut(c.0 as usize) {
+                    *slot = true;
                 }
             }
         }
@@ -1369,6 +1432,7 @@ fn elide_same_block_slot_take_copies(
                     variant: Option<u32>,
                     field: u32,
                 },
+                CellReplace(CellId),
             }
 
             let take_target = match &ops[old_idx].kind {
@@ -1380,16 +1444,21 @@ fn elide_same_block_slot_take_copies(
                     if table.pointer_form(ptr_ty) != Some(PointerForm::Slot) {
                         continue;
                     }
+                    let peeled_root = peel_ptr_in_func(func, table, &def_site, *ptr);
+                    let root_is_mut_ref = matches!(
+                        table.get(table.peeled(func.values[peeled_root].ty)).map(|d| &d.kind),
+                        Some(TypeKind::Reference {
+                            mutable: true,
+                            pointee,
+                        }) if table.peeled(*pointee) == table.peeled(ty)
+                    );
                     let ptr_ok = match table.get(ptr_ty).map(|d| &d.kind) {
                         Some(TypeKind::Reference {
                             mutable: true,
                             pointee,
                         }) => table.peeled(*pointee) == table.peeled(ty),
-                        Some(TypeKind::RawPointer {
-                            mutable: true,
-                            pointee,
-                        }) => {
-                            ty_desc.layout.needs_drop()
+                        Some(TypeKind::RawPointer { pointee, .. }) => {
+                            (ty_desc.layout.needs_drop() || root_is_mut_ref)
                                 && table.peeled(*pointee) == table.peeled(ty)
                         }
                         _ => false,
@@ -1447,18 +1516,42 @@ fn elide_same_block_slot_take_copies(
                         field: *field,
                     }
                 }
+                OpKind::CellLoad(cell) => {
+                    if table.is_indirect(ty) {
+                        continue;
+                    }
+                    if !ty_desc.layout.needs_drop()
+                        && cell_borrowed.get(cell.0 as usize).copied().unwrap_or(true)
+                    {
+                        continue;
+                    }
+                    TakeTarget::CellReplace(*cell)
+                }
                 _ => continue,
             };
 
-            // Verify `(old_idx + 1)..copy_idx` is strictly pure and never touches `old` or `cp`.
-            let prefix_ok = ops[old_idx + 1..copy_idx].iter().all(|mid| {
+            let op_touches_old_or_cp = |kind: &OpKind| -> bool {
+                if matches!(
+                    kind,
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+                ) {
+                    return false;
+                }
                 let mut touches = false;
-                mid.kind.for_each_use(|u| {
+                kind.for_each_use(|u| {
                     if u == old || u == cp {
                         touches = true;
                     }
                 });
-                !touches && is_pure_between_take_and_store(&mid.kind)
+                touches
+            };
+
+            // Verify `(old_idx + 1)..copy_idx` is strictly pure and never touches `old` or `cp`.
+            let prefix_ok = ops[old_idx + 1..copy_idx].iter().all(|mid| {
+                !op_touches_old_or_cp(&mid.kind) && is_pure_between_take_and_store(&mid.kind)
             });
             if !prefix_ok {
                 continue;
@@ -1470,9 +1563,25 @@ fn elide_same_block_slot_take_copies(
             for later in &ops[copy_idx + 1..] {
                 match (&take_target, &later.kind) {
                     (TakeTarget::SlotDeref(ptr), OpKind::StoreThrough { ptr: ptr2, v: repl }) => {
+                        let ptr2_ty = table.peeled(func.values[*ptr2].ty);
+                        let ptr2_is_mut_slot = table.pointer_form(ptr2_ty)
+                            == Some(PointerForm::Slot)
+                            && matches!(
+                                table.get(ptr2_ty).map(|d| &d.kind),
+                                Some(
+                                    TypeKind::Reference {
+                                        mutable: true,
+                                        pointee,
+                                    } | TypeKind::RawPointer {
+                                        mutable: true,
+                                        pointee,
+                                    }
+                                ) if table.peeled(*pointee) == table.peeled(ty)
+                            );
                         if *repl != old
                             && *repl != cp
-                            && same_ptr_in_func(func, &def_site, *ptr, *ptr2)
+                            && ptr2_is_mut_slot
+                            && same_ptr_in_func(func, table, &def_site, *ptr, *ptr2)
                         {
                             matched = true;
                         }
@@ -1501,15 +1610,16 @@ fn elide_same_block_slot_take_copies(
                         }
                         break;
                     }
+                    (TakeTarget::CellReplace(cell), OpKind::CellStore { cell: c2, v: repl }) => {
+                        if *c2 == *cell && *repl != old && *repl != cp {
+                            matched = true;
+                        }
+                        break;
+                    }
                     _ => {}
                 }
-                let mut touches = false;
-                later.kind.for_each_use(|u| {
-                    if u == old || u == cp {
-                        touches = true;
-                    }
-                });
-                if touches || !is_pure_between_take_and_store(&later.kind) {
+                if op_touches_old_or_cp(&later.kind) || !is_pure_between_take_and_store(&later.kind)
+                {
                     break;
                 }
             }
@@ -8532,6 +8642,567 @@ mod tests {
                 .iter()
                 .any(|op| op.result == Some(out)
                     && matches!(op.kind, OpKind::Move(v) if v == merged)));
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests Wave 6 Option::take raw-view/transmute, Form C CellLoad->CellStore, and fail-closed indirect/borrowed controls"
+    )]
+    fn wave6_option_take_raw_view_transmute_and_cell_replace_copy_elision() {
+        use mires_jir_ssa::repr::FuncBuilder;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{AbiSignature, ItemId, Signature};
+        use mires_object::jir::types::{DropKind, WireEnumRepr};
+        const O: OriginId = OriginId(0);
+        let mut table = TypeTable::new();
+        const UNIT: TypeId = TypeId(1);
+        const U32: TypeId = TypeId(2);
+        const BUF_LINE: TypeId = TypeId(3);
+        const OPT_BUF: TypeId = TypeId(4);
+        const MUT_REF_OPT: TypeId = TypeId(5);
+        const CONST_PTR_OPT: TypeId = TypeId(6);
+        const MUT_PTR_OPT: TypeId = TypeId(7);
+        const MUT_REF_BUF_THIN: TypeId = TypeId(8);
+        const CONST_PTR_BUF_SLOT: TypeId = TypeId(9);
+        const MUT_PTR_BUF_SLOT: TypeId = TypeId(10);
+        const OPT_COPY_NON_DROP: TypeId = TypeId(11);
+        const REF_OPT_COPY_NON_DROP: TypeId = TypeId(12);
+
+        let a4 = NonZeroU64::new(4).unwrap();
+        let a8 = NonZeroU64::new(8).unwrap();
+        let def = |h| DefinitionId {
+            crate_id: 9,
+            local_hash: h,
+        };
+        let item = |h| ItemId {
+            definition: def(h),
+            instantiation: 0,
+        };
+
+        table.insert(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(UNIT),
+        });
+        table.insert(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, a4),
+            js: JsFacts::plain(U32),
+        });
+        // Indirect drop-carrying struct (`BufferLine` shape): `is_indirect = true, needs_clone = true`.
+        let mut buf_layout = LayoutFacts::sized(8, a8);
+        buf_layout.drop = DropKind::Own;
+        table.insert(TypeDescriptor {
+            id: BUF_LINE,
+            name: Some(StrId(1)),
+            kind: TypeKind::Adt {
+                def: def(1),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(1),
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: U32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: buf_layout,
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(BUF_LINE)
+            },
+        });
+        // `Option<BufferLine>` (`NullNiche`, `!is_indirect`, `needs_clone = true`, `needs_drop = true`).
+        let mk_opt_desc = |id: TypeId, h: u64, needs_drop: bool| {
+            let mut l = LayoutFacts::sized(8, a8);
+            if needs_drop {
+                l.drop = DropKind::Own;
+            }
+            TypeDescriptor {
+                id,
+                name: Some(StrId(2)),
+                kind: TypeKind::Adt {
+                    def: def(h),
+                    args: vec![BUF_LINE],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: StrId(3),
+                                logical_discr: 0,
+                                fields: IndexVec::new(),
+                            },
+                            VariantDescriptor {
+                                name: StrId(4),
+                                logical_discr: 1,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: BUF_LINE,
+                                    offset: 0,
+                                }]),
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::None,
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: l,
+                js: JsFacts {
+                    is_indirect: false,
+                    needs_clone: true,
+                    shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                    ..JsFacts::plain(id)
+                },
+            }
+        };
+        table.insert(mk_opt_desc(OPT_BUF, 2, true));
+        table.set_specialized_enum_repr(
+            OPT_BUF,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+        table.insert(mk_opt_desc(OPT_COPY_NON_DROP, 3, false));
+        table.set_specialized_enum_repr(
+            OPT_COPY_NON_DROP,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+        for (id, kind, form) in [
+            (
+                MUT_REF_OPT,
+                TypeKind::Reference {
+                    pointee: OPT_BUF,
+                    mutable: true,
+                },
+                PointerForm::Slot,
+            ),
+            (
+                CONST_PTR_OPT,
+                TypeKind::RawPointer {
+                    pointee: OPT_BUF,
+                    mutable: false,
+                },
+                PointerForm::Slot,
+            ),
+            (
+                MUT_PTR_OPT,
+                TypeKind::RawPointer {
+                    pointee: OPT_BUF,
+                    mutable: true,
+                },
+                PointerForm::Slot,
+            ),
+            (
+                MUT_REF_BUF_THIN,
+                TypeKind::Reference {
+                    pointee: BUF_LINE,
+                    mutable: true,
+                },
+                PointerForm::Thin,
+            ),
+            (
+                CONST_PTR_BUF_SLOT,
+                TypeKind::RawPointer {
+                    pointee: BUF_LINE,
+                    mutable: false,
+                },
+                PointerForm::Slot,
+            ),
+            (
+                MUT_PTR_BUF_SLOT,
+                TypeKind::RawPointer {
+                    pointee: BUF_LINE,
+                    mutable: true,
+                },
+                PointerForm::Slot,
+            ),
+            (
+                REF_OPT_COPY_NON_DROP,
+                TypeKind::Reference {
+                    pointee: OPT_COPY_NON_DROP,
+                    mutable: false,
+                },
+                PointerForm::Slot,
+            ),
+        ] {
+            table.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: LayoutFacts::sized(8, a8),
+                js: JsFacts {
+                    shape: JsShape::Pointer(form),
+                    ..JsFacts::plain(id)
+                },
+            });
+        }
+
+        let mut cache = FreshOwnedTypeCache::default();
+
+        // 1. Positive (`xterm` `Option::take` / `mem::replace` shape):
+        //    `*const` `RawView(dest, [Deref])` + `Transmute` -> `Deref` -> `Copy` -> `Drop(None)`
+        //    -> `*mut` `RawView(dest, [Deref])` -> `StoreThrough(None)` converts `Copy` -> `Move`!
+        {
+            let mut b = FuncBuilder::new(
+                item(1200),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![MUT_REF_OPT],
+                    result: OPT_BUF,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let dest = b.param(MUT_REF_OPT, O);
+            let p1 = b.op(
+                e,
+                OpKind::RawView {
+                    root: Root::Value(dest),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                CONST_PTR_OPT,
+                O,
+            );
+            let p1_t = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: p1,
+                    from: CONST_PTR_OPT,
+                    to: CONST_PTR_OPT,
+                },
+                CONST_PTR_OPT,
+                O,
+            );
+            let old = b.op(e, OpKind::Deref(p1_t), OPT_BUF, O);
+            let cp = b.op(e, OpKind::Copy(old), OPT_BUF, O);
+            b.effect(
+                e,
+                OpKind::Drop {
+                    root: Root::Value(dest),
+                    path: vec![Proj::Deref],
+                    glue: DropGlue::None,
+                },
+                O,
+            );
+            let p2 = b.op(
+                e,
+                OpKind::RawView {
+                    root: Root::Value(dest),
+                    path: vec![Proj::Deref],
+                    mutable: true,
+                },
+                MUT_PTR_OPT,
+                O,
+            );
+            let none = b.op(
+                e,
+                OpKind::Const(ConstTree::Variant {
+                    variant: VariantIdx(0),
+                    fields: Vec::new(),
+                }),
+                OPT_BUF,
+                O,
+            );
+            b.effect(e, OpKind::StoreThrough { ptr: p2, v: none }, O);
+            b.terminate(e, RTerm::Return(Some(cp)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify option take");
+            let mut cfg = CfgCache::new();
+            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+                &mut func, &table, &mut cfg, &mut cache
+            ));
+            func.verify(&table).expect("post verify option take");
+            assert!(
+                func.blocks[e]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(cp)
+                        && matches!(op.kind, OpKind::Move(v) if v == old)),
+                "Option::take Copy(Deref(*const)) before StoreThrough(*mut, None) must become Move"
+            );
+        }
+
+        // 2. Positive (Form C): `CellLoad(c) -> Copy(old) -> CellStore(c, None)` on `!is_indirect`
+        //    cell converts `Copy` -> `Move`!
+        {
+            let mut b = FuncBuilder::new(
+                item(1201),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![OPT_BUF],
+                    result: OPT_BUF,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let init = b.param(OPT_BUF, O);
+            let c = b.cell(OPT_BUF, false, O);
+            b.effect(e, OpKind::CellAlloc(c), O);
+            b.effect(e, OpKind::CellStore { cell: c, v: init }, O);
+            let old = b.op(e, OpKind::CellLoad(c), OPT_BUF, O);
+            let cp = b.op(e, OpKind::Copy(old), OPT_BUF, O);
+            let none = b.op(
+                e,
+                OpKind::Const(ConstTree::Variant {
+                    variant: VariantIdx(0),
+                    fields: Vec::new(),
+                }),
+                OPT_BUF,
+                O,
+            );
+            b.effect(e, OpKind::CellStore { cell: c, v: none }, O);
+            b.terminate(e, RTerm::Return(Some(cp)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify cell replace");
+            let mut cfg = CfgCache::new();
+            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+                &mut func, &table, &mut cfg, &mut cache
+            ));
+            func.verify(&table).expect("post verify cell replace");
+            assert!(
+                func.blocks[e]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(cp)
+                        && matches!(op.kind, OpKind::Move(v) if v == old)),
+                "Form C CellLoad -> Copy -> CellStore on !is_indirect cell must become Move"
+            );
+        }
+
+        // 3. Negative (fail-closed, `xterm` `Group::copy` shape): `is_indirect(BUF_LINE) == true`
+        //    behind `PointerForm::Slot` or `PointerForm::Thin` MUST stay `Copy` because
+        //    `StoreThrough` overwrites the JS object in place!
+        {
+            let mut b = FuncBuilder::new(
+                item(1202),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![CONST_PTR_BUF_SLOT, BUF_LINE],
+                    result: BUF_LINE,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p_const = b.param(CONST_PTR_BUF_SLOT, O);
+            let repl = b.param(BUF_LINE, O);
+            let old = b.op(e, OpKind::Deref(p_const), BUF_LINE, O);
+            let cp = b.op(e, OpKind::Copy(old), BUF_LINE, O);
+            let p_mut = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: p_const,
+                    from: CONST_PTR_BUF_SLOT,
+                    to: MUT_PTR_BUF_SLOT,
+                },
+                MUT_PTR_BUF_SLOT,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::StoreThrough {
+                    ptr: p_mut,
+                    v: repl,
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(cp)));
+            let mut func = b.finish();
+            func.verify(&table)
+                .expect("pre verify indirect fail closed");
+            let mut cfg = CfgCache::new();
+            let _ = elide_same_block_fresh_and_readonly_copies_with_cache(
+                &mut func, &table, &mut cfg, &mut cache,
+            );
+            assert!(
+                func.blocks[e]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(cp)
+                        && matches!(op.kind, OpKind::Copy(v) if v == old)),
+                "SOUNDNESS: indirect BufferLine StoreThrough mutates in place and MUST keep Copy"
+            );
+            let _ = MUT_REF_BUF_THIN;
+        }
+
+        // 4. Negative (fail-closed): `!needs_drop` cell that IS borrowed (`BorrowView(Cell)`)
+        //    MUST NOT elide `CellLoad -> Copy -> CellStore` (caller may hold alias to old value)!
+        {
+            let mut b = FuncBuilder::new(
+                item(1203),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![OPT_COPY_NON_DROP],
+                    result: OPT_COPY_NON_DROP,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let init = b.param(OPT_COPY_NON_DROP, O);
+            let c = b.cell(OPT_COPY_NON_DROP, false, O);
+            b.effect(e, OpKind::CellAlloc(c), O);
+            b.effect(e, OpKind::CellStore { cell: c, v: init }, O);
+            let bv = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                REF_OPT_COPY_NON_DROP,
+                O,
+            );
+            let old = b.op(e, OpKind::CellLoad(c), OPT_COPY_NON_DROP, O);
+            let cp = b.op(e, OpKind::Copy(old), OPT_COPY_NON_DROP, O);
+            let none = b.op(
+                e,
+                OpKind::Const(ConstTree::Variant {
+                    variant: VariantIdx(0),
+                    fields: Vec::new(),
+                }),
+                OPT_COPY_NON_DROP,
+                O,
+            );
+            b.effect(e, OpKind::CellStore { cell: c, v: none }, O);
+            let _alias_use = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(1204),
+                        link_name: StrId(99),
+                    },
+                    args: vec![bv],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                UNIT,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(cp)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify borrowed cell neg");
+            let mut cfg = CfgCache::new();
+            let _ = elide_same_block_fresh_and_readonly_copies_with_cache(
+                &mut func, &table, &mut cfg, &mut cache,
+            );
+            assert!(
+                func.blocks[e]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(cp)
+                        && matches!(op.kind, OpKind::Copy(v) if v == old)),
+                "SOUNDNESS: borrowed !needs_drop cell MUST fail closed and keep Copy"
+            );
+        }
+
+        // 5. Negative (fail-closed): intervening `Call` between `Copy(old)` and `StoreThrough`
+        //    MUST fail closed and keep `Copy`!
+        {
+            let mut b = FuncBuilder::new(
+                item(1205),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![MUT_REF_OPT],
+                    result: OPT_BUF,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let dest = b.param(MUT_REF_OPT, O);
+            let p1 = b.op(
+                e,
+                OpKind::RawView {
+                    root: Root::Value(dest),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                CONST_PTR_OPT,
+                O,
+            );
+            let old = b.op(e, OpKind::Deref(p1), OPT_BUF, O);
+            let cp = b.op(e, OpKind::Copy(old), OPT_BUF, O);
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(1206),
+                        link_name: StrId(100),
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+            );
+            let p2 = b.op(
+                e,
+                OpKind::RawView {
+                    root: Root::Value(dest),
+                    path: vec![Proj::Deref],
+                    mutable: true,
+                },
+                MUT_PTR_OPT,
+                O,
+            );
+            let none = b.op(
+                e,
+                OpKind::Const(ConstTree::Variant {
+                    variant: VariantIdx(0),
+                    fields: Vec::new(),
+                }),
+                OPT_BUF,
+                O,
+            );
+            b.effect(e, OpKind::StoreThrough { ptr: p2, v: none }, O);
+            b.terminate(e, RTerm::Return(Some(cp)));
+            let mut func = b.finish();
+            func.verify(&table)
+                .expect("pre verify intervening call neg");
+            let mut cfg = CfgCache::new();
+            let _ = elide_same_block_fresh_and_readonly_copies_with_cache(
+                &mut func, &table, &mut cfg, &mut cache,
+            );
+            assert!(
+                func.blocks[e]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(cp)
+                        && matches!(op.kind, OpKind::Copy(v) if v == old)),
+                "SOUNDNESS: intervening Call before StoreThrough MUST fail closed and keep Copy"
+            );
         }
     }
 }

@@ -39,7 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use mires_jir_ssa::repr::{Func, VerifiedFunc};
 use mires_jsast::{jsast, ptr};
 use mires_object::jir::semantic::{
-    Body, BodySemantic, DefinitionId, StandardOperation, VtableMethod,
+    Body, BodySemantic, DefinitionId, ItemId, StandardOperation, VtableMethod,
 };
 use mires_object::jir::types::TypeId;
 
@@ -55,7 +55,7 @@ use self::audit::{
     CellVtableIndex, RcCellAuditCx, RcCellAuditor, RcCellTypeMemo, ReachabilityCx,
 };
 use self::discover::{
-    discover_candidates, payload_is_drop_free, rc_ty_from_committed_std_op, Discovery,
+    discover_candidates, payload_is_drop_free_with_dyn, rc_ty_from_committed_std_op, Discovery,
 };
 
 /// Exact JS encoding of `Result::Ok(val)` (variant 0) for a `Mutex`/`RwLock` method whose return
@@ -1365,13 +1365,14 @@ fn screen_drop_freeness(
             continue;
         };
         let is_drop_free = !cand.payload_needs_drop
-            || payload_is_drop_free(
+            || payload_is_drop_free_with_dyn(
                 &interns.types,
                 cand.payload_ty,
                 active_rcfree,
                 committed_native_types,
                 default_allocator,
                 heap,
+                &discovery.local_noop_drop_dyn,
             );
         match tier {
             RcTier::Free => {
@@ -1423,13 +1424,14 @@ fn screen_drop_freeness(
             .filter_map(|(n, _)| table.get(n)?.jir.interns())
             .find(|interns| interns.types.get(cand.payload_ty).is_some());
         if let Some(interns) = sample_types {
-            if payload_is_drop_free(
+            if payload_is_drop_free_with_dyn(
                 &interns.types,
                 cand.payload_ty,
                 active_rcfree,
                 committed_native_types,
                 default_allocator,
                 heap,
+                &discovery.local_noop_drop_dyn,
             ) {
                 cell_drop_is_noop.insert(cell_ty);
                 continue;
@@ -2131,6 +2133,26 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
         return;
     }
 
+    // Build deterministic unique `ItemId -> JsName` index over `live` items so `HostBox::with_ref` /
+    // `with_mut` closure targets resolve statically (`None` marks ambiguity and fails closed).
+    let mut item_id_to_name: BTreeMap<ItemId, Option<JsName>> = BTreeMap::new();
+    for name in live {
+        if let Some(id) = table
+            .get(name)
+            .and_then(|it| it.jir.body_ref())
+            .map(|b| b.item())
+        {
+            item_id_to_name
+                .entry(id)
+                .and_modify(|slot| {
+                    if slot.as_ref() != Some(name) {
+                        *slot = None;
+                    }
+                })
+                .or_insert_with(|| Some(name.clone()));
+        }
+    }
+
     // Joint monotone fixpoint over `rc_candidates` (`Free` -> `Counted` -> `Declined`) and
     // `cell_candidates` (`Active` -> `Declined`).
     let (final_reachable, final_rc_counted_drop_noop, final_cell_drop_noop) = loop {
@@ -2187,6 +2209,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                 cx,
                 existing_bodies: &outcome.bodies,
                 existing_ssa_bodies: &outcome.ssa_bodies,
+                item_id_to_name: &item_id_to_name,
                 view,
                 rc_counted_drop_is_noop: &rc_counted_drop_is_noop,
                 cell_drop_is_noop: &cell_drop_is_noop,
@@ -2228,6 +2251,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             cx,
             existing_bodies: &outcome.bodies,
             existing_ssa_bodies: &outcome.ssa_bodies,
+            item_id_to_name: &item_id_to_name,
             view,
             rc_counted_drop_is_noop: &rc_counted_drop_is_noop,
             cell_drop_is_noop: &cell_drop_is_noop,
@@ -2289,6 +2313,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             committed_map_proofs: &outcome.committed_map_proofs,
             heap: cx.heap,
             drop_glue: cx.drop_glue,
+            item_id_to_name: &item_id_to_name,
             has_custom_panic_hook,
             view,
             rc_counted_drop_is_noop: &rc_counted_drop_is_noop,

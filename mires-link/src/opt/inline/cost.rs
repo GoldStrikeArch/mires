@@ -245,6 +245,25 @@ pub(super) fn is_blocked_conditional_multi_loop_for_site(
     ) && !is_speed_sole_multi_loop_iter_callee(flags, callee, callee_bytes, caller_bytes)
 }
 
+/// Whether a shared (`!IS_SOLE`), non-closure, non-`#[inline(always)]` looping callee that is
+/// NOT an inline leaf (contains hot/in-loop calls) exceeds [`SPEED_MULTI_LOOP_IN_LOOP_MAX_BYTES`]
+/// at an in-loop site. Rejecting these prevents doubling callers with medium/large multi-block
+/// loop state machines (e.g. `Searcher::next_reject` / `next_reject_back`) while preserving
+/// compact single-loop inline leaves, sole-caller helpers, closures, and `<= 1_024 B` helpers.
+pub(super) fn is_heavy_non_leaf_in_loop_callee(
+    flags: SiteFlags,
+    callee: &Func,
+    callee_bytes: u64,
+) -> bool {
+    flags.has(SiteFlags::IN_LOOP)
+        && !flags.has(SiteFlags::IS_SOLE)
+        && !flags.has(SiteFlags::CALLEE_IS_CLOSURE)
+        && !callee.sig.abi.inline.is_always()
+        && callee_bytes > SPEED_MULTI_LOOP_IN_LOOP_MAX_BYTES
+        && callee_has_loop(callee)
+        && !callee_is_inline_leaf(callee)
+}
+
 /// Whether `callee` is a sole-caller or tiny-fanout (`<= 2` callers) non-recursive iterator-style
 /// callee (`1..=3` loops, `<= 2048 B`, `<= 320` ops, taking `&mut Struct` or by-value indirect
 /// `Struct` iterator state) whose caller + callee stays within [`SPEED_SOLE_ITER_CALLER_CAP`],
@@ -253,6 +272,8 @@ pub(super) fn is_blocked_conditional_multi_loop_for_site(
 /// - Single-loop (`loops == 1`) callees require `IN_LOOP || IS_SOLE` so a non-sole 1-loop helper
 ///   at a non-loop site cannot bloat a small caller past `SPEED_MULTI_LOOP_IN_LOOP_MAX_BYTES`.
 /// - Conditional in-loop sites require `IS_SOLE && !COLD_FALLBACK_SITE` and `loops <= 2, depth <= 2`.
+/// - Heavy non-leaf looping helpers at shared in-loop sites fail closed via
+///   [`is_heavy_non_leaf_in_loop_callee`].
 pub(super) fn is_speed_sole_multi_loop_iter_callee(
     flags: SiteFlags,
     callee: &Func,
@@ -262,6 +283,7 @@ pub(super) fn is_speed_sole_multi_loop_iter_callee(
     if flags.has(SiteFlags::CALLER_RECURSIVE)
         || flags.has(SiteFlags::COLD_DIVERGING)
         || !flags.has(SiteFlags::CALLEE_MUT_STRUCT_PARAM)
+        || is_heavy_non_leaf_in_loop_callee(flags, callee, callee_bytes)
         || callee_bytes > SPEED_SOLE_ITER_MULTI_LOOP_MAX_BYTES
         || caller_bytes.saturating_add(callee_bytes) > SPEED_SOLE_ITER_CALLER_CAP
     {
@@ -352,17 +374,19 @@ pub(super) const fn speed_fast_exit_closure_recursive_cap(is_sole: bool) -> u64 
     }
 }
 
-/// Site-aware heavy multi-loop check: rejects heavy multi-loop bodies at loop sites except for
+/// Site-aware heavy multi-loop check: rejects heavy multi-loop bodies at loop sites (except for
 /// bounded sole-caller/tiny-fanout `&mut Struct` iterator callees qualifying for
-/// [`is_speed_sole_multi_loop_iter_callee`].
+/// [`is_speed_sole_multi_loop_iter_callee`]) as well as shared heavy non-leaf looping callees
+/// via [`is_heavy_non_leaf_in_loop_callee`].
 pub(super) fn callee_is_heavy_multi_loop_for_site(
     flags: SiteFlags,
     callee: &Func,
     callee_bytes: u64,
     caller_bytes: u64,
 ) -> bool {
-    callee_is_heavy_multi_loop(callee, callee_bytes)
-        && !is_speed_sole_multi_loop_iter_callee(flags, callee, callee_bytes, caller_bytes)
+    is_heavy_non_leaf_in_loop_callee(flags, callee, callee_bytes)
+        || (callee_is_heavy_multi_loop(callee, callee_bytes)
+            && !is_speed_sole_multi_loop_iter_callee(flags, callee, callee_bytes, caller_bytes))
 }
 
 /// Whether `callee` is a compact acyclic closure-taking helper with a fast-exit branch whose
@@ -2857,5 +2881,231 @@ mod tests {
                 .err(),
             Some(InlineDecline::CostRejected)
         );
+    }
+
+    #[test]
+    fn wave6_tiny_inline_always_extern_chain_and_heavy_non_leaf_in_loop_guard() {
+        use crate::jir::repr::{BlockTarget, OpKind, RCallee, SwitchCase};
+        use crate::jir::semantic::{CallSemantic, HostPayload};
+
+        let ty = TypeId(1);
+        let speed_cost = CostModel::new(CostPolicy::SpeedFirst, 10_000);
+        let caller = JsName::new("component_render".to_owned());
+        let site = Site {
+            block: RBlockId(1),
+            op: 0,
+            callee: JsName::new("apply_spread".to_owned()),
+            has_track_caller: false,
+            host_boundary: false,
+        };
+
+        // 1. Straight-line Goto-chained #[inline(always)] HostPayload::Extern wrapper with
+        //    zero-cost HostPayload::Marker blocks (294 B probe) qualifies as speed_tiny_exempt;
+        //    > 384 B or non-extern call > 96 B fails closed.
+        let mk_extern_chain = |use_extern: bool, add_branch: bool| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 996,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::Always,
+                    },
+                    arguments: vec![ty, ty],
+                    result: ty,
+                },
+            );
+            let a = b.param(ty, OriginId(0));
+            let p_b = b.param(ty, OriginId(0));
+            let bb1 = b.block();
+            let bb2 = b.block();
+            b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Runtime {
+                        member: crate::jir::StrId(1),
+                        sysroot: false,
+                    },
+                    args: vec![p_b],
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section: crate::jir::StrId(2),
+                        def: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 997,
+                        },
+                        helpers: Vec::new(),
+                    }),
+                },
+                ty,
+                OriginId(0),
+            );
+            if add_branch {
+                b.terminate(
+                    FuncBuilder::ENTRY,
+                    RTerm::Switch {
+                        scrut: a,
+                        scrut_ty: ty,
+                        cases: vec![SwitchCase::bare(0, bb1)],
+                        default: BlockTarget::bare(bb2),
+                    },
+                );
+            } else {
+                b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(bb1)));
+            }
+            let payload = if use_extern {
+                HostPayload::Extern(crate::jir::BytesId(3))
+            } else {
+                HostPayload::Block(crate::jir::BytesId(3))
+            };
+            b.op(
+                bb1,
+                OpKind::Call {
+                    callee: RCallee::Runtime {
+                        member: crate::jir::StrId(4),
+                        sysroot: false,
+                    },
+                    args: vec![p_b, a],
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Host(payload),
+                },
+                ty,
+                OriginId(0),
+            );
+            b.terminate(bb1, RTerm::Goto(BlockTarget::bare(bb2)));
+            b.terminate(bb2, RTerm::Return(Some(p_b)));
+            b.finish()
+        };
+        let extern_chain = mk_extern_chain(true, false);
+        let block_chain = mk_extern_chain(false, false);
+        let branch_chain = mk_extern_chain(true, true);
+        assert!(is_speed_tiny_exempt(&extern_chain, 294, false));
+        assert!(!is_speed_tiny_exempt(&extern_chain, 385, false));
+        assert!(!is_speed_tiny_exempt(&block_chain, 294, false));
+        assert!(!is_speed_tiny_exempt(&branch_chain, 294, false));
+        assert!(speed_cost
+            .evaluate_site(&SiteCostInput {
+                caller: &caller,
+                site: &site,
+                criterion: Criterion::InlineHint,
+                flags: SiteFlags::default(),
+                limit: speed_cost.caller_limit(6_000),
+                bytes: 6_000,
+                after: 6_220,
+                callee_bytes: 294,
+                removed: 0,
+                callee_func: &extern_chain,
+            })
+            .is_ok());
+
+        // 2. Shared non-leaf looping callee > 1_024 B (e.g. Searcher::next_reject calling an
+        //    in-loop helper) must fail closed at IN_LOOP sites, while sole-caller or leaf or
+        //    <= 1_024 B callees remain eligible.
+        let non_leaf_loop = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 998,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::Hint,
+                    },
+                    arguments: vec![ty],
+                    result: ty,
+                },
+            );
+            let p = b.param(ty, OriginId(0));
+            let bb_hdr = b.block();
+            let bb_exit = b.block();
+            b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(bb_hdr)));
+            b.op(
+                bb_hdr,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 999,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: crate::jir::StrId(5),
+                    },
+                    args: vec![p],
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                ty,
+                OriginId(0),
+            );
+            b.terminate(
+                bb_hdr,
+                RTerm::Switch {
+                    scrut: p,
+                    scrut_ty: ty,
+                    cases: vec![SwitchCase::bare(0, bb_exit)],
+                    default: BlockTarget::bare(bb_hdr),
+                },
+            );
+            b.terminate(bb_exit, RTerm::Return(Some(p)));
+            b.finish()
+        };
+        let shared_in_loop = SiteFlags::default()
+            .with_if(SiteFlags::IN_LOOP, true)
+            .with_if(SiteFlags::TINY_FANOUT, true)
+            .with_if(SiteFlags::CALLEE_MUT_STRUCT_PARAM, true);
+        assert!(is_heavy_non_leaf_in_loop_callee(
+            shared_in_loop,
+            &non_leaf_loop,
+            1_545
+        ));
+        assert!(!is_speed_sole_multi_loop_iter_callee(
+            shared_in_loop,
+            &non_leaf_loop,
+            1_545,
+            3_573
+        ));
+        assert_eq!(
+            speed_cost
+                .evaluate_site(&SiteCostInput {
+                    caller: &caller,
+                    site: &site,
+                    criterion: Criterion::LoopVirtualizable,
+                    flags: shared_in_loop,
+                    limit: speed_cost.caller_limit(3_573),
+                    bytes: 3_573,
+                    after: 4_908,
+                    callee_bytes: 1_545,
+                    removed: 0,
+                    callee_func: &non_leaf_loop,
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+        // Compact <= 1_024 B or sole-caller still allowed.
+        assert!(!is_heavy_non_leaf_in_loop_callee(
+            shared_in_loop,
+            &non_leaf_loop,
+            1_024
+        ));
+        assert!(!is_heavy_non_leaf_in_loop_callee(
+            shared_in_loop.with_if(SiteFlags::IS_SOLE, true),
+            &non_leaf_loop,
+            1_545
+        ));
     }
 }

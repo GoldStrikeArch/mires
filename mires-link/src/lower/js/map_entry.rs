@@ -22,8 +22,9 @@ use mires_object::jir::types::{TypeId, TypeTable};
 use mires_runtime::rt_helper::ShimHelper;
 
 use crate::lower::semantic_ops::map::{
-    emit_pack_tuple, emit_unpack_tuple, emit_unwrap_slot_to_obj, EntryKeyEncoding, EntryValLayout,
-    HashAuxOp, HashIterFamily, MapEntryMeta, MapInlineOp, Tier1IterNextMeta,
+    emit_pack_tuple, emit_unpack_tuple, emit_unwrap_slot_to_obj, val_ty_supports_unboxed_mut_ref,
+    EntryKeyEncoding, EntryValLayout, HashAuxOp, HashIterFamily, MapEntryMeta, MapInlineOp,
+    Tier1IterNextMeta,
 };
 use crate::ptr;
 
@@ -37,6 +38,10 @@ enum ScalarEntryRole {
     OccupiedRef(usize),
     Vacant(usize),
     VacantRef(usize),
+    /// Non-escaping `&mut V` produced by `OccupiedIntoMut` / `OccupiedGetMut` / `VacantInsert` on
+    /// a Tier-2 [`EntryValLayout::UnboxedDirect`] map. Reads load `$esN` directly; stores update
+    /// `$esN` and write back to `$emN` without ever allocating an `Object.defineProperty` wrapper.
+    UnboxedMutRef(usize),
     Tier1IterOpt(usize),
     Tier1IterRef(usize),
 }
@@ -95,10 +100,14 @@ pub(super) struct ScalarEntryPlan {
     /// Root Tier-1 `Iterator::next` result `ValueId` -> `tier1_iters` slot index.
     tier1_iter_calls: BTreeMap<ValueId, usize>,
     /// Every SSA value representing a scalarized `Entry`, `OccupiedEntry`, `VacantEntry`,
-    /// Tier-1 iterator `Option<&T>` / `&T`, or direct borrow of one, mapped to its role and index.
+    /// `UnboxedDirect` `&mut V`, Tier-1 iterator `Option<&T>` / `&T`, or direct borrow of one,
+    /// mapped to its role and index.
     roles: BTreeMap<ValueId, ScalarEntryRole>,
     /// Values whose declarations and defining ops (`Copy`/`Move`/`Field`/`BorrowView`) are elided.
     skipped_values: BTreeSet<ValueId>,
+    /// For edge-crossing `UnboxedMutRef` values, the CFG block parameters they flow into via
+    /// `Goto`/`Switch` edges (used to match `plan.physical_slots` cleanly with zero object allocs).
+    unboxed_ref_edge_targets: BTreeMap<ValueId, Vec<ValueId>>,
 }
 
 impl ScalarEntryPlan {
@@ -108,6 +117,12 @@ impl ScalarEntryPlan {
 
     pub(super) fn is_skipped_decl(&self, v: ValueId) -> bool {
         self.skipped_values.contains(&v)
+    }
+
+    fn edge_targets_physical_slot(&self, v: ValueId, physical_slots: &BTreeSet<ValueId>) -> bool {
+        self.unboxed_ref_edge_targets
+            .get(&v)
+            .is_some_and(|targets| targets.iter().any(|t| physical_slots.contains(t)))
     }
 
     pub(super) fn decls(&self) -> Vec<String> {
@@ -220,7 +235,18 @@ impl ScalarEntryPlan {
         let n = func.values.len();
         let mut op_uses: Vec<Vec<&Op>> = vec![Vec::new(); n];
         let mut has_term_use: Vec<bool> = vec![false; n];
-        for block in &func.blocks {
+        let mut block_params_set: BTreeSet<ValueId> = BTreeSet::new();
+        let mut entry_params_set: BTreeSet<ValueId> = BTreeSet::new();
+        let mut edge_targets_by_arg: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();
+        let mut incoming_param_args: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();
+        let mut non_edge_term_use: Vec<bool> = vec![false; n];
+        for (bi, block) in func.blocks.iter_enumerated() {
+            for &p in &block.params {
+                block_params_set.insert(p);
+                if bi.0 == 0 {
+                    entry_params_set.insert(p);
+                }
+            }
             for op in block.all_ops() {
                 for u in op.kind.uses() {
                     if let Some(slot) = op_uses.get_mut(u.0 as usize) {
@@ -233,8 +259,48 @@ impl ScalarEntryPlan {
                     *flag = true;
                 }
             }
-            if let RTerm::Invoke { .. } = &block.term {
-                // `block.term.uses()` already covers `Invoke` args and unwind/normal edge args.
+            match &block.term {
+                RTerm::Goto(t) => {
+                    for (pi, &arg) in t.args.iter().enumerate() {
+                        if let Some(&param) = func.blocks[t.block].params.get(pi) {
+                            edge_targets_by_arg.entry(arg).or_default().push(param);
+                            incoming_param_args.entry(param).or_default().push(arg);
+                        } else if let Some(flag) = non_edge_term_use.get_mut(arg.0 as usize) {
+                            *flag = true;
+                        }
+                    }
+                }
+                RTerm::Switch {
+                    scrut,
+                    cases,
+                    default,
+                    ..
+                } => {
+                    if let Some(flag) = non_edge_term_use.get_mut(scrut.0 as usize) {
+                        *flag = true;
+                    }
+                    for target in cases
+                        .iter()
+                        .map(|c| &c.target)
+                        .chain(std::iter::once(default))
+                    {
+                        for (pi, &arg) in target.args.iter().enumerate() {
+                            if let Some(&param) = func.blocks[target.block].params.get(pi) {
+                                edge_targets_by_arg.entry(arg).or_default().push(param);
+                                incoming_param_args.entry(param).or_default().push(arg);
+                            } else if let Some(flag) = non_edge_term_use.get_mut(arg.0 as usize) {
+                                *flag = true;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    for u in block.term.uses() {
+                        if let Some(flag) = non_edge_term_use.get_mut(u.0 as usize) {
+                            *flag = true;
+                        }
+                    }
+                }
             }
         }
 
@@ -259,6 +325,7 @@ impl ScalarEntryPlan {
             let idx = plan.entries.len();
             let mut local_roles: BTreeMap<ValueId, ScalarEntryRole> = BTreeMap::new();
             let mut local_skipped: BTreeSet<ValueId> = BTreeSet::new();
+            let mut unboxed_ref_roots: Vec<ValueId> = Vec::new();
             let mut stack: Vec<(ValueId, ScalarEntryRole)> =
                 vec![(root_val, ScalarEntryRole::Entry(idx))];
             local_roles.insert(root_val, ScalarEntryRole::Entry(idx));
@@ -397,31 +464,43 @@ impl ScalarEntryPlan {
                                 args,
                                 ..
                             },
-                        ) if args.first() == Some(&v) && !args[1..].contains(&v) => interns
-                            .str(*link_name)
-                            .and_then(|s| inline_ops.get(s))
-                            .is_some_and(|inline| match (role, inline) {
+                        ) if args.first() == Some(&v) && !args[1..].contains(&v) => {
+                            let aux = interns.str(*link_name).and_then(|s| inline_ops.get(s));
+                            let mut mut_ref_op = false;
+                            let matched = aux.is_some_and(|inline| match (role, inline) {
                                 (
                                     ScalarEntryRole::Occupied(_),
                                     MapInlineOp::EntryAux { map_ty, op },
-                                ) if *map_ty == meta.map_ty => matches!(
-                                    op,
-                                    HashAuxOp::OccupiedIntoMut | HashAuxOp::OccupiedRemove
-                                ),
+                                ) if *map_ty == meta.map_ty => {
+                                    if *op == HashAuxOp::OccupiedIntoMut {
+                                        mut_ref_op = true;
+                                        true
+                                    } else {
+                                        *op == HashAuxOp::OccupiedRemove
+                                    }
+                                }
                                 (
                                     ScalarEntryRole::OccupiedRef(_),
                                     MapInlineOp::EntryAux { map_ty, op },
-                                ) if *map_ty == meta.map_ty => matches!(
-                                    op,
-                                    HashAuxOp::OccupiedGet
-                                        | HashAuxOp::OccupiedGetMut
-                                        | HashAuxOp::OccupiedInsert
-                                ),
+                                ) if *map_ty == meta.map_ty => {
+                                    if *op == HashAuxOp::OccupiedGetMut {
+                                        mut_ref_op = true;
+                                        true
+                                    } else {
+                                        matches!(
+                                            op,
+                                            HashAuxOp::OccupiedGet | HashAuxOp::OccupiedInsert
+                                        )
+                                    }
+                                }
                                 (
                                     ScalarEntryRole::Vacant(_),
                                     MapInlineOp::EntryAux { map_ty, op },
                                 ) if *map_ty == meta.map_ty => match op {
-                                    HashAuxOp::VacantInsert => true,
+                                    HashAuxOp::VacantInsert => {
+                                        mut_ref_op = true;
+                                        true
+                                    }
                                     HashAuxOp::VacantIntoKey => {
                                         meta.preserve_key
                                             || matches!(
@@ -445,7 +524,14 @@ impl ScalarEntryPlan {
                                             ))
                                 }
                                 _ => false,
-                            }),
+                            });
+                            if matched && mut_ref_op && meta.val_layout.is_unboxed_direct() {
+                                if let Some(res) = op.result {
+                                    unboxed_ref_roots.push(res);
+                                }
+                            }
+                            matched
+                        }
                         _ => false,
                     };
                     if !step_ok {
@@ -458,11 +544,153 @@ impl ScalarEntryPlan {
                 }
             }
 
+            // Phase 2 (for `EntryValLayout::UnboxedDirect`): verify every `&mut V` produced by
+            // `OccupiedIntoMut` / `OccupiedGetMut` / `VacantInsert` stays strictly local (only
+            // unused, reborrowed, merged via `Goto`/`Switch` block-param phis whose incoming edges
+            // all come from this exact entry slot, or directly read/written via `Deref`/`StoreThrough`).
+            let mut local_unboxed_edge_targets: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();
+            if ok && meta.val_layout.is_unboxed_direct() && !unboxed_ref_roots.is_empty() {
+                let mut unboxed_refs: BTreeSet<ValueId> = BTreeSet::new();
+                let mut unboxed_phis: Vec<ValueId> = Vec::new();
+                let mut ref_work: Vec<ValueId> = Vec::new();
+                let ref_role = ScalarEntryRole::UnboxedMutRef(idx);
+                for root in unboxed_ref_roots {
+                    if let Some(&prev) = local_roles.get(&root) {
+                        if prev != ref_role {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        local_roles.insert(root, ref_role);
+                        unboxed_refs.insert(root);
+                        ref_work.push(root);
+                    }
+                }
+                while ok {
+                    let Some(rv) = ref_work.pop() else {
+                        break;
+                    };
+                    if non_edge_term_use
+                        .get(rv.0 as usize)
+                        .copied()
+                        .unwrap_or(true)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    if let Some(targets) = edge_targets_by_arg.get(&rv) {
+                        for &target_param in targets {
+                            if entry_params_set.contains(&target_param) {
+                                ok = false;
+                                break;
+                            }
+                            if let Some(&prev) = local_roles.get(&target_param) {
+                                if prev != ref_role {
+                                    ok = false;
+                                    break;
+                                }
+                            } else {
+                                local_roles.insert(target_param, ref_role);
+                                unboxed_refs.insert(target_param);
+                                unboxed_phis.push(target_param);
+                                ref_work.push(target_param);
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                        local_unboxed_edge_targets.insert(rv, targets.clone());
+                    }
+                    for &op in op_uses.get(rv.0 as usize).into_iter().flatten() {
+                        let step_ok = match &op.kind {
+                            OpKind::Copy(src) | OpKind::Move(src) if *src == rv => {
+                                if let Some(res) = op.result {
+                                    if let Some(&prev) = local_roles.get(&res) {
+                                        prev == ref_role
+                                    } else {
+                                        local_roles.insert(res, ref_role);
+                                        unboxed_refs.insert(res);
+                                        ref_work.push(res);
+                                        true
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                            OpKind::BorrowView {
+                                root: Root::Value(r),
+                                path,
+                                ..
+                            } if *r == rv && path.as_slice() == [Proj::Deref] => {
+                                if let Some(res) = op.result {
+                                    if let Some(&prev) = local_roles.get(&res) {
+                                        prev == ref_role
+                                    } else {
+                                        local_roles.insert(res, ref_role);
+                                        unboxed_refs.insert(res);
+                                        ref_work.push(res);
+                                        true
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                            OpKind::Drop {
+                                root: Root::Value(r),
+                                path,
+                                glue: DropGlue::None,
+                            } if *r == rv && path.is_empty() => true,
+                            OpKind::Deref(src) if *src == rv => op.result.is_some_and(|r| {
+                                func.values
+                                    .get(r)
+                                    .is_some_and(|vd| val_ty_supports_unboxed_mut_ref(table, vd.ty))
+                            }),
+                            OpKind::StoreThrough { ptr, v } if *ptr == rv && *v != rv => func
+                                .values
+                                .get(*v)
+                                .is_some_and(|vd| val_ty_supports_unboxed_mut_ref(table, vd.ty)),
+                            _ => false,
+                        };
+                        if !step_ok {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    // Fail closed if any merged block param has ANY incoming edge from outside
+                    // this entry slot's `unboxed_refs` set.
+                    for phi in unboxed_phis {
+                        let all_incoming_ok = incoming_param_args.get(&phi).is_some_and(|args| {
+                            !args.is_empty() && args.iter().all(|a| unboxed_refs.contains(a))
+                        });
+                        if !all_incoming_ok {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    // Elide JS declarations ONLY for `UnboxedMutRef` values that never cross a
+                    // CFG edge (neither block params nor terminator edge args), so `emit_edge_copy`
+                    // never writes to an undeclared identifier.
+                    for rv in unboxed_refs {
+                        if !block_params_set.contains(&rv)
+                            && !has_term_use.get(rv.0 as usize).copied().unwrap_or(true)
+                        {
+                            local_skipped.insert(rv);
+                        }
+                    }
+                }
+            }
+
             if ok && local_roles.keys().all(|v| !plan.roles.contains_key(v)) {
                 plan.entries.push(ScalarEntrySlot { meta, entry_ty });
                 plan.entry_calls.insert(root_val, idx);
                 plan.roles.extend(local_roles);
                 plan.skipped_values.extend(local_skipped);
+                plan.unboxed_ref_edge_targets
+                    .extend(local_unboxed_edge_targets);
             }
         }
 
@@ -722,7 +950,9 @@ fn tier1_val_ref_expr(map_id: Expr, slot_expr: Expr, meta: MapEntryMeta) -> Expr
     match meta.val_layout {
         EntryValLayout::Zst { align } => zst_ref(align),
         EntryValLayout::Indirect => jsast::index(jsast::member(map_id, "v"), slot_expr),
-        EntryValLayout::Direct => ptr::slot(jsast::member(map_id, "v"), slot_expr),
+        EntryValLayout::Direct | EntryValLayout::UnboxedDirect => {
+            ptr::slot(jsast::member(map_id, "v"), slot_expr)
+        }
     }
 }
 
@@ -737,6 +967,7 @@ fn tier2_val_ref_expr(entry_expr: Expr, meta: MapEntryMeta) -> Expr {
             }
         }
         EntryValLayout::Direct => ptr::slot(entry_expr, jsast::num(0)),
+        EntryValLayout::UnboxedDirect => ptr::slot(jsast::array(vec![entry_expr]), jsast::num(0)),
     }
 }
 
@@ -744,6 +975,7 @@ fn tier2_val_owned_expr(entry_expr: Expr, meta: MapEntryMeta) -> Expr {
     match meta.val_layout {
         EntryValLayout::Zst { .. } => jsast::undefined(),
         EntryValLayout::Direct => jsast::index(entry_expr, jsast::num(0)),
+        EntryValLayout::UnboxedDirect => entry_expr,
         EntryValLayout::Indirect => {
             if meta.preserve_key {
                 jsast::index(entry_expr, jsast::num(0))
@@ -752,6 +984,91 @@ fn tier2_val_owned_expr(entry_expr: Expr, meta: MapEntryMeta) -> Expr {
             }
         }
     }
+}
+
+/// Emits `$esN = val_expr;` plus map insertion of `$esN` under `$ekN` for a Tier-2
+/// [`EntryValLayout::UnboxedDirect`] `VacantEntry::insert` (handling `AdaptiveStrMap` size +
+/// promotion and `JsMap` `.set`, with ZERO `[v]` cell or `Object.defineProperty` allocation).
+fn emit_unboxed_vacant_insert_stmts(idx: usize, meta: MapEntryMeta, val_expr: Expr) -> Vec<Stmt> {
+    let map_id = jsast::id(ScalarEntrySlot::map_var(idx));
+    let key_id = jsast::id(ScalarEntrySlot::key_var(idx));
+    let state_var = ScalarEntrySlot::state_var(idx);
+    let state_id = jsast::id(state_var.clone());
+    let assign_state = jsast::assign_stmt(jsast::AssignTarget::ident(state_var), val_expr);
+    let set_stmt = if meta.adaptive_str {
+        jsast::if_else(
+            jsast::binary(
+                BinOp::StrictNe,
+                jsast::member(map_id.clone(), "d"),
+                jsast::null(),
+            ),
+            vec![
+                jsast::assign_stmt(
+                    jsast::AssignTarget::index(jsast::member(map_id.clone(), "d"), key_id.clone()),
+                    state_id.clone(),
+                ),
+                jsast::expr_stmt(jsast::compound_assign(
+                    CompoundOp::Add,
+                    jsast::AssignTarget::member(map_id.clone(), "size"),
+                    jsast::num(1),
+                )),
+            ],
+            vec![
+                jsast::expr_stmt(jsast::method_call(
+                    jsast::member(map_id.clone(), "m"),
+                    "set",
+                    vec![key_id, state_id],
+                )),
+                jsast::expr_stmt(jsast::compound_assign(
+                    CompoundOp::Add,
+                    jsast::AssignTarget::member(map_id.clone(), "size"),
+                    jsast::num(1),
+                )),
+                jsast::if_(
+                    jsast::binary(
+                        BinOp::Ge,
+                        jsast::member(map_id.clone(), "size"),
+                        jsast::num(crate::lower::semantic_ops::map::ADAPTIVE_STR_PROMOTE_THRESHOLD),
+                    ),
+                    crate::lower::semantic_ops::map::emit_adaptive_promote_stmts(map_id, false),
+                ),
+            ],
+        )
+    } else {
+        jsast::expr_stmt(jsast::method_call(map_id, "set", vec![key_id, state_id]))
+    };
+    vec![assign_state, set_stmt]
+}
+
+/// Emits `$esN = val_expr;` plus map overwrite of the already-present `$ekN` entry for a Tier-2
+/// [`EntryValLayout::UnboxedDirect`] `StoreThrough` on a scalarized `&mut V`.
+fn emit_unboxed_overwrite_stmts(idx: usize, meta: MapEntryMeta, val_expr: Expr) -> Vec<Stmt> {
+    let map_id = jsast::id(ScalarEntrySlot::map_var(idx));
+    let key_id = jsast::id(ScalarEntrySlot::key_var(idx));
+    let state_var = ScalarEntrySlot::state_var(idx);
+    let state_id = jsast::id(state_var.clone());
+    let assign_state = jsast::assign_stmt(jsast::AssignTarget::ident(state_var), val_expr);
+    let set_stmt = if meta.adaptive_str {
+        jsast::if_else(
+            jsast::binary(
+                BinOp::StrictNe,
+                jsast::member(map_id.clone(), "d"),
+                jsast::null(),
+            ),
+            vec![jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::member(map_id.clone(), "d"), key_id.clone()),
+                state_id.clone(),
+            )],
+            vec![jsast::expr_stmt(jsast::method_call(
+                jsast::member(map_id, "m"),
+                "set",
+                vec![key_id, state_id],
+            ))],
+        )
+    } else {
+        jsast::expr_stmt(jsast::method_call(map_id, "set", vec![key_id, state_id]))
+    };
+    vec![assign_state, set_stmt]
 }
 
 impl<'a> JsCx<'a> {
@@ -763,14 +1080,106 @@ impl<'a> JsCx<'a> {
         self.scalar_entries.decls()
     }
 
+    /// Binds a zero-allocation placeholder for an edge-crossing `UnboxedMutRef` value whose actual
+    /// reads and writes are lowered directly against `$esN`/`$emN`.
+    fn assign_unboxed_mut_ref_dummy(&mut self, result: ValueId, stmts: &mut Vec<Stmt>) -> Res<()> {
+        if self.plan.physical_slots.contains(&result) {
+            if let Some(name) = self.name_of(result) {
+                let base = name.to_owned();
+                stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(format!("{base}$buf")),
+                    jsast::null(),
+                ));
+                stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(format!("{base}$off")),
+                    jsast::num(0),
+                ));
+            }
+            return Ok(());
+        }
+        let dummy = if self
+            .scalar_entries
+            .edge_targets_physical_slot(result, &self.plan.physical_slots)
+        {
+            ptr::slot(jsast::null(), jsast::num(0))
+        } else {
+            jsast::undefined()
+        };
+        if self.is_inline(result) {
+            self.cache_expr(result, dummy);
+        } else if let Some(name) = self.name_of(result) {
+            let target_name = name.to_owned();
+            stmts.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident(target_name),
+                dummy,
+            ));
+        }
+        Ok(())
+    }
+
+    fn try_unboxed_mut_ref_op_stmts(
+        &mut self,
+        op: &Op,
+        result: ValueId,
+        idx: usize,
+    ) -> Res<Option<Vec<Stmt>>> {
+        let meta = self.scalar_entries.entries[idx].meta;
+        let skipped = self.scalar_entries.skipped_values.contains(&result);
+        match &op.kind {
+            OpKind::Call { callee, args, .. } => {
+                let RCallee::Direct { link_name, .. } = callee else {
+                    return Ok(None);
+                };
+                let Some(inline_ops) = self.plans.repr.map_inline_ops else {
+                    return Ok(None);
+                };
+                let Some(name) = self.interns.str(*link_name) else {
+                    return Ok(None);
+                };
+                let Some(&MapInlineOp::EntryAux { map_ty, op: aux_op }) = inline_ops.get(name)
+                else {
+                    return Ok(None);
+                };
+                if map_ty != meta.map_ty {
+                    return Ok(None);
+                }
+                let mut stmts = match aux_op {
+                    HashAuxOp::OccupiedIntoMut | HashAuxOp::OccupiedGetMut => Vec::new(),
+                    HashAuxOp::VacantInsert => {
+                        let [_, val_arg] = args.as_slice() else {
+                            return Ok(None);
+                        };
+                        let val_expr = self.expr_of(*val_arg)?;
+                        emit_unboxed_vacant_insert_stmts(idx, meta, val_expr)
+                    }
+                    _ => return Ok(None),
+                };
+                if !skipped {
+                    self.assign_unboxed_mut_ref_dummy(result, &mut stmts)?;
+                }
+                Ok(Some(stmts))
+            }
+            OpKind::Copy(_) | OpKind::Move(_) | OpKind::BorrowView { .. } => {
+                if skipped {
+                    return Ok(Some(Vec::new()));
+                }
+                let mut stmts = Vec::new();
+                self.assign_unboxed_mut_ref_dummy(result, &mut stmts)?;
+                Ok(Some(stmts))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Lowers scalarized `HashMap::entry` calls and elides alias/extract/drop ops for their
-    /// non-escaping `Entry`, `OccupiedEntry`, and `VacantEntry` values.
+    /// non-escaping `Entry`, `OccupiedEntry`, `VacantEntry`, and `UnboxedDirect` `&mut V` values.
     pub(super) fn try_scalar_entry_op_stmts(&mut self, op: &Op) -> Res<Option<Vec<Stmt>>> {
         if self.scalar_entries.is_empty() {
             return Ok(None);
         }
 
-        // Elide no-op / VacantDrop drops on scalarized Entry / OccupiedEntry / VacantEntry values.
+        // Elide no-op / VacantDrop drops on scalarized Entry / OccupiedEntry / VacantEntry /
+        // UnboxedMutRef values.
         if let OpKind::Drop {
             root: Root::Value(r),
             path,
@@ -779,6 +1188,15 @@ impl<'a> JsCx<'a> {
         {
             if path.is_empty() && self.scalar_entries.roles.contains_key(r) {
                 return Ok(Some(Vec::new()));
+            }
+        }
+
+        // Direct scalar writeback (`*r = val`) on a scalarized `UnboxedDirect` `&mut V`.
+        if let OpKind::StoreThrough { ptr, v } = &op.kind {
+            if let Some(&ScalarEntryRole::UnboxedMutRef(idx)) = self.scalar_entries.roles.get(ptr) {
+                let meta = self.scalar_entries.entries[idx].meta;
+                let val_expr = self.expr_of(*v)?;
+                return Ok(Some(emit_unboxed_overwrite_stmts(idx, meta, val_expr)));
             }
         }
 
@@ -937,8 +1355,16 @@ impl<'a> JsCx<'a> {
         }
 
         if let OpKind::Deref(src) = &op.kind {
-            if let Some(&ScalarEntryRole::Tier1IterRef(idx)) = self.scalar_entries.roles.get(src) {
-                let raw = jsast::id(ScalarTier1IterSlot::val_var(idx));
+            let raw_opt = match self.scalar_entries.roles.get(src).copied() {
+                Some(ScalarEntryRole::Tier1IterRef(idx)) => {
+                    Some(jsast::id(ScalarTier1IterSlot::val_var(idx)))
+                }
+                Some(ScalarEntryRole::UnboxedMutRef(idx)) => {
+                    Some(jsast::id(ScalarEntrySlot::state_var(idx)))
+                }
+                _ => None,
+            };
+            if let Some(raw) = raw_opt {
                 let expr = if self.is_word32_u32(result) {
                     jsast::binary(BinOp::BitOr, raw, jsast::num(0))
                 } else {
@@ -955,6 +1381,15 @@ impl<'a> JsCx<'a> {
                         expr,
                     )]));
                 }
+            }
+        }
+
+        // Lower `UnboxedDirect` `&mut V` producers (`OccupiedIntoMut`, `OccupiedGetMut`,
+        // `VacantInsert`) and edge-crossing aliases BEFORE the `skipped_values` early return so
+        // `VacantInsert` ALWAYS inserts into `$emN` even when its returned `&mut V` is discarded.
+        if let Some(&ScalarEntryRole::UnboxedMutRef(idx)) = self.scalar_entries.roles.get(&result) {
+            if let Some(stmts) = self.try_unboxed_mut_ref_op_stmts(op, result, idx)? {
+                return Ok(Some(stmts));
             }
         }
 
@@ -1122,7 +1557,19 @@ impl<'a> JsCx<'a> {
         let state_id = jsast::id(state_var.clone());
 
         match op {
-            HashAuxOp::OccupiedGet | HashAuxOp::OccupiedGetMut | HashAuxOp::OccupiedIntoMut => {
+            HashAuxOp::OccupiedGet => {
+                let expr = if meta.tier1.is_some() {
+                    tier1_val_ref_expr(map_id, state_id, meta)
+                } else {
+                    tier2_val_ref_expr(state_id, meta)
+                };
+                Ok(Some(Lowered::value(expr)))
+            }
+            HashAuxOp::OccupiedGetMut | HashAuxOp::OccupiedIntoMut => {
+                if meta.val_layout.is_unboxed_direct() {
+                    // Void-result call (`op.result == None`): no side effects, no wrapper alloc.
+                    return Ok(Some(Lowered::Done(Vec::new())));
+                }
                 let expr = if meta.tier1.is_some() {
                     tier1_val_ref_expr(map_id, state_id, meta)
                 } else {
@@ -1148,7 +1595,7 @@ impl<'a> JsCx<'a> {
                         val_expr,
                     );
                     Ok(Some(Lowered::Value(vec![old_stmt, write_stmt], old_id)))
-                } else if meta.preserve_key || !meta.val_layout.is_indirect() {
+                } else if meta.preserve_key || meta.val_layout == EntryValLayout::Direct {
                     let (old_stmt, old_id) =
                         self.temp(jsast::index(state_id.clone(), jsast::num(0)));
                     let write_stmt = jsast::assign_stmt(
@@ -1276,6 +1723,11 @@ impl<'a> JsCx<'a> {
                 let [_, val_arg] = args else {
                     return Ok(None);
                 };
+                if meta.val_layout.is_unboxed_direct() {
+                    let val_expr = self.expr_of(*val_arg)?;
+                    let stmts = emit_unboxed_vacant_insert_stmts(idx, meta, val_expr);
+                    return Ok(Some(Lowered::Done(stmts)));
+                }
                 if let Some(layout) = meta.tier1 {
                     let mut stmts = Vec::with_capacity(2);
                     let v_code = jsast::num(f64::from(layout.val.code()));
@@ -1856,6 +2308,885 @@ mod tests {
             .arg(&script)
             .output()
             .expect("node must run tier1_iter_next scalarization test");
+        assert!(
+            out.status.success(),
+            "Node execution failed:\nstdout: {}\nstderr: {}\nscript:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            script
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises discarded or_insert, *entry.or_insert(0) += 1 (including falsy 0 & AdaptiveStrMap promotion), OccupiedInsert/Remove, and fail-closed escaping/partial-phi cases in Node"
+    )]
+    fn unboxed_direct_entry_scalarizes_zero_alloc_and_fails_closed() {
+        let mut interns = Interns::default();
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let nz1 = NonZeroU64::new(1).unwrap();
+        let s_occ = interns.intern_str("Occupied");
+        let s_vac = interns.intern_str("Vacant");
+        let s_f0 = interns.intern_str("_0");
+        let s_map = interns.intern_str("HashMap");
+        let s_occ_st = interns.intern_str("OccupiedEntry");
+        let s_vac_st = interns.intern_str("VacantEntry");
+        let s_entry_fn = interns.intern_str("hm_entry");
+        let s_occ_into = interns.intern_str("occ_into_mut");
+        let s_vac_ins = interns.intern_str("vac_insert");
+        let s_occ_ins = interns.intern_str("occ_insert");
+        let s_occ_rem = interns.intern_str("occ_remove");
+        let s_ext = interns.intern_str("ext_sink");
+
+        let unit_ty = TypeId(1);
+        let u32_ty = TypeId(2);
+        let mut_u32_ty = TypeId(3);
+        let map_ty = TypeId(4);
+        let mut_map_ty = TypeId(5);
+        let occ_ty = TypeId(6);
+        let occ_ref_ty = TypeId(7);
+        let vac_ty = TypeId(8);
+        let entry_ty = TypeId(9);
+        let str_ty = TypeId(10);
+        let ref_str_ty = TypeId(11);
+
+        interns.intern_type(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, nz1),
+            js: JsFacts::plain(unit_ty),
+        });
+        let mut u32_js = JsFacts::plain(u32_ty);
+        u32_js.shape = JsShape::Int(mires_object::jir::types::IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: u32_js,
+        });
+        let mut mut_u32_js = JsFacts::plain(mut_u32_ty);
+        mut_u32_js.shape = JsShape::Pointer(PointerForm::Slot);
+        interns.intern_type(TypeDescriptor {
+            id: mut_u32_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: u32_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: mut_u32_js,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: str_ty,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, nz1),
+            js: JsFacts::plain(str_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_str_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: str_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: JsFacts::plain(ref_str_ty),
+        });
+        for (id, name, hash) in [
+            (map_ty, s_map, 10u64),
+            (occ_ty, s_occ_st, 11u64),
+            (vac_ty, s_vac_st, 12u64),
+        ] {
+            let mut js = JsFacts::plain(id);
+            js.is_indirect = true;
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name,
+                        fields: IndexVec::new(),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(8, nz4),
+                js,
+            });
+        }
+        for (id, pt) in [(mut_map_ty, map_ty), (occ_ref_ty, occ_ty)] {
+            let mut js = JsFacts::plain(id);
+            js.shape = JsShape::Pointer(PointerForm::Thin);
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: pt,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js,
+            });
+        }
+        let mut entry_js = JsFacts::plain(entry_ty);
+        entry_js.is_indirect = true;
+        entry_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        interns.intern_type(TypeDescriptor {
+            id: entry_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 13,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_occ,
+                            logical_discr: 0,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: occ_ty,
+                                offset: 0,
+                            }]),
+                        },
+                        VariantDescriptor {
+                            name: s_vac,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: vac_ty,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, nz4),
+            js: entry_js,
+        });
+
+        let mk_inline_ops = |adaptive_str: bool| -> BTreeMap<JsName, MapInlineOp> {
+            let mut m = BTreeMap::new();
+            m.insert(
+                JsName::from("hm_entry"),
+                MapInlineOp::Entry(MapEntryMeta {
+                    map_ty,
+                    occ_variant: 0,
+                    vac_variant: 1,
+                    key_is_indirect: false,
+                    val_layout: EntryValLayout::UnboxedDirect,
+                    preserve_key: false,
+                    key_encoding: EntryKeyEncoding::Direct { is_bool: false },
+                    tier1: None,
+                    adaptive_str,
+                }),
+            );
+            m.insert(
+                JsName::from("occ_into_mut"),
+                MapInlineOp::EntryAux {
+                    map_ty,
+                    op: HashAuxOp::OccupiedIntoMut,
+                },
+            );
+            m.insert(
+                JsName::from("vac_insert"),
+                MapInlineOp::EntryAux {
+                    map_ty,
+                    op: HashAuxOp::VacantInsert,
+                },
+            );
+            m.insert(
+                JsName::from("occ_insert"),
+                MapInlineOp::EntryAux {
+                    map_ty,
+                    op: HashAuxOp::OccupiedInsert,
+                },
+            );
+            m.insert(
+                JsName::from("occ_remove"),
+                MapInlineOp::EntryAux {
+                    map_ty,
+                    op: HashAuxOp::OccupiedRemove,
+                },
+            );
+            m
+        };
+
+        let opts = crate::opts::Opts::default();
+        let item_of = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let lower_case = |name: &str,
+                          adaptive_str: bool,
+                          arg_tys: Vec<TypeId>,
+                          ret_ty: TypeId,
+                          build: &dyn Fn(&mut FuncBuilder, OriginId)|
+         -> String {
+            let inline_ops = mk_inline_ops(adaptive_str);
+            let whole_plans = crate::lower::WholeProgramPlans {
+                repr: crate::lower::CommittedReprBundle {
+                    map_inline_ops: Some(&inline_ops),
+                    ..crate::lower::CommittedReprBundle::default()
+                },
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let o = OriginId(0);
+            let mut b = FuncBuilder::new(
+                item_of(1),
+                Signature {
+                    arguments: arg_tys.clone(),
+                    result: ret_ty,
+                    abi: AbiSignature {
+                        parameters: arg_tys.len() as u16,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            build(&mut b, o);
+            let verified = b
+                .finish()
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("test func must verify")
+                .into_abi_rewritten_unchanged();
+            let js_name = JsName::new(name.to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+            let dummy = Body::Function(FnBody {
+                item: verified.item,
+                signature: verified.sig.clone(),
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                origin_object: None,
+                plans: &whole_plans,
+                ascii: None,
+            };
+            jsast::stmt_to_string(
+                &crate::lower::lower_func_probe(&input, &verified)
+                    .expect("must lower")
+                    .decl,
+            )
+        };
+
+        // 1. Discarded `map.entry(k).or_insert(v);` (both JsMap and AdaptiveStrMap).
+        let build_or_insert_discard = |b: &mut FuncBuilder, o: OriginId| {
+            let m = b.param(mut_map_ty, o);
+            let k = b.param(ref_str_ty, o);
+            let v = b.param(u32_ty, o);
+            let bb_occ = b.block();
+            let bb_vac = b.block();
+            let bb_join = b.block();
+            let e = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(2),
+                        link_name: s_entry_fn,
+                    },
+                    args: vec![m, k],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                entry_ty,
+                o,
+            );
+            let d = b.op(FuncBuilder::ENTRY, OpKind::Discriminant(e), u32_ty, o);
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: d,
+                    scrut_ty: u32_ty,
+                    cases: vec![SwitchCase::bare(0, bb_occ)],
+                    default: BlockTarget::bare(bb_vac),
+                },
+            );
+            let occ = b.op(
+                bb_occ,
+                OpKind::Field {
+                    base: e,
+                    variant: Some(0),
+                    field: 0,
+                },
+                occ_ty,
+                o,
+            );
+            let _r1 = b.op(
+                bb_occ,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(3),
+                        link_name: s_occ_into,
+                    },
+                    args: vec![occ],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                mut_u32_ty,
+                o,
+            );
+            b.terminate(bb_occ, RTerm::Goto(BlockTarget::bare(bb_join)));
+            let vac = b.op(
+                bb_vac,
+                OpKind::Field {
+                    base: e,
+                    variant: Some(1),
+                    field: 0,
+                },
+                vac_ty,
+                o,
+            );
+            let _r2 = b.op(
+                bb_vac,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(4),
+                        link_name: s_vac_ins,
+                    },
+                    args: vec![vac, v],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                mut_u32_ty,
+                o,
+            );
+            b.terminate(bb_vac, RTerm::Goto(BlockTarget::bare(bb_join)));
+            b.terminate(bb_join, RTerm::Return(None));
+        };
+
+        // 2. Merged phi `*map.entry(k).or_insert(0) += 1` (tests OccupiedIntoMut + VacantInsert
+        //    merged into join block param `r: &mut u32`, followed by Deref + Add + StoreThrough).
+        let build_inc_entry = |b: &mut FuncBuilder, o: OriginId| {
+            let m = b.param(mut_map_ty, o);
+            let k = b.param(ref_str_ty, o);
+            let bb_occ = b.block();
+            let bb_vac = b.block();
+            let bb_join = b.block();
+            let r_phi = b.block_param(bb_join, mut_u32_ty, o);
+            let e = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(2),
+                        link_name: s_entry_fn,
+                    },
+                    args: vec![m, k],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                entry_ty,
+                o,
+            );
+            let d = b.op(FuncBuilder::ENTRY, OpKind::Discriminant(e), u32_ty, o);
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: d,
+                    scrut_ty: u32_ty,
+                    cases: vec![SwitchCase::bare(0, bb_occ)],
+                    default: BlockTarget::bare(bb_vac),
+                },
+            );
+            let occ = b.op(
+                bb_occ,
+                OpKind::Field {
+                    base: e,
+                    variant: Some(0),
+                    field: 0,
+                },
+                occ_ty,
+                o,
+            );
+            let r1 = b.op(
+                bb_occ,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(3),
+                        link_name: s_occ_into,
+                    },
+                    args: vec![occ],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                mut_u32_ty,
+                o,
+            );
+            b.terminate(bb_occ, RTerm::Goto(BlockTarget::new(bb_join, vec![r1])));
+            let vac = b.op(
+                bb_vac,
+                OpKind::Field {
+                    base: e,
+                    variant: Some(1),
+                    field: 0,
+                },
+                vac_ty,
+                o,
+            );
+            let zero = b.op(
+                bb_vac,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                o,
+            );
+            let r2 = b.op(
+                bb_vac,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(4),
+                        link_name: s_vac_ins,
+                    },
+                    args: vec![vac, zero],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                mut_u32_ty,
+                o,
+            );
+            b.terminate(bb_vac, RTerm::Goto(BlockTarget::new(bb_join, vec![r2])));
+            let cur = b.op(bb_join, OpKind::Deref(r_phi), u32_ty, o);
+            let one = b.op(
+                bb_join,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                o,
+            );
+            let next = b.op(
+                bb_join,
+                OpKind::Binary {
+                    op: mires_object::jir::semantic::BinaryOp::Add,
+                    l: cur,
+                    r: one,
+                    ty: u32_ty,
+                },
+                u32_ty,
+                o,
+            );
+            b.effect(
+                bb_join,
+                OpKind::StoreThrough {
+                    ptr: r_phi,
+                    v: next,
+                },
+                o,
+            );
+            b.terminate(bb_join, RTerm::Return(Some(next)));
+        };
+
+        // 3. OccupiedInsert / OccupiedRemove on UnboxedDirect.
+        let build_replace_or_remove = |b: &mut FuncBuilder, o: OriginId| {
+            let m = b.param(mut_map_ty, o);
+            let k = b.param(ref_str_ty, o);
+            let v = b.param(u32_ty, o);
+            let bb_occ = b.block();
+            let bb_vac = b.block();
+            let e = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(2),
+                        link_name: s_entry_fn,
+                    },
+                    args: vec![m, k],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                entry_ty,
+                o,
+            );
+            let d = b.op(FuncBuilder::ENTRY, OpKind::Discriminant(e), u32_ty, o);
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: d,
+                    scrut_ty: u32_ty,
+                    cases: vec![SwitchCase::bare(0, bb_occ)],
+                    default: BlockTarget::bare(bb_vac),
+                },
+            );
+            let occ = b.op(
+                bb_occ,
+                OpKind::Field {
+                    base: e,
+                    variant: Some(0),
+                    field: 0,
+                },
+                occ_ty,
+                o,
+            );
+            let occ_ref = b.op(
+                bb_occ,
+                OpKind::BorrowView {
+                    root: Root::Value(occ),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                occ_ref_ty,
+                o,
+            );
+            let old = b.op(
+                bb_occ,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(5),
+                        link_name: s_occ_ins,
+                    },
+                    args: vec![occ_ref, v],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                u32_ty,
+                o,
+            );
+            let _rem = b.op(
+                bb_occ,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(6),
+                        link_name: s_occ_rem,
+                    },
+                    args: vec![occ],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                u32_ty,
+                o,
+            );
+            b.terminate(bb_occ, RTerm::Return(Some(old)));
+            let z = b.op(
+                bb_vac,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 999,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                o,
+            );
+            b.terminate(bb_vac, RTerm::Return(Some(z)));
+        };
+
+        // 4. Negative (fail closed): escaping `&mut u32` passed to opaque call `ext_sink(r)` must
+        //    NOT scalarize `hm_entry`.
+        let build_escaping = |b: &mut FuncBuilder, o: OriginId| {
+            let m = b.param(mut_map_ty, o);
+            let k = b.param(ref_str_ty, o);
+            let v = b.param(u32_ty, o);
+            let bb_occ = b.block();
+            let bb_vac = b.block();
+            let e = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(2),
+                        link_name: s_entry_fn,
+                    },
+                    args: vec![m, k],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                entry_ty,
+                o,
+            );
+            let d = b.op(FuncBuilder::ENTRY, OpKind::Discriminant(e), u32_ty, o);
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: d,
+                    scrut_ty: u32_ty,
+                    cases: vec![SwitchCase::bare(0, bb_occ)],
+                    default: BlockTarget::bare(bb_vac),
+                },
+            );
+            let occ = b.op(
+                bb_occ,
+                OpKind::Field {
+                    base: e,
+                    variant: Some(0),
+                    field: 0,
+                },
+                occ_ty,
+                o,
+            );
+            let r1 = b.op(
+                bb_occ,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(3),
+                        link_name: s_occ_into,
+                    },
+                    args: vec![occ],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                mut_u32_ty,
+                o,
+            );
+            b.effect(
+                bb_occ,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(7),
+                        link_name: s_ext,
+                    },
+                    args: vec![r1],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                o,
+            );
+            b.terminate(bb_occ, RTerm::Return(None));
+            let vac = b.op(
+                bb_vac,
+                OpKind::Field {
+                    base: e,
+                    variant: Some(1),
+                    field: 0,
+                },
+                vac_ty,
+                o,
+            );
+            let _r2 = b.op(
+                bb_vac,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(4),
+                        link_name: s_vac_ins,
+                    },
+                    args: vec![vac, v],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                mut_u32_ty,
+                o,
+            );
+            b.terminate(bb_vac, RTerm::Return(None));
+        };
+
+        // 5. Negative (fail closed): phi merging `OccupiedIntoMut` with an external `&mut u32`
+        //    parameter must NOT scalarize.
+        let build_partial_phi = |b: &mut FuncBuilder, o: OriginId| {
+            let m = b.param(mut_map_ty, o);
+            let k = b.param(ref_str_ty, o);
+            let ext_ref = b.param(mut_u32_ty, o);
+            let bb_occ = b.block();
+            let bb_vac = b.block();
+            let bb_join = b.block();
+            let r_phi = b.block_param(bb_join, mut_u32_ty, o);
+            let e = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(2),
+                        link_name: s_entry_fn,
+                    },
+                    args: vec![m, k],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                entry_ty,
+                o,
+            );
+            let d = b.op(FuncBuilder::ENTRY, OpKind::Discriminant(e), u32_ty, o);
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: d,
+                    scrut_ty: u32_ty,
+                    cases: vec![SwitchCase::bare(0, bb_occ)],
+                    default: BlockTarget::bare(bb_vac),
+                },
+            );
+            let occ = b.op(
+                bb_occ,
+                OpKind::Field {
+                    base: e,
+                    variant: Some(0),
+                    field: 0,
+                },
+                occ_ty,
+                o,
+            );
+            let r1 = b.op(
+                bb_occ,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(3),
+                        link_name: s_occ_into,
+                    },
+                    args: vec![occ],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                mut_u32_ty,
+                o,
+            );
+            b.terminate(bb_occ, RTerm::Goto(BlockTarget::new(bb_join, vec![r1])));
+            b.terminate(
+                bb_vac,
+                RTerm::Goto(BlockTarget::new(bb_join, vec![ext_ref])),
+            );
+            let cur = b.op(bb_join, OpKind::Deref(r_phi), u32_ty, o);
+            b.terminate(bb_join, RTerm::Return(Some(cur)));
+        };
+
+        let js_disc_map = lower_case(
+            "or_ins_map",
+            false,
+            vec![mut_map_ty, ref_str_ty, u32_ty],
+            unit_ty,
+            &build_or_insert_discard,
+        );
+        let js_disc_adap = lower_case(
+            "or_ins_adap",
+            true,
+            vec![mut_map_ty, ref_str_ty, u32_ty],
+            unit_ty,
+            &build_or_insert_discard,
+        );
+        let js_inc_map = lower_case(
+            "inc_map",
+            false,
+            vec![mut_map_ty, ref_str_ty],
+            u32_ty,
+            &build_inc_entry,
+        );
+        let js_inc_adap = lower_case(
+            "inc_adap",
+            true,
+            vec![mut_map_ty, ref_str_ty],
+            u32_ty,
+            &build_inc_entry,
+        );
+        let js_rep_map = lower_case(
+            "rep_rem_map",
+            false,
+            vec![mut_map_ty, ref_str_ty, u32_ty],
+            u32_ty,
+            &build_replace_or_remove,
+        );
+        let js_escaping = lower_case(
+            "esc_entry",
+            false,
+            vec![mut_map_ty, ref_str_ty, u32_ty],
+            unit_ty,
+            &build_escaping,
+        );
+        let js_partial = lower_case(
+            "partial_phi_entry",
+            false,
+            vec![mut_map_ty, ref_str_ty, mut_u32_ty],
+            u32_ty,
+            &build_partial_phi,
+        );
+
+        for (label, js) in [
+            ("or_ins_map", &js_disc_map),
+            ("or_ins_adap", &js_disc_adap),
+            ("inc_map", &js_inc_map),
+            ("inc_adap", &js_inc_adap),
+            ("rep_rem_map", &js_rep_map),
+        ] {
+            assert!(
+                !js.contains("hm_entry(")
+                    && !js.contains("vac_insert(")
+                    && !js.contains("occ_into_mut(")
+                    && !js.contains("defineProperty")
+                    && js.contains("$es0"),
+                "{label} must scalarize with zero hm_entry/vac_insert/defineProperty:\n{js}"
+            );
+        }
+        assert!(
+            js_escaping.contains("hm_entry(") && !js_escaping.contains("$es0"),
+            "escaping &mut V must fail closed:\n{js_escaping}"
+        );
+        assert!(
+            js_partial.contains("hm_entry(") && !js_partial.contains("$es0"),
+            "partial phi merging external &mut V must fail closed:\n{js_partial}"
+        );
+
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             {js_disc_map}\n{js_disc_adap}\n{js_inc_map}\n{js_inc_adap}\n{js_rep_map}\n\
+             // 1. JsMap discarded or_insert: falsy 0 MUST count as Occupied (not overwritten!).\n\
+             const m = new Map();\n\
+             or_ins_map(m, 'a', 0);\n\
+             assert.strictEqual(m.get('a'), 0);\n\
+             or_ins_map(m, 'a', 99);\n\
+             assert.strictEqual(m.get('a'), 0, 'falsy 0 must remain occupied');\n\
+             // 2. JsMap *entry.or_insert(0) += 1.\n\
+             assert.strictEqual(inc_map(m, 'cnt'), 1);\n\
+             assert.strictEqual(inc_map(m, 'cnt'), 2);\n\
+             assert.strictEqual(m.get('cnt'), 2);\n\
+             assert.strictEqual(inc_map(m, 'a'), 1);\n\
+             assert.strictEqual(m.get('a'), 1);\n\
+             // 3. OccupiedInsert + OccupiedRemove on UnboxedDirect.\n\
+             assert.strictEqual(rep_rem_map(m, 'cnt', 77), 2);\n\
+             assert.strictEqual(m.has('cnt'), false);\n\
+             assert.strictEqual(rep_rem_map(m, 'missing', 77), 999);\n\
+             // 4. AdaptiveStrMap across 40 keys (triggers promotion to Object.create(null) at 32) + __proto__!\n\
+             const am = {{ m: new Map(), d: null, size: 0 }};\n\
+             or_ins_adap(am, '__proto__', 0);\n\
+             or_ins_adap(am, '__proto__', 55);\n\
+             assert.strictEqual(am.m.get('__proto__'), 0);\n\
+             for (let i = 0; i < 40; i++) {{\n\
+               assert.strictEqual(inc_adap(am, 'k' + i), 1);\n\
+               assert.strictEqual(inc_adap(am, 'k' + i), 2);\n\
+             }}\n\
+             assert.notStrictEqual(am.d, null, 'AdaptiveStrMap must have promoted at size >= 32');\n\
+             assert.strictEqual(am.size, 41);\n\
+             assert.strictEqual(am.d['__proto__'], 0);\n\
+             assert.strictEqual(inc_adap(am, '__proto__'), 1);\n\
+             assert.strictEqual(am.d['__proto__'], 1);\n\
+             assert.strictEqual(am.d['k39'], 2);\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run unboxed_direct_entry test");
         assert!(
             out.status.success(),
             "Node execution failed:\nstdout: {}\nstderr: {}\nscript:\n{}",

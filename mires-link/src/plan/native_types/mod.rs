@@ -1101,6 +1101,114 @@ pub(crate) fn plan_and_commit_post_o<F: std::borrow::Borrow<Func>>(
     )
 }
 
+/// Conservatively computes the set of `live` items reachable from roots under `outcome`'s
+/// replaced `bodies` and `ssa_bodies` (non-replaced items follow all non-dead-hook `item.refs`).
+fn reachable_under_outcome(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    cx: &ReprCx<'_>,
+    outcome: &ReprOutcome,
+) -> BTreeSet<JsName> {
+    let extra_roots = cx.opts.roots();
+    let mut seeds: Vec<JsName> = live
+        .iter()
+        .filter(|name| {
+            table.get(*name).is_some_and(|item| {
+                item.linkage.is_root()
+                    || item.linkage.is_exported()
+                    || extra_roots.iter().any(|r| r == name.as_str())
+            })
+        })
+        .cloned()
+        .collect();
+    if seeds.is_empty() {
+        seeds.extend(live.iter().cloned());
+    }
+    struct OutcomeReach<'a> {
+        table: &'a BTreeMap<JsName, LinkItem>,
+        live: &'a BTreeSet<JsName>,
+        heap: &'a crate::analysis::heap::HeapPlan,
+        outcome: &'a ReprOutcome,
+    }
+    impl crate::analysis::reach::ReachPolicy<JsName> for OutcomeReach<'_> {
+        fn expand(&mut self, node: &JsName, enqueue: &mut dyn FnMut(JsName)) {
+            if let Some(body) = self.outcome.bodies.get(node) {
+                for ident in crate::analysis::reach::native_body_idents(body) {
+                    if let Some((key, callee)) = self.table.get_key_value(ident.as_str()) {
+                        if self.live.contains(key)
+                            && !crate::analysis::heap::is_dead_native_hook_item(self.heap, callee)
+                        {
+                            enqueue(key.clone());
+                        }
+                    }
+                }
+                return;
+            }
+            if let Some(vfunc) = self.outcome.ssa_bodies.get(node) {
+                let Some(interns) = self.table.get(node).and_then(|it| it.jir.interns()) else {
+                    return;
+                };
+                let mut visit_link = |sym: mires_object::jir::StrId| {
+                    if let Some(s) = interns.str(sym) {
+                        if let Some((key, callee)) = self.table.get_key_value(s) {
+                            if self.live.contains(key)
+                                && !crate::analysis::heap::is_dead_native_hook_item(
+                                    self.heap, callee,
+                                )
+                            {
+                                enqueue(key.clone());
+                            }
+                        }
+                    }
+                };
+                let mut visit_op_kind = |kind: &OpKind| {
+                    if let OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        ..
+                    } = kind
+                    {
+                        visit_link(*link_name);
+                    } else if let OpKind::Drop {
+                        glue: DropGlue::Direct(target),
+                        ..
+                    } = kind
+                    {
+                        visit_link(target.link_name);
+                    }
+                };
+                for block in &vfunc.blocks {
+                    for op in block.all_ops() {
+                        visit_op_kind(&op.kind);
+                    }
+                    if let RTerm::Invoke { op, .. } = &block.term {
+                        visit_op_kind(&op.kind);
+                    }
+                }
+                return;
+            }
+            let Some(item) = self.table.get(node) else {
+                return;
+            };
+            for r in &item.refs {
+                if let Some((key, callee)) = self.table.get_key_value(r) {
+                    if self.live.contains(key)
+                        && !crate::analysis::heap::is_dead_native_hook_item(self.heap, callee)
+                    {
+                        enqueue(key.clone());
+                    }
+                }
+            }
+        }
+    }
+    let mut policy = OutcomeReach {
+        table,
+        live,
+        heap: cx.heap,
+        outcome,
+    };
+    crate::analysis::reach::walk_reachable(seeds, &mut policy)
+}
+
 fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -1131,7 +1239,7 @@ fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
     //    `AdaptiveStrMap` + typed SSA `OpKind::NativeMap` lifting, and upgrades `Rc<str>` keys
     //    to zero-overhead plain JS strings.
     // Fail closed back to pass 1 unless every assumed `rcfree` type and replaced body still
-    // commits in pass 2 without losing any committed collection.
+    // commits (or becomes provably unreachable) in pass 2 without losing any committed collection.
     let has_rcfree_str_upgrade = locked_state.is_none()
         && !outcome1.committed_rcfree_types.is_empty()
         && outcome1.committed_map_configs.iter().any(|(&m, &(_, cfg))| {
@@ -1163,17 +1271,38 @@ fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
             &rc_only_bodies1,
             assumed_rcfree,
         );
+        let mut reachable2_cache: Option<BTreeSet<JsName>> = None;
         let bodies_verified = rc_only_bodies1.iter().all(|(name, assumed_body)| {
-            rc_only_bodies2.get(name).is_some_and(|actual_body| {
+            if let Some(actual_body) = rc_only_bodies2
+                .get(name)
+                .or_else(|| outcome2.bodies.get(name))
+            {
                 let assumed_idents = crate::analysis::reach::native_body_idents(assumed_body);
                 crate::analysis::reach::native_body_idents(actual_body).is_subset(&assumed_idents)
-            })
+            } else {
+                // If committing newly unblocked maps / dropping `preserve_key` in pass 2 made an
+                // `Rc`/`RefCell` body (e.g. `DropGlue(Rc<str>)`) completely unreachable under
+                // `outcome2`, `rc_cell` omits it from `rc_only_bodies2` cleanly; verify
+                // unreachability conservatively before accepting.
+                let reach2 = reachable2_cache
+                    .get_or_insert_with(|| reachable_under_outcome(table, live, cx, &outcome2));
+                !reach2.contains(name)
+            }
         });
         let rcfree_verified = assumed_rcfree.is_subset(&outcome2.committed_rcfree_types);
+        let maps_compatible = if locked_state.is_some() {
+            outcome1.is_compatible_post_o_upgrade(&outcome2)
+        } else {
+            outcome1
+                .committed_collections
+                .keys()
+                .all(|ty| outcome2.committed_collections.contains_key(ty))
+        };
         let more_maps = outcome2.committed_collections.len() > outcome1.committed_collections.len()
-            && outcome1.is_compatible_post_o_upgrade(&outcome2);
+            && maps_compatible;
         let rc_str_improved = has_rcfree_str_upgrade
             && outcome2.committed_collections.len() >= outcome1.committed_collections.len()
+            && maps_compatible
             && (outcome2.ssa_bodies.len() > outcome1.ssa_bodies.len()
                 || outcome2
                     .committed_map_configs
@@ -1248,6 +1377,13 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
                 }
                 if entry.obj_id_raw_ptr.is_none() {
                     entry.obj_id_raw_ptr = prev.obj_id_raw_ptr;
+                }
+                if prev.string_key_cap_unobserved
+                    && cx.heap.native_string_enabled()
+                    && !cx.heap.string_capacity_observed()
+                    && !cx.heap.fat_str()
+                {
+                    entry.string_key_cap_unobserved = true;
                 }
                 if entry.value_clone.is_none() {
                     let prev_clone_live = match &prev.value_clone {
@@ -1441,6 +1577,62 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
             .iter()
             .filter_map(|(&ty, entry)| entry.is_active().then_some(ty))
             .collect();
+        // Unlock `SetIntoIter`/`SetIter` for `StdHashSet<String>` backed by `NativeString` JS
+        // `Set<string>` when `String::capacity()` is globally unobserved and (if `SetIter` is live)
+        // `&String` pointer identity is unobserved.
+        if cx.heap.native_string_enabled()
+            && !cx.heap.string_capacity_observed()
+            && !cx.heap.fat_str()
+        {
+            for &m in &surviving {
+                if index.maps[&m].kind != NativeCollectionKind::StdHashSet {
+                    continue;
+                }
+                let has_set_iter = index.iter_to_maps.iter().any(|(aux_ty, owners)| {
+                    owners.contains(&m)
+                        && reachable_aux_items.get(aux_ty).is_some_and(|items| {
+                            items.iter().any(|name| {
+                                index.supported_map_items.get(name).is_some_and(|info| {
+                                    matches!(
+                                        info.op,
+                                        CollectionItemOp::HashAux(HashAuxOp::IterNext(
+                                            HashIterFamily::SetIter
+                                        ))
+                                    )
+                                })
+                            })
+                        })
+                });
+                let cap_ok = !has_set_iter || !audit.maps_with_get_identity.contains(&m);
+                let is_owned_string_key = direct_map_items
+                    .get(&m)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|name| table.get(name)?.jir.interns())
+                    .find_map(|interns| {
+                        let d = interns.types.get(m)?;
+                        let TypeKind::Adt { args, .. } = &d.kind else {
+                            return None;
+                        };
+                        let raw_k = *args.first()?;
+                        let k_ty = map_proofs
+                            .get(&m)
+                            .and_then(|p| p.newtype_key.as_ref())
+                            .filter(|nt| nt.outer_ty == raw_k)
+                            .map_or(raw_k, |nt| nt.inner_ty);
+                        let kd = interns.types.get(interns.types.peeled(k_ty))?;
+                        Some(
+                            kd.candidate() == RepresentationCandidate::String
+                                && kd.allocator() == AllocatorIdentity::Global
+                                && !kd.layout.has_own_drop(),
+                        )
+                    })
+                    .unwrap_or(false);
+                if is_owned_string_key {
+                    map_proofs.entry(m).or_default().string_key_cap_unobserved = cap_ok;
+                }
+            }
+        }
         let groups = build_shared_map_groups(&surviving, &index.iter_to_maps);
         let mut map_items: BTreeMap<TypeId, Vec<JsName>> = BTreeMap::new();
         let mut next_rewrites: BTreeMap<TypeId, ValidatedMapRewrites> = BTreeMap::new();
@@ -1452,6 +1644,9 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
             let first_newtype = map_proofs.get(&canon).and_then(|p| p.newtype_key.as_ref());
             let first_val_clone = map_proofs.get(&canon).and_then(|p| p.value_clone.as_ref());
             let first_obj_id = map_proofs.get(&canon).and_then(|p| p.obj_id_raw_ptr);
+            let first_str_cap = map_proofs
+                .get(&canon)
+                .is_some_and(|p| p.string_key_cap_unobserved);
             let glue_compatible = group.iter().all(|m| {
                 let e = &index.maps[m];
                 e.kind == kind
@@ -1460,6 +1655,10 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
                     && map_proofs.get(m).and_then(|p| p.newtype_key.as_ref()) == first_newtype
                     && map_proofs.get(m).and_then(|p| p.value_clone.as_ref()) == first_val_clone
                     && map_proofs.get(m).and_then(|p| p.obj_id_raw_ptr) == first_obj_id
+                    && map_proofs
+                        .get(m)
+                        .is_some_and(|p| p.string_key_cap_unobserved)
+                        == first_str_cap
             });
             if !glue_compatible {
                 for &m in group {
@@ -3509,6 +3708,12 @@ fn compute_group_storage(
     // `StdHashMap` and `HostHashMap` lower shared-ref iterators (`HostIter`/`MapIter`/`MapValues`)
     // and `GetKeyValue` directly under `UnboxedDirect` once `audit.maps_with_get_identity` proves
     // `&V` address identity is never observed (mutable value-ref ops stay gated by `!has_mut_handle`).
+    //
+    // Fail-closed anti-`Object.defineProperty` safety net: when a direct non-ZST map has live
+    // `Entry` or `GetMut` operations, ONLY promote to `UnboxedDirect` if `Entry` scalarizes in
+    // Phase C (`entry_unboxed_scalarization_supported` + `val_ty_supports_unboxed_mut_ref`) and
+    // `GetMut` lifts to SSA `OpKind::NativeMap` (`get_mut_unboxed_ssa_supported` +
+    // `val_ty_supports_unboxed_mut_ref`). Otherwise keep `BoxedSlot` (`[v]` 1-element array).
     let direct_unboxed_ok = || {
         !preserve_key
             && !has_mut_handle
@@ -3519,7 +3724,36 @@ fn compute_group_storage(
                     map::collection_value_ty(&interns.types, kind, m).is_some_and(|raw_v_ty| {
                         let peeled = interns.types.peeled(raw_v_ty);
                         interns.types.get(peeled).is_some_and(|d| {
+                            let direct_non_zst = !d.js.is_indirect && !d.layout.is_zst();
+                            let entry_safe = !has_entry
+                                || !direct_non_zst
+                                || (map::val_ty_supports_unboxed_mut_ref(&interns.types, raw_v_ty)
+                                    && map::entry_unboxed_scalarization_supported(
+                                        &interns.types,
+                                        interns,
+                                        kind,
+                                        m,
+                                        map_cfg,
+                                        cx.heap.native_string_enabled(),
+                                        cx.heap.native_vec_enabled(),
+                                        cx.heap.utf16_str_enabled(),
+                                        assumed_rcfree,
+                                        proofs_for(m),
+                                    ));
+                            let get_mut_safe = !has_get_mut
+                                || !direct_non_zst
+                                || map::get_mut_unboxed_ssa_supported(
+                                    &interns.types,
+                                    interns,
+                                    kind,
+                                    m,
+                                    map_cfg,
+                                    assumed_rcfree,
+                                    proofs_for(m),
+                                );
                             (!d.js.is_indirect || !has_get_mut)
+                                && entry_safe
+                                && get_mut_safe
                                 && map::value_is_provably_non_undefined_with_indirect(
                                     &interns.types,
                                     raw_v_ty,
@@ -3610,11 +3844,11 @@ fn compute_group_storage(
         } else {
             JsMapValueMode::BoxedSlot
         };
+        // String-keyed `StdHashSet` stays on pure JS `Set` (never promoted to `Object.create(null)`
+        // dict mode at `size >= 32`): `Set.prototype.has` hashes V8 `SlicedString`s directly
+        // without forcing `String::Internalize` into the global string table.
         let is_adaptive_str = !has_key_drop_glue
-            && matches!(
-                kind,
-                NativeCollectionKind::StdHashMap | NativeCollectionKind::StdHashSet
-            )
+            && kind == NativeCollectionKind::StdHashMap
             && group.iter().all(|&m| {
                 sample_interns_for(m).is_some_and(|interns| {
                     let Some(desc) = interns.types.get(m) else {
@@ -3654,45 +3888,124 @@ fn is_pure_bitwise_copy_clone_fn(
     fn_name: &JsName,
     v_peeled: TypeId,
 ) -> bool {
-    table
-        .get(fn_name)
-        .and_then(|it| {
-            let b = it.jir.body()?.as_fn()?;
-            let ci = it.jir.interns()?;
-            Some((b, ci))
-        })
-        .is_some_and(|(b, ci)| {
-            b.blocks.len() == 1
-                && b.blocks[BlockId(0)].terminator == Terminator::Return
-                && b.blocks[BlockId(0)]
-                    .statements
-                    .iter()
-                    .all(|s| match &s.kind {
-                        StatementKind::StorageLive(_)
-                        | StatementKind::StorageDead(_)
-                        | StatementKind::Nop => true,
-                        StatementKind::Assign { destination, value } => {
-                            destination.local == LocalId(0)
-                                && destination.projection.is_empty()
-                                && matches!(
-                                    value,
-                                    Rvalue::Use(Operand {
-                                        kind: OperandKind::Copy(p),
-                                        ty,
-                                    }) if p.local == LocalId(1)
-                                        && p.projection.as_slice() == [Projection::Deref]
-                                        && ci.types.peeled(*ty) == v_peeled
-                                )
+    let Some((b, ci)) = table.get(fn_name).and_then(|it| {
+        let b = it.jir.body()?.as_fn()?;
+        let ci = it.jir.interns()?;
+        Some((b, ci))
+    }) else {
+        return false;
+    };
+    if b.blocks.len() != 1 || b.blocks[BlockId(0)].terminator != Terminator::Return {
+        return false;
+    }
+    // Track locals provably holding either bitwise `Copy(*_1)` (of `v_peeled`) or `Copy((*_1).i)`
+    // (one field of `v_peeled`), so `_0 = Copy(*_1)`, `_t = Copy(*_1); _0 = Move(_t)`, and pure
+    // field-by-field `Copy` struct aggregates (`_0 = Aggregate([Copy((*_1).0), Copy((*_1).1), ...])`)
+    // all verify as pure bitwise `Copy` clones.
+    let mut whole_copies: BTreeSet<LocalId> = BTreeSet::new();
+    let mut field_copies: BTreeMap<LocalId, u32> = BTreeMap::new();
+    let mut wrote_ret = false;
+    let is_deref_arg1 = |p: &mires_object::jir::semantic::Place| -> bool {
+        p.local == LocalId(1) && p.projection.as_slice() == [Projection::Deref]
+    };
+    let field_idx_of_arg1 = |p: &mires_object::jir::semantic::Place| -> Option<u32> {
+        if p.local != LocalId(1) {
+            return None;
+        }
+        match p.projection.as_slice() {
+            [Projection::Deref, Projection::Field { field, .. }] => Some(field.as_u32()),
+            _ => None,
+        }
+    };
+    let expected_field_count = ci.types.struct_fields(v_peeled).map(<[_]>::len);
+    for s in &b.blocks[BlockId(0)].statements {
+        match &s.kind {
+            StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
+            StatementKind::Assign { destination, value } if destination.projection.is_empty() => {
+                let dst = destination.local;
+                let ok = match value {
+                    Rvalue::Use(Operand {
+                        kind: OperandKind::Copy(p),
+                        ty,
+                    }) if is_deref_arg1(p) && ci.types.peeled(*ty) == v_peeled => {
+                        whole_copies.insert(dst);
+                        true
+                    }
+                    Rvalue::Use(Operand {
+                        kind: OperandKind::Copy(p) | OperandKind::Move(p),
+                        ty,
+                    }) if p.projection.is_empty()
+                        && whole_copies.contains(&p.local)
+                        && ci.types.peeled(*ty) == v_peeled =>
+                    {
+                        whole_copies.insert(dst);
+                        true
+                    }
+                    Rvalue::Use(Operand {
+                        kind: OperandKind::Copy(p),
+                        ..
+                    }) => {
+                        if let Some(fi) = field_idx_of_arg1(p) {
+                            field_copies.insert(dst, fi);
+                            true
+                        } else {
+                            false
                         }
-                        StatementKind::SetDiscriminant { .. }
-                        | StatementKind::Assume(_)
-                        | StatementKind::CopyNonOverlapping { .. } => false,
-                    })
-                && b.blocks[BlockId(0)]
-                    .statements
-                    .iter()
-                    .any(|s| matches!(s.kind, StatementKind::Assign { .. }))
-        })
+                    }
+                    Rvalue::Aggregate {
+                        kind:
+                            mires_object::jir::semantic::AggregateKind::Adt {
+                                variant: mires_object::jir::types::VariantIdx(0),
+                                active_field: None,
+                                ..
+                            },
+                        result,
+                        operands,
+                    } if ci.types.peeled(*result) == v_peeled
+                        && expected_field_count == Some(operands.len()) =>
+                    {
+                        let all_fields_copy =
+                            operands.iter().enumerate().all(|(idx, op)| match &op.kind {
+                                OperandKind::Copy(p) => field_idx_of_arg1(p) == Some(idx as u32),
+                                OperandKind::Move(p) if p.projection.is_empty() => {
+                                    field_copies.get(&p.local) == Some(&(idx as u32))
+                                }
+                                OperandKind::Move(_)
+                                | OperandKind::Constant(_)
+                                | OperandKind::RuntimeCheck(_) => false,
+                            });
+                        if all_fields_copy {
+                            whole_copies.insert(dst);
+                        }
+                        all_fields_copy
+                    }
+                    Rvalue::Use(_)
+                    | Rvalue::Repeat { .. }
+                    | Rvalue::Reference { .. }
+                    | Rvalue::RawPointer { .. }
+                    | Rvalue::Cast { .. }
+                    | Rvalue::Binary { .. }
+                    | Rvalue::Unary { .. }
+                    | Rvalue::Discriminant(_)
+                    | Rvalue::Aggregate { .. }
+                    | Rvalue::CopyForDeref(_)
+                    | Rvalue::WrapUnsafeBinder(_)
+                    | Rvalue::Reborrow { .. } => false,
+                };
+                if !ok {
+                    return false;
+                }
+                if dst == LocalId(0) && whole_copies.contains(&LocalId(0)) {
+                    wrote_ret = true;
+                }
+            }
+            StatementKind::Assign { .. }
+            | StatementKind::SetDiscriminant { .. }
+            | StatementKind::Assume(_)
+            | StatementKind::CopyNonOverlapping { .. } => return false,
+        }
+    }
+    wrote_ret
 }
 
 fn resolve_native_rc_value_clone_plan(
@@ -3848,6 +4161,26 @@ pub(super) fn resolve_value_clone_plan(
             _ => false,
         }
     };
+    let is_std_vec_or_slice_path =
+        |crate_name: &str, path: &str, sem: Option<BodySemantic>| -> bool {
+            matches!(
+                sem,
+                Some(BodySemantic::Standard(
+                    StandardOperation::VecClone
+                        | StandardOperation::SliceToVec
+                        | StandardOperation::SliceCopyFromSlice
+                ))
+            ) || path.contains("alloc::vec::")
+                || path.contains("alloc::slice::")
+                || path.contains("core::slice::")
+                || (matches!(crate_name, "alloc" | "core" | "std")
+                    && (path.contains("vec::")
+                        || path.contains("slice::")
+                        || path.contains("ConvertVec")
+                        || path.contains("SpecFromElem")
+                        || path.contains("SpecExtend")
+                        || path.contains("to_vec")))
+        };
     queue.push_back((item, 0));
     while let Some((cur_item, depth)) = queue.pop_front() {
         let (Some(fn_body), Some(cur_interns)) = (
@@ -3860,16 +4193,15 @@ pub(super) fn resolve_value_clone_plan(
             continue;
         };
         let cur_types = &cur_interns.types;
-        let (_, cur_path) = semantic_ops::item_origin_info(cur_item, cur_interns);
-        let cur_is_v_vec_or_slice_helper = (cur_path.contains("alloc::vec::")
-            || cur_path.contains("alloc::slice::")
-            || cur_path.contains("core::slice::"))
-            && fn_body
-                .signature
-                .arguments
-                .iter()
-                .chain(std::iter::once(&fn_body.signature.result))
-                .any(|&t| ty_mentions_v(cur_types, t));
+        let (cur_crate_name, cur_path) = semantic_ops::item_origin_info(cur_item, cur_interns);
+        let cur_is_v_vec_or_slice_helper =
+            is_std_vec_or_slice_path(cur_crate_name, cur_path, cur_item.jir.semantic())
+                && fn_body
+                    .signature
+                    .arguments
+                    .iter()
+                    .chain(std::iter::once(&fn_body.signature.result))
+                    .any(|&t| ty_mentions_v(cur_types, t));
         for block in &fn_body.blocks {
             if !block.cleanup {
                 for stmt in &block.statements {
@@ -3915,6 +4247,26 @@ pub(super) fn resolve_value_clone_plan(
             {
                 saw_bitwise_copy_of_v = true;
             }
+            if let Callee::Intrinsic {
+                name: intr_sym,
+                types: intr_tys,
+                ..
+            } = &call.callee
+            {
+                if !block.cleanup
+                    && cur_interns
+                        .str(*intr_sym)
+                        .is_some_and(|s| s.contains("copy_nonoverlapping"))
+                    && (intr_tys.iter().any(|&t| cur_types.peeled(t) == v_peeled)
+                        || call.arguments.iter().any(|arg| {
+                            ptr_pointee_is_v(cur_types, arg.ty) || ty_mentions_v(cur_types, arg.ty)
+                        })
+                        || cur_is_v_vec_or_slice_helper)
+                {
+                    saw_bitwise_copy_of_v = true;
+                }
+                continue;
+            }
             let Callee::Direct(callee_ref) = &call.callee else {
                 continue;
             };
@@ -3932,9 +4284,12 @@ pub(super) fn resolve_value_clone_plan(
                 continue;
             };
             let callee_types = &callee_interns.types;
-            let (_, callee_path) = semantic_ops::item_origin_info(callee_item, callee_interns);
+            let (callee_crate_name, callee_path) =
+                semantic_ops::item_origin_info(callee_item, callee_interns);
             if !block.cleanup
                 && (callee_path.contains("copy_nonoverlapping")
+                    || callee_path.contains("copy_to_nonoverlapping")
+                    || callee_path.contains("copy_from_nonoverlapping")
                     || callee_path.contains("copy_from_slice")
                     || matches!(
                         call.semantic,
@@ -3978,7 +4333,7 @@ pub(super) fn resolve_value_clone_plan(
                 }
                 continue;
             }
-            if depth >= 8 || !visited.insert(callee_name.clone()) {
+            if depth >= 12 || !visited.insert(callee_name.clone()) {
                 continue;
             }
             let callee_crate = callee_item
@@ -3998,9 +4353,11 @@ pub(super) fn resolve_value_clone_plan(
                 || callee_path.contains("Clone>::clone")
                 || callee_path.contains("Clone>::clone_from")
                 || (callee_mentions_v
-                    && (callee_path.contains("alloc::slice::")
-                        || callee_path.contains("core::slice::")
-                        || callee_path.contains("alloc::vec::")));
+                    && is_std_vec_or_slice_path(
+                        callee_crate_name,
+                        callee_path,
+                        callee_item.jir.semantic(),
+                    ));
             if is_internal_helper {
                 queue.push_back((callee_item, depth + 1));
             }

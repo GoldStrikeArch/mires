@@ -38,9 +38,11 @@ pub(crate) use classify::{
     classify_entry_meta_with_proofs, classify_newtype_key_shape, classify_shallow_copy_plan,
     classify_tier1_i64_layout, classify_tier1_layout_with_proofs, collection_kind_of,
     collection_value_ty, deref_collection_kind, drop_glue_collection_kind_of,
-    is_default_random_state, is_str_pair_key_map, is_u16_ty, is_u8_ty, key_ty_is_adaptive_str,
-    native_vec_string_field, required_value_drop_ty_with_rcfree, ty_is_obj_id_raw_ptr_eligible,
-    value_is_provably_non_undefined_with_indirect, BaselineStringLayout, PackedTupleSpec,
+    entry_unboxed_scalarization_supported, get_mut_unboxed_ssa_supported, is_default_random_state,
+    is_str_pair_key_map, is_u16_ty, is_u8_ty, key_ty_is_adaptive_str, native_vec_string_field,
+    required_value_drop_ty_with_rcfree, ty_is_obj_id_raw_ptr_eligible,
+    val_ty_supports_unboxed_mut_ref, value_is_provably_non_undefined_with_indirect,
+    BaselineStringLayout, PackedTupleSpec,
 };
 pub(crate) use collection::{
     emit_adaptive_promote_stmts, emit_pre_dict_stmts, rewrite_collection_with_proofs,
@@ -140,7 +142,11 @@ pub(crate) enum ObjIdRawPtrMode {
 pub(crate) const ADAPTIVE_STR_PROMOTE_THRESHOLD: f64 = 32.0;
 
 /// Single source of truth determining whether a typed SSA [`mires_jir_ssa::repr::NativeMapMeta`]
-/// uses [`MapStorage::AdaptiveStrMap`] (`{ m, d, size }`) rather than bare JS `Map`/`Set`.
+/// uses [`MapStorage::AdaptiveStrMap`] (`{ m, d, size }`) rather than bare JS `Map`.
+///
+/// String-keyed `StdHashSet` stays on pure JS `Set` (never promoted to `Object.create(null)`
+/// dict mode): `Set.prototype.has` hashes V8 `SlicedString`s directly without forcing
+/// `String::Internalize` into V8's global string table.
 #[inline]
 pub(crate) fn is_adaptive_str_map_meta(
     table: &crate::jir::types::TypeTable,
@@ -149,16 +155,13 @@ pub(crate) fn is_adaptive_str_map_meta(
 ) -> bool {
     if !matches!(
         classify::collection_kind_of(table, meta.map_ty),
-        Some((
-            NativeCollectionKind::StdHashMap | NativeCollectionKind::StdHashSet,
-            _
-        ))
+        Some((NativeCollectionKind::StdHashMap, _))
     ) || !matches!(
         meta.storage,
         mires_jir_ssa::repr::NativeMapStorage::JsMap {
             is_btree_str: false,
             ..
-        } | mires_jir_ssa::repr::NativeMapStorage::JsSet
+        }
     ) {
         return false;
     }
@@ -195,6 +198,10 @@ pub(crate) struct MapProofs {
     /// Present when `plan::native_types::audit` proved that every key passed to a thin
     /// raw-pointer-keyed `StdHashMap`/`StdHashSet` has canonical JS object identity.
     pub obj_id_raw_ptr: Option<ObjIdRawPtrMode>,
+    /// `true` when `OwnedString` keys stored in a `NativeString` `StdHashSet` (JS `Set<string>`)
+    /// have unobserved `String::capacity` (and unobserved `&String` pointer identity when `SetIter`
+    /// is live), allowing `SetIntoIter`/`SetIter` to decode JS strings directly as `{ s: k, cap: k.length }`.
+    pub string_key_cap_unobserved: bool,
 }
 
 /// Whole-map lowering options chosen by `plan/native_types.rs` for one committed
@@ -213,7 +220,7 @@ pub struct MapLowerConfig {
 /// rounded up to a power of two) fits within `isize::MAX`.
 pub(super) const HASH_MAX_ITEMS_32: f64 = 0x2fff_ffffu32 as f64;
 
-/// Which standard or host collection family a native JS `Map`/`Set` lowering targets.
+/// Which standard or host collection family a committed native representation targets.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NativeCollectionKind {
     /// `alloc::collections::BTreeMap<K, V, Global>` -> JS `Map`.
@@ -416,8 +423,16 @@ pub(crate) enum EntryKeyEncoding {
 /// marked indirect and alignment is carried only when needed for dangling ZST references.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EntryValLayout {
-    Zst { align: u64 },
+    Zst {
+        align: u64,
+    },
+    /// Direct value stored inside a 1-element `[v]` mutable box in Tier-2 JS `Map`/`AdaptiveStrMap`
+    /// or inside a flat TypedArray/JS array slot in Tier-1.
     Direct,
+    /// Direct non-`undefined` value stored unboxed (no `[v]` wrapper) in Tier-2 JS `Map` or
+    /// `AdaptiveStrMap`. Phase C scalarizes reads/writes directly through the local `$esN` scalar
+    /// and `$emN` map writeback without ever creating an `Object.defineProperty` accessor object.
+    UnboxedDirect,
     Indirect,
 }
 
@@ -430,6 +445,11 @@ impl EntryValLayout {
     #[inline]
     pub(crate) const fn is_indirect(self) -> bool {
         matches!(self, Self::Indirect)
+    }
+
+    #[inline]
+    pub(crate) const fn is_unboxed_direct(self) -> bool {
+        matches!(self, Self::UnboxedDirect)
     }
 }
 

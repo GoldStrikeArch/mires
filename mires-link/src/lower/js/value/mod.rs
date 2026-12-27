@@ -93,6 +93,9 @@ pub struct FlatPlans<'a> {
     /// Whole-program committed native map/set `TypeId`s (`None` falls back to runtime guards).
     pub(crate) committed_collections:
         Option<&'a BTreeMap<TypeId, crate::lower::semantic_ops::map::NativeCollectionKind>>,
+    /// Final post-Phase-O [`crate::analysis::heap::HeapPlan`] (authoritative for committed
+    /// `BareArr` vs boxed `{ buf, len }` `Vec` representations; `None` falls back to guards).
+    pub heap: Option<&'a crate::analysis::heap::HeapPlan>,
     /// When `Some(false)`, `HeapPlan::string_capacity_observed()` is false so `NativeString`
     /// clones emit single-field `{ s: v.s }`; `None` or `Some(true)` keeps `{ s: v.s, cap: v.cap }`.
     pub string_capacity_observed: Option<bool>,

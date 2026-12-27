@@ -2350,6 +2350,10 @@ where
                     self.callee_has_mut_struct_param_func(cx.lookup, &site.callee, callee_func),
                 )
                 .with_if(
+                    SiteFlags::CALLEE_IS_CLOSURE,
+                    self.callee_is_closure_func(cx.lookup, &site.callee, callee_func),
+                )
+                .with_if(
                     SiteFlags::TINY_FANOUT,
                     self.callee_is_tiny_fanout(&site.callee, is_sole),
                 );
@@ -2673,6 +2677,7 @@ where
         let non_loop_growth_capped = v8_cliff_capped
             || (non_loop_count > 0
                 && !caller_recursive
+                && !all_exempt
                 && !all_flat_mutator
                 && !sole_wrapper_collapse
                 && delta > tiny_batch_delta
@@ -2844,6 +2849,7 @@ where
         let blocked_by_non_loop_cap = self.cost.is_speed()
             && !first_in_loop
             && !caller_recursive
+            && !speed_facts.has(SpeedExemptFacts::SPEED_TINY_EXEMPT)
             && !flat_mutator
             && !compact_inline_always
             && !sole_multi_loop_iter
@@ -3172,6 +3178,7 @@ where
             let non_loop_growth_capped = v8_cliff_capped
                 || (!first_in_loop
                     && !caller_recursive
+                    && !speed_tiny_exempt
                     && !flat_mutator_exempt
                     && !sole_wrapper_collapse
                     && !sole_multi_loop_iter
@@ -3962,6 +3969,7 @@ where
             let non_loop_blocked = self.cost.is_speed()
                 && !in_loop
                 && !caller_recursive
+                && !speed_facts.has(SpeedExemptFacts::SPEED_TINY_EXEMPT)
                 && !repr_sole_exempt
                 && !flat_mutator_exempt
                 && !compact_inline_always
@@ -4586,6 +4594,7 @@ where
         let non_loop_growth_capped = v8_cliff_capped
             || (self.cost.is_speed()
                 && !caller_recursive
+                && !speed_tiny_exempt
                 && !flat_mutator_exempt
                 && !compact_inline_always
                 && !sole_wrapper_collapse
@@ -4810,6 +4819,10 @@ where
                         .with_if(SiteFlags::IN_LOOP, true)
                         .with_if(SiteFlags::CONDITIONAL_IN_LOOP, cond_in_loop)
                         .with_if(
+                            SiteFlags::CALLEE_IS_CLOSURE,
+                            self.callee_is_closure_func(lookup, callee, cf),
+                        )
+                        .with_if(
                             SiteFlags::CALLEE_MUT_STRUCT_PARAM,
                             self.callee_has_mut_struct_param_func(lookup, callee, cf),
                         )
@@ -4824,6 +4837,10 @@ where
                             .with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive)
                             .with_if(SiteFlags::IN_LOOP, true)
                             .with_if(SiteFlags::CONDITIONAL_IN_LOOP, cond_in_loop)
+                            .with_if(
+                                SiteFlags::CALLEE_IS_CLOSURE,
+                                self.callee_is_closure_func(lookup, callee, cf),
+                            )
                             .with_if(
                                 SiteFlags::CALLEE_MUT_STRUCT_PARAM,
                                 self.callee_has_mut_struct_param_func(lookup, callee, cf),

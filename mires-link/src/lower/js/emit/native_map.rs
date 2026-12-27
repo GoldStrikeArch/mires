@@ -3492,4 +3492,324 @@ mod w9b_tests {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds NativeMap New/SetInsert/Has SSA fixtures and verifies pure JS Set execution in Node"
+    )]
+    fn string_keyed_native_set_stays_pure_js_set_without_dict_promotion() {
+        use mires_jir_ssa::repr::{
+            FuncBuilder, NativeMapAction, NativeMapKey, NativeMapMeta, NativeMapOp,
+            NativeMapStorage, OpKind, RTerm,
+        };
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::{Body, FnBody, ItemSummary};
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{OriginId, OriginTable};
+        use mires_object::jir::semantic::{
+            AbiSignature, BodySemantic, DefinitionId, ItemId, Signature,
+        };
+        use mires_object::jir::types::{
+            AdtKind, JsFacts, LayoutFacts, NominalAbi, PinnedBoundary, StructBoundaryKind,
+            StructMeta, TypeDescriptor, TypeId, TypeKind,
+        };
+        use mires_object::jir::StrId;
+        use std::num::NonZeroU64;
+
+        const O: OriginId = OriginId(0);
+        let item_id = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 20,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+
+        let mut interns = Interns::new();
+        let s_hs = interns.intern_str("HashSet");
+        let s_hm = interns.intern_str("HashMap");
+        let unit_ty = TypeId(1);
+        let bool_ty = TypeId(2);
+        let str_ty = TypeId(3);
+        let ref_str = TypeId(4);
+        let u32_ty = TypeId(5);
+        let hs_ty = TypeId(6);
+        let hm_ty = TypeId(7);
+
+        interns.types.insert(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, NonZeroU64::MIN),
+            js: JsFacts::plain(unit_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(bool_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: str_ty,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::MIN),
+            js: JsFacts::plain(str_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: str_ty,
+            },
+            layout: LayoutFacts::sized(16, NonZeroU64::new(8).unwrap()),
+            js: JsFacts::plain(ref_str),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(u32_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: hs_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 20,
+                    local_hash: 100,
+                },
+                args: vec![ref_str],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_hs,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::StdHashSet,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(24, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(hs_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: hm_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 20,
+                    local_hash: 101,
+                },
+                args: vec![ref_str, u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_hm,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::StdHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(24, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(hm_ty)
+            },
+        });
+
+        let set_meta = NativeMapMeta {
+            map_ty: hs_ty,
+            key_ty: ref_str,
+            storage: NativeMapStorage::JsSet,
+            checks_hash_capacity: true,
+        };
+        let map_meta = NativeMapMeta {
+            map_ty: hm_ty,
+            key_ty: ref_str,
+            storage: NativeMapStorage::JsMap {
+                val_ty: u32_ty,
+                unboxed_values: true,
+                preserve_key: false,
+                is_btree_str: false,
+            },
+            checks_hash_capacity: true,
+        };
+        assert!(
+            !is_adaptive_str_map_meta(&interns.types, &interns, set_meta),
+            "string-keyed NativeSet must NOT promote to AdaptiveStrMap dict mode"
+        );
+        assert!(
+            is_adaptive_str_map_meta(&interns.types, &interns, map_meta),
+            "string-keyed StdHashMap must retain AdaptiveStrMap"
+        );
+
+        let lower_one = |name: &str, sig: Signature, func: mires_jir_ssa::repr::Func| -> String {
+            let js_name = JsName::new(name.to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), Some(item_id(1)));
+            let dummy_body = Body::Function(FnBody {
+                item: item_id(1),
+                signature: sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let origins = OriginTable::empty(StrId(0));
+            let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+            let heap = crate::analysis::heap::HeapPlan::default().with_native_string(true);
+            let items = crate::lower::js::host::ItemIndex::default();
+            let vtables = crate::lower::js::unsize::VtableIndex::default();
+            let drop_glue = BTreeMap::new();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                vtables: &vtables,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy_body),
+                origins: Some(&origins),
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("valid SSA")
+                .into_abi_rewritten_unchanged();
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        let sig_new = Signature {
+            abi: AbiSignature::default(),
+            arguments: Vec::new(),
+            result: hs_ty,
+        };
+        let mut b_new = FuncBuilder::new(item_id(1), sig_new.clone());
+        let s = b_new.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: set_meta,
+                action: NativeMapAction::New,
+            })),
+            hs_ty,
+            O,
+        );
+        b_new.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(s)));
+        let js_new = lower_one("set_new", sig_new, b_new.finish());
+
+        let sig_ins = Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+            arguments: vec![hs_ty, ref_str],
+            result: bool_ty,
+        };
+        let mut b_ins = FuncBuilder::new(item_id(2), sig_ins.clone());
+        let pm = b_ins.param(hs_ty, O);
+        let pk = b_ins.param(ref_str, O);
+        let r = b_ins.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: set_meta,
+                action: NativeMapAction::SetInsert {
+                    map: pm,
+                    key: NativeMapKey::StrRef { val: pk },
+                },
+            })),
+            bool_ty,
+            O,
+        );
+        b_ins.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+        let js_ins = lower_one("set_insert", sig_ins, b_ins.finish());
+
+        let sig_has = Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+            arguments: vec![hs_ty, ref_str],
+            result: bool_ty,
+        };
+        let mut b_has = FuncBuilder::new(item_id(3), sig_has.clone());
+        let pm = b_has.param(hs_ty, O);
+        let pk = b_has.param(ref_str, O);
+        let r = b_has.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: set_meta,
+                action: NativeMapAction::Has {
+                    map: pm,
+                    key: NativeMapKey::StrRef { val: pk },
+                },
+            })),
+            bool_ty,
+            O,
+        );
+        b_has.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+        let js_has = lower_one("set_has", sig_has, b_has.finish());
+
+        assert!(
+            js_new.contains("new Set()") && !js_new.contains("Object.create"),
+            "string-keyed NativeSet::New must emit bare new Set():\n{js_new}"
+        );
+        assert!(
+            js_ins.contains(".add(") && !js_ins.contains("Object.create"),
+            "string-keyed NativeSet::SetInsert must emit Set.add without dict promotion:\n{js_ins}"
+        );
+        assert!(
+            js_has.contains(".has(") && !js_has.contains("Object.create"),
+            "string-keyed NativeSet::Has must emit Set.has without dict lookup:\n{js_has}"
+        );
+
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             {js_new}\n{js_ins}\n{js_has}\n\
+             const s = set_new();\n\
+             assert(s instanceof Set, 'must be a bare JS Set');\n\
+             for (let i = 0; i < 64; i++) {{\n\
+               assert.strictEqual(set_insert(s, 'kw_' + i), true);\n\
+               assert.strictEqual(set_insert(s, 'kw_' + i), false);\n\
+             }}\n\
+             assert.strictEqual(set_insert(s, '__proto__'), true);\n\
+             assert.strictEqual(set_has(s, '__proto__'), true);\n\
+             assert.strictEqual(set_has(s, 'kw_63'), true);\n\
+             assert.strictEqual(set_has(s, 'missing'), false);\n\
+             assert(s instanceof Set, 'must stay pure JS Set after >= 32 entries');\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "string-keyed NativeSet Node test failed:\n{}\nJS:\n{js_new}\n{js_ins}\n{js_has}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

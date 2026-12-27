@@ -325,16 +325,17 @@ impl<'a> BoxFuncScanner<'a> {
     }
 
     /// Returns `true` iff `start` (an immutable `*const T` produced by casting `*const dyn Trait`
-    /// -> `*const T` for concrete sized indirect non-ZST `T`) is used exclusively for immutable
-    /// reborrows (`BorrowView([Proj::Deref], mutable: false)`) or `Deref` reads (matching
+    /// -> `*const T` for concrete sized non-`dyn` `T`) is used exclusively for immutable reborrows
+    /// (`BorrowView([Proj::Deref, ..], mutable: false)`) or `Deref` reads (matching
     /// `dyn Any::downcast_ref::<T>`), never mutating, offsetting, comparing, or escaping.
+    ///
+    /// Sized ZST and direct non-ZST targets are also safe because `__rt.unref` never calls
+    /// `__rt.box` for ZST/direct values and `_field_view` never requires `_boxes`/`_track_field`.
     fn raw_ptr_only_immut_downcast_deref(&mut self, start: ValueId, target_ty: TypeId) -> bool {
         let table = self.env.table;
         let func = self.env.func;
         if self.is_dyn_ty(target_ty)
-            || table.is_zst(target_ty)
-            || !table.is_indirect(target_ty)
-            || !value::is_slot_pointee(table, target_ty)
+            || (table.is_indirect(target_ty) && !value::is_slot_pointee(table, target_ty))
             || table.unsized_tail(target_ty).is_some()
             || table.crosses_transparent_union(target_ty)
             || !table.get(target_ty).is_some_and(|d| d.layout.is_sized())
@@ -354,7 +355,8 @@ impl<'a> BoxFuncScanner<'a> {
             };
             for &site in cur_uses {
                 match site {
-                    FieldRefUse::EdgeArg(_) | FieldRefUse::Return | FieldRefUse::Escape => {
+                    FieldRefUse::EdgeArg(param) => stack.push(param),
+                    FieldRefUse::Return | FieldRefUse::Escape => {
                         return false;
                     }
                     FieldRefUse::Op(uop) => match &uop.kind {
@@ -378,7 +380,7 @@ impl<'a> BoxFuncScanner<'a> {
                             root: Root::Value(r),
                             path,
                             mutable: false,
-                        } if *r == cur && matches!(path.as_slice(), [Proj::Deref]) => {
+                        } if *r == cur && path.first() == Some(&Proj::Deref) => {
                             saw_deref = true;
                         }
                         OpKind::Deref(p) if *p == cur => {
@@ -420,29 +422,13 @@ impl<'a> BoxFuncScanner<'a> {
         saw_deref
     }
 
-    /// Recognizes `dyn Any::downcast_ref::<T>` step 1 (`&dyn Trait -> *const dyn Trait`): returns
-    /// `Some(targets)` iff every transitive use of `op.result` is an immutable `PtrToPtr` cast to
-    /// a concrete sized indirect `*const T` passing [`Self::raw_ptr_only_immut_downcast_deref`].
-    fn safe_immut_dyn_downcast_targets(
-        &mut self,
-        op: &Op,
-        from: TypeId,
-        to: TypeId,
-    ) -> Option<Vec<TypeId>> {
+    /// Recognizes `dyn Any::downcast_ref::<T>` step 1 from an immutable `*const dyn Trait` SSA
+    /// value (`PointerCoercion` or `RawView { mutable: false }`): returns `Some(targets)` iff
+    /// every transitive use of `start` is an immutable `PtrToPtr` cast to a concrete sized
+    /// `*const T` passing [`Self::raw_ptr_only_immut_downcast_deref`].
+    fn safe_immut_dyn_downcast_from_raw_ptr(&mut self, start: ValueId) -> Option<Vec<TypeId>> {
         let table = self.env.table;
         let func = self.env.func;
-        let start = op.result?;
-        let from_immut_ref = matches!(
-            value::kind(table, table.peeled(from)),
-            Some(TypeKind::Reference { mutable: false, .. })
-        );
-        let to_immut_raw = matches!(
-            value::kind(table, table.peeled(to)),
-            Some(TypeKind::RawPointer { mutable: false, .. })
-        );
-        if !from_immut_ref || !to_immut_raw {
-            return None;
-        }
         let mut stack = vec![start];
         let mut seen = BTreeSet::new();
         let mut candidates: Vec<(ValueId, TypeId)> = Vec::new();
@@ -455,7 +441,8 @@ impl<'a> BoxFuncScanner<'a> {
                 let cur_uses = uses.val_uses.get(cur.0 as usize)?;
                 for &site in cur_uses {
                     match site {
-                        FieldRefUse::EdgeArg(_) | FieldRefUse::Return | FieldRefUse::Escape => {
+                        FieldRefUse::EdgeArg(param) => stack.push(param),
+                        FieldRefUse::Return | FieldRefUse::Escape => {
                             return None;
                         }
                         FieldRefUse::Op(uop) => match &uop.kind {
@@ -533,6 +520,31 @@ impl<'a> BoxFuncScanner<'a> {
             targets.push(pt);
         }
         Some(targets)
+    }
+
+    /// Recognizes `dyn Any::downcast_ref::<T>` step 1 (`&dyn Trait -> *const dyn Trait`): returns
+    /// `Some(targets)` iff every transitive use of `op.result` is an immutable `PtrToPtr` cast to
+    /// a concrete sized `*const T` passing [`Self::raw_ptr_only_immut_downcast_deref`].
+    fn safe_immut_dyn_downcast_targets(
+        &mut self,
+        op: &Op,
+        from: TypeId,
+        to: TypeId,
+    ) -> Option<Vec<TypeId>> {
+        let table = self.env.table;
+        let start = op.result?;
+        let from_immut_ref = matches!(
+            value::kind(table, table.peeled(from)),
+            Some(TypeKind::Reference { mutable: false, .. })
+        );
+        let to_immut_raw = matches!(
+            value::kind(table, table.peeled(to)),
+            Some(TypeKind::RawPointer { mutable: false, .. })
+        );
+        if !from_immut_ref || !to_immut_raw {
+            return None;
+        }
+        self.safe_immut_dyn_downcast_from_raw_ptr(start)
     }
 
     /// Classifies an immutable `&T -> *const T` (`RawView` or `PointerCoercion`) whose transitive
@@ -1748,6 +1760,40 @@ impl<'a> BoxFuncScanner<'a> {
         }
     }
 
+    fn check_raw_view_root_dyn(&mut self, op: &Op, root: &Root, path: &[Proj]) -> bool {
+        let table = self.env.table;
+        let func = self.env.func;
+        let root_ty = match root {
+            Root::Cell(c) => func.cells.get(*c).map(|cell| cell.ty),
+            Root::Value(v) => func.ty(*v),
+        };
+        if matches!(op.kind, OpKind::RawView { mutable: false, .. })
+            && matches!(path, [Proj::Deref])
+            && root_ty.is_some_and(|rt| {
+                matches!(
+                    value::kind(table, table.peeled(rt)),
+                    Some(TypeKind::Reference { pointee, .. }) if self.is_dyn_ty(*pointee)
+                )
+            })
+            && op.result.is_some_and(|res| {
+                func.ty(res)
+                    .and_then(|t| value::pointee_of(table, t))
+                    .is_some_and(|pt| self.is_dyn_ty(pt))
+                    && self.safe_immut_dyn_downcast_from_raw_ptr(res).is_some()
+            })
+        {
+            return true;
+        }
+        if let Some(rt) = root_ty {
+            if self.is_dyn_ty(rt) {
+                self.record_dyn_unref(rt);
+            } else if let Some(pt) = value::pointee_of(table, rt).filter(|&pt| self.is_dyn_ty(pt)) {
+                self.record_dyn_unref(pt);
+            }
+        }
+        false
+    }
+
     fn scan_raw_view(
         &mut self,
         block: &RBlock,
@@ -1830,16 +1876,8 @@ impl<'a> BoxFuncScanner<'a> {
                 }
             }
         }
-        let root_ty = match root {
-            Root::Cell(c) => func.cells.get(*c).map(|cell| cell.ty),
-            Root::Value(v) => func.ty(*v),
-        };
-        if let Some(rt) = root_ty {
-            if self.is_dyn_ty(rt) {
-                self.record_dyn_unref(rt);
-            } else if let Some(pt) = value::pointee_of(table, rt).filter(|&pt| self.is_dyn_ty(pt)) {
-                self.record_dyn_unref(pt);
-            }
+        if self.check_raw_view_root_dyn(op, root, path) {
+            return;
         }
         if !self.env.is_drop_glue {
             if !matches!(

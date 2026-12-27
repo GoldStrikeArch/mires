@@ -780,11 +780,15 @@ fn resolve_pass_b_candidates<U: TypeUniverse>(
                             some_variant,
                         },
                     );
-                } else if !codec_only_option
-                    && !is_vtable_concrete
+                } else if !is_vtable_concrete
                     && has_sentinel
                     && !may_inhabit_sentinel_none(u, payload_ty, decisions)
                 {
+                    // Sound even for `codec_only_option` (`#[js(nullable)]` externs, compiler
+                    // codecs, marshaled `#[js_export]` / `JsExportOut`): every codec/facade
+                    // converts module-private `$sn` <-> `undefined`/`null` at the JS boundary,
+                    // `nullable_with_guarantee` uses `value::enum_value` (`$sn`), and chunked
+                    // builds fail closed via `has_sentinel == false`.
                     U::set_decision(
                         decisions,
                         key,

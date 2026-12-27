@@ -3065,7 +3065,7 @@ impl<'a> SlicePropReadCollector<'a> {
 }
 
 // =================================================================================================
-// Call-free loop struct-field scalar counter promotion (`a.pos = a.pos + 1 | 0` -> `$lp_0`)
+// Loop struct-field scalar counter promotion (`a.pos = a.pos + 1 | 0` -> `$lp_0`)
 // =================================================================================================
 
 fn is_safe_scalar_counter_prop(prop: &str) -> bool {
@@ -3076,6 +3076,8 @@ fn is_safe_scalar_counter_prop(prop: &str) -> bool {
                 | "byteLength"
                 | "byteOffset"
                 | "size"
+                | "NaN"
+                | "Infinity"
                 | "__proto__"
                 | "constructor"
                 | "prototype"
@@ -3091,11 +3093,30 @@ fn is_safe_scalar_counter_prop(prop: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
 }
 
-fn is_numeric_counter_expr(
+/// True iff `prop` cannot be formed as the trailing end of `String(x + num)` for any JS `x`
+/// and any JS `number` `num` (every `String(num)` ends with an ASCII digit, `"NaN"`, or
+/// `"Infinity"`).
+fn prop_disjoint_from_number_suffix(prop: &str) -> bool {
+    !prop.ends_with(|c: char| c.is_ascii_digit())
+        && !prop.ends_with("NaN")
+        && !prop.ends_with("Infinity")
+}
+
+/// True iff `prop` cannot be formed as the leading start of `String(num + x)` for any JS `x`
+/// and any JS `number` `num` (every `String(num)` starts with an ASCII digit, `'-'`, `"NaN"`, or
+/// `"Infinity"`).
+fn prop_disjoint_from_number_prefix(prop: &str) -> bool {
+    !prop.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+        && !prop.starts_with("NaN")
+        && !prop.starts_with("Infinity")
+}
+
+/// True iff `expr` is guaranteed by ECMAScript semantics to evaluate to a JS `number` (or throw),
+/// independent of the runtime type of any unverified object property.
+fn is_strictly_numeric_expr(
     expr: &Expr,
-    obj: &str,
-    prop: &str,
-    num_locals: &HashSet<String>,
+    strict_num_locals: &HashSet<String>,
+    local_names: &HashSet<String>,
 ) -> bool {
     let empty_ints = HashSet::new();
     if expr_is_proven_int32_or_u32(expr, &empty_ints) {
@@ -3103,43 +3124,213 @@ fn is_numeric_counter_expr(
     }
     match expr {
         Expr::Num(n) => n.is_finite(),
-        Expr::Ident(id) => num_locals.contains(id),
-        Expr::Member(base, p) if p == prop => matches!(base.as_ref(), Expr::Ident(id) if id == obj),
-        Expr::Member(_, p) => p == "length" || p == "byteLength",
-        Expr::Unary(UnOp::Neg | UnOp::BitNot | UnOp::Pos, inner) => {
-            is_numeric_counter_expr(inner, obj, prop, num_locals)
+        Expr::Ident(id) => strict_num_locals.contains(id),
+        Expr::Member(_, p) => p == "length" || p == "byteLength" || p == "byteOffset",
+        Expr::Call(callee, _) => {
+            is_pure_char_callee(callee) || is_pure_math_callee_ext(callee, local_names)
         }
+        Expr::Unary(UnOp::Neg | UnOp::BitNot | UnOp::Pos, _) => true,
         Expr::Binary(
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor,
-            l,
-            r,
-        ) => {
-            is_numeric_counter_expr(l, obj, prop, num_locals)
-                && is_numeric_counter_expr(r, obj, prop, num_locals)
+            BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Rem
+            | BinOp::BitOr
+            | BinOp::BitAnd
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::UShr,
+            _,
+            _,
+        ) => true,
+        Expr::Binary(BinOp::Add, l, r) => {
+            is_strictly_numeric_expr(l, strict_num_locals, local_names)
+                && is_strictly_numeric_expr(r, strict_num_locals, local_names)
         }
         Expr::Cond(_, t, e) => {
-            is_numeric_counter_expr(t, obj, prop, num_locals)
-                && is_numeric_counter_expr(e, obj, prop, num_locals)
+            is_strictly_numeric_expr(t, strict_num_locals, local_names)
+                && is_strictly_numeric_expr(e, strict_num_locals, local_names)
         }
         _ => false,
     }
 }
 
-fn is_safe_numeric_index_expr(
+fn is_numeric_counter_expr(
     expr: &Expr,
     obj: &str,
     prop: &str,
     num_locals: &HashSet<String>,
+    strict_num_locals: &HashSet<String>,
+    local_names: &HashSet<String>,
 ) -> bool {
+    if is_strictly_numeric_expr(expr, strict_num_locals, local_names) {
+        return true;
+    }
     match expr {
-        Expr::Str(s) => s != prop,
-        other => is_numeric_counter_expr(other, obj, prop, num_locals),
+        Expr::Ident(id) => num_locals.contains(id),
+        Expr::Member(base, p) if p == prop => {
+            matches!(base.as_ref(), Expr::Ident(id) if id == obj)
+        }
+        Expr::Binary(BinOp::Add, l, r) => {
+            is_numeric_counter_expr(l, obj, prop, num_locals, strict_num_locals, local_names)
+                && is_numeric_counter_expr(r, obj, prop, num_locals, strict_num_locals, local_names)
+        }
+        Expr::Cond(_, t, e) => {
+            is_numeric_counter_expr(t, obj, prop, num_locals, strict_num_locals, local_names)
+                && is_numeric_counter_expr(e, obj, prop, num_locals, strict_num_locals, local_names)
+        }
+        _ => false,
+    }
+}
+
+fn is_allowed_counter_call(callee: &Expr, local_names: &HashSet<String>) -> bool {
+    is_panic_callee(callee)
+        || is_pure_math_callee_ext(callee, local_names)
+        || is_pure_char_callee(callee)
+}
+
+fn expr_has_disallowed_counter_call(expr: &Expr, local_names: &HashSet<String>) -> bool {
+    struct Scan<'a> {
+        local_names: &'a HashSet<String>,
+        hit: bool,
+    }
+    impl Visit for Scan<'_> {
+        fn visit_stmt(&mut self, s: &Stmt) {
+            if !self.hit && !matches!(s, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt(self, s);
+            }
+        }
+        fn visit_expr(&mut self, e: &Expr) {
+            if self.hit || matches!(e, Expr::Arrow(..)) {
+                return;
+            }
+            if let Expr::Call(callee, _) = e {
+                if !is_allowed_counter_call(callee, self.local_names) {
+                    self.hit = true;
+                    return;
+                }
+            }
+            jsast::walk_expr(self, e);
+        }
+    }
+    let mut s = Scan {
+        local_names,
+        hit: false,
+    };
+    s.visit_expr(expr);
+    s.hit
+}
+
+/// Walks `expr` in left-to-right JS evaluation order, recording every property name accessed via
+/// `Member` AFTER a disallowed call has executed in the same expression. Promoting any such
+/// property would observe a stale `$lp` instead of the post-call value written by the callee, so
+/// callers disqualify those properties.
+fn collect_props_read_after_call(
+    expr: &Expr,
+    local_names: &HashSet<String>,
+    seen_call: &mut bool,
+    out: &mut HashSet<String>,
+) {
+    match expr {
+        Expr::Call(callee, args) => {
+            collect_props_read_after_call(callee, local_names, seen_call, out);
+            for a in args {
+                collect_props_read_after_call(a.expr(), local_names, seen_call, out);
+            }
+            if !is_allowed_counter_call(callee, local_names) {
+                *seen_call = true;
+            }
+        }
+        Expr::Member(obj, prop) => {
+            collect_props_read_after_call(obj, local_names, seen_call, out);
+            if *seen_call {
+                out.insert(prop.clone());
+            }
+        }
+        Expr::Index(obj, idx) => {
+            collect_props_read_after_call(obj, local_names, seen_call, out);
+            collect_props_read_after_call(idx, local_names, seen_call, out);
+        }
+        Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
+            match lhs {
+                AssignTarget::Ident(_) => {}
+                AssignTarget::Member { object, prop } => {
+                    collect_props_read_after_call(object, local_names, seen_call, out);
+                    if *seen_call {
+                        out.insert(prop.as_str().to_owned());
+                    }
+                }
+                AssignTarget::Index(obj, idx) => {
+                    collect_props_read_after_call(obj, local_names, seen_call, out);
+                    collect_props_read_after_call(idx, local_names, seen_call, out);
+                }
+            }
+            collect_props_read_after_call(rhs, local_names, seen_call, out);
+        }
+        Expr::Unary(_, inner) => collect_props_read_after_call(inner, local_names, seen_call, out),
+        Expr::Binary(BinOp::And | BinOp::Or, l, r) => {
+            collect_props_read_after_call(l, local_names, seen_call, out);
+            let mut r_seen = *seen_call;
+            collect_props_read_after_call(r, local_names, &mut r_seen, out);
+            *seen_call |= r_seen;
+        }
+        Expr::Binary(_, l, r) => {
+            collect_props_read_after_call(l, local_names, seen_call, out);
+            collect_props_read_after_call(r, local_names, seen_call, out);
+        }
+        Expr::Cond(c, t, e) => {
+            collect_props_read_after_call(c, local_names, seen_call, out);
+            let mut t_seen = *seen_call;
+            let mut e_seen = *seen_call;
+            collect_props_read_after_call(t, local_names, &mut t_seen, out);
+            collect_props_read_after_call(e, local_names, &mut e_seen, out);
+            *seen_call |= t_seen || e_seen;
+        }
+        Expr::Seq(items) => {
+            for it in items {
+                collect_props_read_after_call(it, local_names, seen_call, out);
+            }
+        }
+        Expr::Array(items) => {
+            for it in items {
+                collect_props_read_after_call(it.expr(), local_names, seen_call, out);
+            }
+        }
+        Expr::Object(entries) => {
+            for (_, v) in entries {
+                collect_props_read_after_call(v, local_names, seen_call, out);
+            }
+        }
+        Expr::New(callee, args) => {
+            collect_props_read_after_call(callee, local_names, seen_call, out);
+            for a in args {
+                collect_props_read_after_call(a.expr(), local_names, seen_call, out);
+            }
+            *seen_call = true;
+        }
+        Expr::Arrow(..)
+        | Expr::Raw(..)
+        | Expr::Ident(_)
+        | Expr::Num(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::Undefined => {}
     }
 }
 
 struct CounterLoopScan<'a> {
     local_names: &'a HashSet<String>,
     aborted: bool,
+    /// Nesting depth strictly inside `If` arms or `Switch` case bodies (`0` = unconditional in loop).
+    cond_depth: u32,
+    /// Whether the current expression position permits conditional calls (false in `While` cond,
+    /// `Switch` disc/case tests, or standalone `obj.prop = call(...)` RHS).
+    allow_cond_call: bool,
+    /// True if any conditional non-allowed call was seen inside `cond_depth > 0`.
+    has_cond_calls: bool,
     escaped_idents: HashSet<String>,
     /// Standalone `(obj, prop)` writes from `Stmt::ExprStmt(obj.prop = rhs)` or `obj.prop += rhs`.
     standalone_writes: BTreeMap<(String, String), Vec<Expr>>,
@@ -3150,8 +3341,8 @@ struct CounterLoopScan<'a> {
     all_prop_bases: BTreeMap<String, Vec<Option<String>>>,
     /// Non-standalone writes to `obj.prop` (inside sub-expressions / returns / throws) -> disqualify.
     bad_props: HashSet<(String, String)>,
-    /// Every computed index expression `expr[idx]` (read or write) in the loop.
-    index_exprs: Vec<(Option<String>, bool, Expr)>,
+    /// Property names read AFTER a disallowed call in the same expression -> disqualify.
+    props_read_after_call: HashSet<String>,
 }
 
 impl CounterLoopScan<'_> {
@@ -3164,6 +3355,22 @@ impl CounterLoopScan<'_> {
         if !list.contains(&base_id) {
             list.push(base_id);
         }
+    }
+
+    fn scan_top_expr(&mut self, expr: &Expr, allow_cond_call: bool) {
+        let prev = self.allow_cond_call;
+        self.allow_cond_call = allow_cond_call;
+        if allow_cond_call && self.cond_depth > 0 {
+            let mut seen_call = false;
+            collect_props_read_after_call(
+                expr,
+                self.local_names,
+                &mut seen_call,
+                &mut self.props_read_after_call,
+            );
+        }
+        self.scan_expr(expr);
+        self.allow_cond_call = prev;
     }
 
     fn scan_stmt(&mut self, stmt: &Stmt) {
@@ -3181,11 +3388,19 @@ impl CounterLoopScan<'_> {
                     unreachable!();
                 };
                 self.record_prop_access(object, prop.as_str());
-                self.standalone_writes
-                    .entry((id.clone(), prop.as_str().to_owned()))
-                    .or_default()
-                    .push(rhs.as_ref().clone());
-                self.scan_expr(rhs);
+                if expr_has_disallowed_counter_call(rhs, self.local_names) {
+                    // Disallow `obj.prop = call(...)` for this `(obj, prop)` (still allows
+                    // promoting OTHER props like `a.pos` when cold `c.s = call(...)` runs!).
+                    self.bad_props
+                        .insert((id.clone(), prop.as_str().to_owned()));
+                    self.scan_top_expr(rhs, true);
+                } else {
+                    self.standalone_writes
+                        .entry((id.clone(), prop.as_str().to_owned()))
+                        .or_default()
+                        .push(rhs.as_ref().clone());
+                    self.scan_top_expr(rhs, false);
+                }
             }
             Stmt::ExprStmt(Expr::CompoundAssign(
                 op @ (jsast::CompoundOp::Add | jsast::CompoundOp::Sub),
@@ -3200,32 +3415,45 @@ impl CounterLoopScan<'_> {
                     .ident_prop_reads
                     .entry((id.clone(), prop.as_str().to_owned()))
                     .or_default() += 1;
-                let synth_rhs = jsast::binary(
-                    if *op == jsast::CompoundOp::Add {
-                        BinOp::Add
-                    } else {
-                        BinOp::Sub
-                    },
-                    jsast::member(jsast::id(id), prop.as_str()),
-                    rhs.as_ref().clone(),
-                );
-                self.standalone_writes
-                    .entry((id.clone(), prop.as_str().to_owned()))
-                    .or_default()
-                    .push(synth_rhs);
-                self.scan_expr(rhs);
+                if expr_has_disallowed_counter_call(rhs, self.local_names) {
+                    // Cold compound write on another object (e.g. `c.s += $_Ma(...)`) is safe to
+                    // spill/reload around for `a.pos`, while disqualifying `(id, prop)` itself.
+                    self.bad_props
+                        .insert((id.clone(), prop.as_str().to_owned()));
+                    self.scan_top_expr(rhs, true);
+                } else {
+                    let synth_rhs = jsast::binary(
+                        if *op == jsast::CompoundOp::Add {
+                            BinOp::Add
+                        } else {
+                            BinOp::Sub
+                        },
+                        jsast::member(jsast::id(id), prop.as_str()),
+                        rhs.as_ref().clone(),
+                    );
+                    self.standalone_writes
+                        .entry((id.clone(), prop.as_str().to_owned()))
+                        .or_default()
+                        .push(synth_rhs);
+                    self.scan_top_expr(rhs, false);
+                }
             }
-            Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Const(_, e) => self.scan_expr(e),
-            Stmt::Let(_, Some(e)) | Stmt::Return(Some(e)) => self.scan_expr(e),
+            Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Const(_, e) => {
+                self.scan_top_expr(e, true);
+            }
+            Stmt::Let(_, Some(e)) | Stmt::Return(Some(e)) => {
+                self.scan_top_expr(e, true);
+            }
             Stmt::Lets(decls) => {
                 for (_, init) in decls {
                     if let Some(e) = init {
-                        self.scan_expr(e);
+                        self.scan_top_expr(e, false);
                     }
                 }
             }
             Stmt::If(c, tb, eb) => {
-                self.scan_expr(c);
+                self.scan_top_expr(c, true);
+                self.cond_depth += 1;
                 for s in tb {
                     self.scan_stmt(s);
                 }
@@ -3234,9 +3462,10 @@ impl CounterLoopScan<'_> {
                         self.scan_stmt(s);
                     }
                 }
+                self.cond_depth -= 1;
             }
             Stmt::While(c, b) => {
-                self.scan_expr(c);
+                self.scan_top_expr(c, false);
                 for s in b {
                     self.scan_stmt(s);
                 }
@@ -3248,14 +3477,16 @@ impl CounterLoopScan<'_> {
             }
             Stmt::Labeled(_, inner) => self.scan_stmt(inner),
             Stmt::Switch(d, cases) => {
-                self.scan_expr(d);
+                self.scan_top_expr(d, false);
                 for c in cases {
                     for t in c.tests() {
-                        self.scan_expr(t);
+                        self.scan_top_expr(t, false);
                     }
+                    self.cond_depth += 1;
                     for s in c.body() {
                         self.scan_stmt(s);
                     }
+                    self.cond_depth -= 1;
                 }
             }
             Stmt::Let(_, None)
@@ -3277,19 +3508,34 @@ impl CounterLoopScan<'_> {
                 self.aborted = true;
             }
             Expr::Call(callee, args) => {
-                let allowed = is_panic_callee(callee)
-                    || is_pure_math_callee_ext(callee, self.local_names)
-                    || is_pure_char_callee(callee);
+                let allowed = is_allowed_counter_call(callee, self.local_names);
                 if !allowed {
-                    self.aborted = true;
-                    return;
+                    if self.cond_depth == 0 || !self.allow_cond_call {
+                        self.aborted = true;
+                        return;
+                    }
+                    self.has_cond_calls = true;
                 }
                 if let Expr::Member(recv, _) = callee.as_ref() {
-                    // For `obj.charCodeAt(idx)` or `Math.imul(...)`, inspect receiver & args.
-                    self.scan_expr(recv);
+                    // For `obj.charCodeAt(idx)`, `Math.imul(...)`, or `m.f1.push(x)`, inspect
+                    // receiver (note: a direct `Ident` receiver of a conditional call is passed as
+                    // `this` and protected by spill/reload just like direct args).
+                    if !(!allowed && matches!(recv.as_ref(), Expr::Ident(_))) {
+                        self.scan_expr(recv);
+                    }
+                } else if !matches!(callee.as_ref(), Expr::Ident(_)) {
+                    // Indirect call callee (e.g. `$_ba(c)(d, x)`): scan inner call expression.
+                    self.scan_expr(callee);
                 }
                 for a in args {
-                    self.scan_expr(a.expr());
+                    let arg_e = a.expr();
+                    if !allowed && matches!(arg_e, Expr::Ident(_)) {
+                        // Direct ident arguments of conditional calls are protected by mandatory
+                        // spill-before + reload-after around the statement, so passing `a` to
+                        // `$bI(a)` or `$cg(a, ...)` does not require failing closed as an escape.
+                        continue;
+                    }
+                    self.scan_expr(arg_e);
                 }
             }
             Expr::Ident(id) => {
@@ -3307,15 +3553,9 @@ impl CounterLoopScan<'_> {
                 }
             }
             Expr::Index(obj, idx) => {
-                let base_id = match obj.as_ref() {
-                    Expr::Ident(id) => Some(id.clone()),
-                    _ => None,
-                };
                 if let Expr::Str(s) = idx.as_ref() {
                     self.record_prop_access(obj, s);
                 }
-                self.index_exprs
-                    .push((base_id, false, idx.as_ref().clone()));
                 self.scan_expr(obj);
                 self.scan_expr(idx);
             }
@@ -3332,14 +3572,9 @@ impl CounterLoopScan<'_> {
                         }
                     }
                     AssignTarget::Index(obj, idx) => {
-                        let base_id = match obj.as_ref() {
-                            Expr::Ident(id) => Some(id.clone()),
-                            _ => None,
-                        };
                         if let Expr::Str(s) = idx.as_ref() {
                             self.record_prop_access(obj, s);
                         }
-                        self.index_exprs.push((base_id, true, idx.as_ref().clone()));
                         self.scan_expr(obj);
                         self.scan_expr(idx);
                     }
@@ -3379,6 +3614,586 @@ impl CounterLoopScan<'_> {
             | Expr::Undefined => {}
         }
     }
+}
+
+/// Pre-order DFS statement-id spill/reload actions computed by [`verify_candidate_flow`] and
+/// executed identically by [`rewrite_promoted_counters_in_stmts`].
+#[derive(Default)]
+struct CounterSpillPlan {
+    spill_before: HashSet<usize>,
+    spill_after: HashSet<usize>,
+    reload_after: HashSet<usize>,
+    if_cond_spill_reload: HashSet<usize>,
+}
+
+impl CounterSpillPlan {
+    fn merge(&mut self, other: Self) {
+        self.spill_before.extend(other.spill_before);
+        self.spill_after.extend(other.spill_after);
+        self.reload_after.extend(other.reload_after);
+        self.if_cond_spill_reload.extend(other.if_cond_spill_reload);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExprIndexHazard {
+    Clean,
+    UnsafeRead,
+    UnsafeWrite,
+    UnsafeReadWrite,
+    DirectObjWrite,
+}
+
+impl ExprIndexHazard {
+    fn record_read(&mut self) {
+        *self = match *self {
+            Self::Clean => Self::UnsafeRead,
+            Self::UnsafeWrite => Self::UnsafeReadWrite,
+            other => other,
+        };
+    }
+
+    fn record_write(&mut self) {
+        *self = match *self {
+            Self::Clean => Self::UnsafeWrite,
+            Self::UnsafeRead => Self::UnsafeReadWrite,
+            other => other,
+        };
+    }
+
+    fn is_ok(self) -> bool {
+        self != Self::DirectObjWrite
+    }
+
+    fn has_any(self) -> bool {
+        self != Self::Clean
+    }
+
+    fn has_unsafe_write(self) -> bool {
+        matches!(self, Self::UnsafeWrite | Self::UnsafeReadWrite)
+    }
+}
+
+struct CandidateFlowVerifier<'a> {
+    obj: &'a str,
+    prop: &'a str,
+    local_names: &'a HashSet<String>,
+    has_cond_calls: bool,
+    next_stmt_id: usize,
+    cond_depth: u32,
+    ok: bool,
+    plan: CounterSpillPlan,
+}
+
+impl CandidateFlowVerifier<'_> {
+    /// Checks whether `expr` used as a dynamic index `x[expr]` cannot alias `self.prop` under the
+    /// clean-or-numeric invariant (`whenever $lp !== obj.prop, typeof $lp === 'number'`):
+    /// - A `strictly_numeric` expression can never stringify to `prop`.
+    /// - For reads (`!is_write`), an expression derived from `obj.prop` (`is_numeric_counter_expr`)
+    ///   or `any + num` (when `prop` cannot end with a number) is ALSO safe: if `$lp === obj.prop`
+    ///   (clean), reading `obj[prop]` returns the exact value of `$lp`; if `$lp !== obj.prop`
+    ///   (dirty), `$lp` is guaranteed a `number`, so `idx` cannot stringify to `prop`.
+    /// - For writes (`is_write`), require strict numericness independent of `obj.prop` (unless
+    ///   there are no conditional calls and all writes to `obj.prop` preserve numericness).
+    fn is_safe_index_for_prop(
+        &self,
+        expr: &Expr,
+        is_write: bool,
+        num_locals: &HashSet<String>,
+        strict_num_locals: &HashSet<String>,
+    ) -> bool {
+        match expr {
+            Expr::Str(s) => s != self.prop,
+            other => {
+                if is_strictly_numeric_expr(other, strict_num_locals, self.local_names) {
+                    return true;
+                }
+                let allow_prop_derived = !is_write || !self.has_cond_calls;
+                if allow_prop_derived
+                    && is_numeric_counter_expr(
+                        other,
+                        self.obj,
+                        self.prop,
+                        num_locals,
+                        strict_num_locals,
+                        self.local_names,
+                    )
+                {
+                    return true;
+                }
+                if let Expr::Binary(BinOp::Add, l, r) = other {
+                    if prop_disjoint_from_number_suffix(self.prop)
+                        && (is_strictly_numeric_expr(r, strict_num_locals, self.local_names)
+                            || (allow_prop_derived
+                                && is_numeric_counter_expr(
+                                    r,
+                                    self.obj,
+                                    self.prop,
+                                    num_locals,
+                                    strict_num_locals,
+                                    self.local_names,
+                                )))
+                    {
+                        return true;
+                    }
+                    if prop_disjoint_from_number_prefix(self.prop)
+                        && (is_strictly_numeric_expr(l, strict_num_locals, self.local_names)
+                            || (allow_prop_derived
+                                && is_numeric_counter_expr(
+                                    l,
+                                    self.obj,
+                                    self.prop,
+                                    num_locals,
+                                    strict_num_locals,
+                                    self.local_names,
+                                )))
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn check_indices_in_expr(
+        &self,
+        expr: &Expr,
+        cur_num: &HashSet<String>,
+        strict_num: &HashSet<String>,
+    ) -> ExprIndexHazard {
+        struct IdxScan<'a> {
+            verifier: &'a CandidateFlowVerifier<'a>,
+            cur_num: &'a HashSet<String>,
+            strict_num: &'a HashSet<String>,
+            hazard: ExprIndexHazard,
+        }
+        impl Visit for IdxScan<'_> {
+            fn visit_stmt(&mut self, s: &Stmt) {
+                if self.hazard.is_ok() && !matches!(s, Stmt::FunctionDecl { .. }) {
+                    jsast::walk_stmt(self, s);
+                }
+            }
+            fn visit_expr(&mut self, e: &Expr) {
+                if !self.hazard.is_ok() || matches!(e, Expr::Arrow(..)) {
+                    return;
+                }
+                match e {
+                    Expr::Index(base, idx) => {
+                        if !self.verifier.is_safe_index_for_prop(
+                            idx,
+                            false,
+                            self.cur_num,
+                            self.strict_num,
+                        ) {
+                            self.hazard.record_read();
+                        }
+                        self.visit_expr(base);
+                        self.visit_expr(idx);
+                    }
+                    Expr::Assign(AssignTarget::Index(base, idx), rhs)
+                    | Expr::CompoundAssign(_, AssignTarget::Index(base, idx), rhs) => {
+                        if matches!(base.as_ref(), Expr::Ident(id) if id == self.verifier.obj) {
+                            self.hazard = ExprIndexHazard::DirectObjWrite;
+                            return;
+                        }
+                        if !self.verifier.is_safe_index_for_prop(
+                            idx,
+                            true,
+                            self.cur_num,
+                            self.strict_num,
+                        ) {
+                            self.hazard.record_write();
+                        }
+                        self.visit_expr(base);
+                        self.visit_expr(idx);
+                        self.visit_expr(rhs);
+                    }
+                    _ => jsast::walk_expr(self, e),
+                }
+            }
+        }
+        let mut s = IdxScan {
+            verifier: self,
+            cur_num,
+            strict_num,
+            hazard: ExprIndexHazard::Clean,
+        };
+        s.visit_expr(expr);
+        s.hazard
+    }
+
+    fn kill_written_in_expr(
+        expr: &Expr,
+        cur_num: &mut HashSet<String>,
+        strict_num: &mut HashSet<String>,
+    ) {
+        let mut written = HashSet::new();
+        collect_written_idents_expr(expr, &mut written);
+        for w in &written {
+            cur_num.remove(w);
+            strict_num.remove(w);
+        }
+    }
+
+    fn stmts_definitely_terminate(stmts: &[Stmt]) -> bool {
+        stmts.last().is_some_and(|s| {
+            matches!(
+                s,
+                Stmt::Return(_) | Stmt::Throw(_) | Stmt::Break(_) | Stmt::Continue(_)
+            )
+        })
+    }
+
+    fn update_local_numericness(
+        &self,
+        dst: &str,
+        rhs: &Expr,
+        cur_num: &mut HashSet<String>,
+        strict_num: &mut HashSet<String>,
+    ) {
+        let rhs_strict = is_strictly_numeric_expr(rhs, strict_num, self.local_names);
+        let rhs_num = is_numeric_counter_expr(
+            rhs,
+            self.obj,
+            self.prop,
+            cur_num,
+            strict_num,
+            self.local_names,
+        );
+        Self::kill_written_in_expr(rhs, cur_num, strict_num);
+        if rhs_strict {
+            strict_num.insert(dst.to_owned());
+            cur_num.insert(dst.to_owned());
+        } else if rhs_num {
+            strict_num.remove(dst);
+            cur_num.insert(dst.to_owned());
+        } else {
+            strict_num.remove(dst);
+            cur_num.remove(dst);
+        }
+    }
+
+    fn verify_prop_write_stmt(
+        &mut self,
+        stmt_id: usize,
+        rhs: &Expr,
+        rhs_strict: bool,
+        cur_num: &mut HashSet<String>,
+        strict_num: &mut HashSet<String>,
+    ) {
+        let hazard = self.check_indices_in_expr(rhs, cur_num, strict_num);
+        if !hazard.is_ok() || (hazard.has_any() && self.cond_depth == 0) {
+            self.ok = false;
+            return;
+        }
+        if hazard.has_any() {
+            self.plan.spill_before.insert(stmt_id);
+        }
+        let rhs_num = is_numeric_counter_expr(
+            rhs,
+            self.obj,
+            self.prop,
+            cur_num,
+            strict_num,
+            self.local_names,
+        );
+        if !rhs_strict {
+            if self.cond_depth > 0 {
+                // Maintain the clean-or-numeric invariant: spilling immediately after
+                // a non-strictly-numeric cold write (e.g. `a.pos = c`) restores
+                // `$lp === obj.prop`.
+                self.plan.spill_after.insert(stmt_id);
+            } else if self.has_cond_calls || !rhs_num {
+                self.ok = false;
+                return;
+            }
+        }
+        Self::kill_written_in_expr(rhs, cur_num, strict_num);
+    }
+
+    fn verify_if_stmt(
+        &mut self,
+        stmt_id: usize,
+        cond: &Expr,
+        tb: &[Stmt],
+        eb: Option<&[Stmt]>,
+        cur_num: &mut HashSet<String>,
+        strict_num: &mut HashSet<String>,
+    ) {
+        let has_call = expr_has_disallowed_counter_call(cond, self.local_names);
+        let hazard = self.check_indices_in_expr(cond, cur_num, strict_num);
+        if !hazard.is_ok() || ((has_call || hazard.has_any()) && self.cond_depth == 0) {
+            self.ok = false;
+            return;
+        }
+        if has_call || hazard.has_unsafe_write() {
+            self.plan.if_cond_spill_reload.insert(stmt_id);
+        } else if hazard.has_any() {
+            self.plan.spill_before.insert(stmt_id);
+        }
+        Self::kill_written_in_expr(cond, cur_num, strict_num);
+        let mut t_cur = cur_num.clone();
+        let mut t_strict = strict_num.clone();
+        let mut e_cur = cur_num.clone();
+        let mut e_strict = strict_num.clone();
+        self.cond_depth += 1;
+        self.verify_stmts(tb, &mut t_cur, &mut t_strict);
+        let t_term = Self::stmts_definitely_terminate(tb);
+        let e_term = if let Some(eb_stmts) = eb {
+            self.verify_stmts(eb_stmts, &mut e_cur, &mut e_strict);
+            Self::stmts_definitely_terminate(eb_stmts)
+        } else {
+            false
+        };
+        self.cond_depth -= 1;
+        match (t_term, e_term) {
+            (true, false) => {
+                *cur_num = e_cur;
+                *strict_num = e_strict;
+            }
+            (false, true) => {
+                *cur_num = t_cur;
+                *strict_num = t_strict;
+            }
+            _ => {
+                cur_num.retain(|v| t_cur.contains(v) && e_cur.contains(v));
+                for v in &t_cur {
+                    if e_cur.contains(v) {
+                        cur_num.insert(v.clone());
+                    }
+                }
+                strict_num.retain(|v| t_strict.contains(v) && e_strict.contains(v));
+                for v in &t_strict {
+                    if e_strict.contains(v) {
+                        strict_num.insert(v.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn verify_loop_stmt(
+        &mut self,
+        cond: Option<&Expr>,
+        body: &[Stmt],
+        cur_num: &mut HashSet<String>,
+        strict_num: &mut HashSet<String>,
+    ) {
+        let mut written = HashSet::new();
+        if let Some(c) = cond {
+            collect_written_idents_expr(c, &mut written);
+        }
+        visit_local_writes_stmts(body, |ident, _, _| {
+            written.insert(ident.to_owned());
+        });
+        for w in &written {
+            cur_num.remove(w);
+            strict_num.remove(w);
+        }
+        if let Some(c) = cond {
+            if self.check_indices_in_expr(c, cur_num, strict_num).has_any() {
+                self.ok = false;
+                return;
+            }
+        }
+        let mut b_cur = cur_num.clone();
+        let mut b_strict = strict_num.clone();
+        self.verify_stmts(body, &mut b_cur, &mut b_strict);
+        for w in &written {
+            cur_num.remove(w);
+            strict_num.remove(w);
+        }
+    }
+
+    fn verify_stmt(
+        &mut self,
+        stmt: &Stmt,
+        stmt_id: usize,
+        cur_num: &mut HashSet<String>,
+        strict_num: &mut HashSet<String>,
+    ) {
+        match stmt {
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), rhs)) => {
+                let has_call = expr_has_disallowed_counter_call(rhs, self.local_names);
+                let hazard = self.check_indices_in_expr(rhs, cur_num, strict_num);
+                if !hazard.is_ok() || ((has_call || hazard.has_any()) && self.cond_depth == 0) {
+                    self.ok = false;
+                    return;
+                }
+                if has_call || hazard.has_any() {
+                    self.plan.spill_before.insert(stmt_id);
+                }
+                if has_call || hazard.has_unsafe_write() {
+                    self.plan.reload_after.insert(stmt_id);
+                }
+                self.update_local_numericness(dst, rhs, cur_num, strict_num);
+            }
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Member { object, prop }, rhs))
+                if matches!(object.as_ref(), Expr::Ident(id) if id == self.obj)
+                    && prop.as_str() == self.prop =>
+            {
+                let rhs_strict = is_strictly_numeric_expr(rhs, strict_num, self.local_names);
+                self.verify_prop_write_stmt(stmt_id, rhs, rhs_strict, cur_num, strict_num);
+            }
+            Stmt::ExprStmt(Expr::CompoundAssign(
+                op @ (jsast::CompoundOp::Add | jsast::CompoundOp::Sub),
+                AssignTarget::Member { object, prop },
+                rhs,
+            )) if matches!(object.as_ref(), Expr::Ident(id) if id == self.obj)
+                && prop.as_str() == self.prop =>
+            {
+                let is_strict = *op == jsast::CompoundOp::Sub;
+                self.verify_prop_write_stmt(stmt_id, rhs, is_strict, cur_num, strict_num);
+            }
+            Stmt::ExprStmt(e)
+            | Stmt::Throw(e)
+            | Stmt::Const(_, e)
+            | Stmt::Let(_, Some(e))
+            | Stmt::Return(Some(e)) => {
+                let is_exit = matches!(stmt, Stmt::Return(_) | Stmt::Throw(_));
+                let has_call = expr_has_disallowed_counter_call(e, self.local_names);
+                let hazard = self.check_indices_in_expr(e, cur_num, strict_num);
+                if !hazard.is_ok() || ((has_call || hazard.has_any()) && self.cond_depth == 0) {
+                    self.ok = false;
+                    return;
+                }
+                if !is_exit && (has_call || hazard.has_any()) {
+                    self.plan.spill_before.insert(stmt_id);
+                }
+                if !is_exit && (has_call || hazard.has_unsafe_write()) {
+                    self.plan.reload_after.insert(stmt_id);
+                }
+                if let Stmt::Let(dst, _) | Stmt::Const(dst, _) = stmt {
+                    self.update_local_numericness(dst, e, cur_num, strict_num);
+                } else {
+                    Self::kill_written_in_expr(e, cur_num, strict_num);
+                }
+            }
+            Stmt::Lets(decls) => {
+                for (dst, init) in decls {
+                    if let Some(e) = init {
+                        if self.check_indices_in_expr(e, cur_num, strict_num).has_any() {
+                            self.ok = false;
+                            return;
+                        }
+                        self.update_local_numericness(dst, e, cur_num, strict_num);
+                    } else {
+                        strict_num.remove(dst);
+                        cur_num.remove(dst);
+                    }
+                }
+            }
+            Stmt::If(c, tb, eb) => {
+                self.verify_if_stmt(stmt_id, c, tb, eb.as_deref(), cur_num, strict_num);
+            }
+            Stmt::While(c, b) => self.verify_loop_stmt(Some(c), b, cur_num, strict_num),
+            Stmt::LoopForever(b) => self.verify_loop_stmt(None, b, cur_num, strict_num),
+            Stmt::Block(b) => self.verify_stmts(b, cur_num, strict_num),
+            Stmt::Labeled(_, inner) => {
+                let mut written = HashSet::new();
+                visit_local_writes_stmts(std::slice::from_ref(inner.as_ref()), |ident, _, _| {
+                    written.insert(ident.to_owned());
+                });
+                self.verify_stmts(std::slice::from_ref(inner.as_ref()), cur_num, strict_num);
+                // A labeled block may exit early via `break lbl`, so conservatively evict any
+                // variable written inside it unless it survived the whole block cleanly.
+                for w in &written {
+                    cur_num.remove(w);
+                    strict_num.remove(w);
+                }
+            }
+            Stmt::Switch(d, cases) => {
+                if self.check_indices_in_expr(d, cur_num, strict_num).has_any() {
+                    self.ok = false;
+                    return;
+                }
+                Self::kill_written_in_expr(d, cur_num, strict_num);
+                let mut written = HashSet::new();
+                for c in cases {
+                    for t in c.tests() {
+                        if self.check_indices_in_expr(t, cur_num, strict_num).has_any() {
+                            self.ok = false;
+                            return;
+                        }
+                    }
+                    visit_local_writes_stmts(c.body(), |ident, _, _| {
+                        written.insert(ident.to_owned());
+                    });
+                    let mut c_cur = cur_num.clone();
+                    let mut c_strict = strict_num.clone();
+                    self.cond_depth += 1;
+                    self.verify_stmts(c.body(), &mut c_cur, &mut c_strict);
+                    self.cond_depth -= 1;
+                }
+                for w in &written {
+                    cur_num.remove(w);
+                    strict_num.remove(w);
+                }
+            }
+            Stmt::Let(dst, None) => {
+                cur_num.remove(dst);
+                strict_num.remove(dst);
+            }
+            Stmt::Return(None)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::Import { .. }
+            | Stmt::Comment(_)
+            | Stmt::Loc(_) => {}
+            Stmt::FunctionDecl { .. } | Stmt::TryCatch { .. } => {
+                self.ok = false;
+            }
+        }
+    }
+
+    fn verify_stmts(
+        &mut self,
+        stmts: &[Stmt],
+        cur_num: &mut HashSet<String>,
+        strict_num: &mut HashSet<String>,
+    ) {
+        for stmt in stmts {
+            if !self.ok {
+                return;
+            }
+            let stmt_id = self.next_stmt_id;
+            self.next_stmt_id += 1;
+            self.verify_stmt(stmt, stmt_id, cur_num, strict_num);
+        }
+    }
+}
+
+fn verify_candidate_flow(
+    cond_opt: Option<&Expr>,
+    body: &[Stmt],
+    obj: &str,
+    prop: &str,
+    local_names: &HashSet<String>,
+    has_cond_calls: bool,
+) -> Option<CounterSpillPlan> {
+    let mut verifier = CandidateFlowVerifier {
+        obj,
+        prop,
+        local_names,
+        has_cond_calls,
+        next_stmt_id: 0,
+        cond_depth: 0,
+        ok: true,
+        plan: CounterSpillPlan::default(),
+    };
+    let mut cur_num = HashSet::new();
+    let mut strict_num = HashSet::new();
+    if let Some(c) = cond_opt {
+        if verifier
+            .check_indices_in_expr(c, &cur_num, &strict_num)
+            .has_any()
+        {
+            return None;
+        }
+    }
+    verifier.verify_stmts(body, &mut cur_num, &mut strict_num);
+    verifier.ok.then_some(verifier.plan)
 }
 
 fn expr_has_panic_call(expr: &Expr) -> bool {
@@ -3484,6 +4299,8 @@ fn rewrite_promoted_counters_in_stmts(
     stmts: &mut Vec<Stmt>,
     promoted: &BTreeMap<(String, String), String>,
     inner_labels: &mut Vec<String>,
+    spill_plan: &CounterSpillPlan,
+    next_stmt_id: &mut usize,
 ) {
     let make_writebacks = |promoted: &BTreeMap<(String, String), String>| -> Vec<Stmt> {
         promoted
@@ -3500,10 +4317,23 @@ fn rewrite_promoted_counters_in_stmts(
             })
             .collect()
     };
+    let make_reloads = |promoted: &BTreeMap<(String, String), String>| -> Vec<Stmt> {
+        promoted
+            .iter()
+            .map(|((obj, prop), local)| {
+                jsast::assign_stmt(
+                    AssignTarget::ident(local),
+                    jsast::member(jsast::id(obj), prop.clone()),
+                )
+            })
+            .collect()
+    };
 
     let old = std::mem::take(stmts);
     stmts.reserve(old.len());
     for mut stmt in old {
+        let stmt_id = *next_stmt_id;
+        *next_stmt_id += 1;
         let needs_exit_wb = match &stmt {
             Stmt::Return(_) | Stmt::Throw(_) => true,
             Stmt::Break(Some(lbl)) | Stmt::Continue(Some(lbl)) => !inner_labels.contains(lbl),
@@ -3512,6 +4342,12 @@ fn rewrite_promoted_counters_in_stmts(
             }
             _ => false,
         };
+        let spill_before = needs_exit_wb
+            || spill_plan.spill_before.contains(&stmt_id)
+            || spill_plan.if_cond_spill_reload.contains(&stmt_id);
+        let if_cond_reload = spill_plan.if_cond_spill_reload.contains(&stmt_id);
+        let spill_after = spill_plan.spill_after.contains(&stmt_id);
+        let reload_after = spill_plan.reload_after.contains(&stmt_id);
         match &mut stmt {
             Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Const(_, e) => {
                 rewrite_promoted_counters_in_expr(e, promoted);
@@ -3528,22 +4364,60 @@ fn rewrite_promoted_counters_in_stmts(
             }
             Stmt::If(c, tb, eb) => {
                 rewrite_promoted_counters_in_expr(c, promoted);
-                rewrite_promoted_counters_in_stmts(tb, promoted, inner_labels);
+                rewrite_promoted_counters_in_stmts(
+                    tb,
+                    promoted,
+                    inner_labels,
+                    spill_plan,
+                    next_stmt_id,
+                );
                 if let Some(e) = eb {
-                    rewrite_promoted_counters_in_stmts(e, promoted, inner_labels);
+                    rewrite_promoted_counters_in_stmts(
+                        e,
+                        promoted,
+                        inner_labels,
+                        spill_plan,
+                        next_stmt_id,
+                    );
+                }
+                if if_cond_reload {
+                    tb.splice(0..0, make_reloads(promoted));
+                    if let Some(e) = eb {
+                        e.splice(0..0, make_reloads(promoted));
+                    } else {
+                        *eb = Some(make_reloads(promoted));
+                    }
                 }
             }
             Stmt::While(c, b) => {
                 rewrite_promoted_counters_in_expr(c, promoted);
-                rewrite_promoted_counters_in_stmts(b, promoted, inner_labels);
+                rewrite_promoted_counters_in_stmts(
+                    b,
+                    promoted,
+                    inner_labels,
+                    spill_plan,
+                    next_stmt_id,
+                );
             }
             Stmt::LoopForever(b) | Stmt::Block(b) => {
-                rewrite_promoted_counters_in_stmts(b, promoted, inner_labels);
+                rewrite_promoted_counters_in_stmts(
+                    b,
+                    promoted,
+                    inner_labels,
+                    spill_plan,
+                    next_stmt_id,
+                );
             }
             Stmt::Labeled(lbl, inner) => {
                 inner_labels.push(lbl.clone());
                 let mut tmp = vec![std::mem::replace(inner.as_mut(), Stmt::Block(Vec::new()))];
-                rewrite_promoted_counters_in_stmts(&mut tmp, promoted, inner_labels);
+                rewrite_promoted_counters_in_stmts(
+                    &mut tmp,
+                    promoted,
+                    inner_labels,
+                    spill_plan,
+                    next_stmt_id,
+                );
                 inner_labels.pop();
                 if tmp.len() == 1 {
                     **inner = tmp.pop().expect("single inner");
@@ -3557,15 +4431,27 @@ fn rewrite_promoted_counters_in_stmts(
                     for t in case.tests_mut() {
                         rewrite_promoted_counters_in_expr(t, promoted);
                     }
-                    rewrite_promoted_counters_in_stmts(case.body_mut(), promoted, inner_labels);
+                    rewrite_promoted_counters_in_stmts(
+                        case.body_mut(),
+                        promoted,
+                        inner_labels,
+                        spill_plan,
+                        next_stmt_id,
+                    );
                 }
             }
             _ => {}
         }
-        if needs_exit_wb {
+        if spill_before {
             stmts.extend(make_writebacks(promoted));
         }
         stmts.push(stmt);
+        if spill_after {
+            stmts.extend(make_writebacks(promoted));
+        }
+        if reload_after {
+            stmts.extend(make_reloads(promoted));
+        }
     }
 }
 
@@ -3603,50 +4489,6 @@ fn collect_entry_non_null_in_loop(cond: Option<&Expr>, body: &[Stmt], out: &mut 
     }
 }
 
-fn collect_loop_numeric_locals(
-    cond: Option<&Expr>,
-    body: &[Stmt],
-    obj: &str,
-    prop: &str,
-    local_names: &HashSet<String>,
-) -> HashSet<String> {
-    let mut num_locals = HashSet::new();
-    for _ in 0..3 {
-        let mut bad = HashSet::new();
-        let mut seen = HashSet::new();
-        let _ = cond;
-        visit_local_writes_stmts(body, |ident, kind, _| {
-            if !local_names.contains(ident) {
-                return;
-            }
-            match kind {
-                crate::lower::js::ast_util::LocalWrite::LetUninit => {}
-                crate::lower::js::ast_util::LocalWrite::Assign(rhs)
-                | crate::lower::js::ast_util::LocalWrite::LetInit(rhs)
-                | crate::lower::js::ast_util::LocalWrite::ConstInit(rhs) => {
-                    seen.insert(ident.to_owned());
-                    if !is_numeric_counter_expr(rhs, obj, prop, &num_locals) {
-                        bad.insert(ident.to_owned());
-                    }
-                }
-                _ => {
-                    bad.insert(ident.to_owned());
-                }
-            }
-        });
-        let mut grew = false;
-        for name in seen {
-            if !bad.contains(&name) && num_locals.insert(name) {
-                grew = true;
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
-    num_locals
-}
-
 fn try_promote_scalar_counters_at(
     stmts: &mut Vec<Stmt>,
     idx: usize,
@@ -3671,18 +4513,21 @@ fn try_promote_scalar_counters_at(
     let mut scan = CounterLoopScan {
         local_names,
         aborted: false,
+        cond_depth: 0,
+        allow_cond_call: false,
+        has_cond_calls: false,
         escaped_idents: HashSet::new(),
         standalone_writes: BTreeMap::new(),
         ident_prop_reads: BTreeMap::new(),
         all_prop_bases: BTreeMap::new(),
         bad_props: HashSet::new(),
-        index_exprs: Vec::new(),
+        props_read_after_call: HashSet::new(),
     };
     if let Some(c) = cond_opt {
         if expr_has_non_panic_call(c) || expr_has_panic_call(c) {
             return 0;
         }
-        scan.scan_expr(c);
+        scan.scan_top_expr(c, false);
     }
     for s in body_ref {
         scan.scan_stmt(s);
@@ -3699,6 +4544,7 @@ fn try_promote_scalar_counters_at(
     collect_entry_non_null_in_loop(cond_opt, body_ref, &mut entry_non_null);
 
     let mut to_promote: Vec<(String, String)> = Vec::new();
+    let mut merged_spill_plan = CounterSpillPlan::default();
     for ((obj, prop), write_rhss) in &scan.standalone_writes {
         if to_promote.len() >= 4 {
             break;
@@ -3710,6 +4556,7 @@ fn try_promote_scalar_counters_at(
             || !entry_non_null.contains(obj)
             || !is_safe_scalar_counter_prop(prop)
             || scan.bad_props.contains(&(obj.clone(), prop.clone()))
+            || scan.props_read_after_call.contains(prop)
         {
             continue;
         }
@@ -3729,25 +4576,17 @@ fn try_promote_scalar_counters_at(
         if !only_this_base {
             continue;
         }
-        let num_locals = collect_loop_numeric_locals(cond_opt, body_ref, obj, prop, local_names);
-        // Require every write to `obj.prop` to produce a numeric scalar value so numeric-index
-        // reads/writes like `buf[a.pos]` stay disjoint from string property `prop`.
-        if !write_rhss
-            .iter()
-            .all(|rhs| is_numeric_counter_expr(rhs, obj, prop, &num_locals))
-        {
+        let Some(candidate_plan) = verify_candidate_flow(
+            cond_opt,
+            body_ref,
+            obj,
+            prop,
+            local_names,
+            scan.has_cond_calls,
+        ) else {
             continue;
-        }
-        // Fail closed on any computed index access that could alias string property `prop`.
-        let indices_safe = scan.index_exprs.iter().all(|(base_opt, is_write, idx_e)| {
-            if *is_write && base_opt.as_deref() == Some(obj.as_str()) {
-                return false;
-            }
-            is_safe_numeric_index_expr(idx_e, obj, prop, &num_locals)
-        });
-        if !indices_safe {
-            continue;
-        }
+        };
+        merged_spill_plan.merge(candidate_plan);
         to_promote.push((obj.clone(), prop.clone()));
     }
 
@@ -3766,21 +4605,46 @@ fn try_promote_scalar_counters_at(
     if let Some(lbl) = self_label {
         inner_labels.push(lbl);
     }
+    let mut next_stmt_id = 0usize;
     match &mut stmts[idx] {
         Stmt::While(c, b) => {
             rewrite_promoted_counters_in_expr(c, &promoted);
-            rewrite_promoted_counters_in_stmts(b, &promoted, &mut inner_labels);
+            rewrite_promoted_counters_in_stmts(
+                b,
+                &promoted,
+                &mut inner_labels,
+                &merged_spill_plan,
+                &mut next_stmt_id,
+            );
         }
         Stmt::LoopForever(b) => {
-            rewrite_promoted_counters_in_stmts(b, &promoted, &mut inner_labels);
+            rewrite_promoted_counters_in_stmts(
+                b,
+                &promoted,
+                &mut inner_labels,
+                &merged_spill_plan,
+                &mut next_stmt_id,
+            );
         }
         Stmt::Labeled(_, inner) => match inner.as_mut() {
             Stmt::While(c, b) => {
                 rewrite_promoted_counters_in_expr(c, &promoted);
-                rewrite_promoted_counters_in_stmts(b, &promoted, &mut inner_labels);
+                rewrite_promoted_counters_in_stmts(
+                    b,
+                    &promoted,
+                    &mut inner_labels,
+                    &merged_spill_plan,
+                    &mut next_stmt_id,
+                );
             }
             Stmt::LoopForever(b) => {
-                rewrite_promoted_counters_in_stmts(b, &promoted, &mut inner_labels);
+                rewrite_promoted_counters_in_stmts(
+                    b,
+                    &promoted,
+                    &mut inner_labels,
+                    &merged_spill_plan,
+                    &mut next_stmt_id,
+                );
             }
             _ => unreachable!(),
         },
@@ -4991,6 +5855,258 @@ for (const [arr, start] of [
         assert!(
             !jsast::stmt_to_string(&with_call).contains("$lp_"),
             "loop with non-pure call must fail closed"
+        );
+    }
+
+    #[test]
+    fn promote_loop_scalar_counters_spills_reloads_around_conditional_calls_in_node() {
+        let run_full_hoist = |decl: &mut Stmt| {
+            let Stmt::FunctionDecl { params, body, .. } = decl else {
+                panic!("expected FunctionDecl");
+            };
+            let (mut locals, _) = crate::lower::js::ast_util::collect_fn_locals(params, body);
+            let mut extra = Vec::new();
+            crate::lower::js::loop_opt::hoist_loop_invariant_props(
+                body,
+                &mut locals,
+                &mut extra,
+                &HashSet::new(),
+                None,
+            );
+            if !extra.is_empty() {
+                if let Some(Stmt::Lets(existing)) = body.first_mut() {
+                    existing.extend(extra);
+                } else {
+                    body.insert(0, jsast::lets(extra));
+                }
+            }
+        };
+
+        // 1. Positive: `read_word1`/`skip_space`-style loop where hot ASCII iterations read
+        //    `l.$b[l.$o + b]` and increment `a.pos = a.pos + 1 >>> 0`, while cold conditional
+        //    branches call `read_escape(a)` (which mutates `a.pos` or throws!), test
+        //    `if (check_extra(a))`, and execute `c = skip_line(a); a.pos = c;`!
+        let orig = Stmt::FunctionDecl {
+            name: "scan_tok".to_owned(),
+            params: vec!["a".to_owned(), "l".to_owned(), "v".to_owned()],
+            body: vec![
+                jsast::lets(vec![
+                    ("b".to_owned(), None),
+                    ("d".to_owned(), None),
+                    ("c".to_owned(), None),
+                    ("sum".to_owned(), Some(jsast::num(0.0))),
+                ]),
+                Stmt::LoopForever(vec![
+                    jsast::assign_stmt(
+                        AssignTarget::ident("b"),
+                        jsast::member(jsast::id("a"), "pos"),
+                    ),
+                    Stmt::If(
+                        jsast::binary(BinOp::Lt, jsast::id("b"), jsast::id("v")),
+                        vec![
+                            jsast::assign_stmt(
+                                AssignTarget::ident("d"),
+                                jsast::index(
+                                    jsast::member(jsast::id("l"), "$b"),
+                                    jsast::binary(
+                                        BinOp::Add,
+                                        jsast::member(jsast::id("l"), "$o"),
+                                        jsast::id("b"),
+                                    ),
+                                ),
+                            ),
+                            Stmt::If(
+                                jsast::binary(BinOp::StrictEq, jsast::id("d"), jsast::num(92.0)),
+                                vec![
+                                    jsast::assign_stmt(
+                                        AssignTarget::ident("d"),
+                                        jsast::call(jsast::id("read_escape"), vec![jsast::id("a")]),
+                                    ),
+                                    Stmt::If(
+                                        jsast::call(
+                                            jsast::id("check_extra"),
+                                            vec![jsast::id("a"), jsast::id("d")],
+                                        ),
+                                        vec![
+                                            jsast::assign_stmt(
+                                                AssignTarget::ident("sum"),
+                                                jsast::binary(
+                                                    BinOp::Add,
+                                                    jsast::id("sum"),
+                                                    jsast::id("d"),
+                                                ),
+                                            ),
+                                            Stmt::Continue(None),
+                                        ],
+                                        None,
+                                    ),
+                                    Stmt::Return(Some(jsast::num(-1.0))),
+                                ],
+                                Some(vec![Stmt::If(
+                                    jsast::binary(
+                                        BinOp::StrictEq,
+                                        jsast::id("d"),
+                                        jsast::num(47.0),
+                                    ),
+                                    vec![
+                                        jsast::assign_stmt(
+                                            AssignTarget::ident("c"),
+                                            jsast::call(
+                                                jsast::id("skip_line"),
+                                                vec![jsast::id("a")],
+                                            ),
+                                        ),
+                                        jsast::assign_stmt(
+                                            AssignTarget::member(jsast::id("a"), "pos"),
+                                            jsast::id("c"),
+                                        ),
+                                        Stmt::Continue(None),
+                                    ],
+                                    None,
+                                )]),
+                            ),
+                            jsast::assign_stmt(
+                                AssignTarget::ident("sum"),
+                                jsast::binary(BinOp::Add, jsast::id("sum"), jsast::id("d")),
+                            ),
+                            jsast::assign_stmt(
+                                AssignTarget::member(jsast::id("a"), "pos"),
+                                jsast::binary(
+                                    BinOp::UShr,
+                                    jsast::binary(
+                                        BinOp::Add,
+                                        jsast::member(jsast::id("a"), "pos"),
+                                        jsast::num(1.0),
+                                    ),
+                                    jsast::num(0.0),
+                                ),
+                            ),
+                        ],
+                        Some(vec![Stmt::Break(None)]),
+                    ),
+                ]),
+                Stmt::Return(Some(jsast::id("sum"))),
+            ],
+        };
+        let mut opt = orig.clone();
+        run_full_hoist(&mut opt);
+        let opt_js = jsast::stmt_to_string(&opt);
+        assert!(
+            opt_js.contains("$lp_0 = a.pos") && opt_js.contains("a.pos = $lp_0"),
+            "expected conditional-call loop to promote `a.pos` to `$lp_0` with cold spill/reload:\n{opt_js}"
+        );
+        // Hot path increment must operate strictly on `$lp_0`, not `a.pos`.
+        assert!(
+            opt_js.contains("$lp_0 = $lp_0 + 1 >>> 0"),
+            "expected hot increment to use `$lp_0` directly:\n{opt_js}"
+        );
+
+        let orig_js =
+            jsast::stmt_to_string(&orig).replace("function scan_tok", "function orig_scan_tok");
+        let script = format!(
+            r#"
+let sawPos = [];
+function read_escape(a) {{
+  sawPos.push(a.pos);
+  if (a.throwAt === a.pos) throw new Error("boom:" + a.pos);
+  a.pos = a.pos + 2;
+  return 1000 + a.pos;
+}}
+function check_extra(a, d) {{
+  if (d === 1005) {{ a.pos += 1; return true; }}
+  return d !== 1002;
+}}
+function skip_line(a) {{
+  return a.pos + 3;
+}}
+{orig_js}
+{opt_js}
+function runCase(bytes, throwAt) {{
+  const l = {{ $b: new Uint8Array(bytes), $o: 0, $l: bytes.length }};
+  const a1 = {{ pos: 0, throwAt }}, a2 = {{ pos: 0, throwAt }};
+  sawPos = [];
+  let r1, e1 = null;
+  try {{ r1 = orig_scan_tok(a1, l, bytes.length); }} catch (e) {{ e1 = e.message; }}
+  const s1 = sawPos.slice();
+  sawPos = [];
+  let r2, e2 = null;
+  try {{ r2 = scan_tok(a2, l, bytes.length); }} catch (e) {{ e2 = e.message; }}
+  const s2 = sawPos.slice();
+  if (r1 !== r2 || e1 !== e2 || a1.pos !== a2.pos || JSON.stringify(s1) !== JSON.stringify(s2)) {{
+    throw new Error(`mismatch: r=${{r1}}/${{r2}} e=${{e1}}/${{e2}} pos=${{a1.pos}}/${{a2.pos}} saw=${{s1}}/${{s2}}`);
+  }}
+}}
+// Pure ASCII hot path
+runCase([65, 66, 67, 68], -1);
+// Cold escape that mutates a.pos inside read_escape AND inside check_extra(a)
+runCase([65, 66, 67, 92, 1, 2, 68], -1);
+// Cold escape returning false from check_extra -> early return
+runCase([92, 1, 65], -1);
+// Cold escape throwing an exception -> a.pos MUST already be spilled!
+runCase([65, 66, 92, 1, 2], 2);
+// Cold line comment setting a.pos = c (non-strictly-numeric write)
+runCase([65, 47, 1, 2, 66, 67], -1);
+"#
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run");
+        assert!(
+            out.status.success(),
+            "Node conditional-call scalar counter spill/reload parity failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // 2. Negative: expression reading `a.pos` AFTER a conditional call in the same expression
+        //    (`x = foo(a) + a.pos`) must fail closed so it cannot observe stale `$lp_0`.
+        let mut read_after_call = Stmt::FunctionDecl {
+            name: "read_after".to_owned(),
+            params: vec!["a".to_owned(), "n".to_owned()],
+            body: vec![
+                jsast::lets(vec![("x".to_owned(), Some(jsast::num(0.0)))]),
+                Stmt::While(
+                    jsast::binary(
+                        BinOp::Lt,
+                        jsast::member(jsast::id("a"), "pos"),
+                        jsast::id("n"),
+                    ),
+                    vec![
+                        Stmt::If(
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                jsast::member(jsast::id("a"), "pos"),
+                                jsast::num(2.0),
+                            ),
+                            vec![jsast::assign_stmt(
+                                AssignTarget::ident("x"),
+                                jsast::binary(
+                                    BinOp::Add,
+                                    jsast::call(jsast::id("mutate"), vec![jsast::id("a")]),
+                                    jsast::member(jsast::id("a"), "pos"),
+                                ),
+                            )],
+                            None,
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::member(jsast::id("a"), "pos"),
+                            jsast::i32_wrap(jsast::binary(
+                                BinOp::Add,
+                                jsast::member(jsast::id("a"), "pos"),
+                                jsast::num(1.0),
+                            )),
+                        ),
+                    ],
+                ),
+                Stmt::Return(Some(jsast::id("x"))),
+            ],
+        };
+        run_full_hoist(&mut read_after_call);
+        assert!(
+            !jsast::stmt_to_string(&read_after_call).contains("$lp_"),
+            "reading `a.pos` after a conditional call in the same expression must fail closed:\n{}",
+            jsast::stmt_to_string(&read_after_call)
         );
     }
 }

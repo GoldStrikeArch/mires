@@ -8,7 +8,7 @@ use mires_object::index_vec::IndexVec;
 use crate::jir::repr::{
     BlockTarget, Carrier, Func, FuncMut, Op, OpKind, RBlock, RBlockId, RTerm, ValueId,
 };
-use crate::jir::semantic::ConstTree;
+use crate::jir::semantic::{CastKind, ConstTree, DropGlue};
 use crate::jir::types::TypeKind;
 use crate::jir::TypeTable;
 
@@ -51,12 +51,117 @@ pub(super) fn thread_variant_switches(
 ) -> bool {
     let mut changed = false;
     for _ in 0..8 {
+        if contract_variant_switch_trampolines(func, table, cfg) {
+            cache.record_ops(true, OpPresence::NON_ENTRY_PARAMS | OpPresence::DISCR);
+            changed = true;
+        }
         if !thread_one_merge(func, table, witnesses, cfg, cache) {
             break;
         }
         changed = true;
     }
     changed
+}
+
+/// Contracts empty single-predecessor `Goto` trampoline chains from a parameterized merge block
+/// into a single-predecessor `[Discriminant(param)] + Switch` block (`BB_merge(p) -> Goto(BB_sw)`
+/// -> `BB_sw: [Discriminant(p)] + Switch`), moving the `Discriminant` and `Switch` into
+/// `BB_merge` and marking the now-dead trampoline block(s) `Unreachable`.
+fn contract_variant_switch_trampolines(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    cfg: &mut CfgCache,
+) -> bool {
+    let n_blocks = func.blocks.len();
+    if n_blocks <= 2 {
+        return false;
+    }
+    let mut total_in_edges: IndexVec<RBlockId, u32> = IndexVec::from_elem(0, n_blocks);
+    for block in &func.blocks {
+        block.term.for_each_target(|t| {
+            total_in_edges[t.block] = total_in_edges[t.block].saturating_add(1);
+        });
+    }
+
+    let mut plans: Vec<(RBlockId, RBlockId, Vec<RBlockId>)> = Vec::new();
+    let mut claimed: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n_blocks);
+    for merge_idx in 1..n_blocks {
+        let merge_id = RBlockId(merge_idx as u32);
+        if claimed[merge_id] {
+            continue;
+        }
+        let merge = &func.blocks[merge_id];
+        if merge.params.is_empty() || !merge.plain_ops.is_empty() {
+            continue;
+        }
+        let RTerm::Goto(target) = &merge.term else {
+            continue;
+        };
+        if !target.args.is_empty() || target.block == merge_id || target.block == RBlockId(0) {
+            continue;
+        }
+        let mut cur = target.block;
+        let mut chain = Vec::new();
+        let mut found_sw: Option<RBlockId> = None;
+        for _ in 0..4 {
+            if claimed[cur] || total_in_edges[cur] != 1 {
+                break;
+            }
+            let blk = &func.blocks[cur];
+            if !blk.params.is_empty() {
+                break;
+            }
+            if blk.plain_ops.is_empty() {
+                if let RTerm::Goto(next) = &blk.term {
+                    if next.args.is_empty()
+                        && next.block != merge_id
+                        && next.block != RBlockId(0)
+                        && !chain.contains(&next.block)
+                    {
+                        chain.push(cur);
+                        cur = next.block;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if let [op] = blk.plain_ops.as_slice() {
+                if let (Some(discr), OpKind::Discriminant(base)) = (op.result, &op.kind) {
+                    if merge.params.contains(base) {
+                        if let RTerm::Switch { scrut, .. } = &blk.term {
+                            if *scrut == discr {
+                                let _ = table;
+                                found_sw = Some(cur);
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        if let Some(sw_id) = found_sw {
+            claimed[merge_id] = true;
+            for &b in &chain {
+                claimed[b] = true;
+            }
+            claimed[sw_id] = true;
+            plans.push((merge_id, sw_id, chain));
+        }
+    }
+    if plans.is_empty() {
+        return false;
+    }
+    let raw = func.raw_mut();
+    for (merge_id, sw_id, chain) in plans {
+        let ops = std::mem::take(&mut raw.blocks[sw_id].plain_ops);
+        let term = std::mem::replace(&mut raw.blocks[sw_id].term, RTerm::Unreachable);
+        for mid in chain {
+            raw.blocks[mid].term = RTerm::Unreachable;
+        }
+        raw.blocks[merge_id].plain_ops = ops;
+        raw.blocks[merge_id].term = term;
+    }
+    cfg.record(CfgMutation::CfgChanged)
 }
 
 /// Returns the edge argument slice for `edge` in `term` without heap allocation.
@@ -124,11 +229,34 @@ pub(super) fn thread_one_merge(
         });
     }
 
+    let mut copy_move_src: IndexVec<ValueId, Option<ValueId>> =
+        IndexVec::from_elem(None, func.values.len());
+    for block in &func.blocks {
+        for op in &block.plain_ops {
+            let Some(res) = op.result else {
+                continue;
+            };
+            if func.values[res].carrier != Carrier::Baseline {
+                continue;
+            }
+            match op.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    ..
+                } => copy_move_src[res] = Some(src),
+                _ => {}
+            }
+        }
+    }
+
     for (merge_id, position, width) in candidates {
         // The threadable edges: (predecessor block, edge index, known logical discriminant).
         let mut threadable: Vec<(RBlockId, usize, i128)> = Vec::new();
         {
-            let built = cache.built(func, table);
+            let (pinned, built) = cache.pinned_and_built(func, table);
             for &(pred_id, edge) in &incoming[merge_id] {
                 let Some(args) = term_edge_args(&func.blocks[pred_id].term, edge) else {
                     continue;
@@ -136,7 +264,22 @@ pub(super) fn thread_one_merge(
                 let Some(&arg) = args.get(position) else {
                     continue;
                 };
-                let Some((ty, variant)) = built.get(arg) else {
+                let mut cur = arg;
+                let mut found = None;
+                for _ in 0..4 {
+                    if pinned[cur] {
+                        break;
+                    }
+                    if let Some(hit) = built.get(cur) {
+                        found = Some(hit);
+                        break;
+                    }
+                    let Some(prev) = copy_move_src[cur] else {
+                        break;
+                    };
+                    cur = prev;
+                }
+                let Some((ty, variant)) = found else {
                     continue;
                 };
                 if table.transparent_field(ty).is_some() {
@@ -178,7 +321,11 @@ pub(super) fn thread_one_merge(
             if taken == merge_id {
                 continue;
             }
-            let merge_discr = merge.plain_ops.first().and_then(|op| op.result);
+            let merge_discr = merge.plain_ops.iter().find_map(|op| {
+                matches!(op.kind, OpKind::Discriminant(_))
+                    .then_some(op.result)
+                    .flatten()
+            });
             let mapped: Option<Vec<ValueId>> = taken_args
                 .iter()
                 .map(|v| match merge.params.iter().position(|param| param == v) {
@@ -227,25 +374,36 @@ pub(super) fn thread_one_merge(
     false
 }
 
-/// Whether `block` is a merge-then-switch candidate: exactly one op, a `Discriminant` of one of
-/// the block's own parameters, switched on. Returns the parameter position and the switch's
-/// mask width.
+/// Whether `block` is a merge-then-switch candidate: a `Discriminant` of one of the block's own
+/// parameters (ignoring pure no-op `Drop { glue: DropGlue::None }` ops), switched on. Returns the
+/// parameter position and the switch's mask width.
 fn merge_candidate(func: &Func, table: &TypeTable, block: RBlockId) -> Option<(usize, IntBytes)> {
     let merge = &func.blocks[block];
-    let [op] = merge.plain_ops.as_slice() else {
-        return None;
-    };
-    let (Some(discr), OpKind::Discriminant(base)) = (op.result, &op.kind) else {
-        return None;
-    };
-    let position = merge.params.iter().position(|param| param == base)?;
+    let mut discr_op: Option<(ValueId, ValueId)> = None;
+    for op in &merge.plain_ops {
+        match &op.kind {
+            OpKind::Discriminant(base) => {
+                if discr_op.is_some() {
+                    return None;
+                }
+                discr_op = Some((op.result?, *base));
+            }
+            OpKind::Drop {
+                glue: DropGlue::None,
+                ..
+            } => {}
+            _ => return None,
+        }
+    }
+    let (discr, base) = discr_op?;
+    let position = merge.params.iter().position(|param| *param == base)?;
     let RTerm::Switch {
         scrut, scrut_ty, ..
     } = &merge.term
     else {
         return None;
     };
-    if scrut != &discr {
+    if *scrut != discr {
         return None;
     }
     let width = table
@@ -253,6 +411,101 @@ fn merge_candidate(func: &Func, table: &TypeTable, block: RBlockId) -> Option<(u
         .and_then(|(_, bits)| IntBytes::from_bits(bits))
         .unwrap_or(IntBytes::B16);
     Some((position, width))
+}
+
+/// Contracts empty single-predecessor `Goto` trampoline chains from a parameterized merge block
+/// into a single-predecessor empty `Switch` block on one of `merge`'s own scalar parameters
+/// (`BB7(v66, v67, v68): Goto(BB3)` -> `BB3: Switch(v66)`).
+///
+/// Fails closed if any block along the chain has side effects, non-empty `plain_ops`, non-empty
+/// `params`, or more than one incoming edge across the entire function.
+fn contract_const_param_switch_trampolines(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    cfg: &mut CfgCache,
+) -> bool {
+    let n_blocks = func.blocks.len();
+    if n_blocks <= 2 {
+        return false;
+    }
+    let mut total_in_edges: IndexVec<RBlockId, u32> = IndexVec::from_elem(0, n_blocks);
+    for block in &func.blocks {
+        block.term.for_each_target(|t| {
+            total_in_edges[t.block] = total_in_edges[t.block].saturating_add(1);
+        });
+    }
+
+    let mut plans: Vec<(RBlockId, RBlockId, Vec<RBlockId>)> = Vec::new();
+    let mut claimed: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n_blocks);
+    for merge_idx in 1..n_blocks {
+        let merge_id = RBlockId(merge_idx as u32);
+        if claimed[merge_id] {
+            continue;
+        }
+        let merge = &func.blocks[merge_id];
+        if merge.params.is_empty() || !merge.plain_ops.is_empty() {
+            continue;
+        }
+        let RTerm::Goto(target) = &merge.term else {
+            continue;
+        };
+        if !target.args.is_empty() || target.block == merge_id || target.block == RBlockId(0) {
+            continue;
+        }
+        let mut cur = target.block;
+        let mut chain = Vec::new();
+        let mut found_sw: Option<RBlockId> = None;
+        for _ in 0..4 {
+            if claimed[cur] || total_in_edges[cur] != 1 {
+                break;
+            }
+            let blk = &func.blocks[cur];
+            if !blk.params.is_empty() || !blk.plain_ops.is_empty() {
+                break;
+            }
+            match &blk.term {
+                RTerm::Goto(next)
+                    if next.args.is_empty()
+                        && next.block != merge_id
+                        && next.block != RBlockId(0)
+                        && !chain.contains(&next.block) =>
+                {
+                    chain.push(cur);
+                    cur = next.block;
+                }
+                RTerm::Switch {
+                    scrut, scrut_ty, ..
+                } if merge.params.contains(scrut)
+                    && func.values[*scrut].carrier == Carrier::Baseline
+                    && const_switch_width(table, *scrut_ty).is_some() =>
+                {
+                    found_sw = Some(cur);
+                    break;
+                }
+                _ => break,
+            }
+        }
+        if let Some(sw_id) = found_sw {
+            claimed[merge_id] = true;
+            for &b in &chain {
+                claimed[b] = true;
+            }
+            claimed[sw_id] = true;
+            plans.push((merge_id, sw_id, chain));
+        }
+    }
+    if plans.is_empty() {
+        return false;
+    }
+    let raw = func.raw_mut();
+    for (merge_id, sw_id, chain) in plans {
+        let term = std::mem::replace(&mut raw.blocks[sw_id].term, RTerm::Unreachable);
+        for mid in chain {
+            raw.blocks[mid].term = RTerm::Unreachable;
+        }
+        raw.blocks[merge_id].term = term;
+    }
+    cfg.record(CfgMutation::CfgChanged)
 }
 
 /// Constant-parameter switch jump-threading: an empty merge block that immediately switches on
@@ -273,6 +526,10 @@ pub(super) fn thread_constant_param_switches(
 ) -> bool {
     let mut changed = false;
     for _ in 0..8 {
+        if contract_const_param_switch_trampolines(func, table, cfg) {
+            cache.record_ops(true, OpPresence::NON_ENTRY_PARAMS);
+            changed = true;
+        }
         if !thread_one_constant_param_merge(func, table, witnesses, cfg, cache) {
             break;
         }
@@ -527,8 +784,12 @@ fn localize_merge_values(
         Some(
             func.blocks[merge_id]
                 .plain_ops
-                .first()
-                .and_then(|op| op.result)
+                .iter()
+                .find_map(|op| {
+                    matches!(op.kind, OpKind::Discriminant(_))
+                        .then_some(op.result)
+                        .flatten()
+                })
                 .expect("a discriminant merge candidate has the discriminant op"),
         )
     } else {

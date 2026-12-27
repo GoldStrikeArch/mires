@@ -1472,6 +1472,7 @@ fn pod_flat_clone_uninit_fresh_container_and_zero_value() {
             soa: None,
             native_map_iters: None,
             committed_collections: None,
+            heap: None,
             string_capacity_observed: None,
         },
     )
@@ -3897,5 +3898,185 @@ fn static_monomorphic_map_clone_eliminates_runtime_iife() {
     assert!(
         fallback_js.contains("$cm") && fallback_js.contains(".size"),
         "committed_collections: None must preserve fail-closed runtime guard:\n{fallback_js}"
+    );
+}
+
+#[test]
+fn committed_bare_arr_and_boxed_native_vec_eliminate_array_is_array_iifes() {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::semantic::DefinitionId;
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, HeapAllocator, JsFacts, LayoutFacts, NominalAbi,
+        PinnedBoundary, StructCandidate, StructMeta, TypeDescriptor, TypeId, TypeKind,
+    };
+
+    let mut interns = Interns::new();
+    let u32_ty = TypeId(1);
+    let bare_vec_ty = TypeId(2);
+    let boxed_vec_ty = TypeId(3);
+    let unknown_vec_ty = TypeId(4);
+    let holder_ty = TypeId(5);
+
+    let s_vec = interns.intern_str("Vec");
+    let s_buf = interns.intern_str("buf");
+    let s_len = interns.intern_str("len");
+    let s_holder = interns.intern_str("Line");
+    let s_bare = interns.intern_str("bare");
+    let s_boxed = interns.intern_str("boxed");
+    let s_unk = interns.intern_str("unk");
+
+    interns.intern_type(TypeDescriptor {
+        id: u32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(u32_ty),
+    });
+
+    let mut mk_vec = |id: TypeId| {
+        let mut js = JsFacts::plain(id);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: id.0 as u64,
+                },
+                args: vec![u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_buf),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_len),
+                            ty: u32_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+            js,
+        });
+    };
+    mk_vec(bare_vec_ty);
+    mk_vec(boxed_vec_ty);
+    mk_vec(unknown_vec_ty);
+
+    let mut holder_js = JsFacts::plain(holder_ty);
+    holder_js.is_indirect = true;
+    holder_js.needs_clone = true;
+    interns.intern_type(TypeDescriptor {
+        id: holder_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 50,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_holder,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_bare),
+                        ty: bare_vec_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_boxed),
+                        ty: boxed_vec_ty,
+                        offset: 12,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_unk),
+                        ty: unknown_vec_ty,
+                        offset: 24,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(36, std::num::NonZeroU64::new(4).unwrap()),
+        js: holder_js,
+    });
+
+    let nc = crate::lower::NestedClone {
+        native_vec: true,
+        ..crate::lower::NestedClone::default()
+    };
+
+    // 1. Authoritative post-Phase-O `FlatPlans::heap`: `BareArr` -> direct `c.bare`; boxed
+    //    native Vec -> direct `{ buf, len }` (zero IIFE, zero Array.isArray).
+    let heap = crate::analysis::heap::HeapPlan::default()
+        .with_native_vec(true)
+        .with_packed_arr_vec_types(BTreeSet::from([bare_vec_ty]))
+        .with_bare_arr_vec_types(BTreeSet::from([bare_vec_ty]));
+    let plans = FlatPlans {
+        heap: Some(&heap),
+        ..FlatPlans::default()
+    };
+    let js = jsast::expr_to_string(&clone_expr_with_flat_plans(
+        &interns.types,
+        &interns,
+        holder_ty,
+        jsast::id("c"),
+        nc,
+        ClonePolicy::Speed,
+        plans,
+    ));
+    assert_eq!(
+        js,
+        "{ bare: c.bare, boxed: { buf: c.boxed.buf, len: c.boxed.len }, unk: { buf: c.unk.buf, len: c.unk.len } }",
+        "authoritative HeapPlan must eliminate Array.isArray IIFEs:\n{js}"
+    );
+
+    // 2. Complex call expression for boxed Vec keeps `$cv` single-eval IIFE (no double call!).
+    let call_boxed = jsast::expr_to_string(&clone_expr_with_flat_plans(
+        &interns.types,
+        &interns,
+        boxed_vec_ty,
+        jsast::call(jsast::id("get_vec"), vec![]),
+        nc,
+        ClonePolicy::Speed,
+        plans,
+    ));
+    assert_eq!(
+        call_boxed, "(($cv) => ({ buf: $cv.buf, len: $cv.len }))(get_vec())",
+        "impure boxed Vec expressions must evaluate once without Array.isArray:\n{call_boxed}"
+    );
+
+    // 3. Fail-closed when `FlatPlans::heap` is None (standalone callers): keeps runtime guard.
+    let fallback_js = jsast::expr_to_string(&clone_expr_with_flat_plans(
+        &interns.types,
+        &interns,
+        holder_ty,
+        jsast::id("c"),
+        nc,
+        ClonePolicy::Speed,
+        FlatPlans::default(),
+    ));
+    assert_eq!(
+        fallback_js,
+        "{ bare: (($cv) => Array.isArray($cv) ? $cv : { buf: $cv.buf, len: $cv.len })(c.bare), boxed: (($cv) => Array.isArray($cv) ? $cv : { buf: $cv.buf, len: $cv.len })(c.boxed), unk: (($cv) => Array.isArray($cv) ? $cv : { buf: $cv.buf, len: $cv.len })(c.unk) }",
+        "absent HeapPlan must fail closed to runtime Array.isArray guard:\n{fallback_js}"
     );
 }

@@ -152,9 +152,53 @@ fn can_intercept_native_vec_arr(cx: &JsCx<'_>, op: &Op) -> bool {
         && !crate::lower::bstr::reaches_str(cx.table, elem_ty)
 }
 
-/// Whether `entry` is proven read-only and non-reentrant with respect to `HostBox` (cannot invoke
-/// `box_mut`, `box_take`, `box_drop`, `box_ref`, `box_alive`, or arbitrary host callbacks that
-/// could observe `cell.$b` or mutate/dispose `cell`).
+/// Resolves `(HostIntrinsic, args)` from either `OpKind::Call` (via `family`) or `OpKind::Host`.
+fn host_intrinsic_of_op<'op>(
+    cx: &JsCx<'_>,
+    op: &'op Op,
+) -> Option<(HostIntrinsic, &'op [ValueId])> {
+    match &op.kind {
+        OpKind::Call { args, .. } => match family(cx, op) {
+            Some(Family::Host(intrinsic)) => Some((intrinsic, args.as_slice())),
+            _ => None,
+        },
+        OpKind::Host {
+            payload: HostPayload::Marker { section, .. },
+            args,
+        } => {
+            let marker = cx.interns.str(*section)?.strip_prefix(HOST_PREFIX)?;
+            Some((HostIntrinsic::from_host_marker(marker)?, args.as_slice()))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `op` is a pure 1-arg JS-identity host transfer (`RawToJs`, `RawFromJs`, `OpaqueToJs`,
+/// `OpaqueFromJs`) with no `UnboxBoxMarker` representation rewrite and non-ZST operand/result.
+fn pure_identity_host_transfer_src(cx: &JsCx<'_>, op: &Op) -> Option<ValueId> {
+    let (
+        HostIntrinsic::RawToJs
+        | HostIntrinsic::RawFromJs
+        | HostIntrinsic::OpaqueToJs
+        | HostIntrinsic::OpaqueFromJs,
+        [src],
+    ) = host_intrinsic_of_op(cx, op)?
+    else {
+        return None;
+    };
+    if super::host_box::UnboxBoxMarker::from_op(op).is_some() {
+        return None;
+    }
+    let src_non_zst = cx.ty_of(*src).is_ok_and(|t| !cx.table.is_zst(t));
+    let res_non_zst = op
+        .result
+        .is_none_or(|r| cx.ty_of(r).is_ok_and(|t| !cx.table.is_zst(t)));
+    (src_non_zst && res_non_zst).then_some(*src)
+}
+
+/// Whether `entry` is proven non-reentrant with respect to `HostBox` (cannot invoke `box_mut`,
+/// `box_take`, `box_drop`, `box_ref`, `box_alive`, or arbitrary user/host callbacks that could
+/// observe `cell.$b` or mutate/dispose `cell`).
 fn is_streamlined_box_ref_callee(cx: &JsCx<'_>, entry: &ItemEntry) -> bool {
     if cx
         .plans
@@ -173,6 +217,9 @@ fn is_streamlined_box_ref_callee(cx: &JsCx<'_>, entry: &ItemEntry) -> bool {
                 inline.op,
                 StandardOperation::RefCellBorrow
                     | StandardOperation::RefCellRefDeref
+                    | StandardOperation::RefCellBorrowMut
+                    | StandardOperation::RefCellRefMutDeref
+                    | StandardOperation::RefCellReplace
                     | StandardOperation::RcDeref
                     | StandardOperation::RcClone
             )
@@ -196,6 +243,17 @@ fn is_streamlined_box_ref_callee(cx: &JsCx<'_>, entry: &ItemEntry) -> bool {
                 | StandardOperation::NativeStrAsStr
                 | StandardOperation::StrLen
                 | StandardOperation::StrIsAscii
+                | StandardOperation::StrEq
+                | StandardOperation::StrCmp
+                | StandardOperation::StrPartialCmp
+                | StandardOperation::StrStartsWith
+                | StandardOperation::StrEndsWith
+                | StandardOperation::StrContains
+                | StandardOperation::BstrEq
+                | StandardOperation::BstrCmp
+                | StandardOperation::BstrStartsWith
+                | StandardOperation::BstrEndsWith
+                | StandardOperation::BstrContains
                 | StandardOperation::RcDeref
                 | StandardOperation::RcClone
                 | StandardOperation::RcStrongCount
@@ -205,6 +263,9 @@ fn is_streamlined_box_ref_callee(cx: &JsCx<'_>, entry: &ItemEntry) -> bool {
                 | StandardOperation::NativeRcWeakCount
                 | StandardOperation::RefCellBorrow
                 | StandardOperation::RefCellRefDeref
+                | StandardOperation::RefCellBorrowMut
+                | StandardOperation::RefCellRefMutDeref
+                | StandardOperation::RefCellReplace
                 | StandardOperation::BTreeMapLen
                 | StandardOperation::BTreeMapIsEmpty
         )
@@ -1206,6 +1267,7 @@ fn transparent_obj_alias_src_strict(cx: &JsCx<'_>, op: &Op) -> Option<ValueId> {
             }
             None
         }
+        OpKind::Call { .. } | OpKind::Host { .. } => pure_identity_host_transfer_src(cx, op),
         _ => None,
     }
 }
@@ -1300,47 +1362,53 @@ fn is_pure_non_throwing_between_assign(
                 Some(TypeKind::Reference { mutable: false, .. })
             )
         }),
-        OpKind::Call { args, semantic, .. } => match family(cx, op) {
-            Some(Family::Host(
-                HostIntrinsic::Undefined
-                | HostIntrinsic::Null
-                | HostIntrinsic::Erase
-                | HostIntrinsic::IsNull
-                | HostIntrinsic::IsUndefined
-                | HostIntrinsic::IsBoolean
-                | HostIntrinsic::IsNumber
-                | HostIntrinsic::IsString
-                | HostIntrinsic::IsObject
-                | HostIntrinsic::IsFunction
-                | HostIntrinsic::Truthy
-                | HostIntrinsic::StrictEq
-                | HostIntrinsic::Callback0
-                | HostIntrinsic::Callback1
-                | HostIntrinsic::Callback2
-                | HostIntrinsic::Callback3
-                | HostIntrinsic::Callback4
-                | HostIntrinsic::CallbackOnce
-                | HostIntrinsic::CallbackDisposable,
-            )) => true,
-            Some(Family::Host(HostIntrinsic::PropSet)) => {
-                args.first().is_some_and(|a| src_aliases.contains(a))
+        OpKind::Host { .. } => pure_identity_host_transfer_src(cx, op).is_some(),
+        OpKind::Call { args, semantic, .. } => {
+            if pure_identity_host_transfer_src(cx, op).is_some() {
+                return true;
             }
-            None => matches!(
-                semantic,
-                CallSemantic::Standard(
-                    StandardOperation::NativeStrAsStr
-                        | StandardOperation::StringAsStr
-                        | StandardOperation::StrLen
-                        | StandardOperation::NativeStrLen
-                        | StandardOperation::StringLen
-                        | StandardOperation::VecLen
-                        | StandardOperation::VecIsEmpty
-                        | StandardOperation::VecAsSlice
-                        | StandardOperation::NativeVecAsSlice
-                )
-            ),
-            _ => false,
-        },
+            match family(cx, op) {
+                Some(Family::Host(
+                    HostIntrinsic::Undefined
+                    | HostIntrinsic::Null
+                    | HostIntrinsic::Erase
+                    | HostIntrinsic::IsNull
+                    | HostIntrinsic::IsUndefined
+                    | HostIntrinsic::IsBoolean
+                    | HostIntrinsic::IsNumber
+                    | HostIntrinsic::IsString
+                    | HostIntrinsic::IsObject
+                    | HostIntrinsic::IsFunction
+                    | HostIntrinsic::Truthy
+                    | HostIntrinsic::StrictEq
+                    | HostIntrinsic::Callback0
+                    | HostIntrinsic::Callback1
+                    | HostIntrinsic::Callback2
+                    | HostIntrinsic::Callback3
+                    | HostIntrinsic::Callback4
+                    | HostIntrinsic::CallbackOnce
+                    | HostIntrinsic::CallbackDisposable,
+                )) => true,
+                Some(Family::Host(HostIntrinsic::PropSet)) => {
+                    args.first().is_some_and(|a| src_aliases.contains(a))
+                }
+                None => matches!(
+                    semantic,
+                    CallSemantic::Standard(
+                        StandardOperation::NativeStrAsStr
+                            | StandardOperation::StringAsStr
+                            | StandardOperation::StrLen
+                            | StandardOperation::NativeStrLen
+                            | StandardOperation::StringLen
+                            | StandardOperation::VecLen
+                            | StandardOperation::VecIsEmpty
+                            | StandardOperation::VecAsSlice
+                            | StandardOperation::NativeVecAsSlice
+                    )
+                ),
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
@@ -2694,8 +2762,119 @@ pub(super) fn committed_rcfree_types(cx: &JsCx<'_>) -> BTreeSet<TypeId> {
     out
 }
 
+/// Structural drop check extending `ty_effectively_needs_drop_for_heap` with committed native
+/// collections (`NativeMap`/`NativeSet`/`NativeBTreeMap`/`NativeBTreeSet`) and `Utf16StrPlan`
+/// `[u16]` containers so host callback `FinalizationRegistry` registration is elided whenever
+/// dropping `ty` is provably a no-op under all active link-time plans.
+fn ty_needs_observable_drop_in_cx(
+    cx: &JsCx<'_>,
+    ty: TypeId,
+    effective_heap: &crate::analysis::heap::HeapPlan,
+    committed_rcfree: &BTreeSet<TypeId>,
+) -> bool {
+    if !crate::analysis::heap::ty_effectively_needs_drop_for_heap(
+        cx.table,
+        ty,
+        effective_heap,
+        committed_rcfree,
+    ) {
+        return false;
+    }
+    let committed_collections = cx.plans.repr.committed_collections;
+    let utf16_enabled = cx.utf16_str_enabled();
+    if committed_collections.is_none_or(BTreeMap::is_empty) && !utf16_enabled {
+        return true;
+    }
+    let mut visited = BTreeSet::new();
+    let mut work = vec![ty];
+    while let Some(cur) = work.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        if !crate::analysis::heap::ty_effectively_needs_drop_for_heap(
+            cx.table,
+            cur,
+            effective_heap,
+            committed_rcfree,
+        ) {
+            continue;
+        }
+        if utf16_enabled
+            && (crate::analysis::utf16_str::is_u16_vec_ty(cx.table, cur)
+                || crate::analysis::utf16_str::is_u16_box_slice_ty(cx.table, cur)
+                || crate::analysis::utf16_str::is_u16_rc_slice_ty(cx.table, cur))
+        {
+            continue;
+        }
+        let peeled = cx.table.peeled(cur);
+        if let Some(kind) =
+            committed_collections.and_then(|cols| cols.get(&cur).or_else(|| cols.get(&peeled)))
+        {
+            let Some(TypeKind::Adt { args, .. }) = cx.table.get(peeled).map(|d| &d.kind) else {
+                return true;
+            };
+            let checked_args = match kind {
+                crate::lower::semantic_ops::map::NativeCollectionKind::BTreeMap
+                | crate::lower::semantic_ops::map::NativeCollectionKind::StdHashMap
+                | crate::lower::semantic_ops::map::NativeCollectionKind::HostHashMap => {
+                    if args.len() < 2 {
+                        return true;
+                    }
+                    &args[..2]
+                }
+                crate::lower::semantic_ops::map::NativeCollectionKind::StdHashSet => {
+                    if args.is_empty() {
+                        return true;
+                    }
+                    &args[..1]
+                }
+            };
+            work.extend(checked_args.iter().copied());
+            continue;
+        }
+        let Some(desc) = cx.table.get(cur) else {
+            return true;
+        };
+        // Global `Vec<T, Global>` under `native_vec` needs no observable Rust drop beyond its
+        // element type `T` (checked directly via final `HeapPlan::native_vec_enabled`).
+        if cx.plans.heap.native_vec_enabled()
+            && desc.candidate() == RepresentationCandidate::Vec
+            && desc.allocator() == mires_object::jir::types::AllocatorIdentity::Global
+        {
+            if let Some(elem) = crate::analysis::heap::global_vec_elem_ty(cx.table, peeled) {
+                work.push(elem);
+                continue;
+            }
+        }
+        if desc.layout.has_own_drop() {
+            return true;
+        }
+        match &desc.kind {
+            TypeKind::Tuple(elems) if !elems.is_empty() => work.extend(elems.iter().copied()),
+            TypeKind::Array { element, .. } | TypeKind::Slice(element) => work.push(*element),
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } if !fields.is_empty() => work.extend(fields.iter().map(|f| f.ty)),
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } if variants.iter().any(|v| !v.fields.is_empty()) => {
+                for v in variants {
+                    work.extend(v.fields.iter().map(|f| f.ty));
+                }
+            }
+            TypeKind::Closure { upvars, .. } if !upvars.is_empty() => {
+                work.extend(upvars.iter().copied());
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// Whether dropping a value of `ty` can execute any observable drop effect under the active
-/// `HeapPlan` and committed `rcfree` types.
+/// `HeapPlan`, committed `rcfree` types, committed native collections, and `Utf16StrPlan`.
 pub(super) fn needs_observable_drop(cx: &JsCx<'_>, ty: TypeId) -> bool {
     if !cx
         .table
@@ -2712,28 +2891,12 @@ pub(super) fn needs_observable_drop(cx: &JsCx<'_>, ty: TypeId) -> bool {
     } else {
         heap
     };
-    let empty = BTreeSet::new();
-    if !crate::analysis::heap::ty_effectively_needs_drop_for_heap(
-        cx.table,
-        ty,
-        effective_heap,
-        &empty,
-    ) {
-        return false;
-    }
-    if cx.plans.repr.rc_cell_ops.is_none() {
-        return true;
-    }
-    let committed_rcfree = committed_rcfree_types(cx);
-    if committed_rcfree.is_empty() {
-        return true;
-    }
-    crate::analysis::heap::ty_effectively_needs_drop_for_heap(
-        cx.table,
-        ty,
-        effective_heap,
-        &committed_rcfree,
-    )
+    let committed_rcfree = if cx.plans.repr.rc_cell_ops.is_some() {
+        committed_rcfree_types(cx)
+    } else {
+        BTreeSet::new()
+    };
+    ty_needs_observable_drop_in_cx(cx, ty, effective_heap, &committed_rcfree)
 }
 
 /// Whether `glue` is already proven to be a no-op drop function by active link-time plans.
@@ -2922,6 +3085,10 @@ fn field_proj_needs_observable_drop(
     !saw_edge || needs_drop
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "fail-closed value-level observable drop analysis across aggregates, unsizing, cells, and block params"
+)]
 fn val_needs_observable_drop(
     cx: &JsCx<'_>,
     ty: TypeId,
@@ -2931,15 +3098,10 @@ fn val_needs_observable_drop(
     seen_params: &mut BTreeSet<(ValueId, Option<(u32, u32)>)>,
     depth: u8,
 ) -> bool {
-    if !crate::analysis::heap::ty_effectively_needs_drop_for_heap(
-        cx.table,
-        ty,
-        effective_heap,
-        committed_rcfree,
-    ) {
+    if !ty_needs_observable_drop_in_cx(cx, ty, effective_heap, committed_rcfree) {
         return false;
     }
-    if depth >= 8 || !cx.table.is_freeze(ty) {
+    if depth >= 8 {
         return true;
     }
     for _ in 0..8 {
@@ -2956,6 +3118,68 @@ fn val_needs_observable_drop(
             } if *src != v => v = *src,
             _ => break,
         }
+    }
+    // Owned unmutated `Aggregate` (e.g., closure environment capturing a no-drop `!Freeze` field
+    // such as `Cell<u32>` or `RefCell<String>` alongside a `Freeze` `Box<dyn FnOnce()>`): inspect
+    // each field individually rather than rejecting the whole aggregate on sibling `!Freeze`.
+    if let Some(OpKind::Aggregate {
+        ty: agg_ty,
+        active_field: None,
+        fields,
+        ..
+    }) = cx.def_of(v).map(|d| &d.kind)
+    {
+        let peeled = cx.table.peeled(*agg_ty);
+        if let Some(desc) = cx.table.get(peeled) {
+            let supported_kind = matches!(
+                &desc.kind,
+                TypeKind::Tuple(_)
+                    | TypeKind::Closure { .. }
+                    | TypeKind::Adt {
+                        kind: AdtKind::Struct { .. } | AdtKind::Enum { .. },
+                        ..
+                    }
+            );
+            if supported_kind
+                && !desc.layout.has_own_drop()
+                && !desc.js.crosses_transparent_union
+                && ssa_value_is_unmutated(cx, v)
+                // Any `!Freeze` aggregate whose fields are all `Freeze` is an interior-mutability
+                // primitive (e.g. `UnsafeCell<T>`) whose payload can be swapped via `&self`, so
+                // fail closed unless `!Freeze` is strictly inherited from at least one `!Freeze`
+                // field. For every `!Freeze` field, check static type drop freedom only (never
+                // value-sensitive inspection of interior-mutable contents like `RefCell<Box<dyn>>`).
+                && fields
+                    .iter()
+                    .any(|&f| cx.ty_of(f).is_ok_and(|fty| !cx.table.is_freeze(fty)))
+            {
+                return fields.iter().any(|&f| {
+                    cx.ty_of(f).is_ok_and(|fty| {
+                        if !cx.table.is_freeze(fty) {
+                            ty_needs_observable_drop_in_cx(
+                                cx,
+                                fty,
+                                effective_heap,
+                                committed_rcfree,
+                            )
+                        } else {
+                            val_needs_observable_drop(
+                                cx,
+                                fty,
+                                f,
+                                effective_heap,
+                                committed_rcfree,
+                                seen_params,
+                                depth + 1,
+                            )
+                        }
+                    }) || cx.ty_of(f).is_err()
+                });
+            }
+        }
+    }
+    if !cx.table.is_freeze(ty) {
+        return true;
     }
     let Some(def) = cx.def_of(v) else {
         let Some((owner_bb, param_idx)) = find_non_entry_block_param(cx.func, v) else {
@@ -3147,6 +3371,25 @@ fn val_needs_observable_drop(
                         depth + 1,
                     )
                 })
+            })
+        }
+        OpKind::CellLoad(cell) if cell_is_write_once_non_cyclic(cx, *cell) => {
+            let single_store = cx.func.blocks.iter().find_map(|blk| {
+                blk.all_ops().find_map(|o| match o.kind {
+                    OpKind::CellStore { cell: c, v: init } if c == *cell => Some(init),
+                    _ => None,
+                })
+            });
+            single_store.is_none_or(|init| {
+                val_needs_observable_drop(
+                    cx,
+                    ty,
+                    init,
+                    effective_heap,
+                    committed_rcfree,
+                    seen_params,
+                    depth + 1,
+                )
             })
         }
         OpKind::Const(ConstTree::Variant { fields, .. }) if fields.is_empty() => {
@@ -3792,6 +4035,19 @@ enum ProjectedSharedPtr {
     },
 }
 
+/// Immutable slice/vec origin canonicalized for `BstrOutKey` CSE.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum CanonicalSliceBase {
+    /// Bound immutable `&[Elem]`, `&[Elem; N]`, or `&Vec<Elem>` SSA root.
+    Bound(ValueId),
+    /// Immutable `&[Elem]` or `&Vec<Elem>` field projected from a bound immutable `&Owner`.
+    FieldOfBound {
+        base: ValueId,
+        variant: Option<u32>,
+        field: u32,
+    },
+}
+
 /// Canonical identity of an immutable `&str` expression eligible for dominating `bstr_out` CSE.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum BstrOutKey {
@@ -3820,6 +4076,16 @@ enum BstrOutKey {
         field: Option<u32>,
         kind: BstrOutDerefKind,
     },
+    /// Immutable `&str` projected from an element of an immutable `&[Elem]` / `&Vec<Elem>` field
+    /// on a bound immutable `&Owner` (e.g. `self.fields[e].0`) at a bound `index`.
+    SharedFieldSliceElemStr {
+        base: ValueId,
+        variant: Option<u32>,
+        base_field: u32,
+        index: ValueId,
+        elem_field: Option<u32>,
+        kind: BstrOutDerefKind,
+    },
     /// Immutable `&str` (directly, via `String::as_str`, or via `Rc<str>::deref`) projected from
     /// an inlined pure `Field` / `Binary::Offset` / `Cast` shared-reference chain rooted at a
     /// bound, unmutated immutable SSA value.
@@ -3828,6 +4094,34 @@ enum BstrOutKey {
         field: Option<u32>,
         kind: BstrOutDerefKind,
     },
+}
+
+fn make_slice_elem_bstr_out_key(
+    slice_base: CanonicalSliceBase,
+    index: ValueId,
+    field: Option<u32>,
+    kind: BstrOutDerefKind,
+) -> BstrOutKey {
+    match slice_base {
+        CanonicalSliceBase::Bound(v) => BstrOutKey::SharedSliceElemStr {
+            slice_base: v,
+            index,
+            field,
+            kind,
+        },
+        CanonicalSliceBase::FieldOfBound {
+            base,
+            variant,
+            field: base_field,
+        } => BstrOutKey::SharedFieldSliceElemStr {
+            base,
+            variant,
+            base_field,
+            index,
+            elem_field: field,
+            kind,
+        },
+    }
 }
 
 /// Walks `Copy`/`Move`/`Cast::Subtype` hops to the canonical root SSA value.
@@ -4021,9 +4315,123 @@ fn type_field_is_freeze(
     }
 }
 
-/// If `slice_v` is a bound immutable `&[Elem]` (or inlined `NativeVecAsSlice`/`VecAsSlice` on a
-/// bound immutable `&Vec<Elem>`), returns `(canonical_slice_base, elem_ty)`.
-fn canonical_shared_slice_base(cx: &JsCx<'_>, slice_v: ValueId) -> Option<(ValueId, TypeId)> {
+/// Peels a shared reference `&F` (e.g. `&self.fields`) back to a `CanonicalSliceBase`, checking
+/// deep `FieldOfBound` before falling back to `Bound(v)` so two separately bound/inlined borrows
+/// of the same `Freeze` field canonicalize identically.
+fn canonical_slice_base_from_ref(cx: &JsCx<'_>, v: ValueId) -> Option<CanonicalSliceBase> {
+    let cur = canonical_shared_ref_root(cx, v);
+    if let Some(OpKind::BorrowView {
+        root: mires_jir_ssa::repr::Root::Value(owner),
+        path,
+        mutable: false,
+    }) = cx.def_of(cur).map(|d| &d.kind)
+    {
+        let owner_root = canonical_shared_ref_root(cx, *owner);
+        if is_bound_immutable_ssa_root(cx, owner_root) {
+            if let Ok(owner_ty) = cx.ty_of(owner_root) {
+                match path.as_slice() {
+                    [mires_jir_ssa::repr::Proj::Deref, mires_jir_ssa::repr::Proj::Field { field, .. }]
+                        if shared_ref_field_is_freeze(
+                            cx.table,
+                            cx.interns,
+                            owner_ty,
+                            Some(*field),
+                        ) =>
+                    {
+                        return Some(CanonicalSliceBase::FieldOfBound {
+                            base: owner_root,
+                            variant: None,
+                            field: *field,
+                        });
+                    }
+                    [mires_jir_ssa::repr::Proj::Deref, mires_jir_ssa::repr::Proj::Downcast { variant }, mires_jir_ssa::repr::Proj::Field { field, .. }]
+                        if shared_ref_field_is_freeze(cx.table, cx.interns, owner_ty, None) =>
+                    {
+                        return Some(CanonicalSliceBase::FieldOfBound {
+                            base: owner_root,
+                            variant: Some(*variant),
+                            field: *field,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if let Some(OpKind::Deref(ptr)) = cx.def_of(cur).map(|d| &d.kind) {
+        if let Some(base) = canonical_slice_base_from_ref(cx, *ptr) {
+            return Some(base);
+        }
+    }
+    if let Some(OpKind::Field {
+        base,
+        variant,
+        field,
+    }) = cx.def_of(cur).map(|d| &d.kind)
+    {
+        let b = canonical_shared_ref_root(cx, *base);
+        let owner_root_opt = match cx.def_of(b).map(|d| &d.kind) {
+            Some(OpKind::Deref(ptr)) => Some(canonical_shared_ref_root(cx, *ptr)),
+            _ if cx.ty_of(b).ok().is_some_and(|t| {
+                matches!(
+                    cx.table.get(cx.table.peeled(t)).map(|d| &d.kind),
+                    Some(TypeKind::Reference { mutable: false, .. })
+                )
+            }) =>
+            {
+                Some(b)
+            }
+            _ => None,
+        };
+        if let Some(owner_root) = owner_root_opt {
+            if is_bound_immutable_ssa_root(cx, owner_root) {
+                if let Ok(owner_ty) = cx.ty_of(owner_root) {
+                    let field_opt = if variant.is_some() {
+                        None
+                    } else {
+                        Some(*field)
+                    };
+                    if shared_ref_field_is_freeze(cx.table, cx.interns, owner_ty, field_opt) {
+                        return Some(CanonicalSliceBase::FieldOfBound {
+                            base: owner_root,
+                            variant: *variant,
+                            field: *field,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // Fail closed if `cur` is a shared reborrow of a mutable reference, raw pointer, or local cell
+    // (those borrows are lifetime-bounded and can be invalidated by subsequent mutations).
+    if let Some(OpKind::BorrowView { root, .. }) = cx.def_of(cur).map(|d| &d.kind) {
+        let backed_by_mut_or_cell = match root {
+            mires_jir_ssa::repr::Root::Cell(_) => true,
+            mires_jir_ssa::repr::Root::Value(owner) => {
+                let owner_root = canonical_shared_ref_root(cx, *owner);
+                cx.ty_of(owner_root).ok().is_none_or(|t| {
+                    matches!(
+                        cx.table.get(cx.table.peeled(t)).map(|d| &d.kind),
+                        Some(
+                            TypeKind::Reference { mutable: true, .. } | TypeKind::RawPointer { .. }
+                        )
+                    ) || !shared_ref_field_is_freeze(cx.table, cx.interns, t, None)
+                })
+            }
+        };
+        if backed_by_mut_or_cell {
+            return None;
+        }
+    }
+    is_bound_immutable_ssa_root(cx, cur).then_some(CanonicalSliceBase::Bound(cur))
+}
+
+/// If `slice_v` is an immutable `&[Elem]` (or `NativeVecAsSlice`/`VecAsSlice` on an immutable
+/// `&Vec<Elem>`, whether bound or inlined), returns `(canonical_slice_base, elem_ty)`.
+fn canonical_shared_slice_base(
+    cx: &JsCx<'_>,
+    slice_v: ValueId,
+) -> Option<(CanonicalSliceBase, TypeId)> {
     let cur = canonical_shared_ref_root(cx, slice_v);
     let ty = cx.ty_of(cur).ok()?;
     let TypeKind::Reference {
@@ -4038,9 +4446,8 @@ fn canonical_shared_slice_base(cx: &JsCx<'_>, slice_v: ValueId) -> Option<(Value
         TypeKind::Array { element, .. } => element,
         _ => return None,
     };
-    if is_bound_immutable_ssa_root(cx, cur) {
-        return Some((cur, elem_ty));
-    }
+    // Always peel `NativeVecAsSlice`/`VecAsSlice` BEFORE checking `is_bound_immutable_ssa_root`
+    // so two separately bound `as_slice()` calls on the same `&Vec<Elem>` share one key.
     if let Some(OpKind::Call {
         semantic:
             CallSemantic::Standard(StandardOperation::NativeVecAsSlice | StandardOperation::VecAsSlice),
@@ -4058,12 +4465,13 @@ fn canonical_shared_slice_base(cx: &JsCx<'_>, slice_v: ValueId) -> Option<(Value
                     pointee: vec_ty,
                 }) if crate::analysis::heap::global_vec_elem_ty(cx.table, *vec_ty) == Some(elem_ty)
             );
-            if is_shared_vec && is_bound_immutable_ssa_root(cx, vroot) {
-                return Some((vroot, elem_ty));
+            if is_shared_vec {
+                return canonical_slice_base_from_ref(cx, vroot).map(|base| (base, elem_ty));
             }
+            return None;
         }
     }
-    None
+    canonical_slice_base_from_ref(cx, cur).map(|base| (base, elem_ty))
 }
 
 /// Whether bound SSA value `root` is never mutated in place by `SetField`, `SetDiscriminant`,
@@ -4112,14 +4520,19 @@ fn canonical_projected_shared_ptr(cx: &JsCx<'_>, ptr_root: ValueId) -> Option<Pr
             )
         )
     };
-    let mut cur = ptr_root;
-    for step in 0..8 {
-        cur = canonical_shared_ref_root(cx, cur);
+    let bound_fallback = |cur: ValueId, step: usize| -> Option<ProjectedSharedPtr> {
         if step > 0 && is_bound_immutable_ssa_root(cx, cur) {
             let cur_ty = cx.ty_of(cur).ok()?;
             return is_immut_ptr_ty(cur_ty).then_some(ProjectedSharedPtr::Bound(cur));
         }
-        let def = cx.def_of(cur)?;
+        None
+    };
+    let mut cur = ptr_root;
+    for step in 0..8 {
+        cur = canonical_shared_ref_root(cx, cur);
+        let Some(def) = cx.def_of(cur) else {
+            return bound_fallback(cur, step);
+        };
         match &def.kind {
             OpKind::Field {
                 base,
@@ -4134,11 +4547,11 @@ fn canonical_projected_shared_ptr(cx: &JsCx<'_>, ptr_root: ValueId) -> Option<Pr
                         Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
                     )
                 {
-                    return None;
+                    return bound_fallback(cur, step);
                 }
                 if is_bound_immutable_ssa_root(cx, b) {
                     if !ssa_value_is_unmutated(cx, b) {
-                        return None;
+                        return bound_fallback(cur, step);
                     }
                     return Some(ProjectedSharedPtr::FieldOfBound {
                         base: b,
@@ -4163,7 +4576,7 @@ fn canonical_projected_shared_ptr(cx: &JsCx<'_>, ptr_root: ValueId) -> Option<Pr
                         }
                     }
                 }
-                return None;
+                return bound_fallback(cur, step);
             }
             OpKind::Cast {
                 kind: CastKind::Transmute | CastKind::PtrToPtr | CastKind::Subtype,
@@ -4172,7 +4585,7 @@ fn canonical_projected_shared_ptr(cx: &JsCx<'_>, ptr_root: ValueId) -> Option<Pr
                 ..
             } => {
                 if !is_immut_ptr_ty(*from) {
-                    return None;
+                    return bound_fallback(cur, step);
                 }
                 cur = *src;
             }
@@ -4182,10 +4595,43 @@ fn canonical_projected_shared_ptr(cx: &JsCx<'_>, ptr_root: ValueId) -> Option<Pr
                 r,
                 ..
             } => {
-                let l_root = canonical_copy_move_root(cx, *l);
+                // Peel pure immutable pointer casts (`&[T] -> *const T`, `NonNull<T> -> *const T`)
+                // and immutable `NativeVecAsPtr(&Vec<T>)` on `l` so two separate `slice.as_ptr().add(e)`
+                // chains share the same canonical `ptr_base`.
+                let mut l_root = canonical_shared_ref_root(cx, *l);
+                for _ in 0..4 {
+                    let Some(ldef) = cx.def_of(l_root) else {
+                        break;
+                    };
+                    match &ldef.kind {
+                        OpKind::Cast {
+                            kind: CastKind::Transmute | CastKind::PtrToPtr | CastKind::Subtype,
+                            v: src,
+                            from,
+                            ..
+                        } if is_immut_ptr_ty(*from) => {
+                            l_root = canonical_shared_ref_root(cx, *src);
+                        }
+                        OpKind::Call {
+                            semantic: CallSemantic::Standard(StandardOperation::NativeVecAsPtr),
+                            args,
+                            ..
+                        } if args.len() == 1
+                            && cx.ty_of(args[0]).ok().is_some_and(|t| {
+                                matches!(
+                                    cx.table.get(cx.table.peeled(t)).map(|d| &d.kind),
+                                    Some(TypeKind::Reference { mutable: false, .. })
+                                )
+                            }) =>
+                        {
+                            l_root = canonical_shared_ref_root(cx, args[0]);
+                        }
+                        _ => break,
+                    }
+                }
                 let l_ty = cx.ty_of(l_root).ok()?;
                 if !is_immut_ptr_ty(l_ty) || !is_bound_immutable_ssa_root(cx, l_root) {
-                    return None;
+                    return bound_fallback(cur, step);
                 }
                 let r_root = canonical_slice_index_root(cx, *r);
                 if is_bound_immutable_ssa_root(cx, r_root) {
@@ -4202,9 +4648,9 @@ fn canonical_projected_shared_ptr(cx: &JsCx<'_>, ptr_root: ValueId) -> Option<Pr
                         offset_bits: *bits,
                     });
                 }
-                return None;
+                return bound_fallback(cur, step);
             }
-            _ => return None,
+            _ => return bound_fallback(cur, step),
         }
     }
     None
@@ -4226,21 +4672,75 @@ fn canonical_bstr_out_key_from_shared_ref(
     {
         let base = canonical_shared_ref_root(cx, *b);
         match path.as_slice() {
-            [mires_jir_ssa::repr::Proj::Field { field, .. }]
+            [mires_jir_ssa::repr::Proj::Field { field, .. }] => {
+                if let Some(OpKind::Deref(inner_ptr)) = cx.def_of(base).map(|d| &d.kind) {
+                    let ptr_root = canonical_shared_ref_root(cx, *inner_ptr);
+                    if let Ok(ptr_ty) = cx.ty_of(ptr_root) {
+                        if shared_ref_field_is_freeze(cx.table, cx.interns, ptr_ty, Some(*field)) {
+                            if let Some(OpKind::BorrowView {
+                                root: mires_jir_ssa::repr::Root::Value(sl),
+                                path: inner_path,
+                                mutable: false,
+                            }) = cx.def_of(ptr_root).map(|d| &d.kind)
+                            {
+                                if let [mires_jir_ssa::repr::Proj::Deref, mires_jir_ssa::repr::Proj::Index(idx)] =
+                                    inner_path.as_slice()
+                                {
+                                    let idx_root = canonical_slice_index_root(cx, *idx);
+                                    if is_bound_immutable_ssa_root(cx, idx_root) {
+                                        if let Some((slice_base, elem_ty)) =
+                                            canonical_shared_slice_base(cx, *sl)
+                                        {
+                                            if type_field_is_freeze(
+                                                cx.table,
+                                                cx.interns,
+                                                elem_ty,
+                                                Some(*field),
+                                            ) {
+                                                return Some(make_slice_elem_bstr_out_key(
+                                                    slice_base,
+                                                    idx_root,
+                                                    Some(*field),
+                                                    kind,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(proj_ptr) = canonical_projected_shared_ptr(cx, ptr_root) {
+                                return Some(BstrOutKey::SharedProjectedPtrStr {
+                                    ptr: proj_ptr,
+                                    field: Some(*field),
+                                    kind,
+                                });
+                            }
+                            if is_bound_immutable_ssa_root(cx, ptr_root) {
+                                return Some(BstrOutKey::SharedFieldStr {
+                                    base: ptr_root,
+                                    variant: None,
+                                    field: *field,
+                                    kind,
+                                });
+                            }
+                        }
+                    }
+                }
                 if is_bound_immutable_ssa_root(cx, base)
                     && cx.ty_of(base).ok().is_some_and(|t| {
                         !matches!(
                             cx.table.get(cx.table.peeled(t)).map(|d| &d.kind),
                             Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
                         )
-                    }) =>
-            {
-                return Some(BstrOutKey::SharedFieldStr {
-                    base,
-                    variant: None,
-                    field: *field,
-                    kind,
-                });
+                    })
+                {
+                    return Some(BstrOutKey::SharedFieldStr {
+                        base,
+                        variant: None,
+                        field: *field,
+                        kind,
+                    });
+                }
             }
             [mires_jir_ssa::repr::Proj::Deref, mires_jir_ssa::repr::Proj::Downcast { variant }, mires_jir_ssa::repr::Proj::Field { field, .. }] =>
             {
@@ -4261,14 +4761,9 @@ fn canonical_bstr_out_key_from_shared_ref(
                 if !shared_ref_field_is_freeze(cx.table, cx.interns, base_ty, Some(*field)) {
                     return None;
                 }
-                if is_bound_immutable_ssa_root(cx, base) {
-                    return Some(BstrOutKey::SharedFieldStr {
-                        base,
-                        variant: None,
-                        field: *field,
-                        kind,
-                    });
-                }
+                // Check deeper immutable slice-element & projected-pointer origins BEFORE
+                // falling back to `is_bound_immutable_ssa_root(base)`, so two separately bound
+                // borrows of the same `slice[idx]` or `Offset(ptr, idx)` share one `BstrOutKey`.
                 if let Some(OpKind::BorrowView {
                     root: mires_jir_ssa::repr::Root::Value(sl),
                     path: inner_path,
@@ -4285,12 +4780,12 @@ fn canonical_bstr_out_key_from_shared_ref(
                             {
                                 if type_field_is_freeze(cx.table, cx.interns, elem_ty, Some(*field))
                                 {
-                                    return Some(BstrOutKey::SharedSliceElemStr {
+                                    return Some(make_slice_elem_bstr_out_key(
                                         slice_base,
-                                        index: idx_root,
-                                        field: Some(*field),
+                                        idx_root,
+                                        Some(*field),
                                         kind,
-                                    });
+                                    ));
                                 }
                             }
                         }
@@ -4303,18 +4798,23 @@ fn canonical_bstr_out_key_from_shared_ref(
                         kind,
                     });
                 }
+                if is_bound_immutable_ssa_root(cx, base) {
+                    return Some(BstrOutKey::SharedFieldStr {
+                        base,
+                        variant: None,
+                        field: *field,
+                        kind,
+                    });
+                }
             }
             [mires_jir_ssa::repr::Proj::Deref, mires_jir_ssa::repr::Proj::Index(idx)] => {
                 let idx_root = canonical_slice_index_root(cx, *idx);
                 if is_bound_immutable_ssa_root(cx, idx_root) {
                     if let Some((slice_base, elem_ty)) = canonical_shared_slice_base(cx, base) {
                         if type_field_is_freeze(cx.table, cx.interns, elem_ty, None) {
-                            return Some(BstrOutKey::SharedSliceElemStr {
-                                slice_base,
-                                index: idx_root,
-                                field: None,
-                                kind,
-                            });
+                            return Some(make_slice_elem_bstr_out_key(
+                                slice_base, idx_root, None, kind,
+                            ));
                         }
                     }
                 }
@@ -4325,21 +4825,18 @@ fn canonical_bstr_out_key_from_shared_ref(
                 if is_bound_immutable_ssa_root(cx, idx_root) {
                     if let Some((slice_base, elem_ty)) = canonical_shared_slice_base(cx, base) {
                         if type_field_is_freeze(cx.table, cx.interns, elem_ty, Some(*field)) {
-                            return Some(BstrOutKey::SharedSliceElemStr {
+                            return Some(make_slice_elem_bstr_out_key(
                                 slice_base,
-                                index: idx_root,
-                                field: Some(*field),
+                                idx_root,
+                                Some(*field),
                                 kind,
-                            });
+                            ));
                         }
                     }
                 }
             }
             _ => {}
         }
-    }
-    if is_bound_immutable_ssa_root(cx, ptr_ref) && kind != BstrOutDerefKind::DirectStr {
-        return Some(BstrOutKey::StrOfSharedDeref { ptr: ptr_ref, kind });
     }
     if cx
         .ty_of(ptr_ref)
@@ -4353,6 +4850,9 @@ fn canonical_bstr_out_key_from_shared_ref(
                 kind,
             });
         }
+    }
+    if is_bound_immutable_ssa_root(cx, ptr_ref) && kind != BstrOutDerefKind::DirectStr {
+        return Some(BstrOutKey::StrOfSharedDeref { ptr: ptr_ref, kind });
     }
     None
 }
@@ -4478,8 +4978,20 @@ fn canonical_bstr_out_key(cx: &JsCx<'_>, arg: ValueId) -> Option<BstrOutKey> {
                 field,
             } => {
                 let b = canonical_shared_ref_root(cx, *base);
-                if let Some(OpKind::Deref(ptr)) = cx.def_of(b).map(|d| &d.kind) {
-                    let ptr_root = canonical_shared_ref_root(cx, *ptr);
+                let ptr_root_opt = match cx.def_of(b).map(|d| &d.kind) {
+                    Some(OpKind::Deref(ptr)) => Some(canonical_shared_ref_root(cx, *ptr)),
+                    _ if cx.ty_of(b).ok().is_some_and(|t| {
+                        matches!(
+                            cx.table.get(cx.table.peeled(t)).map(|d| &d.kind),
+                            Some(TypeKind::Reference { mutable: false, .. })
+                        )
+                    }) =>
+                    {
+                        Some(b)
+                    }
+                    _ => None,
+                };
+                if let Some(ptr_root) = ptr_root_opt {
                     if let Ok(ptr_ty) = cx.ty_of(ptr_root) {
                         let field_opt = if variant.is_some() {
                             None
@@ -4487,14 +4999,9 @@ fn canonical_bstr_out_key(cx: &JsCx<'_>, arg: ValueId) -> Option<BstrOutKey> {
                             Some(*field)
                         };
                         if shared_ref_field_is_freeze(cx.table, cx.interns, ptr_ty, field_opt) {
-                            if is_bound_immutable_ssa_root(cx, ptr_root) {
-                                return Some(BstrOutKey::SharedFieldStr {
-                                    base: ptr_root,
-                                    variant: *variant,
-                                    field: *field,
-                                    kind: BstrOutDerefKind::DirectStr,
-                                });
-                            }
+                            // Peel slice-element and projected-pointer chains BEFORE falling back
+                            // to `is_bound_immutable_ssa_root(ptr_root)` so two separately bound
+                            // `&slice[e]` / `Offset(ptr, e)` reads share ONE `BstrOutKey`.
                             if variant.is_none() {
                                 if let Some(OpKind::BorrowView {
                                     root: mires_jir_ssa::repr::Root::Value(sl),
@@ -4516,12 +5023,12 @@ fn canonical_bstr_out_key(cx: &JsCx<'_>, arg: ValueId) -> Option<BstrOutKey> {
                                                     elem_ty,
                                                     Some(*field),
                                                 ) {
-                                                    return Some(BstrOutKey::SharedSliceElemStr {
+                                                    return Some(make_slice_elem_bstr_out_key(
                                                         slice_base,
-                                                        index: idx_root,
-                                                        field: Some(*field),
-                                                        kind: BstrOutDerefKind::DirectStr,
-                                                    });
+                                                        idx_root,
+                                                        Some(*field),
+                                                        BstrOutDerefKind::DirectStr,
+                                                    ));
                                                 }
                                             }
                                         }
@@ -4535,6 +5042,14 @@ fn canonical_bstr_out_key(cx: &JsCx<'_>, arg: ValueId) -> Option<BstrOutKey> {
                                         kind: BstrOutDerefKind::DirectStr,
                                     });
                                 }
+                            }
+                            if is_bound_immutable_ssa_root(cx, ptr_root) {
+                                return Some(BstrOutKey::SharedFieldStr {
+                                    base: ptr_root,
+                                    variant: *variant,
+                                    field: *field,
+                                    kind: BstrOutDerefKind::DirectStr,
+                                });
                             }
                         }
                     }
@@ -4616,6 +5131,29 @@ fn bstr_out_cse_temp_name(cx: &JsCx<'_>, key: BstrOutKey) -> String {
             field: Some(f),
             kind,
         } => format!("$boif{}_{}_{}_{}", kind_tag(kind), slice_base.0, index.0, f),
+        BstrOutKey::SharedFieldSliceElemStr {
+            base,
+            variant,
+            base_field,
+            index,
+            elem_field,
+            kind,
+        } => {
+            let v_tag = match variant {
+                Some(v) => format!("v{v}"),
+                None => String::from("n"),
+            };
+            let ef_tag = match elem_field {
+                Some(f) => format!("f{f}"),
+                None => String::new(),
+            };
+            format!(
+                "$bofs{}_{}_{v_tag}_{base_field}_{}_{ef_tag}",
+                kind_tag(kind),
+                base.0,
+                index.0
+            )
+        }
         BstrOutKey::SharedProjectedPtrStr { ptr, field, kind } => {
             let f_tag = match field {
                 Some(f) => format!("f{f}"),
@@ -13912,6 +14450,1291 @@ console.log("FAST_AST_MARKERS_OK");
         assert!(
             esc_js.contains("($c) =>") && !esc_js.contains("$t"),
             "escaping Callback0 in loop with inline no-drop env must snapshot directly without a dead $t temp:\n{esc_js}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests Wave 6 Task 4a/4b/4c/4d positive fast paths and fail-closed negative guards in host.rs"
+    )]
+    fn wave6_host_assign_identity_box_ref_drop_elision_and_bstr_cse() {
+        use mires_jir_ssa::repr::{BlockTarget, Proj, Root, SwitchCase};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::JsName;
+        use mires_object::jir::semantic::{BinaryOp, CastKind, ConstTree};
+        use mires_object::jir::types::{
+            FieldDescriptor, FieldKey, HeapAllocator, IntWidth, JsShape, NominalAbi,
+            PinnedBoundary, PointerForm, StructBoundaryKind, StructCandidate, StructMeta,
+        };
+        use std::collections::BTreeMap;
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::default();
+        let t_unit = TypeId(1);
+        let t_bool = TypeId(2);
+        let t_u32 = TypeId(3);
+        let t_js = TypeId(4);
+        let t_str = TypeId(5);
+        let t_ref_str = TypeId(6);
+        let t_box_u32 = TypeId(7);
+        let t_fn_rc_mut = TypeId(8);
+        let t_fn_str_eq = TypeId(9);
+        let t_fn_ord = TypeId(10);
+        let t_map_nodrop = TypeId(11);
+        let t_map_drop = TypeId(12);
+        let t_custom_drop = TypeId(13);
+        let t_cell_u32 = TypeId(14);
+        let t_cell_drop = TypeId(15);
+        let t_dyn_fn = TypeId(16);
+        let t_box_dyn = TypeId(17);
+        let t_concrete_fn = TypeId(18);
+        let t_box_concrete = TypeId(19);
+        let t_closure_ok = TypeId(20);
+        let t_closure_bad = TypeId(21);
+        let t_entry = TypeId(22);
+        let t_slice_entry = TypeId(23);
+        let t_ref_slice_entry = TypeId(24);
+        let t_mut_slice_entry = TypeId(25);
+        let t_ref_entry = TypeId(26);
+        let t_ptr_entry = TypeId(27);
+        let t_vec_entry = TypeId(28);
+        let t_ref_vec_entry = TypeId(29);
+        let t_owner = TypeId(30);
+        let t_ref_owner = TypeId(31);
+        let t_mut_owner = TypeId(32);
+
+        let mk_freeze = |mut d: TypeDescriptor| {
+            d.js.is_freeze = true;
+            d
+        };
+
+        interns.intern_type(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, NonZeroU64::new(1).unwrap()),
+            js: JsFacts {
+                is_freeze: true,
+                ..JsFacts::plain(t_unit)
+            },
+        });
+        interns.intern_type(mk_freeze(type_desc(t_bool, TypeKind::Bool, false, false)));
+        interns.intern_type(mk_freeze(type_desc(
+            t_u32,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            false,
+            false,
+        )));
+        interns.intern_type(mk_freeze(type_desc(
+            t_js,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            false,
+            false,
+        )));
+        interns.intern_type(mk_freeze(type_desc(t_str, TypeKind::Str, false, false)));
+        let mut d_ref_str = mk_freeze(type_desc(
+            t_ref_str,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_str,
+            },
+            false,
+            false,
+        ));
+        d_ref_str.js.shape = JsShape::Pointer(PointerForm::Str);
+        interns.intern_type(d_ref_str);
+
+        // --- 4a: Object.assign forwarding peels pure identity RawToJs/RawFromJs/OpaqueToJs/OpaqueFromJs ---
+        let s_obj = interns.intern_str(HostIntrinsic::ObjLit.section_name());
+        let s_pset = interns.intern_str(HostIntrinsic::PropSet.section_name());
+        let s_raw_to = interns.intern_str(HostIntrinsic::RawToJs.section_name());
+        let s_raw_from = interns.intern_str(HostIntrinsic::RawFromJs.section_name());
+        let s_opaque_to = interns.intern_str(HostIntrinsic::OpaqueToJs.section_name());
+        let s_opaque_from = interns.intern_str(HostIntrinsic::OpaqueFromJs.section_name());
+        let s_assign = interns.intern_str("ext_obj_assign");
+        let b_assign = interns.intern_bytes(b"3.c-.-.0,13.Object.assign");
+        let k_id = interns.intern_str("id");
+
+        #[derive(Clone, Copy)]
+        enum IdentityCase {
+            PureIdentityChain,
+            UnboxBoxHelperFailsClosed,
+            ZstTransferFailsClosed,
+        }
+        let run_4a = |case: IdentityCase| -> bool {
+            let mut b = FuncBuilder::new(
+                item(940),
+                Signature {
+                    arguments: vec![t_bool, t_js],
+                    result: t_js,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let p_cond = b.param(t_bool, NO_ORIGIN);
+            let p_val = b.param(t_js, NO_ORIGIN);
+            let e = FuncBuilder::ENTRY;
+            let bb_then = b.block();
+            let bb_else = b.block();
+            let bb_merge = b.block();
+            let mk_host = |h: u64,
+                           section: mires_object::jir::StrId,
+                           args: Vec<ValueId>,
+                           marker_def: DefinitionId| {
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(h),
+                        link_name: section,
+                    },
+                    args,
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section,
+                        def: marker_def,
+                        helpers: Vec::new(),
+                    }),
+                    track_caller: CallerLocation::None,
+                }
+            };
+            let target = b.op(e, mk_host(1, s_obj, Vec::new(), def(1)), t_js, NO_ORIGIN);
+            let temp = b.op(e, mk_host(2, s_obj, Vec::new(), def(2)), t_js, NO_ORIGIN);
+            let wrapped = match case {
+                IdentityCase::PureIdentityChain => {
+                    let w1 = b.op(e, mk_host(3, s_raw_to, vec![temp], def(3)), t_js, NO_ORIGIN);
+                    let w2 = b.op(e, mk_host(4, s_raw_from, vec![w1], def(4)), t_js, NO_ORIGIN);
+                    let w3 = b.op(
+                        e,
+                        mk_host(5, s_opaque_to, vec![w2], def(5)),
+                        t_js,
+                        NO_ORIGIN,
+                    );
+                    b.op(
+                        e,
+                        mk_host(6, s_opaque_from, vec![w3], def(6)),
+                        t_js,
+                        NO_ORIGIN,
+                    )
+                }
+                IdentityCase::UnboxBoxHelperFailsClosed => b.op(
+                    e,
+                    mk_host(
+                        3,
+                        s_raw_to,
+                        vec![temp],
+                        crate::lower::js::host_box::UnboxBoxMarker::NativeStringNew.def_id(),
+                    ),
+                    t_js,
+                    NO_ORIGIN,
+                ),
+                IdentityCase::ZstTransferFailsClosed => b.op(
+                    e,
+                    mk_host(3, s_raw_to, vec![temp], def(3)),
+                    t_unit,
+                    NO_ORIGIN,
+                ),
+            };
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: p_cond,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::bare(1, bb_then)],
+                    default: BlockTarget::bare(bb_else),
+                },
+            );
+            let k1 = b.op(
+                bb_then,
+                OpKind::Const(ConstTree::Str(k_id)),
+                t_ref_str,
+                NO_ORIGIN,
+            );
+            b.effect(
+                bb_then,
+                mk_host(7, s_pset, vec![wrapped, k1, p_val], def(7)),
+                NO_ORIGIN,
+            );
+            b.terminate(bb_then, RTerm::Goto(BlockTarget::bare(bb_merge)));
+            b.terminate(bb_else, RTerm::Goto(BlockTarget::bare(bb_merge)));
+            let assigned = b.op(
+                bb_merge,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(8),
+                        link_name: s_assign,
+                    },
+                    args: vec![target, wrapped],
+                    semantic: CallSemantic::Host(HostPayload::Extern(b_assign)),
+                    track_caller: CallerLocation::None,
+                },
+                t_js,
+                NO_ORIGIN,
+            );
+            b.terminate(bb_merge, RTerm::Return(Some(assigned)));
+            let func = b.finish();
+            let plan = Plan::default();
+            let opts = Opts::default().with_optimized();
+            let summary = empty_summary();
+            let plans = crate::lower::WholeProgramPlans::default();
+            let cx = JsCx::for_test(
+                &func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts,
+                &summary,
+                crate::lower::js::TestLowerConfig {
+                    plans: &plans,
+                    ..crate::lower::js::TestLowerConfig::default()
+                },
+            );
+            dead_temp_assign_target_for_obj_lit(&cx, temp).is_some()
+        };
+        assert!(
+            run_4a(IdentityCase::PureIdentityChain),
+            "4a: cross-block Object.assign forwarding must peel RawToJs/RawFromJs/OpaqueToJs/OpaqueFromJs"
+        );
+        assert!(
+            !run_4a(IdentityCase::UnboxBoxHelperFailsClosed),
+            "4a: RawToJs carrying UnboxBoxMarker MUST fail closed"
+        );
+        assert!(
+            !run_4a(IdentityCase::ZstTransferFailsClosed),
+            "4a: ZST RawToJs transfer MUST fail closed"
+        );
+
+        // --- 4b: streamlined BoxRef admits non-reentrant RefCellBorrowMut & StrEq, fails closed on ordinary ---
+        let s_box = interns.intern_str("HostBox");
+        interns.intern_type(TypeDescriptor {
+            id: t_box_u32,
+            name: Some(s_box),
+            kind: TypeKind::Adt {
+                def: def(10),
+                args: vec![t_u32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_box,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(t_box_u32),
+        });
+        for (ty, d) in [(t_fn_rc_mut, 11), (t_fn_str_eq, 12), (t_fn_ord, 13)] {
+            interns.intern_type(type_desc(
+                ty,
+                TypeKind::FnDef {
+                    def: def(d),
+                    sig: mires_object::jir::SigId(0),
+                    instance: None,
+                },
+                false,
+                false,
+            ));
+        }
+        let mut items = ItemIndex::new();
+        let rc_item = ItemId {
+            definition: def(11),
+            instantiation: t_fn_rc_mut.0,
+        };
+        items.insert(
+            rc_item,
+            ItemEntry {
+                name: "refcell_borrow_mut".to_owned(),
+                params: Some(1),
+                result: Some(t_u32),
+                arguments: vec![t_u32],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let str_eq_item = ItemId {
+            definition: def(12),
+            instantiation: t_fn_str_eq.0,
+        };
+        items.insert(
+            str_eq_item,
+            ItemEntry {
+                name: "str_eq_fn".to_owned(),
+                params: Some(1),
+                result: Some(t_bool),
+                arguments: vec![t_u32],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: Some(StandardOperation::StrEq),
+            },
+        );
+        let ord_item = ItemId {
+            definition: def(13),
+            instantiation: t_fn_ord.0,
+        };
+        items.insert(
+            ord_item,
+            ItemEntry {
+                name: "ordinary_user_fn".to_owned(),
+                params: Some(1),
+                result: Some(t_u32),
+                arguments: vec![t_u32],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let mut rc_cell_ops = BTreeMap::new();
+        rc_cell_ops.insert(
+            JsName::from("refcell_borrow_mut"),
+            crate::plan::rc_cell::RcCellInlineOp {
+                op: StandardOperation::RefCellBorrowMut,
+                payload_indirect: false,
+                payload_zst: false,
+                rc_payload: None,
+                rc_direct: false,
+                guard_direct: false,
+                lock_ok_repr: None,
+            },
+        );
+        let s_boxref = interns.intern_str(HostIntrinsic::BoxRef.section_name());
+        let run_4b = |fn_ty: TypeId| -> String {
+            let mut b = FuncBuilder::new(
+                item(941),
+                Signature {
+                    arguments: vec![t_box_u32, fn_ty],
+                    result: t_u32,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let p_cell = b.param(t_box_u32, NO_ORIGIN);
+            let p_fn = b.param(fn_ty, NO_ORIGIN);
+            let e = FuncBuilder::ENTRY;
+            let res = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(1),
+                        link_name: s_boxref,
+                    },
+                    args: vec![p_cell, p_fn],
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section: s_boxref,
+                        def: def(1),
+                        helpers: Vec::new(),
+                    }),
+                    track_caller: CallerLocation::None,
+                },
+                t_u32,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(res)));
+            let func = b.finish();
+            let mut plan = Plan::default();
+            plan.names.insert(p_cell, "c".to_owned());
+            plan.names.insert(p_fn, "f".to_owned());
+            let opts = Opts::default().with_optimized();
+            let summary = empty_summary();
+            let mut plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            plans.repr.rc_cell_ops = Some(&rc_cell_ops);
+            let mut cx = JsCx::for_test(
+                &func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts,
+                &summary,
+                crate::lower::js::TestLowerConfig {
+                    plans: &plans,
+                    ..crate::lower::js::TestLowerConfig::default()
+                },
+            );
+            match lower_call_lowered(&mut cx, &func.blocks[e].plain_ops[0]).expect("boxref") {
+                crate::lower::js::call::Lowered::Value(stmts, expr) => {
+                    let mut out = stmts
+                        .iter()
+                        .map(jsast::stmt_to_string)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    out.push_str(&jsast::expr_to_string(&expr));
+                    out
+                }
+                crate::lower::js::call::Lowered::Done(stmts) => stmts
+                    .iter()
+                    .map(jsast::stmt_to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => panic!("unexpected BoxRef lowering"),
+            }
+        };
+        let js_rc_mut = run_4b(t_fn_rc_mut);
+        assert!(
+            !js_rc_mut.contains("try") && !js_rc_mut.contains("$b +="),
+            "4b: RefCellBorrowMut BoxRef callee must streamline without try/catch or $b counter:\n{js_rc_mut}"
+        );
+        let js_str_eq = run_4b(t_fn_str_eq);
+        assert!(
+            !js_str_eq.contains("try") && !js_str_eq.contains("$b +="),
+            "4b: StrEq BoxRef callee must streamline without try/catch or $b counter:\n{js_str_eq}"
+        );
+        let js_ord = run_4b(t_fn_ord);
+        assert!(
+            js_ord.contains("try") && js_ord.contains("$b +="),
+            "4b: ordinary user BoxRef callee MUST fail closed to try/catch + $b counter:\n{js_ord}"
+        );
+
+        // --- 4c: FinalizationRegistry observable-drop elision ---
+        let s_map = interns.intern_str("BTreeMap");
+        let s_custom = interns.intern_str("CustomDrop");
+        let s_ucell = interns.intern_str("UnsafeCell");
+        let s_box_std = interns.intern_str("Box");
+        let mut d_custom = type_desc(
+            t_custom_drop,
+            TypeKind::Adt {
+                def: def(20),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_custom,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            true,
+            true,
+        );
+        d_custom.layout.drop = mires_object::jir::types::DropKind::Own;
+        interns.intern_type(d_custom);
+
+        let mk_map = |id: TypeId, val_ty: TypeId| TypeDescriptor {
+            id,
+            name: Some(s_map),
+            kind: TypeKind::Adt {
+                def: def(21),
+                args: vec![t_u32, val_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_map,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts {
+                drop: mires_object::jir::types::DropKind::Own,
+                ..LayoutFacts::sized(8, NonZeroU64::new(4).unwrap())
+            },
+            js: JsFacts {
+                is_indirect: true,
+                is_freeze: true,
+                ..JsFacts::plain(id)
+            },
+        };
+        interns.intern_type(mk_map(t_map_nodrop, t_u32));
+        interns.intern_type(mk_map(t_map_drop, t_custom_drop));
+
+        // !Freeze Cell<u32> (no drop) vs !Freeze UnsafeCell<CustomDrop> (droppable)
+        let mk_ucell = |id: TypeId, inner: TypeId, drop: bool| TypeDescriptor {
+            id,
+            name: Some(s_ucell),
+            kind: TypeKind::Adt {
+                def: def(22),
+                args: vec![inner],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_ucell,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: inner,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts {
+                drop: if drop {
+                    mires_object::jir::types::DropKind::Structural
+                } else {
+                    mires_object::jir::types::DropKind::None
+                },
+                ..LayoutFacts::sized(4, NonZeroU64::new(4).unwrap())
+            },
+            js: JsFacts {
+                is_indirect: true,
+                is_freeze: false,
+                ..JsFacts::plain(id)
+            },
+        };
+        interns.intern_type(mk_ucell(t_cell_u32, t_u32, false));
+        interns.intern_type(mk_ucell(t_cell_drop, t_custom_drop, true));
+
+        interns.intern_type(type_desc(
+            t_dyn_fn,
+            TypeKind::Dynamic {
+                principal: Some(def(23)),
+                auto: Vec::new(),
+            },
+            true,
+            true,
+        ));
+        let mk_box = |id: TypeId, inner: TypeId| {
+            let mut d = type_desc(
+                id,
+                TypeKind::Adt {
+                    def: def(24),
+                    args: vec![inner],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_box_std,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            boundary_kind: StructBoundaryKind::Box(HeapAllocator::Global),
+                            candidate: StructCandidate::Box(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                true,
+                true,
+            );
+            d.js.is_freeze = true;
+            d
+        };
+        interns.intern_type(mk_box(t_box_dyn, t_dyn_fn));
+        interns.intern_type(mk_freeze(type_desc(
+            t_concrete_fn,
+            TypeKind::Closure {
+                def: def(25),
+                upvars: vec![t_u32],
+                fn_pointer_shim: None,
+            },
+            true,
+            false,
+        )));
+        interns.intern_type(mk_box(t_box_concrete, t_concrete_fn));
+        interns.intern_type(TypeDescriptor {
+            id: t_closure_ok,
+            name: None,
+            kind: TypeKind::Closure {
+                def: def(26),
+                upvars: vec![t_cell_u32, t_box_dyn],
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts {
+                drop: mires_object::jir::types::DropKind::Structural,
+                ..LayoutFacts::sized(8, NonZeroU64::new(4).unwrap())
+            },
+            js: JsFacts {
+                is_indirect: true,
+                is_freeze: false,
+                ..JsFacts::plain(t_closure_ok)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_closure_bad,
+            name: None,
+            kind: TypeKind::Closure {
+                def: def(27),
+                upvars: vec![t_cell_drop, t_box_dyn],
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts {
+                drop: mires_object::jir::types::DropKind::Structural,
+                ..LayoutFacts::sized(8, NonZeroU64::new(4).unwrap())
+            },
+            js: JsFacts {
+                is_indirect: true,
+                is_freeze: false,
+                ..JsFacts::plain(t_closure_bad)
+            },
+        });
+
+        let mut committed = BTreeMap::new();
+        committed.insert(
+            t_map_nodrop,
+            crate::lower::semantic_ops::map::NativeCollectionKind::BTreeMap,
+        );
+        committed.insert(
+            t_map_drop,
+            crate::lower::semantic_ops::map::NativeCollectionKind::BTreeMap,
+        );
+
+        let mut b4c = FuncBuilder::new(
+            item(942),
+            Signature {
+                arguments: vec![t_cell_u32, t_cell_drop, t_box_concrete],
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+        );
+        let p_c_u32 = b4c.param(t_cell_u32, NO_ORIGIN);
+        let p_c_drop = b4c.param(t_cell_drop, NO_ORIGIN);
+        let p_box_conc = b4c.param(t_box_concrete, NO_ORIGIN);
+        let e4c = FuncBuilder::ENTRY;
+        let unsized_box = b4c.op(
+            e4c,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: p_box_conc,
+                from: t_box_concrete,
+                to: t_box_dyn,
+            },
+            t_box_dyn,
+            NO_ORIGIN,
+        );
+        let cell_box = b4c.cell(t_box_dyn, false, NO_ORIGIN);
+        b4c.effect(
+            e4c,
+            OpKind::CellStore {
+                cell: cell_box,
+                v: unsized_box,
+            },
+            NO_ORIGIN,
+        );
+        let loaded_box = b4c.op(e4c, OpKind::CellLoad(cell_box), t_box_dyn, NO_ORIGIN);
+        let agg_ok = b4c.op(
+            e4c,
+            OpKind::Aggregate {
+                ty: t_closure_ok,
+                variant: 0,
+                active_field: None,
+                fields: vec![p_c_u32, loaded_box],
+            },
+            t_closure_ok,
+            NO_ORIGIN,
+        );
+        let agg_bad = b4c.op(
+            e4c,
+            OpKind::Aggregate {
+                ty: t_closure_bad,
+                variant: 0,
+                active_field: None,
+                fields: vec![p_c_drop, loaded_box],
+            },
+            t_closure_bad,
+            NO_ORIGIN,
+        );
+        b4c.terminate(e4c, RTerm::Return(None));
+        let func4c = b4c.finish();
+        let plan4c = Plan::default();
+        let opts = Opts::default().with_optimized();
+        let summary = empty_summary();
+        let heap4c = crate::analysis::heap::HeapPlan::default()
+            .with_typed_heap_mode(crate::analysis::heap::TypedHeapMode::Unregistered)
+            .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None);
+        let mut plans4c = crate::lower::WholeProgramPlans {
+            heap: &heap4c,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        plans4c.repr.committed_collections = Some(&committed);
+        let cx4c = JsCx::for_test(
+            &func4c,
+            &plan4c,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans4c,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        assert!(
+            !needs_observable_drop(&cx4c, t_map_nodrop),
+            "4c: committed NativeBTreeMap<u32, u32> needs no observable drop"
+        );
+        assert!(
+            needs_observable_drop(&cx4c, t_map_drop),
+            "4c: committed NativeBTreeMap<u32, CustomDrop> MUST retain observable drop"
+        );
+        assert!(
+            !needs_observable_drop_val(&cx4c, t_box_dyn, Some(loaded_box)),
+            "4c: write-once non-cyclic CellLoad of concrete no-drop Box<dyn FnOnce()> needs no drop"
+        );
+        assert!(
+            !needs_observable_drop_val(&cx4c, t_closure_ok, Some(agg_ok)),
+            "4c: owned Aggregate with sibling no-drop !Freeze Cell<u32> + concrete no-drop Box<dyn> needs no drop"
+        );
+        assert!(
+            needs_observable_drop_val(&cx4c, t_closure_bad, Some(agg_bad)),
+            "4c: owned Aggregate with droppable !Freeze UnsafeCell<CustomDrop> MUST fail closed"
+        );
+
+        // --- 4d: BstrOutKey CSE across repeated BorrowView(Index), NativeVecAsSlice(&self.fields), Offset(Cast) ---
+        let s_entry = interns.intern_str("Entry");
+        let s_vec = interns.intern_str("Vec");
+        let s_owner = interns.intern_str("Owner");
+        let s_fields = interns.intern_str("fields");
+        interns.intern_type(TypeDescriptor {
+            id: t_entry,
+            name: Some(s_entry),
+            kind: TypeKind::Adt {
+                def: def(30),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_entry,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: t_ref_str,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                is_freeze: true,
+                ..JsFacts::plain(t_entry)
+            },
+        });
+        interns.intern_type(mk_freeze(type_desc(
+            t_slice_entry,
+            TypeKind::Slice(t_entry),
+            true,
+            false,
+        )));
+        interns.intern_type(mk_freeze(type_desc(
+            t_ref_slice_entry,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_slice_entry,
+            },
+            false,
+            false,
+        )));
+        interns.intern_type(mk_freeze(type_desc(
+            t_mut_slice_entry,
+            TypeKind::Reference {
+                mutable: true,
+                pointee: t_slice_entry,
+            },
+            false,
+            false,
+        )));
+        interns.intern_type(mk_freeze(type_desc(
+            t_ref_entry,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_entry,
+            },
+            false,
+            false,
+        )));
+        interns.intern_type(mk_freeze(type_desc(
+            t_ptr_entry,
+            TypeKind::RawPointer {
+                mutable: false,
+                pointee: t_entry,
+            },
+            false,
+            false,
+        )));
+        interns.intern_type(TypeDescriptor {
+            id: t_vec_entry,
+            name: Some(s_vec),
+            kind: TypeKind::Adt {
+                def: def(31),
+                args: vec![t_entry],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                is_freeze: true,
+                ..JsFacts::plain(t_vec_entry)
+            },
+        });
+        interns.intern_type(mk_freeze(type_desc(
+            t_ref_vec_entry,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_vec_entry,
+            },
+            false,
+            false,
+        )));
+        interns.intern_type(TypeDescriptor {
+            id: t_owner,
+            name: Some(s_owner),
+            kind: TypeKind::Adt {
+                def: def(32),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_owner,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_fields),
+                        ty: t_vec_entry,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                is_freeze: true,
+                ..JsFacts::plain(t_owner)
+            },
+        });
+        interns.intern_type(mk_freeze(type_desc(
+            t_ref_owner,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_owner,
+            },
+            false,
+            false,
+        )));
+        interns.intern_type(mk_freeze(type_desc(
+            t_mut_owner,
+            TypeKind::Reference {
+                mutable: true,
+                pointee: t_owner,
+            },
+            false,
+            false,
+        )));
+
+        let mut b4d = FuncBuilder::new(
+            item(943),
+            Signature {
+                arguments: vec![
+                    t_ref_slice_entry,
+                    t_mut_slice_entry,
+                    t_ref_owner,
+                    t_mut_owner,
+                    t_u32,
+                ],
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+        );
+        let p_sl = b4d.param(t_ref_slice_entry, NO_ORIGIN);
+        let p_mut_sl = b4d.param(t_mut_slice_entry, NO_ORIGIN);
+        let p_own = b4d.param(t_ref_owner, NO_ORIGIN);
+        let p_mut_own = b4d.param(t_mut_owner, NO_ORIGIN);
+        let p_idx = b4d.param(t_u32, NO_ORIGIN);
+        let e4d = FuncBuilder::ENTRY;
+
+        // (i) Two separately bound `BorrowView(p_sl, [Deref, Index(p_idx)])` -> `Field(0)`
+        let elem_a = b4d.op(
+            e4d,
+            OpKind::BorrowView {
+                root: Root::Value(p_sl),
+                path: vec![Proj::Deref, Proj::Index(p_idx)],
+                mutable: false,
+            },
+            t_ref_entry,
+            NO_ORIGIN,
+        );
+        let str_a = b4d.op(
+            e4d,
+            OpKind::Field {
+                base: elem_a,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+        let elem_b = b4d.op(
+            e4d,
+            OpKind::BorrowView {
+                root: Root::Value(p_sl),
+                path: vec![Proj::Deref, Proj::Index(p_idx)],
+                mutable: false,
+            },
+            t_ref_entry,
+            NO_ORIGIN,
+        );
+        let str_b = b4d.op(
+            e4d,
+            OpKind::Field {
+                base: elem_b,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+
+        let s_vec_as_slice = interns.intern_str("vec_as_slice");
+        // (ii) Two separately bound `NativeVecAsSlice(&p_own.fields)` -> `Index(p_idx)` -> `Field(0)`
+        let vec_ref_a = b4d.op(
+            e4d,
+            OpKind::BorrowView {
+                root: Root::Value(p_own),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t_vec_entry,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_vec_entry,
+            NO_ORIGIN,
+        );
+        let sl_field_a = b4d.op(
+            e4d,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(40),
+                    link_name: s_vec_as_slice,
+                },
+                args: vec![vec_ref_a],
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+                track_caller: CallerLocation::None,
+            },
+            t_ref_slice_entry,
+            NO_ORIGIN,
+        );
+        let f_elem_a = b4d.op(
+            e4d,
+            OpKind::BorrowView {
+                root: Root::Value(sl_field_a),
+                path: vec![Proj::Deref, Proj::Index(p_idx)],
+                mutable: false,
+            },
+            t_ref_entry,
+            NO_ORIGIN,
+        );
+        let f_str_a = b4d.op(
+            e4d,
+            OpKind::Field {
+                base: f_elem_a,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+        let vec_ref_b = b4d.op(
+            e4d,
+            OpKind::BorrowView {
+                root: Root::Value(p_own),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t_vec_entry,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_vec_entry,
+            NO_ORIGIN,
+        );
+        let sl_field_b = b4d.op(
+            e4d,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(40),
+                    link_name: s_vec_as_slice,
+                },
+                args: vec![vec_ref_b],
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+                track_caller: CallerLocation::None,
+            },
+            t_ref_slice_entry,
+            NO_ORIGIN,
+        );
+        let f_elem_b = b4d.op(
+            e4d,
+            OpKind::BorrowView {
+                root: Root::Value(sl_field_b),
+                path: vec![Proj::Deref, Proj::Index(p_idx)],
+                mutable: false,
+            },
+            t_ref_entry,
+            NO_ORIGIN,
+        );
+        let f_str_b = b4d.op(
+            e4d,
+            OpKind::Field {
+                base: f_elem_b,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+
+        // (iii) Two `Offset(Cast(&[Entry] -> *const Entry), p_idx)` -> `Field(0)`
+        let ptr_a = b4d.op(
+            e4d,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: p_sl,
+                from: t_ref_slice_entry,
+                to: t_ptr_entry,
+            },
+            t_ptr_entry,
+            NO_ORIGIN,
+        );
+        let off_a = b4d.op(
+            e4d,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: ptr_a,
+                r: p_idx,
+                ty: t_ptr_entry,
+            },
+            t_ptr_entry,
+            NO_ORIGIN,
+        );
+        let ref_off_a = b4d.op(
+            e4d,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: off_a,
+                from: t_ptr_entry,
+                to: t_ref_entry,
+            },
+            t_ref_entry,
+            NO_ORIGIN,
+        );
+        let off_str_a = b4d.op(
+            e4d,
+            OpKind::Field {
+                base: ref_off_a,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+        let ptr_b = b4d.op(
+            e4d,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: p_sl,
+                from: t_ref_slice_entry,
+                to: t_ptr_entry,
+            },
+            t_ptr_entry,
+            NO_ORIGIN,
+        );
+        let off_b = b4d.op(
+            e4d,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: ptr_b,
+                r: p_idx,
+                ty: t_ptr_entry,
+            },
+            t_ptr_entry,
+            NO_ORIGIN,
+        );
+        let ref_off_b = b4d.op(
+            e4d,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: off_b,
+                from: t_ptr_entry,
+                to: t_ref_entry,
+            },
+            t_ref_entry,
+            NO_ORIGIN,
+        );
+        let off_str_b = b4d.op(
+            e4d,
+            OpKind::Field {
+                base: ref_off_b,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+
+        // (iv) Fail-closed negatives: `&mut [Entry]` and `&mut Owner`
+        let mut_elem = b4d.op(
+            e4d,
+            OpKind::BorrowView {
+                root: Root::Value(p_mut_sl),
+                path: vec![Proj::Deref, Proj::Index(p_idx)],
+                mutable: false,
+            },
+            t_ref_entry,
+            NO_ORIGIN,
+        );
+        let mut_str = b4d.op(
+            e4d,
+            OpKind::Field {
+                base: mut_elem,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+        let mut_vec_ref = b4d.op(
+            e4d,
+            OpKind::BorrowView {
+                root: Root::Value(p_mut_own),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t_vec_entry,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_vec_entry,
+            NO_ORIGIN,
+        );
+        let mut_sl_field = b4d.op(
+            e4d,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(40),
+                    link_name: s_vec_as_slice,
+                },
+                args: vec![mut_vec_ref],
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+                track_caller: CallerLocation::None,
+            },
+            t_ref_slice_entry,
+            NO_ORIGIN,
+        );
+        let mut_f_elem = b4d.op(
+            e4d,
+            OpKind::BorrowView {
+                root: Root::Value(mut_sl_field),
+                path: vec![Proj::Deref, Proj::Index(p_idx)],
+                mutable: false,
+            },
+            t_ref_entry,
+            NO_ORIGIN,
+        );
+        let mut_f_str = b4d.op(
+            e4d,
+            OpKind::Field {
+                base: mut_f_elem,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+
+        b4d.terminate(e4d, RTerm::Return(None));
+        let func4d = b4d.finish();
+        let mut plan4d = Plan::default();
+        // Bind `str_a`, `str_b`, `f_str_a`, `f_str_b`, `off_str_a`, `off_str_b`, `elem_a`, `elem_b`
+        // (simulating real JS temp bindings like `O = i[e][0]; ... p = i[e][0]`).
+        for (v, name) in [
+            (p_sl, "sl"),
+            (p_mut_sl, "msl"),
+            (p_own, "own"),
+            (p_mut_own, "mown"),
+            (p_idx, "e"),
+            (elem_a, "ea"),
+            (elem_b, "eb"),
+            (str_a, "O"),
+            (str_b, "p"),
+            (sl_field_a, "sfa"),
+            (sl_field_b, "sfb"),
+            (f_elem_a, "fea"),
+            (f_elem_b, "feb"),
+            (f_str_a, "fO"),
+            (f_str_b, "fp"),
+            (off_str_a, "oO"),
+            (off_str_b, "op"),
+            (mut_str, "mO"),
+            (mut_f_str, "mfO"),
+        ] {
+            plan4d.names.insert(v, name.to_owned());
+        }
+        let plans4d = crate::lower::WholeProgramPlans::default();
+        let cx4d = JsCx::for_test(
+            &func4d,
+            &plan4d,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans4d,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let ka = canonical_bstr_out_key(&cx4d, str_a);
+        let kb = canonical_bstr_out_key(&cx4d, str_b);
+        assert!(
+            matches!(ka, Some(BstrOutKey::SharedSliceElemStr { slice_base, index, field: Some(0), .. }) if slice_base == p_sl && index == p_idx)
+                && ka == kb,
+            "4d: two bound BorrowView(sl, [Deref, Index(e)]) -> Field(0) reads must share ONE SharedSliceElemStr key: ka={ka:?}, kb={kb:?}"
+        );
+        let fka = canonical_bstr_out_key(&cx4d, f_str_a);
+        let fkb = canonical_bstr_out_key(&cx4d, f_str_b);
+        assert!(
+            matches!(fka, Some(BstrOutKey::SharedFieldSliceElemStr { base, base_field: 0, index, elem_field: Some(0), .. }) if base == p_own && index == p_idx)
+                && fka == fkb,
+            "4d: two bound NativeVecAsSlice(&self.fields) -> Index(e) -> Field(0) reads must share ONE SharedFieldSliceElemStr key: fka={fka:?}, fkb={fkb:?}"
+        );
+        let oka = canonical_bstr_out_key(&cx4d, off_str_a);
+        let okb = canonical_bstr_out_key(&cx4d, off_str_b);
+        assert!(
+            matches!(oka, Some(BstrOutKey::SharedProjectedPtrStr { ptr: ProjectedSharedPtr::OffsetBound { ptr_base, offset }, field: Some(0), .. }) if ptr_base == p_sl && offset == p_idx)
+                && oka == okb,
+            "4d: two bound Offset(Cast(sl), e) -> Field(0) reads must share ONE SharedProjectedPtrStr key: oka={oka:?}, okb={okb:?}"
+        );
+        let mka = canonical_bstr_out_key(&cx4d, mut_str);
+        assert!(
+            !matches!(
+                mka,
+                Some(
+                    BstrOutKey::SharedSliceElemStr { .. }
+                        | BstrOutKey::SharedFieldSliceElemStr { .. }
+                        | BstrOutKey::SharedProjectedPtrStr { .. }
+                )
+            ),
+            "4d: &mut [Entry] MUST fail closed and not collapse to a shared slice key: {mka:?}"
+        );
+        let mfka = canonical_bstr_out_key(&cx4d, mut_f_str);
+        assert!(
+            !matches!(
+                mfka,
+                Some(
+                    BstrOutKey::SharedSliceElemStr { .. }
+                        | BstrOutKey::SharedFieldSliceElemStr { .. }
+                        | BstrOutKey::SharedProjectedPtrStr { .. }
+                )
+            ),
+            "4d: &mut Owner.fields MUST fail closed and not collapse to a shared field-slice key: {mfka:?}"
         );
     }
 }

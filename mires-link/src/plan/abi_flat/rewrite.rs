@@ -16,9 +16,10 @@ use crate::opt::dynamic_witness::{
 
 use super::plan::AbiPlan;
 use super::shapes::{
-    default_const_tree, is_direct_rc_ty, is_flattenable_scalar, is_thin_indirect_ref_ty,
-    mut_enum_shape, store_view_ty, ClosureNode, FlatParamKind, FlatResultKind, FlatReturnModeRef,
-    FlatSig, MutEnumShape, OptDirectRefShape, ParamAccess, ScalarRefAccess,
+    default_const_tree, find_direct_rc_ty, is_direct_rc_ty, is_flattenable_scalar,
+    is_thin_indirect_ref_ty, mut_enum_shape, store_view_ty, ClosureNode, FlatParamKind,
+    FlatResultKind, FlatReturnModeRef, FlatSig, MutEnumShape, OptDirectRefShape, ParamAccess,
+    ScalarRefAccess,
 };
 
 struct MutEnumEntry {
@@ -1871,189 +1872,319 @@ pub(super) fn unbox_scalar_ref_cells(func: &mut Func, types: &TypeTable) {
     let mut dead_views: BTreeSet<ValueId> = BTreeSet::new();
     let cell_ids: Vec<CellId> = func.cells.indices().collect();
     for cell_id in cell_ids {
-        let cell = func.cells[cell_id];
-        if !cell.boxed
-            || !(is_flattenable_scalar(types, cell.ty)
-                || is_thin_indirect_ref_ty(types, cell.ty)
-                || is_direct_rc_ty(types, cell.ty))
-        {
-            continue;
+        try_unbox_scalar_ref_cell(func, types, cell_id, &mut dead_views);
+    }
+
+    fold_pure_reborrow_derefs(func, types, &mut dead_views);
+    crate::lower::ssa::compact_values(func, &dead_views);
+}
+
+fn try_unbox_scalar_ref_cell(
+    func: &mut Func,
+    types: &TypeTable,
+    cell_id: CellId,
+    dead_views: &mut BTreeSet<ValueId>,
+) {
+    let cell = func.cells[cell_id];
+    if !cell.boxed
+        || !(is_flattenable_scalar(types, cell.ty)
+            || is_thin_indirect_ref_ty(types, cell.ty)
+            || is_direct_rc_ty(types, cell.ty))
+    {
+        return;
+    }
+    let transparent_rc_field: Option<(u32, TypeId)> = find_direct_rc_ty(types, cell.ty)
+        .filter(|&rc_ty| rc_ty != cell.ty)
+        .and_then(|rc_ty| {
+            let tf = types.transparent_field(cell.ty)?;
+            (find_direct_rc_ty(types, tf.ty) == Some(rc_ty)).then_some((tf.field.0, tf.ty))
+        });
+    let Some((views, rc_field_views)) =
+        collect_scalar_ref_cell_views(func, cell_id, transparent_rc_field)
+    else {
+        return;
+    };
+    if !scalar_ref_cell_uses_ok(func, &views, &rc_field_views, transparent_rc_field) {
+        return;
+    }
+
+    func.cells[cell_id].boxed = false;
+    for block in &mut func.blocks {
+        let mut new_ops = Vec::with_capacity(block.plain_ops.len());
+        for mut op in std::mem::take(&mut block.plain_ops) {
+            if let Some(r) = op
+                .result
+                .filter(|r| views.contains(r) || rc_field_views.contains(r))
+            {
+                dead_views.insert(r);
+                continue;
+            }
+            if matches!(
+                &op.kind,
+                OpKind::Drop {
+                    root: Root::Value(ptr),
+                    path,
+                    glue: crate::jir::semantic::DropGlue::None,
+                } if (views.contains(ptr) || rc_field_views.contains(ptr)) && path.is_empty()
+            ) {
+                continue;
+            }
+            match &op.kind {
+                OpKind::Deref(ptr) if views.contains(ptr) => {
+                    op.kind = OpKind::CellLoad(cell_id);
+                }
+                OpKind::Deref(ptr) if rc_field_views.contains(ptr) => {
+                    let (f_idx, _) = transparent_rc_field
+                        .expect("rc_field_views only populated when transparent_rc_field is Some");
+                    let tmp = func.values.push(ValueDef {
+                        ty: cell.ty,
+                        carrier: Carrier::Baseline,
+                        origin: op.origin,
+                    });
+                    new_ops.push(Op {
+                        result: Some(tmp),
+                        origin: op.origin,
+                        kind: OpKind::CellLoad(cell_id),
+                    });
+                    op.kind = OpKind::Field {
+                        base: tmp,
+                        variant: None,
+                        field: f_idx,
+                    };
+                }
+                OpKind::StoreThrough { ptr, v } if views.contains(ptr) => {
+                    op.kind = OpKind::CellStore {
+                        cell: cell_id,
+                        v: *v,
+                    };
+                }
+                _ => {}
+            }
+            new_ops.push(op);
         }
-        let mut views = BTreeSet::new();
-        let mut cell_ok = true;
+        block.plain_ops = new_ops;
+    }
+}
+
+fn collect_scalar_ref_cell_views(
+    func: &Func,
+    cell_id: CellId,
+    transparent_rc_field: Option<(u32, TypeId)>,
+) -> Option<(BTreeSet<ValueId>, BTreeSet<ValueId>)> {
+    let mut views = BTreeSet::new();
+    let mut rc_field_views = BTreeSet::new();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    path,
+                    mutable,
+                } if *c == cell_id => {
+                    if path.is_empty() {
+                        views.insert(op.result?);
+                    } else if !*mutable
+                        && transparent_rc_field.is_some_and(|(f_idx, f_ty)| {
+                            matches!(
+                                path.as_slice(),
+                                [Proj::Field { field, ty }] if *field == f_idx && *ty == f_ty
+                            )
+                        })
+                    {
+                        rc_field_views.insert(op.result?);
+                    } else {
+                        return None;
+                    }
+                }
+                OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                }
+                | OpKind::Drop {
+                    root: Root::Cell(c),
+                    ..
+                } if *c == cell_id => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+    }
+    if views.is_empty() && rc_field_views.is_empty() {
+        return None;
+    }
+    loop {
+        let before = views.len() + rc_field_views.len();
         for block in &func.blocks {
             for op in block.all_ops() {
                 match &op.kind {
-                    OpKind::BorrowView {
-                        root: Root::Cell(c),
-                        path,
-                        ..
-                    } if *c == cell_id => {
-                        if !path.is_empty() {
-                            cell_ok = false;
-                            break;
-                        }
+                    OpKind::Copy(src) | OpKind::Move(src) if views.contains(src) => {
                         if let Some(result) = op.result {
                             views.insert(result);
-                        } else {
-                            cell_ok = false;
-                            break;
                         }
-                    }
-                    OpKind::RawView {
-                        root: Root::Cell(c),
-                        ..
-                    }
-                    | OpKind::Drop {
-                        root: Root::Cell(c),
-                        ..
-                    } if *c == cell_id => {
-                        cell_ok = false;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            if !cell_ok {
-                break;
-            }
-        }
-        if !cell_ok || views.is_empty() {
-            continue;
-        }
-        loop {
-            let before = views.len();
-            for block in &func.blocks {
-                for op in block.all_ops() {
-                    match &op.kind {
-                        OpKind::Copy(src) | OpKind::Move(src) if views.contains(src) => {
-                            if let Some(result) = op.result {
-                                views.insert(result);
-                            }
-                        }
-                        OpKind::Cast {
-                            kind: CastKind::Subtype,
-                            v: src,
-                            ..
-                        } if views.contains(src) => {
-                            if let Some(result) = op.result {
-                                views.insert(result);
-                            }
-                        }
-                        OpKind::BorrowView {
-                            root: Root::Value(src),
-                            path,
-                            ..
-                        } if views.contains(src) && path.as_slice() == [Proj::Deref] => {
-                            if let Some(result) = op.result {
-                                views.insert(result);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if views.len() == before {
-                break;
-            }
-        }
-
-        let mut uses_ok = true;
-        for block in &func.blocks {
-            if block.term.uses().iter().any(|u| views.contains(u)) {
-                uses_ok = false;
-                break;
-            }
-            for op in block.all_ops() {
-                let uses_view = op.kind.uses().iter().any(|u| views.contains(u));
-                if !uses_view {
-                    continue;
-                }
-                let allowed = match &op.kind {
-                    OpKind::Deref(ptr) if views.contains(ptr) => true,
-                    OpKind::StoreThrough { ptr, v }
-                        if views.contains(ptr) && !views.contains(v) =>
-                    {
-                        true
-                    }
-                    OpKind::Copy(src) | OpKind::Move(src)
-                        if views.contains(src) && op.result.is_some() =>
-                    {
-                        true
                     }
                     OpKind::Cast {
                         kind: CastKind::Subtype,
                         v: src,
                         ..
-                    } if views.contains(src) && op.result.is_some() => true,
+                    } if views.contains(src) => {
+                        if let Some(result) = op.result {
+                            views.insert(result);
+                        }
+                    }
                     OpKind::BorrowView {
                         root: Root::Value(src),
                         path,
+                        mutable,
+                    } if views.contains(src) => {
+                        if path.as_slice() == [Proj::Deref] {
+                            if let Some(result) = op.result {
+                                views.insert(result);
+                            }
+                        } else if !*mutable
+                            && transparent_rc_field.is_some_and(|(f_idx, f_ty)| {
+                                matches!(
+                                    path.as_slice(),
+                                    [Proj::Deref, Proj::Field { field, ty }]
+                                        if *field == f_idx && *ty == f_ty
+                                )
+                            })
+                        {
+                            if let Some(result) = op.result {
+                                rc_field_views.insert(result);
+                            }
+                        }
+                    }
+                    OpKind::Copy(src) | OpKind::Move(src) if rc_field_views.contains(src) => {
+                        if let Some(result) = op.result {
+                            rc_field_views.insert(result);
+                        }
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: src,
                         ..
-                    } if views.contains(src)
-                        && path.as_slice() == [Proj::Deref]
-                        && op.result.is_some() =>
-                    {
-                        true
+                    } if rc_field_views.contains(src) => {
+                        if let Some(result) = op.result {
+                            rc_field_views.insert(result);
+                        }
                     }
-                    OpKind::Drop {
-                        root: Root::Value(ptr),
+                    OpKind::BorrowView {
+                        root: Root::Value(src),
                         path,
-                        glue: crate::jir::semantic::DropGlue::None,
-                    } if views.contains(ptr) && path.is_empty() => true,
-                    _ => false,
-                };
-                if !allowed {
-                    uses_ok = false;
-                    break;
-                }
-            }
-            if !uses_ok {
-                break;
-            }
-        }
-        if !uses_ok {
-            continue;
-        }
-
-        func.cells[cell_id].boxed = false;
-        for block in &mut func.blocks {
-            let mut new_ops = Vec::with_capacity(block.plain_ops.len());
-            for mut op in std::mem::take(&mut block.plain_ops) {
-                if let Some(r) = op.result.filter(|r| views.contains(r)) {
-                    dead_views.insert(r);
-                    continue;
-                }
-                if matches!(
-                    &op.kind,
-                    OpKind::Drop {
-                        root: Root::Value(ptr),
-                        path,
-                        glue: crate::jir::semantic::DropGlue::None,
-                    } if views.contains(ptr) && path.is_empty()
-                ) {
-                    continue;
-                }
-                match &op.kind {
-                    OpKind::Deref(ptr) if views.contains(ptr) => {
-                        op.kind = OpKind::CellLoad(cell_id);
-                    }
-                    OpKind::StoreThrough { ptr, v } if views.contains(ptr) => {
-                        op.kind = OpKind::CellStore {
-                            cell: cell_id,
-                            v: *v,
-                        };
+                        mutable: false,
+                    } if rc_field_views.contains(src) && path.as_slice() == [Proj::Deref] => {
+                        if let Some(result) = op.result {
+                            rc_field_views.insert(result);
+                        }
                     }
                     _ => {}
                 }
-                new_ops.push(op);
             }
-            block.plain_ops = new_ops;
+        }
+        if views.len() + rc_field_views.len() == before {
+            break;
         }
     }
+    if views.iter().any(|v| rc_field_views.contains(v)) {
+        return None;
+    }
+    Some((views, rc_field_views))
+}
 
-    fold_pure_reborrow_derefs(func, types, &mut dead_views);
-    crate::lower::ssa::compact_values(func, &dead_views);
+fn scalar_ref_cell_uses_ok(
+    func: &Func,
+    views: &BTreeSet<ValueId>,
+    rc_field_views: &BTreeSet<ValueId>,
+    transparent_rc_field: Option<(u32, TypeId)>,
+) -> bool {
+    for block in &func.blocks {
+        if block
+            .term
+            .uses()
+            .iter()
+            .any(|u| views.contains(u) || rc_field_views.contains(u))
+        {
+            return false;
+        }
+        for op in block.all_ops() {
+            let uses_view = op
+                .kind
+                .uses()
+                .iter()
+                .any(|u| views.contains(u) || rc_field_views.contains(u));
+            if !uses_view {
+                continue;
+            }
+            let allowed = match &op.kind {
+                OpKind::Deref(ptr) if views.contains(ptr) => true,
+                OpKind::Deref(ptr) if rc_field_views.contains(ptr) => transparent_rc_field
+                    .is_some_and(|(_, f_ty)| {
+                        op.result.is_some_and(|res| {
+                            func.values[res].ty == f_ty
+                                && func.values[res].carrier == Carrier::Baseline
+                        })
+                    }),
+                OpKind::StoreThrough { ptr, v }
+                    if views.contains(ptr) && !views.contains(v) && !rc_field_views.contains(v) =>
+                {
+                    true
+                }
+                OpKind::Copy(src) | OpKind::Move(src)
+                    if (views.contains(src) || rc_field_views.contains(src))
+                        && op.result.is_some() =>
+                {
+                    true
+                }
+                OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    ..
+                } if (views.contains(src) || rc_field_views.contains(src))
+                    && op.result.is_some() =>
+                {
+                    true
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    mutable,
+                } if views.contains(src) && op.result.is_some() => {
+                    path.as_slice() == [Proj::Deref]
+                        || (!*mutable
+                            && transparent_rc_field.is_some_and(|(f_idx, f_ty)| {
+                                matches!(
+                                    path.as_slice(),
+                                    [Proj::Deref, Proj::Field { field, ty }]
+                                        if *field == f_idx && *ty == f_ty
+                                )
+                            }))
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    mutable: false,
+                } if rc_field_views.contains(src)
+                    && path.as_slice() == [Proj::Deref]
+                    && op.result.is_some() =>
+                {
+                    true
+                }
+                OpKind::Drop {
+                    root: Root::Value(ptr),
+                    path,
+                    glue: crate::jir::semantic::DropGlue::None,
+                } if (views.contains(ptr) || rc_field_views.contains(ptr)) && path.is_empty() => {
+                    true
+                }
+                _ => false,
+            };
+            if !allowed {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Folds `Deref(v)` over pure reborrows (`v = BorrowView { root: Root::Value(p), path: [Proj::Deref], .. }`)

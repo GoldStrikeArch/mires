@@ -575,15 +575,32 @@ impl PlannedAbi {
         };
     }
 
-    /// Copies a canonical source's already selected direct-call targets to its private body.
+    /// Copies a canonical source's already selected direct-call and per-site targets to its
+    /// private body, keeping `callers` and `touched` consistent for every inherited site target.
     pub(super) fn inherit_clone_retargets(&mut self) {
         for (clone, source) in self.clones.clone() {
-            let Some(retargets) = self.call_retargets.get(&source).cloned() else {
-                continue;
-            };
-            let entry = self.call_retargets.entry(clone).or_default();
-            for (item, target) in retargets {
-                entry.entry(item).or_insert(target);
+            if let Some(retargets) = self.call_retargets.get(&source).cloned() {
+                let entry = self.call_retargets.entry(clone.clone()).or_default();
+                for (item, target) in retargets {
+                    entry.entry(item).or_insert(target);
+                }
+            }
+            if let Some(sites) = self.site_retargets.get(&source).cloned() {
+                let entry = self.site_retargets.entry(clone.clone()).or_default();
+                let mut added_any = false;
+                for (site, target_item) in sites {
+                    if let std::collections::btree_map::Entry::Vacant(vacant) = entry.entry(site) {
+                        vacant.insert(target_item);
+                        self.callers
+                            .entry(target_item)
+                            .or_default()
+                            .insert(clone.clone());
+                        added_any = true;
+                    }
+                }
+                if added_any {
+                    self.touched.insert(clone);
+                }
             }
         }
     }
@@ -3207,6 +3224,86 @@ pub(super) fn arg_may_carry_raw_pointer(types: &TypeTable, mut ty: TypeId) -> bo
     true
 }
 
+/// Fail-closed check that `func` performs zero non-local memory writes on every path that can
+/// continue execution, allowing diverging panic/bounds-check calls (`panic_bounds_check`,
+/// `slice_index_fail`, `expect_failed`) as the final op of an `RTerm::Unreachable` block.
+///
+/// Soundness for `ScalarRef { Shared }` (`&T`, `T: Freeze`): a shared reference is never written
+/// back on return or unwind, and a diverging call before `RTerm::Unreachable` never returns to
+/// `func`, so `func` cannot observe any mutation through `&T` even if the diverging panic callee
+/// carries `Purity::Effect` in the global effects summary.
+fn callee_is_read_only_modulo_diverging_panics(cx: &CandidateBuildCx<'_>, func: &Func) -> bool {
+    if func.has_invoke() {
+        return false;
+    }
+    for block in &func.blocks {
+        let is_unreachable = matches!(block.term, RTerm::Unreachable);
+        let last_op = block.plain_ops.len().saturating_sub(1);
+        for (op_idx, op) in block.plain_ops.iter().enumerate() {
+            match &op.kind {
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::VtableEq { .. } => {}
+                OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                } => {}
+                OpKind::NativeMap(map_op)
+                    if map_op.action.is_pure_no_heap()
+                        || map_op.action.is_alloc()
+                        || map_op.action.is_read_only() => {}
+                OpKind::Call {
+                    callee, semantic, ..
+                } => {
+                    if is_unreachable && op_idx == last_op {
+                        continue;
+                    }
+                    let direct_read_only = matches!(semantic, CallSemantic::Ordinary)
+                        && matches!(
+                            callee,
+                            RCallee::Direct { item, .. }
+                                if cx
+                                    .index
+                                    .item_to_entry
+                                    .get(item)
+                                    .and_then(|&ei| cx.effects.usable(cx.index.entries[ei].name))
+                                    .is_some_and(|summary| summary.purity <= Purity::Read)
+                        );
+                    if !direct_read_only {
+                        return false;
+                    }
+                }
+                OpKind::SetField { .. }
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::StoreThrough { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_) => return false,
+            }
+        }
+    }
+    true
+}
+
 /// Applies copy-back/invoke/mutability filters to `shapes` and `result_flag` using precomputed
 /// `uses`, and seeds per-field write masks on surviving `&mut` aggregate shapes. Returns whether
 /// an aggregate result was cleared due to an invoke call site.
@@ -3222,7 +3319,8 @@ fn filter_param_shapes(
     let read_only_callee = cx
         .effects
         .usable(name)
-        .is_some_and(|summary| summary.purity <= Purity::Read);
+        .is_some_and(|summary| summary.purity <= Purity::Read)
+        || callee_is_read_only_modulo_diverging_panics(cx, func);
     let entry_targeted = func_targets_entry(func);
     let has_raw_ptr_arg = func
         .sig

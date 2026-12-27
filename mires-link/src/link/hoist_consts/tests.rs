@@ -6520,3 +6520,139 @@ fn folds_known_immutable_typed_array_guards_and_fails_closed() {
         "out-of-bounds length and mismatched ctor must take fallback __rt.array_ref:\n{oob_js}"
     );
 }
+
+#[test]
+fn hoists_and_deduplicates_const_empty_slices_and_fails_closed_on_mutated_slice() {
+    let rt_call = |name: &str, args: Vec<Expr>| {
+        Expr::Call(
+            Box::new(jsast::member(jsast::id("__rt"), name)),
+            args.into_iter().map(jsast::ArgOrElem::Value).collect(),
+        )
+    };
+    let fn_a = jsast::function(
+        "fn_a",
+        vec![],
+        vec![Stmt::Return(Some(rt_call(
+            "sfp",
+            vec![jsast::num(4.0), jsast::num(0.0)],
+        )))],
+    );
+    let fn_b = jsast::function(
+        "fn_b",
+        vec![],
+        vec![Stmt::Return(Some(rt_call(
+            "slice_from_parts",
+            vec![jsast::num(4.0), jsast::num(0.0)],
+        )))],
+    );
+    // Negative 1: local bound to sfp(4, 0) has in-place `$o` mutation -> MUST fail closed!
+    let fn_mut = jsast::function(
+        "fn_mut",
+        vec![],
+        vec![
+            Stmt::Let(
+                "s".into(),
+                Some(rt_call("sfp", vec![jsast::num(4.0), jsast::num(0.0)])),
+            ),
+            Stmt::ExprStmt(Expr::Assign(
+                AssignTarget::member(jsast::id("s"), "$o"),
+                Box::new(jsast::num(1.0)),
+            )),
+            Stmt::Return(Some(jsast::id("s"))),
+        ],
+    );
+    // Negative 2: non-zero length -> MUST NOT hoist!
+    let fn_nonzero = jsast::function(
+        "fn_nonzero",
+        vec![],
+        vec![Stmt::Return(Some(rt_call(
+            "sfp",
+            vec![jsast::num(4.0), jsast::num(2.0)],
+        )))],
+    );
+
+    let mut table = BTreeMap::new();
+    let mut defined = BTreeSet::new();
+    let mut live = BTreeSet::new();
+    let mut lowered = Vec::new();
+    let opts = Opts::default().with_optimized();
+    for (name, decl) in [
+        ("fn_a", fn_a.clone()),
+        ("fn_b", fn_b),
+        ("fn_mut", fn_mut),
+        ("fn_nonzero", fn_nonzero),
+    ] {
+        let jn = JsName::new(name.to_owned());
+        let mut item = make_link_item(name, ItemKind::Fn, "");
+        item.refs = super::super::compile::refs_of(&decl, &jn);
+        table.insert(jn.clone(), item);
+        defined.insert(jn.clone());
+        live.insert(jn);
+        lowered.push(make_lowered_row(name, decl));
+    }
+
+    // Prescan must retain functions with `__rt.sfp(4, 0)` / `__rt.slice_from_parts(4, 0)`.
+    let refs_a = super::super::compile::refs_of(&fn_a, &JsName::new("fn_a".to_owned()));
+    assert!(
+        super::item_may_be_rewritten_by_hoist_consts(
+            &JsName::new("fn_a".to_owned()),
+            &fn_a,
+            &refs_a,
+            false,
+            &table,
+            &opts,
+            false,
+        ),
+        "prescan_item_for_hoist_consts MUST retain items containing __rt.sfp(4, 0)"
+    );
+
+    let added = super::run(
+        &mut table,
+        &mut lowered,
+        &mut defined,
+        &mut live,
+        &opts,
+        false,
+    );
+    assert!(
+        added,
+        "hoisting empty slices must synthesize a module const"
+    );
+
+    let empty_consts: Vec<(&JsName, &LinkItem)> = table
+        .iter()
+        .filter(|(n, it)| {
+            n.as_str().starts_with("$hc_") && it.js.contains("slice_from_parts(4, 0)")
+        })
+        .collect();
+    assert_eq!(
+        empty_consts.len(),
+        1,
+        "sfp(4, 0) and slice_from_parts(4, 0) must deduplicate into ONE module const: {empty_consts:?}"
+    );
+    let hoisted_name = empty_consts[0].0.as_str();
+
+    let js_of = |name: &str| {
+        let row = lowered
+            .iter()
+            .find(|(n, _, _, _)| n.as_str() == name)
+            .and_then(|(_, r, _, _)| r.as_ref().ok())
+            .expect(name);
+        jsast::stmt_to_string(&row.decl)
+    };
+    assert!(
+        js_of("fn_a").contains(&format!("return {hoisted_name};"))
+            && js_of("fn_b").contains(&format!("return {hoisted_name};")),
+        "both fn_a and fn_b must reference the deduplicated empty slice const {hoisted_name}"
+    );
+    assert!(
+        js_of("fn_mut").contains("__rt.sfp(4, 0)"),
+        "local slice with in-place $o mutation MUST fail closed:\n{}",
+        js_of("fn_mut")
+    );
+    assert!(
+        js_of("fn_nonzero").contains("__rt.sfp(4, 2)"),
+        "non-zero length slice MUST NOT hoist:\n{}",
+        js_of("fn_nonzero")
+    );
+}

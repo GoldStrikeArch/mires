@@ -1810,6 +1810,7 @@ impl<'a> ThinLtoBatchCx<'a> {
                             soa: Some(self.soa),
                             native_map_iters: (!self.repr.committed_iter_types.is_empty())
                                 .then_some(&self.repr.committed_iter_types),
+                            heap: Some(self.env.heap),
                             string_capacity_observed: Some(
                                 self.env.heap.string_capacity_observed(),
                             ),

@@ -419,6 +419,19 @@ fn a_private_clone_inherits_its_sources_direct_call_retargets() {
     let plan = planned.finalize_generated_names(&mut pool);
 
     assert_eq!(plan.call_retargets(&clone).get(&item(2)), Some(&target));
+    assert_eq!(
+        plan.site_retargets
+            .get(&clone)
+            .and_then(|sites| sites.get(&(RBlockId(0), 0))),
+        Some(&item(2)),
+        "private clone must inherit per-site retargets from its canonical source"
+    );
+    assert!(
+        plan.callers
+            .get(&item(2))
+            .is_some_and(|callers| callers.contains(&clone)),
+        "inherited per-site retarget must register the clone in `callers`"
+    );
 }
 
 #[test]
@@ -10593,5 +10606,698 @@ fn wave5_slice_result_allows_escaping_subslice_and_fails_closed_on_root_escape()
             .and_then(|s| s.result.as_ref())
             .is_none(),
         "get_slice_root_esc whose caller escapes the root slice directly must fail closed"
+    );
+}
+
+#[test]
+fn unbox_scalar_ref_cells_unboxes_transparent_rc_field_projection_and_rejects_mutable_field_store()
+{
+    use crate::jir::types::TransparentField;
+
+    let mut interns = Interns::new();
+    let align4 = std::num::NonZeroU64::new(4).unwrap();
+    let t_rc = TypeId(700);
+    let t_wrap = TypeId(701);
+    let t_ref_wrap = TypeId(702);
+    let t_ref_rc = TypeId(703);
+
+    let rc_name = interns.intern_str("Rc");
+    let f0_name = interns.intern_str("0");
+    let wrap_name = interns.intern_str("Node");
+
+    interns.types.insert(TypeDescriptor {
+        id: t_rc,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 700,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: rc_name,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Rc(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts::plain(t_rc),
+    });
+    let mut wrap_facts = JsFacts::plain(t_wrap);
+    wrap_facts.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: t_rc,
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_wrap,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 701,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: wrap_name,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(f0_name),
+                    ty: t_rc,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: wrap_facts,
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_wrap,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_wrap,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Slot),
+            ..JsFacts::plain(t_ref_wrap)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_rc,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_rc,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Slot),
+            ..JsFacts::plain(t_ref_rc)
+        },
+    });
+
+    // Positive: read-only `[Proj::Deref, Proj::Field { field: 0, ty: t_rc }]` unboxes `cell` and
+    // rewrites `Deref(fv)` to `CellLoad(cell)` + `Field(0)`.
+    let mut f_ok = {
+        let mut b = FuncBuilder::new(item(710), signature(vec![t_wrap], t_rc));
+        let p = b.param(t_wrap, NO_ORIGIN);
+        let cell = b.cell(t_wrap, true, NO_ORIGIN);
+        b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), NO_ORIGIN);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::CellStore { cell, v: p },
+            NO_ORIGIN,
+        );
+        let rv = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path: Vec::new(),
+                mutable: false,
+            },
+            t_ref_wrap,
+            NO_ORIGIN,
+        );
+        let fv = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(rv),
+                path: vec![Proj::Deref, Proj::Field { field: 0, ty: t_rc }],
+                mutable: false,
+            },
+            t_ref_rc,
+            NO_ORIGIN,
+        );
+        let loaded = b.op(FuncBuilder::ENTRY, OpKind::Deref(fv), t_rc, NO_ORIGIN);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(loaded)));
+        b.finish()
+    };
+    unbox_scalar_ref_cells(&mut f_ok, &interns.types);
+    f_ok.verify(&interns.types)
+        .expect("unboxed transparent Rc field projection must verify");
+    assert!(
+        !f_ok.cells[CellId(0)].boxed,
+        "transparent Rc wrapper cell must unbox when field 0 is only projected read-only"
+    );
+
+    // Negative: mutable store through field-0 view must fail closed and keep the cell boxed.
+    let mut f_mut = {
+        let mut b = FuncBuilder::new(item(711), signature(vec![t_wrap, t_rc], t_rc));
+        let p = b.param(t_wrap, NO_ORIGIN);
+        let new_rc = b.param(t_rc, NO_ORIGIN);
+        let cell = b.cell(t_wrap, true, NO_ORIGIN);
+        b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), NO_ORIGIN);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::CellStore { cell, v: p },
+            NO_ORIGIN,
+        );
+        let rv = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path: Vec::new(),
+                mutable: true,
+            },
+            t_ref_wrap,
+            NO_ORIGIN,
+        );
+        let fv = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(rv),
+                path: vec![Proj::Deref, Proj::Field { field: 0, ty: t_rc }],
+                mutable: true,
+            },
+            t_ref_rc,
+            NO_ORIGIN,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::StoreThrough { ptr: fv, v: new_rc },
+            NO_ORIGIN,
+        );
+        let loaded = b.op(FuncBuilder::ENTRY, OpKind::Deref(fv), t_rc, NO_ORIGIN);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(loaded)));
+        b.finish()
+    };
+    unbox_scalar_ref_cells(&mut f_mut, &interns.types);
+    assert!(
+        f_mut.cells[CellId(0)].boxed,
+        "mutable transparent Rc field projection must fail closed and stay boxed"
+    );
+}
+
+#[test]
+fn recursive_shape_accepts_transparent_scalar_newtype_field_and_rejects_indirect_transparent() {
+    use crate::jir::types::{IntFacts, TransparentField};
+
+    let mut interns = Interns::new();
+    let align4 = std::num::NonZeroU64::new(4).unwrap();
+    let t_u32 = U32;
+    let t_ref_u32 = TypeId(720);
+    let t_match_id = TypeId(721);
+    let t_pair = TypeId(722);
+    let t_ind_inner = TypeId(723);
+    let t_ind_wrap = TypeId(724);
+    let t_bad_pair = TypeId(725);
+
+    interns.types.insert(TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            shape: JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            ..JsFacts::plain(t_u32)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_u32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_u32,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Slot),
+            ..JsFacts::plain(t_ref_u32)
+        },
+    });
+    let f0 = interns.intern_str("0");
+    let f1 = interns.intern_str("1");
+    let match_id_name = interns.intern_str("MatchId");
+    let pair_name = interns.intern_str("ContentMatch");
+    let ind_inner_name = interns.intern_str("IndInner");
+    let ind_wrap_name = interns.intern_str("IndWrap");
+    let bad_pair_name = interns.intern_str("BadPair");
+
+    let mut mid_facts = JsFacts::plain(t_match_id);
+    mid_facts.peeled = t_u32;
+    mid_facts.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: t_u32,
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_match_id,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 721,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: match_id_name,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(f0),
+                    ty: t_u32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: mid_facts,
+    });
+    let mut pair_facts = JsFacts::plain(t_pair);
+    pair_facts.is_indirect = true;
+    interns.types.insert(TypeDescriptor {
+        id: t_pair,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 722,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: pair_name,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(f0),
+                        ty: t_ref_u32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(f1),
+                        ty: t_match_id,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, align4),
+        js: pair_facts,
+    });
+
+    let shape = recursive_shape(&interns.types, t_pair)
+        .expect("2-field Copy struct with Slot ref + transparent scalar newtype must flatten");
+    assert_eq!(shape.root.fields(), 3);
+
+    // Negative: indirect transparent wrapper field must NOT flatten as a direct scalar leaf.
+    let mut ind_inner_facts = JsFacts::plain(t_ind_inner);
+    ind_inner_facts.is_indirect = true;
+    interns.types.insert(TypeDescriptor {
+        id: t_ind_inner,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 723,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: ind_inner_name,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(f0),
+                    ty: t_u32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: ind_inner_facts,
+    });
+    let mut ind_wrap_facts = JsFacts::plain(t_ind_wrap);
+    ind_wrap_facts.is_indirect = true;
+    ind_wrap_facts.peeled = t_ind_inner;
+    ind_wrap_facts.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: t_ind_inner,
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ind_wrap,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 724,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: ind_wrap_name,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(f0),
+                    ty: t_ind_inner,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: ind_wrap_facts,
+    });
+    let mut bad_pair_facts = JsFacts::plain(t_bad_pair);
+    bad_pair_facts.is_indirect = true;
+    interns.types.insert(TypeDescriptor {
+        id: t_bad_pair,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 725,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: bad_pair_name,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(f0),
+                        ty: t_ref_u32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(f1),
+                        ty: t_ind_wrap,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, align4),
+        js: bad_pair_facts,
+    });
+    assert!(
+        recursive_shape(&interns.types, t_bad_pair).is_none(),
+        "indirect transparent wrapper field must fail closed in recursive_shape"
+    );
+}
+
+#[test]
+fn shared_scalar_ref_flattens_with_diverging_panic_call_and_rejects_returning_effect_call() {
+    use std::sync::Arc;
+
+    use crate::item::LinkJir;
+    use crate::jir::semantic::{BasicBlock, CallSemantic, Terminator};
+    use crate::jir::summary::{ItemSummary, PhysicalSummary};
+    use crate::jir::types::IntFacts;
+    use crate::jir::{Body, FnBody};
+
+    let mut interns = Interns::new();
+    let align4 = std::num::NonZeroU64::new(4).unwrap();
+    let t_u32 = U32;
+    let t_ref_u32 = TypeId(740);
+    let t_unit = TypeId(741);
+
+    interns.types.insert(TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            shape: JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            ..JsFacts::plain(t_u32)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_u32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_u32,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Slot),
+            ..JsFacts::plain(t_ref_u32)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts::plain(t_unit),
+    });
+
+    let id_panic = item(750);
+    let id_cmp_ok = item(751);
+    let id_cmp_bad = item(752);
+    let id_caller = item(753);
+
+    let panic_name = interns.intern_str("panic_helper");
+    let cmp_ok_name = interns.intern_str("cmp_with_panic");
+    let cmp_bad_name = interns.intern_str("cmp_with_effect");
+    let panic_block_bytes = interns.intern_bytes(b"throw new Error('oob');");
+
+    // Diverging panic helper (contains Host op so Effects marks it Purity::Effect!).
+    let panic_fn = {
+        let mut b = FuncBuilder::new(id_panic, signature(vec![], t_unit));
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Host {
+                payload: HostPayload::Block(panic_block_bytes),
+                args: Vec::new(),
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Unreachable);
+        b.finish()
+    };
+    panic_fn.verify(&interns.types).unwrap();
+
+    // Positive: read-only `&u32` callee with diverging panic call before `RTerm::Unreachable`.
+    let cmp_ok = {
+        let mut b = FuncBuilder::new(id_cmp_ok, signature(vec![t_ref_u32], t_u32));
+        let p = b.param(t_ref_u32, NO_ORIGIN);
+        let bb_ok = b.block();
+        let bb_oob = b.block();
+        let v = b.op(FuncBuilder::ENTRY, OpKind::Deref(p), t_u32, NO_ORIGIN);
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: v,
+                scrut_ty: t_u32,
+                cases: vec![SwitchCase::bare(0, bb_oob)],
+                default: BlockTarget::bare(bb_ok),
+            },
+        );
+        b.effect(
+            bb_oob,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_panic,
+                    link_name: panic_name,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(bb_oob, RTerm::Unreachable);
+        b.terminate(bb_ok, RTerm::Return(Some(v)));
+        b.finish()
+    };
+    cmp_ok.verify(&interns.types).unwrap();
+
+    // Negative: `&u32` callee calling an effectful helper on a RETURNING path must fail closed!
+    let cmp_bad = {
+        let mut b = FuncBuilder::new(id_cmp_bad, signature(vec![t_ref_u32], t_u32));
+        let p = b.param(t_ref_u32, NO_ORIGIN);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_panic,
+                    link_name: panic_name,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        let v = b.op(FuncBuilder::ENTRY, OpKind::Deref(p), t_u32, NO_ORIGIN);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v)));
+        b.finish()
+    };
+    cmp_bad.verify(&interns.types).unwrap();
+
+    let caller = {
+        let mut b = FuncBuilder::new(id_caller, signature(vec![t_u32], t_u32));
+        let x = b.param(t_u32, NO_ORIGIN);
+        let cell = b.cell(t_u32, true, NO_ORIGIN);
+        b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), NO_ORIGIN);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::CellStore { cell, v: x },
+            NO_ORIGIN,
+        );
+        let r = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path: Vec::new(),
+                mutable: false,
+            },
+            t_ref_u32,
+            NO_ORIGIN,
+        );
+        let a = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_cmp_ok,
+                    link_name: cmp_ok_name,
+                },
+                args: vec![r],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_u32,
+            NO_ORIGIN,
+        );
+        let _c = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_cmp_bad,
+                    link_name: cmp_bad_name,
+                },
+                args: vec![r],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_u32,
+            NO_ORIGIN,
+        );
+        let _u = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Unit),
+            t_unit,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(a)));
+        b.finish()
+    };
+    caller.verify(&interns.types).unwrap();
+
+    let shared = Arc::new(interns);
+    let mk_item = |name: &str, id: ItemId, sig: Signature, exported: bool, refs: &[&str]| {
+        let mut it = link_item(name, refs);
+        if exported {
+            it.linkage = Linkage::exported(name.into());
+        }
+        let body = Body::Function(FnBody {
+            item: id,
+            locals: IndexVec::new(),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: sig,
+        });
+        let hash = crate::jir::summary::semantic_hash(&body, &shared);
+        let physical = PhysicalSummary::of(&body, &shared.types, hash);
+        let summary = ItemSummary::synthetic_available(JsName::from(name), Some(id))
+            .with_hashes(hash, hash)
+            .with_deps(refs.iter().map(|r| JsName::from(*r)).collect())
+            .with_physical(physical)
+            .with_linkage(it.linkage.clone())
+            .with_class(ItemClass::AGGREGATE);
+        it.jir = LinkJir::from_decoded(
+            summary,
+            body,
+            crate::jir::origin::OriginTable::empty(StrId(0)),
+            Arc::clone(&shared),
+        );
+        it
+    };
+    let table = BTreeMap::from([
+        (
+            JsName::new("panic_helper".to_owned()),
+            mk_item("panic_helper", id_panic, panic_fn.sig.clone(), false, &[]),
+        ),
+        (
+            JsName::new("cmp_with_panic".to_owned()),
+            mk_item(
+                "cmp_with_panic",
+                id_cmp_ok,
+                cmp_ok.sig.clone(),
+                false,
+                &["panic_helper"],
+            ),
+        ),
+        (
+            JsName::new("cmp_with_effect".to_owned()),
+            mk_item(
+                "cmp_with_effect",
+                id_cmp_bad,
+                cmp_bad.sig.clone(),
+                false,
+                &["panic_helper"],
+            ),
+        ),
+        (
+            JsName::new("caller".to_owned()),
+            mk_item(
+                "caller",
+                id_caller,
+                caller.sig.clone(),
+                true,
+                &["cmp_with_panic", "cmp_with_effect"],
+            ),
+        ),
+    ]);
+    let funcs = BTreeMap::from([
+        (JsName::new("panic_helper".to_owned()), Ok(panic_fn)),
+        (JsName::new("cmp_with_panic".to_owned()), Ok(cmp_ok)),
+        (JsName::new("cmp_with_effect".to_owned()), Ok(cmp_bad)),
+        (JsName::new("caller".to_owned()), Ok(caller)),
+    ]);
+    let speed_opts = Opts::default()
+        .with_optimized()
+        .with_profile(Some(crate::opts::Profile::ReleaseSpeed))
+        .with_flat_abi(true);
+    let plan = plan_excluding(&table, &funcs, &speed_opts, &BTreeSet::new());
+
+    assert!(
+        plan.call_signature(id_cmp_ok)
+            .and_then(|sig| sig.params.first())
+            .and_then(Option::as_ref)
+            .is_some_and(|p| p.is_scalar_ref() && !p.mutable()),
+        "read-only &u32 callee with diverging panic call must flatten ScalarRef {{ Shared }}"
+    );
+    assert!(
+        plan.call_signature(id_cmp_bad).is_none(),
+        "&u32 callee with returning effectful call must fail closed"
     );
 }

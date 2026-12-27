@@ -1,0 +1,75 @@
+mires: lower Vec::from_iter and Vec::extend_desugared via Iterator::for_each (fold).
+
+Upstream `SpecFromIterNested::from_iter` calls `iterator.next()` before delegating to
+`spec_extend`, and `Vec::extend_desugared` drives non-`TrustedLen` iterators with an
+external `while let Some(element) = iterator.next()` loop. For adapters that override
+internal iteration (`fold` / `for_each`, such as `FlatMap`, `Filter`, `FilterMap`,
+`Chain`, and `Map`), external `next()` forces `try_fold` / `ControlFlow` state-machine
+bookkeeping and prevents single-loop specialization.
+
+Drive both `SpecFromIterNested::from_iter` (pre-sizing with `Vec::with_capacity(lower)`
+from `iterator.size_hint()`) and `Vec::extend_desugared` through `iterator.for_each`,
+matching `extend_trusted` while preserving exact `Vec::push` growth, drop order on unwind,
+and `TrustedLen` / `IntoIter` specializations.
+
+--- a/library/alloc/src/vec/mod.rs
++++ b/library/alloc/src/vec/mod.rs
+@@ -4825,9 +4825,9 @@ impl<T, A: Allocator> Vec<T, A> {
+     // leaf method to which various SpecFrom/SpecExtend implementations delegate when
+     // they have no further optimizations to apply
+     #[cfg(not(no_global_oom_handling))]
+-    fn extend_desugared<I: Iterator<Item = T>>(&mut self, mut iterator: I) {
+-        while let Some(element) = iterator.next() {
++    fn extend_desugared<I: Iterator<Item = T>>(&mut self, iterator: I) {
++        iterator.for_each(|element| {
+             self.push(element);
+-        }
++        });
+     }
+ 
+     // specific extend for `TrustedLen` iterators, called both by the specializations
+--- a/library/alloc/src/vec/spec_from_iter_nested.rs
++++ b/library/alloc/src/vec/spec_from_iter_nested.rs
+@@ -1,8 +1,6 @@
+ use core::iter::TrustedLen;
+-use core::cmp;
+ 
+ use super::{SpecExtend, Vec};
+-use crate::raw_vec::RawVec;
+ 
+ /// Another specialization trait for Vec::from_iter
+ /// necessary to manually prioritize overlapping specializations
+@@ -15,27 +13,14 @@ impl<T, I> SpecFromIterNested<T, I> for Vec<T>
+ where
+     I: Iterator<Item = T>,
+ {
+-    default fn from_iter(mut iterator: I) -> Self {
+-        // Unroll the first iteration, as the vector is going to be
+-        // expanded on this iteration in every case when the iterable is not
+-        // empty, but the loop in extend_desugared() is not going to see the
+-        // vector being full in the few subsequent loop iterations.
+-        // So we get better branch prediction.
+-        let mut vector = match iterator.next() {
+-            None => return Vec::new(),
+-            Some(element) => {
+-                let (lower, _) = iterator.size_hint();
+-                let initial_capacity =
+-                    cmp::max(RawVec::<T>::MIN_NON_ZERO_CAP, lower.saturating_add(1));
+-                let mut vector = Vec::with_capacity(initial_capacity);
+-                vector.push(element);
+-                vector
+-            }
+-        };
+-        // must delegate to spec_extend() since extend() itself delegates
+-        // to spec_from for empty Vecs
+-        <Vec<T> as SpecExtend<T, I>>::spec_extend(&mut vector, iterator);
++    #[inline]
++    default fn from_iter(iterator: I) -> Self {
++        let (lower, _) = iterator.size_hint();
++        let mut vector = Vec::with_capacity(lower);
++        iterator.for_each(|element| {
++            vector.push(element);
++        });
+         vector
+     }
+ }

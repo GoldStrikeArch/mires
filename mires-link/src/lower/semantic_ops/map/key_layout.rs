@@ -1310,12 +1310,13 @@ pub(super) fn emit_str_pair_keys(
 }
 
 /// Decodes a stored JS key back into a Rust owned key value (`None` for non-reconstructible keys
-/// like `Vec<u16>`/`Vec<u8>` or `OwnedString` without `preserve_key`).
+/// like `Vec<u16>`/`Vec<u8>` or `OwnedString` without `preserve_key` or unobserved-capacity proof).
 pub(super) fn emit_decode_owned_key(
     cx: &LowerCx<'_>,
     key_expr: Expr,
     k_kind: KeyKind,
     key_is_bool: bool,
+    string_key_cap_unobserved: bool,
 ) -> Option<Expr> {
     match k_kind {
         KeyKind::Primitive => {
@@ -1328,6 +1329,28 @@ pub(super) fn emit_decode_owned_key(
         KeyKind::PackedIntTuple(spec) => Some(emit_unpack_tuple(key_expr, spec)),
         KeyKind::JsString => Some(key_expr),
         KeyKind::StrRef if !cx.str_repr.is_fat() => Some(key_expr),
+        KeyKind::OwnedString
+            if cx.native_string_enabled && !cx.str_repr.is_fat() && string_key_cap_unobserved =>
+        {
+            if matches!(key_expr, Expr::Ident(_)) {
+                Some(jsast::object_of(vec![
+                    ("s", key_expr.clone()),
+                    ("cap", jsast::member(key_expr, "length")),
+                ]))
+            } else {
+                let s = jsast::id("$sk");
+                Some(jsast::call(
+                    jsast::arrow(
+                        vec!["$sk".to_owned()],
+                        jsast::object_of(vec![
+                            ("s", s.clone()),
+                            ("cap", jsast::member(s, "length")),
+                        ]),
+                    ),
+                    vec![key_expr],
+                ))
+            }
+        }
         KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::DirectObj) => Some(key_expr),
         _ => None,
     }
@@ -1341,7 +1364,13 @@ pub(super) fn emit_decode_owned_key_for_validated(
     validated: &ValidatedCollection<'_>,
     key_is_bool: bool,
 ) -> Option<Expr> {
-    let inner = emit_decode_owned_key(cx, key_expr, validated.k_kind, key_is_bool)?;
+    let inner = emit_decode_owned_key(
+        cx,
+        key_expr,
+        validated.k_kind,
+        key_is_bool,
+        validated.string_key_cap_unobserved,
+    )?;
     if let Some(prop) = validated.newtype_wrapper_prop() {
         Some(jsast::object_of(vec![(prop, inner)]))
     } else {

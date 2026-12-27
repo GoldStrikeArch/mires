@@ -17,10 +17,10 @@ use crate::jir::types::TypeId;
 use crate::ptr_key::InternsKey;
 
 use super::super::cfg::Cfg;
-use super::cost::{CostModel, CostPolicy};
+use super::cost::{callee_loop_shape, CostModel, CostPolicy};
 use super::eligibility::{
-    callee_is_closure, callee_is_inline_leaf, count_direct_sites, has_param_carrier_mismatch,
-    trivial_pure_leaf, virtualizable,
+    callee_is_closure, callee_is_inline_leaf, callee_takes_closure_param, count_direct_sites,
+    has_param_carrier_mismatch, trivial_pure_leaf, virtualizable,
 };
 use super::remap::{
     DenseScratch, InternsDelta, InternsPool, InternsView, MetaRef, Metadata,
@@ -35,7 +35,7 @@ use super::{
     IMPORTED_PREINLINE_LEAF_MAX_BYTES, IMPORTED_PREINLINE_MAX_BYTES_SIZE,
     IMPORTED_PREINLINE_MAX_BYTES_SPEED, SHARED_CALLEE_FOOTPRINT, SPEED_EXEMPT_GROWTH_CAP,
     SPEED_HOT_LOOP_CALLER_CAP, SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT, SPEED_LOOP_CALLEE_FOOTPRINT,
-    SPEED_RECURSIVE_LOOP_CALLER_CAP,
+    SPEED_RECURSIVE_LOOP_CALLER_CAP, SPEED_SINGLE_LOOP_CLOSURE_HELPER_FOOTPRINT,
 };
 
 /// Stack size for DAG worker threads (8 MiB, matching `crate::par` and typical main-thread limits
@@ -1317,15 +1317,20 @@ impl<'a, 'm> InlineCx<'a, 'm> {
                 }
                 let callee = &dag.nodes[callee_i];
                 let callee_bytes = self.sizes.get(callee).copied().unwrap_or(u64::MAX);
-                if callee_bytes > IMPORTED_PREINLINE_LEAF_MAX_BYTES {
-                    return false;
-                }
                 let (Some(Ok(cf)), Some(cm)) = (funcs.get(callee), metadata.get(callee)) else {
                     return false;
                 };
-                callee_is_inline_leaf(cf)
-                    || cf.sig.abi.inline.wants_inline()
-                    || callee_is_closure(cf, &self.pool.interns_of(cm).types)
+                let callee_types = &self.pool.interns_of(cm).types;
+                if callee_bytes <= IMPORTED_PREINLINE_LEAF_MAX_BYTES {
+                    return callee_is_inline_leaf(cf)
+                        || cf.sig.abi.inline.wants_inline()
+                        || callee_is_closure(cf, callee_types);
+                }
+                self.cost.is_speed()
+                    && callee_bytes <= SPEED_SINGLE_LOOP_CLOSURE_HELPER_FOOTPRINT
+                    && cf.sig.abi.inline.wants_inline()
+                    && callee_loop_shape(cf).0 <= 1
+                    && callee_takes_closure_param(cf, callee_types)
             });
             if has_compact_callee {
                 preinlined[node_i] = true;

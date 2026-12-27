@@ -100,6 +100,7 @@ pub fn fresh_container_for_with_plans(
             soa: None,
             native_map_iters: None,
             committed_collections: None,
+            heap: None,
             string_capacity_observed: None,
         },
     )
@@ -309,6 +310,7 @@ pub fn uninit_with_plans(
             soa: None,
             native_map_iters: None,
             committed_collections: None,
+            heap: None,
             string_capacity_observed: None,
         },
     )
@@ -545,6 +547,7 @@ pub fn zero_value_for_heap_plan_with_plans(
             soa: None,
             native_map_iters: None,
             committed_collections: None,
+            heap: Some(heap),
             string_capacity_observed: Some(heap.string_capacity_observed()),
         },
     }

@@ -255,6 +255,8 @@ fn is_deletable_pure_standard_op(op: StandardOperation) -> bool {
             | StandardOperation::SliceIsAscii
             | StandardOperation::BTreeMapLen
             | StandardOperation::BTreeMapIsEmpty
+            | StandardOperation::RcDeref
+            | StandardOperation::NativeRcDeref
             | StandardOperation::TypeIdEq
             | StandardOperation::TypeIdPartialEq
             | StandardOperation::TypeIdPartialNe

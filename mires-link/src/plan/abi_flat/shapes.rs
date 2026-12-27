@@ -3006,9 +3006,51 @@ fn product_node_with_opaque(
         || descriptor.candidate().is_special_repr()
         || descriptor.boundary_kind() != BoundaryKind::None
         || is_opaque_native_type(opaque_types, table, ty)
-        || descriptor.js.transparent.is_some()
         || descriptor.js.unsized_tail().is_some()
     {
+        return None;
+    }
+    if descriptor.js.transparent.is_some() {
+        // At `depth > 0`, allow transparent single-value direct scalar newtypes (e.g.
+        // `struct MatchId(u32)` inside `struct ContentMatch<'a> { schema: &'a Rc<Schema>, id: MatchId }`)
+        // to ride as a single `LaneComponent::Value` leaf so the enclosing product flattens.
+        if depth > 0
+            && !descriptor.js.is_indirect
+            && !descriptor.js.needs_clone
+            && !descriptor.js.crosses_transparent_union
+        {
+            let peeled = table.peeled(ty);
+            if let Some(peeled_desc) = table.get(peeled) {
+                if peeled_desc.layout.is_sized()
+                    && !peeled_desc.layout.is_zst()
+                    && !peeled_desc.layout.needs_drop()
+                    && !peeled_desc.js.is_indirect
+                    && !peeled_desc.js.needs_clone
+                    && peeled_desc.js.pointer_form().is_none()
+                    && (matches!(
+                        peeled_desc.kind,
+                        TypeKind::Bool
+                            | TypeKind::Char
+                            | TypeKind::Integer { .. }
+                            | TypeKind::Float(_)
+                            | TypeKind::Str
+                            | TypeKind::FnPtr { .. }
+                    ) || table.is_primitive_enum(peeled)
+                        || matches!(
+                            table.enum_repr(peeled),
+                            Some(EnumRepr::Specialized(
+                                SpecializedEnumRepr::ZeroNicheU32 { .. }
+                                    | SpecializedEnumRepr::TaggedInt(_)
+                            ))
+                        ))
+                {
+                    return Some(ProductNode::Leaf {
+                        ty,
+                        components: vec![LaneComponent::Value],
+                    });
+                }
+            }
+        }
         return None;
     }
     if !matches!(

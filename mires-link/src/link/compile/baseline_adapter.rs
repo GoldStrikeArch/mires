@@ -920,6 +920,7 @@ fn lower_partition_miss_batch(
                 split_i64_fields: None,
                 soa: None,
                 native_map_iters: None,
+                heap: Some(&heap_state.heap),
                 string_capacity_observed: Some(heap_state.heap.string_capacity_observed()),
             },
         );

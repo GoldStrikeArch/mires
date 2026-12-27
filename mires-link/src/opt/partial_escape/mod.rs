@@ -55,7 +55,9 @@ use crate::jir::repr::{
     BlockTarget, Carrier, CarrierPolicy, CellId, Func, FuncBuilder, FuncMut, InvokeOp, Op, OpKind,
     Proj, RBlockId, RCallee, RTerm, Root, SwitchCase, ValueId,
 };
-use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, DropGlue, TypeId};
+use crate::jir::semantic::{
+    BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, StandardOperation, TypeId,
+};
 use crate::jir::types::{
     AdtKind, BoundaryKind, EnumRepr, FieldIdx, IntWidth, NominalAbi, PinnedBoundary, PointerForm,
     SpecializedEnumRepr, TypeDescriptor, TypeKind, TypeTable, VariantIdx, WireEnumRepr,
@@ -1215,6 +1217,9 @@ pub(crate) fn run_with_options_tracked(
     };
     let final_cfg = array_cfg.as_ref().unwrap_or(final_cfg);
     if sink_pure == SinkPureMode::Enabled {
+        if pre_copy_changed || post_copy_changed || aux_changed {
+            aux_changed |= sweep_dead_pure_copies_and_views(func);
+        }
         aux_changed |= slice_sink::sink_pure_ops(func, table, interns, final_cfg);
     }
     stats.aux_changed = aux_changed;
@@ -2083,6 +2088,107 @@ fn apply_cell_borrow_rewrites(func: &mut Func, rewrites: BTreeMap<(RBlockId, usi
 /// Removes dead pure pointer/view alias ops (via `dce::run`, which also compacts `func.values`
 /// to preserve `Func::verify`) so `unbox_cells_tracked` can unbox freshly promoted cells in the
 /// same PEA round without waiting for a separate pipeline DCE pass.
+/// Lightweight, strictly non-CFG-mutating sweep of dead 0-use pure `Copy`, read-only
+/// `BorrowView`/`RawView`, `RcDeref`/`NativeRcDeref`, and no-op `Drop` ops left orphaned by
+/// `copy_elide` / GVN so downstream `slice_sink::rematerialize_non_escaping_slot_offsets` never
+/// mistakes a dead `Copy(p)` in `def_bb` for an escaping use.
+fn sweep_dead_pure_copies_and_views(func: &mut FuncMut<'_>) -> bool {
+    let n_vals = func.values.len();
+    let mut uses: IndexVec<ValueId, u32> = IndexVec::from_elem(0, n_vals);
+    let mut def_loc: IndexVec<ValueId, Option<(RBlockId, usize)>> =
+        IndexVec::from_elem(None, n_vals);
+    let is_seed_sweepable = |kind: &OpKind| -> bool {
+        matches!(
+            kind,
+            OpKind::Copy(_)
+                | OpKind::Call {
+                    semantic: CallSemantic::Standard(
+                        StandardOperation::RcDeref | StandardOperation::NativeRcDeref
+                    ),
+                    ..
+                }
+        )
+    };
+    let is_cascade_sweepable = |kind: &OpKind| -> bool {
+        is_seed_sweepable(kind)
+            || matches!(
+                kind,
+                OpKind::BorrowView { mutable: false, .. } | OpKind::RawView { mutable: false, .. }
+            )
+    };
+    let mut seed_locs: Vec<(ValueId, RBlockId, usize)> = Vec::new();
+    for (bb, block) in func.blocks.iter_enumerated() {
+        for (oi, op) in block.plain_ops.iter().enumerate() {
+            if let Some(res) = op.result {
+                if is_cascade_sweepable(&op.kind) {
+                    def_loc[res] = Some((bb, oi));
+                    if is_seed_sweepable(&op.kind) {
+                        seed_locs.push((res, bb, oi));
+                    }
+                }
+            }
+            op.kind.for_each_use(|v| {
+                if let Some(slot) = uses.get_mut(v) {
+                    *slot = slot.saturating_add(1);
+                }
+            });
+        }
+        if let Some(inv) = block.invoke_op() {
+            inv.kind.for_each_use(|v| {
+                if let Some(slot) = uses.get_mut(v) {
+                    *slot = slot.saturating_add(1);
+                }
+            });
+        }
+        block.term.for_each_use(|v| {
+            if let Some(slot) = uses.get_mut(v) {
+                *slot = slot.saturating_add(1);
+            }
+        });
+    }
+    if seed_locs.is_empty() {
+        return false;
+    }
+
+    let mut queue: Vec<(RBlockId, usize)> = Vec::new();
+    for (v, bb, oi) in seed_locs {
+        if uses[v] == 0 {
+            queue.push((bb, oi));
+        }
+    }
+    if queue.is_empty() {
+        return false;
+    }
+
+    let mut dead_by_block: BTreeMap<RBlockId, BTreeSet<usize>> = BTreeMap::new();
+    while let Some((bb, oi)) = queue.pop() {
+        if !dead_by_block.entry(bb).or_default().insert(oi) {
+            continue;
+        }
+        func.blocks[bb].plain_ops[oi].kind.for_each_use(|u| {
+            if let Some(slot) = uses.get_mut(u) {
+                if *slot > 0 {
+                    *slot -= 1;
+                    if *slot == 0 {
+                        if let Some(loc) = def_loc[u] {
+                            queue.push(loc);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    for (bb, dead_ois) in dead_by_block {
+        let plain_ops = func.plain_ops_mut(bb);
+        for oi in dead_ois.into_iter().rev() {
+            plain_ops.remove(oi);
+        }
+    }
+    crate::opt::dce::cleanup::compact_values(func.raw_mut());
+    true
+}
+
 fn sweep_dead_cell_views(func: &mut FuncMut<'_>, table: &TypeTable) {
     let mut witnesses = Vec::new();
     let _swept = crate::opt::dce::run_with(
@@ -3420,7 +3526,12 @@ impl<'a> DiscoverCx<'a> {
         for (block_id, block) in func.blocks.iter_enumerated() {
             for (op_idx, op) in block.plain_ops.iter().enumerate() {
                 match &op.kind {
-                    OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
+                    OpKind::SetField { base, v, .. } => {
+                        mutated_fieldless_cand.insert(*base);
+                        store_through_tys.insert(func.values[*v].ty);
+                        continue;
+                    }
+                    OpKind::SetDiscriminant { base, .. } => {
                         mutated_fieldless_cand.insert(*base);
                         continue;
                     }
@@ -4367,6 +4478,12 @@ impl Analysis {
                     let node_id =
                         self.add_enum_node(result, block, *aggregate_ty, info, NodeOrigin::Direct);
                     cx.agg_nodes.push((node_id, block, op_idx));
+                    if fields.is_empty()
+                        && cx.synth_nested_candidates.contains(result)
+                        && (cx.has_downcast_view || cx.store_through_tys.contains(aggregate_ty))
+                    {
+                        self.attach_synthetic_enum_children(node_id, result, block, table);
+                    }
                     return true;
                 }
                 let Some(shape) = pea_variant_shape_allow_drop(table, *aggregate_ty, *variant)
@@ -4682,9 +4799,9 @@ impl Analysis {
     }
 
     /// Resolves a `BorrowView` projection path rooted at `start_node`, supporting depth-0 (`[]`),
-    /// depth-1 (`[Field]` / `[Downcast, Field]` / constant array index), and up to 5 nested
+    /// depth-1 (`[Field]` / `[Downcast, Field]` / constant array index), and up to 9 nested
     /// `self.nested` hops (e.g. `Chain -> Option -> Rev -> Range -> start`, or
-    /// `Flatten -> Option -> Filter -> TakeWhile -> slice::Iter -> pos`).
+    /// `FlatMap -> FlattenCompat -> Fuse -> Option -> Map -> IntoIter -> Item -> opt`).
     fn resolve_view_path(
         &self,
         start_node: NodeId,
@@ -4695,12 +4812,12 @@ impl Analysis {
         let mut cur_node = start_node;
         let mut rest = path;
         let mut links: Vec<(NodeId, NodeId)> = Vec::new();
-        for hop in 0..6 {
+        for hop in 0..10 {
             if rest.is_empty() {
                 return Some((ViewTarget::Whole(cur_node), links));
             }
             let (slot, tail) = step_node_proj(&self.nodes[cur_node], rest, table, const_uints)?;
-            if hop < 5 {
+            if hop < 9 {
                 if let Some(child) = self.nested_get(cur_node, slot as u32) {
                     if child != cur_node {
                         links.push((child, cur_node));
@@ -5036,11 +5153,47 @@ impl Analysis {
                         base,
                         variant,
                         field,
-                        ..
+                        v,
                     } => {
                         if let Some(node) = self.node_of(*base) {
                             match self.nodes[node].slot_of(*variant, *field) {
-                                Some(slot) => self.mark_node_slot_mutated(node, slot),
+                                Some(slot) => {
+                                    if let Some(target_child) = self.nested_get(node, slot as u32) {
+                                        if self
+                                            .fieldless_store_variant(func, target_child, *v)
+                                            .is_some()
+                                        {
+                                            self.mark_node_slot_mutated(target_child, 0);
+                                        } else if self.node_of(*v).is_some_and(|src| {
+                                            self.can_store_nested_whole_enum(
+                                                target_child,
+                                                src,
+                                                table,
+                                            )
+                                        }) {
+                                            self.mark_nested_tree_leaves_mutated(target_child, 0);
+                                        } else if self.node_of(*v).is_some_and(|src| {
+                                            self.same_shape(target_child, src)
+                                                && !self.nodes[src]
+                                                    .slots()
+                                                    .iter()
+                                                    .any(|f| table.needs_clone(f.ty))
+                                        }) || self.can_store_whole_value(
+                                            target_child,
+                                            *v,
+                                            func,
+                                            table,
+                                        ) {
+                                            for s in 0..self.arity(target_child) {
+                                                self.mark_node_slot_mutated(target_child, s);
+                                            }
+                                        } else {
+                                            self.mark_node_slot_mutated(node, slot);
+                                        }
+                                    } else {
+                                        self.mark_node_slot_mutated(node, slot);
+                                    }
+                                }
                                 None => self.mutated_fields[node] = u64::MAX,
                             }
                         }
@@ -5221,7 +5374,19 @@ impl Analysis {
             }
             let op_mutates_watched = |op: &Op| -> bool {
                 match &op.kind {
-                    OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
+                    OpKind::SetField {
+                        base,
+                        variant,
+                        field,
+                        ..
+                    } => self.node_of(*base).is_some_and(|n| {
+                        watched.contains(&n)
+                            || self.nodes[n].slot_of(*variant, *field).is_some_and(|slot| {
+                                self.nested_get(n, slot as u32)
+                                    .is_some_and(|c| watched.contains(&c))
+                            })
+                    }),
+                    OpKind::SetDiscriminant { base, .. } => {
                         self.node_of(*base).is_some_and(|n| watched.contains(&n))
                     }
                     OpKind::StoreThrough { ptr, .. } => self
@@ -5340,7 +5505,7 @@ impl Analysis {
             let mut mutated_in_subtree: Vec<bool> = (0..self.nodes.len())
                 .map(|n| self.is_node_mutated(n))
                 .collect();
-            for _ in 0..6 {
+            for _ in 0..10 {
                 let mut changed = false;
                 for &(child, parent) in &self.view_parent_links {
                     if mutated_in_subtree[child] && !mutated_in_subtree[parent] {
@@ -5410,12 +5575,55 @@ impl Analysis {
                     base,
                     variant,
                     field,
-                    ..
+                    v,
                 } = &op.kind
                 {
                     if let Some(node) = self.node_of(*base) {
                         if let Some(slot) = self.nodes[node].slot_of(*variant, *field) {
-                            constraints.unpin_slot(node, slot as u32);
+                            if let Some(target_child) = self.nested_get(node, slot as u32) {
+                                if self
+                                    .fieldless_store_variant(func, target_child, *v)
+                                    .is_some()
+                                {
+                                    constraints.unpin_slot(target_child, 0);
+                                    if let Some(src_node) = self.node_of(*v) {
+                                        constraints.implications.push((target_child, src_node));
+                                    }
+                                } else if let Some(src_node) = self.node_of(*v) {
+                                    if self.can_store_nested_whole_enum(
+                                        target_child,
+                                        src_node,
+                                        table,
+                                    ) {
+                                        self.unpin_and_link_nested_store_pair(
+                                            target_child,
+                                            src_node,
+                                            constraints,
+                                            0,
+                                        );
+                                    } else if self.same_shape(target_child, src_node) {
+                                        if self.nodes[src_node]
+                                            .slots()
+                                            .iter()
+                                            .any(|f| table.needs_clone(f.ty))
+                                        {
+                                            constraints.seed_node(target_child);
+                                            constraints.seed_node(src_node);
+                                        } else {
+                                            constraints
+                                                .unpin_all(target_child, self.arity(target_child));
+                                            constraints.unpin_all(src_node, self.arity(src_node));
+                                            constraints.implications.push((target_child, src_node));
+                                            constraints.implications.push((src_node, target_child));
+                                        }
+                                    }
+                                } else if self.can_store_whole_value(target_child, *v, func, table)
+                                {
+                                    constraints.unpin_all(target_child, self.arity(target_child));
+                                }
+                            } else {
+                                constraints.unpin_slot(node, slot as u32);
+                            }
                         }
                     }
                 }
@@ -6288,7 +6496,47 @@ impl Analysis {
                 variant,
                 field,
                 v,
-            } => AllowedUses::single(*base, field_ok(*base, variant, *field, shape_of(*v))),
+            } => {
+                if !field_ok(*base, variant, *field, shape_of(*v)) {
+                    AllowedUses::None
+                } else if let Some((node, slot)) = self
+                    .node_of(*base)
+                    .and_then(|n| self.nodes[n].slot_of(*variant, *field).map(|s| (n, s)))
+                {
+                    if let Some(target_child) = self.nested_get(node, slot as u32) {
+                        if self
+                            .fieldless_store_variant(func, target_child, *v)
+                            .is_some()
+                        {
+                            if self.node_of(*v).is_some() {
+                                AllowedUses::Two(*base, *v)
+                            } else {
+                                AllowedUses::One(*base)
+                            }
+                        } else if let Some(src_node) = self.node_of(*v) {
+                            if self.can_store_nested_whole_enum(target_child, src_node, table)
+                                || (self.same_shape(target_child, src_node)
+                                    && !self.nodes[src_node]
+                                        .slots()
+                                        .iter()
+                                        .any(|f| table.needs_clone(f.ty)))
+                            {
+                                AllowedUses::Two(*base, *v)
+                            } else {
+                                AllowedUses::None
+                            }
+                        } else if self.can_store_whole_value(target_child, *v, func, table) {
+                            AllowedUses::One(*base)
+                        } else {
+                            AllowedUses::None
+                        }
+                    } else {
+                        AllowedUses::One(*base)
+                    }
+                } else {
+                    AllowedUses::None
+                }
+            }
             // A view was recorded during discovery exactly when its shape is one this pass
             // follows, so a recorded result is the whole condition.
             OpKind::BorrowView {
@@ -7761,8 +8009,57 @@ impl Rewriter<'_> {
                     return Some(false);
                 };
                 let slot = analysis.nodes[node].slot_of(*variant, *field)?;
-                let value = FieldVal::Value(self.value(*v)?);
-                *state.get_mut(self.virt_idx[node])?.get_mut(slot)? = value;
+                if let Some(target_child) = analysis
+                    .nested_get(node, slot as u32)
+                    .filter(|&c| !analysis.is_escaped(c))
+                {
+                    if let Some(fv) = analysis.fieldless_store_variant(self.old, target_child, *v) {
+                        let info = analysis.nodes[target_child].enum_info()?;
+                        let discr = info.variants.get(fv as usize)?.logical_discr;
+                        let tag_tree = ConstTree::Scalar {
+                            bits: mask(discr as u128, info.discr_bytes),
+                            width: IntWidth::from_bytes(info.discr_bytes)?,
+                        };
+                        let new_tag = self.emit_const(id, tag_tree, info.discr_ty, op.origin);
+                        *state.get_mut(self.virt_idx[target_child])?.get_mut(0)? =
+                            FieldVal::Value(new_tag);
+                    } else if let Some(src_node) = analysis.live_node(*v) {
+                        if analysis.can_store_nested_whole_enum(target_child, src_node, self.table)
+                        {
+                            self.copy_nested_node_state(target_child, src_node, state, 0)?;
+                        } else {
+                            if !analysis.same_shape(target_child, src_node) {
+                                return Some(false);
+                            }
+                            let new_slots = state.get(self.virt_idx[src_node])?.to_vec();
+                            *state.get_mut(self.virt_idx[target_child])? = new_slots;
+                        }
+                    } else if analysis.nodes[target_child].enum_info().is_none() {
+                        let base_v = self.value(*v)?;
+                        let downcast = analysis.nodes[target_child].downcast();
+                        let fields = analysis.nodes[target_child].slots();
+                        let mut new_slots = Vec::with_capacity(fields.len());
+                        for (f_idx, shape) in fields.iter().enumerate() {
+                            let read = self.builder.op(
+                                id,
+                                OpKind::Field {
+                                    base: base_v,
+                                    variant: downcast,
+                                    field: f_idx as u32,
+                                },
+                                shape.ty,
+                                op.origin,
+                            );
+                            new_slots.push(FieldVal::Value(read));
+                        }
+                        *state.get_mut(self.virt_idx[target_child])? = new_slots;
+                    } else {
+                        return Some(false);
+                    }
+                } else {
+                    let value = FieldVal::Value(self.value(*v)?);
+                    *state.get_mut(self.virt_idx[node])?.get_mut(slot)? = value;
+                }
             }
             OpKind::Deref(pointer) => {
                 let Some(ViewTarget::Field { node, field }) = analysis.live_view(*pointer) else {
@@ -13746,6 +14043,374 @@ mod guard_tests {
                 matches!(v, crate::lower::ssa::check::Verdict::Agree),
                 "post-mutation Discriminant(Deref(a_ptr)) must fail closed and agree in interpreter: {v:?}"
             );
+        }
+
+        // 4. Wave 6 Task 5b (`set_styles` `FlatMap` shape):
+        //    `frontiter` initialized via empty `OpKind::Aggregate { variant: 0, fields: [] }`
+        //    (instead of `Const`), mutated via `OpKind::SetField` on nested child, and read
+        //    through a 7-hop `BorrowView` chain -> scalarizes completely and agrees in interpreter!
+        {
+            let mut b = make_builder(vec![U32, U32], U32);
+            let entry = FuncBuilder::ENTRY;
+            let hdr = b.block();
+            let acc_p = b.block_param(hdr, U32, O);
+            let some_front = b.block();
+            let do_step = b.block();
+            let clear_front = b.block();
+            let refill = b.block();
+            let do_refill = b.block();
+            let exit = b.block();
+
+            let outer_n = b.param(U32, O);
+            let inner_n = b.param(U32, O);
+            let c0 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let c1 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            // `None` built via empty `OpKind::Aggregate` (not `Const`)!
+            let front_none = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: OPT_RANGE,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![],
+                },
+                OPT_RANGE,
+                O,
+            );
+            let fm_agg = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: FLATMAP,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![outer_n, front_none],
+                },
+                FLATMAP,
+                O,
+            );
+            // 7-hop view chain (`fm_mut -> c1 -> c2 -> c3 -> c4 -> c5 -> c6 -> front_ptr`)
+            // exercises raised hop bound `> 6`.
+            let fm_mut = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(fm_agg),
+                    path: vec![],
+                    mutable: true,
+                },
+                MUT_REF_FLATMAP,
+                O,
+            );
+            let mut cur_fm = fm_mut;
+            for _ in 0..6 {
+                cur_fm = b.op(
+                    entry,
+                    OpKind::BorrowView {
+                        root: Root::Value(cur_fm),
+                        path: vec![Proj::Deref],
+                        mutable: true,
+                    },
+                    MUT_REF_FLATMAP,
+                    O,
+                );
+            }
+            let cnt_ptr = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(cur_fm),
+                    path: vec![Proj::Deref, Proj::Field { field: 0, ty: U32 }],
+                    mutable: true,
+                },
+                MUT_REF_U32,
+                O,
+            );
+            let front_ptr = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(cur_fm),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 1,
+                            ty: OPT_RANGE,
+                        },
+                    ],
+                    mutable: true,
+                },
+                MUT_REF_OPT_RANGE,
+                O,
+            );
+            b.terminate(entry, RTerm::Goto(BlockTarget::new(hdr, vec![c0])));
+
+            let fv = b.op(hdr, OpKind::Deref(front_ptr), OPT_RANGE, O);
+            let fd = b.op(hdr, OpKind::Discriminant(fv), I32, O);
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: fd,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase::bare(1, some_front)],
+                    default: BlockTarget::bare(refill),
+                },
+            );
+            let s_p = b.op(
+                some_front,
+                OpKind::BorrowView {
+                    root: Root::Value(front_ptr),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Downcast { variant: 1 },
+                        Proj::Field {
+                            field: 0,
+                            ty: RANGE,
+                        },
+                        Proj::Field { field: 0, ty: U32 },
+                    ],
+                    mutable: true,
+                },
+                MUT_REF_U32,
+                O,
+            );
+            let e_p = b.op(
+                some_front,
+                OpKind::BorrowView {
+                    root: Root::Value(front_ptr),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Downcast { variant: 1 },
+                        Proj::Field {
+                            field: 0,
+                            ty: RANGE,
+                        },
+                        Proj::Field { field: 1, ty: U32 },
+                    ],
+                    mutable: false,
+                },
+                MUT_REF_U32,
+                O,
+            );
+            let s_v = b.op(some_front, OpKind::Deref(s_p), U32, O);
+            let e_v = b.op(some_front, OpKind::Deref(e_p), U32, O);
+            let has_item = b.op(
+                some_front,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: s_v,
+                    r: e_v,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                some_front,
+                RTerm::Switch {
+                    scrut: has_item,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, do_step)],
+                    default: BlockTarget::bare(clear_front),
+                },
+            );
+            let next_s = b.op(
+                do_step,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: s_v,
+                    r: c1,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.effect(
+                do_step,
+                OpKind::StoreThrough {
+                    ptr: s_p,
+                    v: next_s,
+                },
+                O,
+            );
+            let next_acc = b.op(
+                do_step,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: acc_p,
+                    r: s_v,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(do_step, RTerm::Goto(BlockTarget::new(hdr, vec![next_acc])));
+
+            // Clear `frontiter` via `OpKind::SetField` on `fm_agg` directly!
+            let clear_none = b.op(
+                clear_front,
+                OpKind::Aggregate {
+                    ty: OPT_RANGE,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![],
+                },
+                OPT_RANGE,
+                O,
+            );
+            b.effect(
+                clear_front,
+                OpKind::SetField {
+                    base: fm_agg,
+                    variant: None,
+                    field: 1,
+                    v: clear_none,
+                },
+                O,
+            );
+            b.terminate(clear_front, RTerm::Goto(BlockTarget::bare(refill)));
+
+            let rem = b.op(refill, OpKind::Deref(cnt_ptr), U32, O);
+            let more = b.op(
+                refill,
+                OpKind::Binary {
+                    op: BinaryOp::Gt,
+                    l: rem,
+                    r: c0,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                refill,
+                RTerm::Switch {
+                    scrut: more,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, do_refill)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+            let next_rem = b.op(
+                do_refill,
+                OpKind::Binary {
+                    op: BinaryOp::Sub,
+                    l: rem,
+                    r: c1,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.effect(
+                do_refill,
+                OpKind::StoreThrough {
+                    ptr: cnt_ptr,
+                    v: next_rem,
+                },
+                O,
+            );
+            let new_rng = b.op(
+                do_refill,
+                OpKind::Aggregate {
+                    ty: RANGE,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![c0, inner_n],
+                },
+                RANGE,
+                O,
+            );
+            let new_some = b.op(
+                do_refill,
+                OpKind::Aggregate {
+                    ty: OPT_RANGE,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![new_rng],
+                },
+                OPT_RANGE,
+                O,
+            );
+            b.effect(
+                do_refill,
+                OpKind::SetField {
+                    base: fm_agg,
+                    variant: None,
+                    field: 1,
+                    v: new_some,
+                },
+                O,
+            );
+            b.terminate(do_refill, RTerm::Goto(BlockTarget::new(hdr, vec![acc_p])));
+            b.terminate(exit, RTerm::Return(Some(acc_p)));
+
+            let before = b.finish();
+            before.verify(&table).expect("pre verify FlatMap SetField");
+            let mut after = before.clone();
+            let stats = run(&mut after, &table);
+            after.verify(&table).expect("post verify FlatMap SetField");
+            assert!(
+                stats.scalarized >= 5,
+                "FlatMap with Aggregate(None, []), SetField, and 7-hop BorrowView must scalarize completely: {stats:?}"
+            );
+            assert!(
+                !after
+                    .blocks
+                    .iter()
+                    .any(|blk| blk.plain_ops.iter().any(|op| matches!(
+                        op.kind,
+                        OpKind::Aggregate { .. }
+                            | OpKind::StoreThrough { .. }
+                            | OpKind::SetField { .. }
+                    ))),
+                "zero Aggregate/StoreThrough/SetField may survive in FlatMap SetField"
+            );
+            for (o_n, i_n) in [(0u32, 3u32), (3, 4), (2, 0)] {
+                let args = vec![
+                    (
+                        mires_interp::Value::from_int(
+                            u128::from(o_n),
+                            mires_interp::IntWidth::W32,
+                            false,
+                        ),
+                        None,
+                    ),
+                    (
+                        mires_interp::Value::from_int(
+                            u128::from(i_n),
+                            mires_interp::IntWidth::W32,
+                            false,
+                        ),
+                        None,
+                    ),
+                ];
+                let v = crate::lower::ssa::check::compare_funcs(
+                    &before,
+                    &after,
+                    &table,
+                    &interns,
+                    &BTreeMap::new(),
+                    &args,
+                    500,
+                );
+                assert!(
+                    matches!(v, crate::lower::ssa::check::Verdict::Agree),
+                    "FlatMap SetField diverged for ({o_n}, {i_n}): {v:?}"
+                );
+            }
         }
     }
 }

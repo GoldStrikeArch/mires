@@ -62,8 +62,12 @@ pub(super) const SPEED_LOOP_CALLEE_FOOTPRINT: u64 = 1_280;
 /// and `callee_is_inline_leaf`, e.g. an inlined binary search leaf) under `ReleaseSpeed`.
 pub(super) const SPEED_SINGLE_LOOP_LEAF_IN_LOOP_FOOTPRINT: u64 = 2_048;
 /// Maximum JS byte footprint for a tiny single-block `#[inline(always)]` wrapper (e.g. a 1–2 op
-/// host intrinsic forwarding wrapper) exempt from caller-size caps via [`is_speed_tiny_exempt`].
+/// host block forwarding wrapper) exempt from caller-size caps via [`is_speed_tiny_exempt`].
 pub(super) const SPEED_TINY_INLINE_ALWAYS_WRAPPER_FOOTPRINT: u64 = 96;
+/// Wider sizing-probe ceiling for a straight-line `#[inline(always)]` `HostPayload::Extern`
+/// forwarding wrapper (e.g. `Object.assign(b, a); return b;`, preceded by zero-cost host markers)
+/// whose unminified probe name alone exceeds [`SPEED_TINY_INLINE_ALWAYS_WRAPPER_FOOTPRINT`].
+pub(super) const SPEED_TINY_INLINE_ALWAYS_EXTERN_WRAPPER_FOOTPRINT: u64 = 384;
 /// Maximum JS byte footprint for a small call-free acyclic leaf called inside a loop, protected
 /// from being stranded out-of-line by recursive caller-size caps after outer inlining.
 pub(super) const SPEED_SMALL_IN_LOOP_LEAF_FOOTPRINT: u64 = 256;
@@ -135,7 +139,7 @@ pub(super) const SPEED_EARLY_EXIT_MULTI_LOOP_MAX_BYTES: u64 = 896;
 /// Maximum JS byte footprint for a compact non-recursive single-loop inline leaf with a
 /// loop-free, call-free entry early-exit path (e.g. an empty-slice fast path guarding a binary
 /// search) allowed into compact non-recursive callers under `ReleaseSpeed`.
-pub(super) const SPEED_EARLY_EXIT_SINGLE_LOOP_MAX_BYTES: u64 = 512;
+pub(super) const SPEED_EARLY_EXIT_SINGLE_LOOP_MAX_BYTES: u64 = 896;
 /// Strict caller size ceiling for non-loop inlining of a compact entry-early-exit single-loop
 /// leaf under `ReleaseSpeed`.
 pub(super) const SPEED_EARLY_EXIT_SINGLE_LOOP_CALLER_CAP: u64 = 2_048;
@@ -758,42 +762,100 @@ fn is_tiny_native_map_leaf(callee_func: &Func, callee_bytes: u64) -> bool {
     })
 }
 
-/// Whether `callee_func` is a tiny single-block acyclic `#[inline(always)]` wrapper (`<= 96 B`,
-/// `1` block, no invokes, `<= 4` non-nop ops, at most `1` call op — e.g. a 1–2 op host intrinsic
-/// forwarding wrapper like `Object.assign(b, a); return b`) that should bypass `SPEED_CALLER_CAP` /
-/// `SPEED_HOT_LOOP_CALLER_CAP` via [`is_speed_tiny_exempt`].
+/// Whether `callee_func` is a tiny straight-line acyclic `#[inline(always)]` wrapper (`<= 4` real
+/// ops, `<= 1` non-marker call, no branches/invokes — either `<= 96 B` for any tiny wrapper or
+/// `<= 384 B` for a single `HostPayload::Extern` forwarding wrapper like `Object.assign(b, a);
+/// return b` with zero-cost `HostPayload::Marker` setup blocks) that should bypass
+/// `SPEED_CALLER_CAP` / `SPEED_HOT_LOOP_CALLER_CAP` / `SPEED_NON_LOOP_GROWTH_CAP` via
+/// [`is_speed_tiny_exempt`].
 fn is_tiny_inline_always_wrapper(callee_func: &Func, callee_bytes: u64) -> bool {
+    use crate::jir::repr::RTerm;
+    use crate::jir::semantic::{CallSemantic, HostPayload};
+    use mires_object::jir::semantic::DropGlue;
+
     if !callee_func.sig.abi.inline.is_always()
-        || callee_bytes > SPEED_TINY_INLINE_ALWAYS_WRAPPER_FOOTPRINT
-        || callee_func.blocks.len() != 1
+        || callee_bytes > SPEED_TINY_INLINE_ALWAYS_EXTERN_WRAPPER_FOOTPRINT
+        || callee_func.blocks.is_empty()
+        || callee_func.blocks.len() > 16
         || callee_func.has_invoke()
     {
         return false;
     }
-    let block = &callee_func.blocks[RBlockId(0)];
-    if !matches!(block.term, crate::jir::repr::RTerm::Return(_)) || block.plain_ops.len() > 8 {
-        return false;
-    }
+    let mut visited = vec![false; callee_func.blocks.len()];
+    let mut cur = RBlockId(0);
     let mut non_nop_ops = 0usize;
     let mut call_ops = 0usize;
-    for op in &block.plain_ops {
-        if matches!(
-            op.kind,
-            OpKind::Copy(_)
-                | OpKind::Move(_)
-                | OpKind::Drop {
-                    glue: mires_object::jir::semantic::DropGlue::None,
+    let mut extern_host_ops = 0usize;
+    let mut has_non_extern_call = false;
+    loop {
+        let idx = cur.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            return false;
+        }
+        visited[idx] = true;
+        let block = &callee_func.blocks[cur];
+        if block.plain_ops.len() > 16 {
+            return false;
+        }
+        for op in &block.plain_ops {
+            if matches!(
+                op.kind,
+                OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Field { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+                    | OpKind::Call {
+                        semantic: CallSemantic::Host(HostPayload::Marker { .. }),
+                        ..
+                    }
+                    | OpKind::Host {
+                        payload: HostPayload::Marker { .. },
+                        ..
+                    }
+            ) {
+                continue;
+            }
+            non_nop_ops += 1;
+            if non_nop_ops > 4 {
+                return false;
+            }
+            match &op.kind {
+                OpKind::Call {
+                    semantic: CallSemantic::Host(HostPayload::Extern(_)),
                     ..
                 }
-        ) {
-            continue;
+                | OpKind::Host {
+                    payload: HostPayload::Extern(_),
+                    ..
+                } => {
+                    call_ops += 1;
+                    extern_host_ops += 1;
+                }
+                OpKind::Call { .. } | OpKind::Host { .. } => {
+                    call_ops += 1;
+                    has_non_extern_call = true;
+                }
+                _ => {}
+            }
+            if call_ops > 1 {
+                return false;
+            }
         }
-        non_nop_ops += 1;
-        if matches!(op.kind, OpKind::Call { .. }) {
-            call_ops += 1;
+        match &block.term {
+            RTerm::Goto(target) => cur = target.block,
+            RTerm::Return(_) => break,
+            _ => return false,
         }
     }
-    non_nop_ops <= 4 && call_ops <= 1
+    if callee_bytes <= SPEED_TINY_INLINE_ALWAYS_WRAPPER_FOOTPRINT {
+        true
+    } else {
+        extern_host_ops == 1 && call_ops == 1 && !has_non_extern_call
+    }
 }
 
 /// Whether a callee qualifies for the `ReleaseSpeed` cap- and budget-exempt tiny-leaf fast path.

@@ -298,13 +298,110 @@ fn resolve_slice_sort_cmp(
 /// `MaybeUninit`, host/JS/opaque values, or `NullNiche` `Option` wrapping a value that may be
 /// `undefined`). ECMAScript `Array.prototype.sort` never passes `undefined` to its comparator and
 /// moves all `undefined` slots to the end, so Tier-1 native `Array.prototype.sort` must fail closed
-/// on any such element type.
+/// on any such element type unless gated by a runtime `undefined`-free scan.
 fn elem_may_be_js_undefined(
     table: &mires_object::jir::types::TypeTable,
     elem_ty: mires_object::jir::types::TypeId,
     elem_desc: &mires_object::jir::types::TypeDescriptor,
 ) -> bool {
     elem_may_be_js_undefined_at(table, elem_ty, elem_desc, 0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier1UndefPolicy {
+    /// Elements can never legally inhabit JS `undefined`; Tier-1 `Array.prototype.sort` is
+    /// unconditionally sound on plain JS arrays.
+    ProvablyDefined,
+    /// Non-nullable-in-practice host/opaque JS handle type (`HostHandle`, `#[js_opaque]` DOM
+    /// elements, `JsObject`, `JsString`, etc.) where a hostile JS interop value could still be
+    /// `undefined`. Gate Tier-1 `Array.prototype.sort` on an O(N) `=== void 0` scan, falling back
+    /// to Tier-2 merge/insertion sort if any slot is `undefined`.
+    RuntimeUndefGuard,
+    /// Elements may legitimately inhabit `undefined` (unions, `MaybeUninit`, `JsValue`, `Option`
+    /// wrapping a nullable/host payload, raw opaque/foreign types); stay on Tier-2.
+    Forbidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Tier1Native3Way {
+    ord: OrderingCmpRepr,
+    guard_undef: bool,
+}
+
+fn elem_tier1_undef_policy(
+    table: &mires_object::jir::types::TypeTable,
+    interns: &mires_object::jir::interns::Interns,
+    elem_ty: mires_object::jir::types::TypeId,
+    elem_desc: &mires_object::jir::types::TypeDescriptor,
+) -> Tier1UndefPolicy {
+    use mires_object::jir::types::{AdtKind, BoundaryKind, PinnedBoundary, TypeKind};
+
+    if !elem_may_be_js_undefined(table, elem_ty, elem_desc) {
+        return Tier1UndefPolicy::ProvablyDefined;
+    }
+    if elem_desc.js.crosses_transparent_union {
+        return Tier1UndefPolicy::Forbidden;
+    }
+    let peeled = table.peeled(elem_ty);
+    let Some(peeled_desc) = table.get(peeled) else {
+        return Tier1UndefPolicy::Forbidden;
+    };
+    if peeled_desc.js.crosses_transparent_union {
+        return Tier1UndefPolicy::Forbidden;
+    }
+    let shape_ok = matches!(
+        &peeled_desc.kind,
+        TypeKind::Adt {
+            kind: AdtKind::Struct { .. },
+            ..
+        } | TypeKind::Integer { .. }
+    );
+    if !shape_ok {
+        return Tier1UndefPolicy::Forbidden;
+    }
+    let is_named = |desc: &mires_object::jir::types::TypeDescriptor, expected: &str| {
+        matches!(
+            &desc.kind,
+            TypeKind::Adt {
+                kind: AdtKind::Struct { name, .. },
+                ..
+            } if interns.str(*name) == Some(expected)
+        )
+    };
+    if is_named(elem_desc, "JsValue") {
+        return Tier1UndefPolicy::Forbidden;
+    }
+    let is_non_nullable_host_boundary = |bk: BoundaryKind| {
+        matches!(
+            bk,
+            BoundaryKind::Opaque
+                | BoundaryKind::JsObject
+                | BoundaryKind::JsString
+                | BoundaryKind::JsArray
+                | BoundaryKind::JsUint8Array
+                | BoundaryKind::JsFn
+                | BoundaryKind::Promise
+                | BoundaryKind::TypedPromise
+                | BoundaryKind::HostBox
+                | BoundaryKind::DisposableCallback
+                | BoundaryKind::JsCallback
+        )
+    };
+    let is_host_handle = |desc: &mires_object::jir::types::TypeDescriptor| {
+        desc.boundary() == PinnedBoundary::Host
+            && desc.boundary_kind() == BoundaryKind::HostAny
+            && is_named(desc, "HostHandle")
+    };
+    if is_non_nullable_host_boundary(elem_desc.boundary_kind())
+        || (elem_desc.boundary_kind() == BoundaryKind::None
+            && is_non_nullable_host_boundary(peeled_desc.boundary_kind()))
+        || is_host_handle(elem_desc)
+        || (elem_desc.boundary_kind() == BoundaryKind::None && is_host_handle(peeled_desc))
+    {
+        Tier1UndefPolicy::RuntimeUndefGuard
+    } else {
+        Tier1UndefPolicy::Forbidden
+    }
 }
 
 fn elem_may_be_js_undefined_at(
@@ -1216,9 +1313,9 @@ fn build_runtime_helper_sort_body(
     capture_params: &[String],
     cmp_name: &str,
     cmp_kind: SliceSortCmpKind,
-    native_3way_ord: Option<OrderingCmpRepr>,
+    native_3way: Option<Tier1Native3Way>,
 ) -> Vec<Stmt> {
-    if let Some(ord) = native_3way_ord {
+    if let Some(tier1) = native_3way {
         let emit = SortEmit {
             cmp_name,
             capture_params,
@@ -1228,7 +1325,7 @@ fn build_runtime_helper_sort_body(
             invariant_msg: "native 3-way slice_sort length/buffer invariant violated",
         };
         let mut stmts = emit.prelude();
-        stmts.push(emit.tier1_native_3way_if(is_indirect, ord));
+        stmts.push(emit.tier1_native_3way_if(is_indirect, tier1));
         stmts.push(jsast::expr_stmt(build_runtime_helper_sort_call(
             is_indirect,
             capture_count,
@@ -1314,31 +1411,33 @@ pub(super) fn try_lower_slice_sort_verified(
     // 2. `panic=abort` (`!track_panic_unwind`: under unwind a comparator panic must preserve a
     //    valid slice permutation, which V8's in-place TimSort does not guarantee).
     // 3. Genuine 3-way `Ordering` comparator (never wrap 2-way `bool` `is_less` into `.sort()`).
-    // 4. Elements need no `_boxes` relocation and cannot legally inhabit JS `undefined` (which
-    //    `Array.prototype.sort` skips without calling the comparator).
+    // 4. Elements need no `_boxes` relocation and either cannot legally inhabit JS `undefined`
+    //    or are non-nullable-in-practice host/opaque handles gated by a runtime O(N) `=== void 0`
+    //    scan (falling back to Tier-2 merge/insertion sort if any slot is `undefined`).
     // 5. Direct (`!is_indirect`) canonical-slot elements additionally require `UnsafeCell`-freedom
     //    and whole-program `NoAddrNoRet` on both comparator element parameters so frame-local
     //    scratch `{ $b, $o }` slot views are observationally indistinguishable from slice slots.
     //    Flattened `ScalarRef { ReadOnly }` comparators already take raw values by value.
-    let native_3way_ord = match cmp.kind {
-        SliceSortCmpKind::Ordering(ord)
-            if matches!(
-                input.opts.ecma_target(),
-                mires_object::opts::EcmaTarget::Es2020 | mires_object::opts::EcmaTarget::Latest
-            ) && !input.plans.track_panic_unwind
-                && !may_alias_chunks
-                && !needs_sync_boxes
-                && !elem_may_be_js_undefined(input.table, sig.elem_ty, sig.elem_desc)
-                && (pass_direct_elem
-                    || (!elem_contains_unsafe_cell(input.table, input.interns, sig.elem_ty)
-                        && direct_sort_cmp_args_addr_free(
-                            input,
-                            phase,
-                            &cmp,
-                            sig.capture_count,
-                        ))) =>
+    let undef_policy =
+        elem_tier1_undef_policy(input.table, input.interns, sig.elem_ty, sig.elem_desc);
+    let native_3way = match (cmp.kind, undef_policy) {
+        (
+            SliceSortCmpKind::Ordering(ord),
+            Tier1UndefPolicy::ProvablyDefined | Tier1UndefPolicy::RuntimeUndefGuard,
+        ) if matches!(
+            input.opts.ecma_target(),
+            mires_object::opts::EcmaTarget::Es2020 | mires_object::opts::EcmaTarget::Latest
+        ) && !input.plans.track_panic_unwind
+            && !may_alias_chunks
+            && !needs_sync_boxes
+            && (pass_direct_elem
+                || (!elem_contains_unsafe_cell(input.table, input.interns, sig.elem_ty)
+                    && direct_sort_cmp_args_addr_free(input, phase, &cmp, sig.capture_count))) =>
         {
-            Some(ord)
+            Some(Tier1Native3Way {
+                ord,
+                guard_undef: undef_policy == Tier1UndefPolicy::RuntimeUndefGuard,
+            })
         }
         _ => None,
     };
@@ -1353,14 +1452,14 @@ pub(super) fn try_lower_slice_sort_verified(
             &cmp.name,
             &sig.capture_params,
             cmp.kind,
-            native_3way_ord,
+            native_3way,
         )
     } else if !is_indirect && input.opts.is_optimized() {
         build_monomorphized_direct_slice_sort_with(
             &cmp.name,
             &sig.capture_params,
             cmp.kind,
-            native_3way_ord,
+            native_3way,
         )
     } else if is_indirect
         && !may_alias_chunks
@@ -1371,7 +1470,7 @@ pub(super) fn try_lower_slice_sort_verified(
             &cmp.name,
             &sig.capture_params,
             cmp.kind,
-            native_3way_ord,
+            native_3way,
             needs_sync_boxes,
         )
     } else {
@@ -1381,7 +1480,7 @@ pub(super) fn try_lower_slice_sort_verified(
             &sig.capture_params,
             &cmp.name,
             cmp.kind,
-            native_3way_ord,
+            native_3way,
         )
     };
     let decl = jsast::function(input.name.as_str(), sig.params, body);
@@ -1599,7 +1698,8 @@ impl<'a> SortEmit<'a> {
     ///   merge buffers).
     /// - Tiny sub-slices (`_sl < 16`) and TypedArrays fall through cleanly to Tier-2's zero-alloc
     ///   inline insertion sort / TypedArray path.
-    fn tier1_native_3way_if(&self, pass_direct_elem: bool, ord: OrderingCmpRepr) -> Stmt {
+    fn tier1_native_3way_if(&self, pass_direct_elem: bool, tier1: Tier1Native3Way) -> Stmt {
+        let ord = tier1.ord;
         let is_arr = jsast::method_call(id("Array"), "isArray", vec![id("_sb")]);
         let is_full = jsast::binary(
             BinOp::And,
@@ -1674,13 +1774,35 @@ impl<'a> SortEmit<'a> {
             }
         };
 
-        let mut full_body = build_sort_stmts("_sb", "_sf1");
-        if self.emit_dw {
-            full_body.push(self.post_invariant_check());
-        }
-        full_body.push(jsast::ret_void());
+        let wrap_undef_guard = |indexed_elem: Expr, inner_body: Vec<Stmt>| -> Vec<Stmt> {
+            if !tier1.guard_undef {
+                return inner_body;
+            }
+            vec![
+                jsast::let_("_su", jsast::boolean(false)),
+                jsast::let_("_sk", jsast::num(0.0)),
+                jsast::while_(
+                    jsast::binary(BinOp::Lt, id("_sk"), id("_sl")),
+                    vec![
+                        jsast::if_(
+                            jsast::binary(BinOp::StrictEq, indexed_elem, Expr::Undefined),
+                            vec![set_id("_su", jsast::boolean(true)), Stmt::Break(None)],
+                        ),
+                        add_assign("_sk", jsast::num(1.0)),
+                    ],
+                ),
+                jsast::if_(jsast::not(id("_su")), inner_body),
+            ]
+        };
 
-        let mut sub_body = vec![jsast::const_(
+        let mut full_sort_body = build_sort_stmts("_sb", "_sf1");
+        if self.emit_dw {
+            full_sort_body.push(self.post_invariant_check());
+        }
+        full_sort_body.push(jsast::ret_void());
+        let full_body = wrap_undef_guard(jsast::index(id("_sb"), id("_sk")), full_sort_body);
+
+        let mut sub_sort_body = vec![jsast::const_(
             "_st",
             jsast::method_call(
                 id("_sb"),
@@ -1688,9 +1810,9 @@ impl<'a> SortEmit<'a> {
                 vec![id("_so"), jsast::binary(BinOp::Add, id("_so"), id("_sl"))],
             ),
         )];
-        sub_body.extend(build_sort_stmts("_st", "_sf2"));
-        sub_body.push(jsast::let_("_si", jsast::num(0.0)));
-        sub_body.push(jsast::while_(
+        sub_sort_body.extend(build_sort_stmts("_st", "_sf2"));
+        sub_sort_body.push(jsast::let_("_si", jsast::num(0.0)));
+        sub_sort_body.push(jsast::while_(
             jsast::binary(BinOp::Lt, id("_si"), id("_sl")),
             vec![
                 set_idx(
@@ -1702,9 +1824,13 @@ impl<'a> SortEmit<'a> {
             ],
         ));
         if self.emit_dw {
-            sub_body.push(self.post_invariant_check());
+            sub_sort_body.push(self.post_invariant_check());
         }
-        sub_body.push(jsast::ret_void());
+        sub_sort_body.push(jsast::ret_void());
+        let sub_body = wrap_undef_guard(
+            jsast::index(id("_sb"), jsast::binary(BinOp::Add, id("_so"), id("_sk"))),
+            sub_sort_body,
+        );
 
         jsast::if_(
             is_arr,
@@ -2521,7 +2647,7 @@ fn build_monomorphized_direct_slice_sort_with(
     cmp_name: &str,
     capture_params: &[String],
     cmp_kind: SliceSortCmpKind,
-    native_3way_ord: Option<OrderingCmpRepr>,
+    native_3way: Option<Tier1Native3Way>,
 ) -> Vec<Stmt> {
     let emit = SortEmit {
         cmp_name,
@@ -2532,8 +2658,8 @@ fn build_monomorphized_direct_slice_sort_with(
         invariant_msg: "monomorphized direct slice_sort length/buffer invariant violated",
     };
     let mut stmts = emit.prelude();
-    if let Some(ord) = native_3way_ord {
-        stmts.push(emit.tier1_native_3way_if(false, ord));
+    if let Some(tier1) = native_3way {
+        stmts.push(emit.tier1_native_3way_if(false, tier1));
     }
     stmts.extend([
         jsast::let_(
@@ -2583,7 +2709,7 @@ fn build_monomorphized_direct_value_slice_sort_with(
     cmp_name: &str,
     capture_params: &[String],
     cmp_kind: SliceSortCmpKind,
-    native_3way_ord: Option<OrderingCmpRepr>,
+    native_3way: Option<Tier1Native3Way>,
 ) -> Vec<Stmt> {
     let emit = SortEmit {
         cmp_name,
@@ -2594,8 +2720,8 @@ fn build_monomorphized_direct_value_slice_sort_with(
         invariant_msg: "monomorphized direct-value slice_sort length/buffer invariant violated",
     };
     let mut stmts = emit.prelude();
-    if let Some(ord) = native_3way_ord {
-        stmts.push(emit.tier1_native_3way_if(true, ord));
+    if let Some(tier1) = native_3way {
+        stmts.push(emit.tier1_native_3way_if(true, tier1));
     }
     stmts.extend([emit.indirect_len2_if(false), emit.indirect_small_if(false)]);
     stmts.extend(emit.indirect_sorted_precheck());
@@ -2613,7 +2739,7 @@ fn build_monomorphized_indirect_slice_sort_with(
     cmp_name: &str,
     capture_params: &[String],
     cmp_kind: SliceSortCmpKind,
-    native_3way_ord: Option<OrderingCmpRepr>,
+    native_3way: Option<Tier1Native3Way>,
     needs_sync_boxes: bool,
 ) -> Vec<Stmt> {
     let emit = SortEmit {
@@ -2625,8 +2751,8 @@ fn build_monomorphized_indirect_slice_sort_with(
         invariant_msg: "monomorphized indirect slice_sort length/buffer invariant violated",
     };
     let mut stmts = emit.prelude();
-    if let Some(ord) = native_3way_ord {
-        stmts.push(emit.tier1_native_3way_if(true, ord));
+    if let Some(tier1) = native_3way {
+        stmts.push(emit.tier1_native_3way_if(true, tier1));
     }
     stmts.extend([
         emit.indirect_len2_if(needs_sync_boxes),
@@ -5047,9 +5173,12 @@ mod tests {
         };
         let js_ind = jsast::stmt_to_string(&emit.tier1_native_3way_if(
             true,
-            OrderingCmpRepr {
-                less: -1.0,
-                equal: 0.0,
+            Tier1Native3Way {
+                ord: OrderingCmpRepr {
+                    less: -1.0,
+                    equal: 0.0,
+                },
+                guard_undef: false,
             },
         ));
         assert_eq!(
@@ -5059,9 +5188,12 @@ mod tests {
         );
         let js_dir = jsast::stmt_to_string(&emit.tier1_native_3way_if(
             false,
-            OrderingCmpRepr {
-                less: -1.0,
-                equal: 0.0,
+            Tier1Native3Way {
+                ord: OrderingCmpRepr {
+                    less: -1.0,
+                    equal: 0.0,
+                },
+                guard_undef: false,
             },
         ));
         assert_eq!(
@@ -6458,5 +6590,317 @@ mod tests {
             &interns,
             custom_box_uc_ty
         ));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies Tier1UndefPolicy across HostHandle/DomElement/JsValue/Option<DomElement> and executes guarded sort in Node"
+    )]
+    fn host_handle_tier1_undef_policy_and_node_runtime_guard() {
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::semantic::DefinitionId;
+        use mires_object::jir::types::{
+            AdtKind, BoundaryKind, EnumBoundaryKind, EnumMeta, EnumTagLayout, FieldDescriptor,
+            FieldIdx, FieldKey, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+            PinnedBoundary, StructBoundaryKind, StructMeta, TransparentField, TypeDescriptor,
+            TypeId, TypeKind, VariantDescriptor, VariantIdx, WireEnumRepr,
+        };
+
+        let mut interns = Interns::new();
+        let s_u32 = interns.intern_str("u32");
+        let s_hh = interns.intern_str("HostHandle");
+        let s_jsv = interns.intern_str("JsValue");
+        let s_dom = interns.intern_str("DomElement");
+        let s_opt = interns.intern_str("Option");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_inner = interns.intern_str("0");
+
+        let t_u32 = TypeId(1);
+        let t_host_handle = TypeId(2);
+        let t_dom_el = TypeId(3);
+        let t_js_value = TypeId(4);
+        let t_opt_dom = TypeId(5);
+
+        interns.intern_type(TypeDescriptor {
+            id: t_u32,
+            name: Some(s_u32),
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(t_u32),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_host_handle,
+            name: Some(s_hh),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: s_hh,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: t_u32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::HostAny,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(t_host_handle),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_dom_el,
+            name: Some(s_dom),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: s_dom,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: t_host_handle,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::Opaque,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: t_host_handle,
+                }),
+                ..JsFacts::plain(t_dom_el)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_js_value,
+            name: Some(s_jsv),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 3,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: s_jsv,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: t_host_handle,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::HostAny,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: t_host_handle,
+                }),
+                ..JsFacts::plain(t_js_value)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_opt_dom,
+            name: Some(s_opt),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 4,
+                },
+                args: vec![t_dom_el],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_inner),
+                                ty: t_dom_el,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Option,
+                        ..EnumMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(t_opt_dom)
+            },
+        });
+        let mut tbl = interns.types.clone();
+        tbl.set_specialized_enum_repr(
+            t_opt_dom,
+            mires_object::jir::types::SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+        assert_eq!(
+            tbl.get(t_dom_el).unwrap().boundary_kind(),
+            BoundaryKind::Opaque
+        );
+        assert_eq!(
+            elem_tier1_undef_policy(&tbl, &interns, t_u32, tbl.get(t_u32).unwrap()),
+            Tier1UndefPolicy::ProvablyDefined
+        );
+        assert_eq!(
+            elem_tier1_undef_policy(
+                &tbl,
+                &interns,
+                t_host_handle,
+                tbl.get(t_host_handle).unwrap()
+            ),
+            Tier1UndefPolicy::RuntimeUndefGuard
+        );
+        assert_eq!(
+            elem_tier1_undef_policy(&tbl, &interns, t_dom_el, tbl.get(t_dom_el).unwrap()),
+            Tier1UndefPolicy::RuntimeUndefGuard
+        );
+        // Fail closed on JsValue and Option<DomElement> (which legally hold undefined/nullish).
+        assert_eq!(
+            elem_tier1_undef_policy(&tbl, &interns, t_js_value, tbl.get(t_js_value).unwrap()),
+            Tier1UndefPolicy::Forbidden
+        );
+        assert_eq!(
+            elem_tier1_undef_policy(&tbl, &interns, t_opt_dom, tbl.get(t_opt_dom).unwrap()),
+            Tier1UndefPolicy::Forbidden
+        );
+
+        let ord = OrderingCmpRepr {
+            less: -1.0,
+            equal: 0.0,
+        };
+        let stmts = build_monomorphized_direct_value_slice_sort_with(
+            "cmp3",
+            &[],
+            SliceSortCmpKind::Ordering(ord),
+            Some(Tier1Native3Way {
+                ord,
+                guard_undef: true,
+            }),
+        );
+        let decl = jsast::function("sort_handles", vec!["_v".to_owned()], stmts);
+        let js = jsast::stmt_to_string(&decl);
+        assert!(
+            js.contains("=== undefined") || js.contains("=== void 0"),
+            "guarded Tier-1 sort must scan for undefined:\n{js}"
+        );
+        assert!(
+            js.contains(".sort(cmp3)"),
+            "guarded Tier-1 sort must call native .sort(cmp3):\n{js}"
+        );
+
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             let nativeSortCalls = 0;\n\
+             const origSort = Array.prototype.sort;\n\
+             Array.prototype.sort = function(fn) {{\n\
+               nativeSortCalls++;\n\
+               return origSort.call(this, fn);\n\
+             }};\n\
+             let cmpCalls = 0;\n\
+             function keyOf(x) {{ return x === undefined ? -1 : x.k; }}\n\
+             function cmp3(a, b) {{\n\
+               cmpCalls++;\n\
+               const ka = keyOf(a), kb = keyOf(b);\n\
+               return ka < kb ? -1 : ka > kb ? 1 : 0;\n\
+             }}\n\
+             {js}\n\
+             // 1. Empty & 1-element slices exit with 0 comparisons and 0 native sort calls.\n\
+             cmpCalls = 0; nativeSortCalls = 0;\n\
+             sort_handles({{ $b: [], $o: 0, $l: 0 }});\n\
+             sort_handles({{ $b: [{{ k: 5 }}], $o: 0, $l: 1 }});\n\
+             assert.strictEqual(cmpCalls, 0);\n\
+             assert.strictEqual(nativeSortCalls, 0);\n\
+             // 2. Clean HostHandle full array uses Tier-1 Array.prototype.sort & preserves stability.\n\
+             const items = [\n\
+               {{ k: 3, id: 'a' }}, {{ k: 1, id: 'b' }}, {{ k: 2, id: 'c' }},\n\
+               {{ k: 1, id: 'd' }}, {{ k: 3, id: 'e' }}, {{ k: 0, id: 'f' }},\n\
+             ];\n\
+             nativeSortCalls = 0;\n\
+             sort_handles({{ $b: items, $o: 0, $l: items.length }});\n\
+             assert.strictEqual(nativeSortCalls, 1, 'clean HostHandle array must use Tier-1 .sort');\n\
+             assert.deepStrictEqual(items.map(x => x.id), ['f', 'b', 'd', 'c', 'a', 'e']);\n\
+             // 3. Hostile undefined in full array falls back to Tier-2 (does NOT mis-sort undefined to end!).\n\
+             const hostile = [{{ k: 2, id: 'a' }}, undefined, {{ k: 0, id: 'b' }}, {{ k: 1, id: 'c' }}];\n\
+             nativeSortCalls = 0;\n\
+             sort_handles({{ $b: hostile, $o: 0, $l: hostile.length }});\n\
+             assert.strictEqual(nativeSortCalls, 0, 'hostile undefined must skip Tier-1 .sort');\n\
+             assert.strictEqual(hostile[0], undefined, 'undefined (key -1) must sort FIRST, not last');\n\
+             assert.deepStrictEqual(hostile.slice(1).map(x => x.id), ['b', 'c', 'a']);\n\
+             // 4. Clean >= 16 sub-slice uses Tier-1 .slice().sort(); hostile undefined sub-slice falls back to Tier-2.\n\
+             const subClean = Array.from({{ length: 24 }}, (_, i) => ({{ k: (24 - i) % 7, id: i }}));\n\
+             const snapClean = subClean.slice();\n\
+             nativeSortCalls = 0;\n\
+             sort_handles({{ $b: subClean, $o: 2, $l: 20 }});\n\
+             assert.strictEqual(nativeSortCalls, 1, 'clean >=16 sub-slice must use Tier-1 .sort');\n\
+             assert.strictEqual(subClean[0], snapClean[0]);\n\
+             assert.strictEqual(subClean[1], snapClean[1]);\n\
+             assert.strictEqual(subClean[22], snapClean[22]);\n\
+             assert.strictEqual(subClean[23], snapClean[23]);\n\
+             const expectedSub = snapClean.slice(2, 22).sort(cmp3);\n\
+             assert.deepStrictEqual(subClean.slice(2, 22), expectedSub);\n\
+             const subHostile = Array.from({{ length: 24 }}, (_, i) => i === 10 ? undefined : ({{ k: 24 - i, id: i }}));\n\
+             nativeSortCalls = 0;\n\
+             sort_handles({{ $b: subHostile, $o: 2, $l: 20 }});\n\
+             assert.strictEqual(nativeSortCalls, 0, 'hostile undefined sub-slice must skip Tier-1 .sort');\n\
+             assert.strictEqual(subHostile[2], undefined, 'undefined in sub-slice must sort to offset 2');\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run host_handle_tier1_undef_policy test");
+        assert!(
+            out.status.success(),
+            "Node execution failed:\nstdout: {}\nstderr: {}\nscript:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            script
+        );
     }
 }

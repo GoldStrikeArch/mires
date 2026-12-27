@@ -20,8 +20,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
+use mires_marker_abi::host::HostIntrinsic;
 use mires_object::index_vec::IndexVec;
-use mires_runtime::rt_helper::EffectMask;
+use mires_runtime::rt_helper::{EffectMask, ShimHelper};
 
 use crate::analysis::callgraph::{self, Callgraph};
 use crate::analysis::graph::Lattice;
@@ -692,6 +693,15 @@ enum CallKind<'a> {
     GlobalAllocator,
     /// A strictly pure, immutable host operation on `JsString` (`length` / `charCodeAt`).
     PureJsString,
+    /// Authenticated sysroot read-only runtime query (e.g. `js_unwind_depth`): reads runtime
+    /// state without mutating caller memory, throwing, or invoking user callbacks.
+    SysrootRead,
+    /// Authenticated sysroot diverging panic/abort helper (`js_abort`, `js_panic_error`,
+    /// `_cap_overflow`, `HostIntrinsic::Abort`): never mutates Rust memory or invokes user
+    /// callbacks, but unconditionally aborts/throws (`may_unwind = true`, `may_abort = true`).
+    SysrootDiverge {
+        reads_args: bool,
+    },
     /// A host call, with the decoded `#[js_extern]` descriptor where one exists. `None` is raw
     /// JavaScript, a marker, or an undecodable declaration: fully unknown.
     Host(Option<Descriptor>),
@@ -743,6 +753,9 @@ impl<'a> EffectScanCx<'a> {
             return CallKind::GlobalAllocator;
         }
         if let CallSemantic::Host(host) = semantic {
+            if is_host_abort_marker(host, self.interns) {
+                return CallKind::SysrootDiverge { reads_args: false };
+            }
             if let (Some(interns), Some(types)) = (self.interns, self.types) {
                 if classify_pure_js_string_op(self.func, types, interns, semantic, args, result)
                     .is_some()
@@ -769,7 +782,14 @@ impl<'a> EffectScanCx<'a> {
                 CallKind::Indirect(self.cx.graph.fn_pointer_targets.get(signature))
             }
             RCallee::Virtual { .. } => CallKind::Virtual,
-            RCallee::Foreign { .. } | RCallee::Runtime { .. } => CallKind::Opaque,
+            RCallee::Runtime {
+                member,
+                sysroot: true,
+            } => classify_sysroot_runtime_member(
+                self.interns.and_then(|interns| interns.str(*member)),
+                !args.is_empty(),
+            ),
+            RCallee::Foreign { .. } | RCallee::Runtime { sysroot: false, .. } => CallKind::Opaque,
         }
     }
 }
@@ -1151,15 +1171,27 @@ impl Facts {
                 }
             }
             OpKind::Intrinsic { name, .. } => {
-                if !scan
-                    .interns
-                    .and_then(|interns| interns.str(*name))
-                    .is_some_and(is_pure_scalar_intrinsic)
-                {
+                match scan.interns.and_then(|interns| interns.str(*name)) {
+                    Some(n) if is_pure_scalar_intrinsic(n) => {}
+                    Some("abort" | "abort_immediate") => {
+                        // Set BOTH `may_unwind` and `may_abort` so LICM (`purity <= Read &&
+                        // !may_unwind`), DCE (`is_deletable_when_unused`), and `abi_flat`
+                        // (`copy_back_unsafe`) never hoist, drop, or reorder traps even under
+                        // `-C panic=abort`, while keeping read-only callers free of `Effect`.
+                        self.summary.may_unwind = true;
+                        self.summary.may_abort = true;
+                    }
+                    _ => self.opaque(),
+                }
+            }
+            OpKind::Host { payload, .. } => {
+                if is_host_abort_marker(payload, scan.interns) {
+                    self.summary.may_unwind = true;
+                    self.summary.may_abort = true;
+                } else {
                     self.opaque();
                 }
             }
-            OpKind::Host { .. } => self.opaque(),
             OpKind::Drop { glue, .. } => self.drop_glue(scan, glue),
             OpKind::Call {
                 callee,
@@ -1193,6 +1225,19 @@ impl Facts {
     fn call(&mut self, scan: &EffectScanCx<'_>, kind: &CallKind<'_>, args: &[ValueId]) {
         match kind {
             CallKind::Nop | CallKind::PureJsString => {}
+            CallKind::SysrootRead => {
+                self.purity(Purity::Read);
+            }
+            CallKind::SysrootDiverge { reads_args } => {
+                if *reads_args {
+                    self.purity(Purity::Read);
+                }
+                // Always set BOTH `may_unwind` and `may_abort` (even when `has_unwinding_panic`
+                // is false) so LICM (`purity <= Read && !may_unwind`), DCE, and `abi_flat`
+                // preserve trap ordering, reachability, and `&mut` copy-back semantics.
+                self.summary.may_unwind = true;
+                self.summary.may_abort = true;
+            }
             CallKind::Registry(operation, mask) => {
                 self.purity(if mask.writes_heap() {
                     Purity::Effect
@@ -1260,6 +1305,37 @@ impl Facts {
             RTerm::Throw(_) | RTerm::Invoke { .. } => self.summary.may_unwind = true,
             RTerm::Return(_) | RTerm::Goto(..) | RTerm::Switch { .. } | RTerm::Unreachable => {}
         }
+    }
+}
+
+fn is_host_abort_marker(payload: &HostPayload, interns: Option<&Interns>) -> bool {
+    let HostPayload::Marker {
+        section, helpers, ..
+    } = payload
+    else {
+        return false;
+    };
+    helpers.is_empty()
+        && interns
+            .and_then(|i| i.str(*section))
+            .and_then(HostIntrinsic::from_section)
+            == Some(HostIntrinsic::Abort)
+}
+
+fn classify_sysroot_runtime_member(member: Option<&str>, has_args: bool) -> CallKind<'static> {
+    let Some(name) = member else {
+        return CallKind::Opaque;
+    };
+    if name == ShimHelper::JsAbort.js_name() || name == ShimHelper::JsPanicError.js_name() {
+        CallKind::SysrootDiverge {
+            reads_args: has_args,
+        }
+    } else if name == ShimHelper::CapOverflow.js_name() {
+        CallKind::SysrootDiverge { reads_args: false }
+    } else if name == ShimHelper::JsUnwindDepth.js_name() {
+        CallKind::SysrootRead
+    } else {
+        CallKind::Opaque
     }
 }
 
@@ -3137,6 +3213,322 @@ mod tests {
                 run(op, vec![plain, plain], true),
                 "{op:?} with Custom allocator metadata may unwind"
             );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers positive sysroot diverging/read helpers and fail-closed non-sysroot, unknown, mutating, and helper-bearing cases"
+    )]
+    fn sysroot_diverging_panic_helpers_preserve_read_purity_and_trap_flags() {
+        let mut prog = Prog::new();
+        let js_abort = prog.intern(ShimHelper::JsAbort.js_name());
+        let js_panic_err = prog.intern(ShimHelper::JsPanicError.js_name());
+        let cap_overflow = prog.intern(ShimHelper::CapOverflow.js_name());
+        let unwind_depth = prog.intern(ShimHelper::JsUnwindDepth.js_name());
+        let alloc_err = prog.intern("alloc_error");
+        let intr_abort = prog.intern("abort");
+        let intr_abort_imm = prog.intern("abort_immediate");
+        let host_abort_sec = prog.intern(HostIntrinsic::Abort.section_name());
+        let panic_bounds_name = prog.intern("panic_bounds_check");
+        let user_write_diverge_name = prog.intern("user_write_diverge");
+
+        // 1. `panic_bounds_check(idx)` calling `RCallee::Runtime { member: "js_abort", sysroot: true }`
+        let mut pbc = FuncBuilder::new(id(10), sig(1));
+        let p0 = pbc.param(TY, O);
+        pbc.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Runtime {
+                    member: js_abort,
+                    sysroot: true,
+                },
+                args: vec![p0],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        pbc.terminate(FuncBuilder::ENTRY, RTerm::Unreachable);
+        prog.add("panic_bounds_check", pbc.finish());
+
+        // 2. Read-only comparator indexing param `&[T]` and calling `panic_bounds_check`
+        let mut cmp = FuncBuilder::new(id(11), sig(1));
+        let cp0 = cmp.param(TY, O);
+        let loaded = cmp.op(FuncBuilder::ENTRY, OpKind::Deref(cp0), TY, O);
+        cmp.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id(10),
+                    link_name: panic_bounds_name,
+                },
+                args: vec![loaded],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        cmp.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(loaded)));
+        prog.add("readonly_cmp_with_bounds_check", cmp.finish());
+
+        // 3. `js_panic_error` (0 args -> Const + may_unwind + may_abort), `_cap_overflow`, `js_unwind_depth`
+        let mut pe = FuncBuilder::new(id(12), sig(0));
+        pe.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Runtime {
+                    member: js_panic_err,
+                    sysroot: true,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        pe.terminate(FuncBuilder::ENTRY, RTerm::Unreachable);
+        prog.add("sysroot_panic_err_no_args", pe.finish());
+
+        let mut co = FuncBuilder::new(id(13), sig(0));
+        co.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Runtime {
+                    member: cap_overflow,
+                    sysroot: true,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        co.terminate(FuncBuilder::ENTRY, RTerm::Unreachable);
+        prog.add("sysroot_cap_overflow", co.finish());
+
+        let mut ud = FuncBuilder::new(id(14), sig(0));
+        let udr = ud.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Runtime {
+                    member: unwind_depth,
+                    sysroot: true,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            TY,
+            O,
+        );
+        ud.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(udr)));
+        prog.add("sysroot_unwind_depth", ud.finish());
+
+        // 4. `abort` / `abort_immediate` intrinsics and `HostIntrinsic::Abort`
+        let mut ia = FuncBuilder::new(id(15), sig(0));
+        ia.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Intrinsic {
+                name: intr_abort,
+                types: vec![],
+                args: vec![],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            O,
+        );
+        ia.terminate(FuncBuilder::ENTRY, RTerm::Unreachable);
+        prog.add("intrinsic_abort", ia.finish());
+
+        let mut iai = FuncBuilder::new(id(16), sig(0));
+        iai.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Intrinsic {
+                name: intr_abort_imm,
+                types: vec![],
+                args: vec![],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            O,
+        );
+        iai.terminate(FuncBuilder::ENTRY, RTerm::Unreachable);
+        prog.add("intrinsic_abort_immediate", iai.finish());
+
+        let mut ha = FuncBuilder::new(id(17), sig(0));
+        ha.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Host {
+                payload: HostPayload::Marker {
+                    section: host_abort_sec,
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 17,
+                    },
+                    helpers: vec![],
+                },
+                args: vec![],
+            },
+            O,
+        );
+        ha.terminate(FuncBuilder::ENTRY, RTerm::Unreachable);
+        prog.add("host_intrinsic_abort", ha.finish());
+
+        // 5. FAIL-CLOSED: non-sysroot `RCallee::Runtime { member: "js_abort", sysroot: false }` -> Effect
+        let mut ns = FuncBuilder::new(id(18), sig(0));
+        ns.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Runtime {
+                    member: js_abort,
+                    sysroot: false,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        ns.terminate(FuncBuilder::ENTRY, RTerm::Unreachable);
+        prog.add("non_sysroot_runtime_abort", ns.finish());
+
+        // 6. FAIL-CLOSED: unknown sysroot runtime member (`alloc_error`) -> Effect
+        let mut unk = FuncBuilder::new(id(19), sig(0));
+        unk.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Runtime {
+                    member: alloc_err,
+                    sysroot: true,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        unk.terminate(FuncBuilder::ENTRY, RTerm::Unreachable);
+        prog.add("unknown_sysroot_runtime", unk.finish());
+
+        // 7. FAIL-CLOSED: user diverging function that mutates caller memory before panicking -> Effect
+        let mut uwd = FuncBuilder::new(id(20), sig(1));
+        let up0 = uwd.param(TY, O);
+        let zero = uwd.op(FuncBuilder::ENTRY, OpKind::Const(ConstTree::Unit), TY, O);
+        uwd.effect(
+            FuncBuilder::ENTRY,
+            OpKind::StoreThrough { ptr: up0, v: zero },
+            O,
+        );
+        uwd.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Runtime {
+                    member: js_abort,
+                    sysroot: true,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        uwd.terminate(FuncBuilder::ENTRY, RTerm::Unreachable);
+        prog.add("user_write_diverge", uwd.finish());
+
+        let mut call_uwd = FuncBuilder::new(id(21), sig(1));
+        let cup0 = call_uwd.param(TY, O);
+        call_uwd.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id(20),
+                    link_name: user_write_diverge_name,
+                },
+                args: vec![cup0],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        call_uwd.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        prog.add("caller_of_user_write_diverge", call_uwd.finish());
+
+        // 8. FAIL-CLOSED: `HostIntrinsic::Abort` with non-empty `helpers` -> Effect
+        let mut ha_helpers = FuncBuilder::new(id(22), sig(0));
+        ha_helpers.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Host {
+                payload: HostPayload::Marker {
+                    section: host_abort_sec,
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 22,
+                    },
+                    helpers: vec![(
+                        js_abort,
+                        DirectItemRef {
+                            item: id(99),
+                            link_name: js_abort,
+                        },
+                    )],
+                },
+                args: vec![],
+            },
+            O,
+        );
+        ha_helpers.terminate(FuncBuilder::ENTRY, RTerm::Unreachable);
+        prog.add("host_abort_with_helpers", ha_helpers.finish());
+
+        let summaries = prog.compute();
+
+        // Positive checks: read-only purity preserved, BOTH `may_unwind` and `may_abort` set!
+        let s_pbc = Prog::summary(&summaries, "panic_bounds_check").unwrap();
+        assert_eq!(s_pbc.purity, Purity::Read);
+        assert!(s_pbc.may_unwind && s_pbc.may_abort);
+
+        let s_cmp = Prog::summary(&summaries, "readonly_cmp_with_bounds_check").unwrap();
+        assert_eq!(s_cmp.purity, Purity::Read);
+        assert!(s_cmp.may_unwind && s_cmp.may_abort);
+
+        for name in [
+            "sysroot_panic_err_no_args",
+            "sysroot_cap_overflow",
+            "intrinsic_abort",
+            "intrinsic_abort_immediate",
+            "host_intrinsic_abort",
+        ] {
+            let s = Prog::summary(&summaries, name).unwrap();
+            assert_eq!(s.purity, Purity::Const, "{name} should stay Purity::Const");
+            assert!(
+                s.may_unwind && s.may_abort,
+                "{name} MUST set both may_unwind and may_abort for LICM/DCE/copy-back soundness"
+            );
+        }
+
+        let s_ud = Prog::summary(&summaries, "sysroot_unwind_depth").unwrap();
+        assert_eq!(s_ud.purity, Purity::Read);
+        assert!(!s_ud.may_unwind && !s_ud.may_abort);
+
+        // Fail-closed checks: MUST remain Purity::Effect (or SummaryState::Top)!
+        for name in [
+            "non_sysroot_runtime_abort",
+            "unknown_sysroot_runtime",
+            "user_write_diverge",
+            "caller_of_user_write_diverge",
+            "host_abort_with_helpers",
+        ] {
+            let s = summaries
+                .get(&JsName::new(name.to_owned()))
+                .expect("summary present")
+                .as_summary();
+            assert_eq!(
+                s.purity,
+                Purity::Effect,
+                "SOUNDNESS: {name} MUST fail closed to Purity::Effect"
+            );
+            assert!(s.may_unwind);
         }
     }
 }

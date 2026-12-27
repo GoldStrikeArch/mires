@@ -5254,6 +5254,188 @@ fn inert_repr_body_stub_does_not_poison_soa_while_live_repr_body_does() {
 }
 
 #[test]
+fn repr_body_by_value_hashmap_insert_preserves_soa_while_into_mut_ref_disqualifies() {
+    use crate::plan::native_types::NativeBody;
+    use mires_jsast::jsast::{Expr, Stmt};
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, JsFacts, LayoutFacts, NominalAbi, PinnedBoundary,
+        StructBoundaryKind, StructMeta, TypeDescriptor, TypeKind,
+    };
+
+    let run_case = |returns_mut_ref: bool| -> SoaPlan {
+        let mut f = build_node_fixture();
+        let s_hm = f.interns.intern_str("HashMap");
+        let s_hm_field = f.interns.intern_str("inner");
+        let t_hashmap = TypeId(40);
+        let t_mut_hashmap = TypeId(41);
+        let t_mut_node = TypeId(42);
+        f.interns.intern_type(TypeDescriptor {
+            id: t_hashmap,
+            name: Some(s_hm),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 400,
+                },
+                args: vec![f.t_u32, f.t_node],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_hm,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_hm_field),
+                        ty: f.t_u32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::StdHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(t_hashmap),
+        });
+        f.interns.intern_type(TypeDescriptor {
+            id: t_mut_hashmap,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: true,
+                pointee: t_hashmap,
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+            js: JsFacts::plain(t_mut_hashmap),
+        });
+        f.interns.intern_type(TypeDescriptor {
+            id: t_mut_node,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: true,
+                pointee: f.t_node,
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+            js: JsFacts::plain(t_mut_node),
+        });
+
+        let fn_str = if returns_mut_ref {
+            "hash_map_into_mut"
+        } else {
+            "hash_map_insert"
+        };
+        let s_helper = f.interns.intern_str(fn_str);
+        let mut main_fn = build_clean_func(&mut f);
+        let helper_item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 902,
+            },
+            instantiation: 0,
+        };
+        main_fn.blocks[FuncBuilder::ENTRY].plain_ops.insert(
+            0,
+            Op {
+                result: None,
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: helper_item_id,
+                        link_name: s_helper,
+                    },
+                    args: Vec::new(),
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                origin: OriginId(0),
+            },
+        );
+
+        let (args_sig, res_sig) = if returns_mut_ref {
+            (vec![t_mut_hashmap], t_mut_node)
+        } else {
+            (vec![t_mut_hashmap, f.t_u32, f.t_node], f.t_unit)
+        };
+        let mut hb = FuncBuilder::new(
+            helper_item_id,
+            Signature {
+                arguments: args_sig.clone(),
+                result: res_sig,
+                abi: AbiSignature {
+                    parameters: args_sig.len() as u16,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let mut params = Vec::new();
+        for &arg_ty in &args_sig {
+            params.push(hb.param(arg_ty, OriginId(0)));
+        }
+        // Dead local of `Vec<Node>` inside the replaced MIR body should not poison by-value insert.
+        let _dead_vec = hb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: f.t_vec,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            f.t_vec,
+            OriginId(0),
+        );
+        let ret_val = hb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: res_sig,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            res_sig,
+            OriginId(0),
+        );
+        hb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(ret_val)));
+        let helper_fn = hb.finish();
+
+        let main_name = JsName::new("main".to_owned());
+        let helper_name = JsName::new(fn_str.to_owned());
+        let mut main_item = make_link_item("main", f.interns.clone(), true);
+        main_item.refs.insert(helper_name.clone());
+        let helper_item = make_link_item(fn_str, f.interns.clone(), false);
+
+        let mut table = BTreeMap::new();
+        table.insert(main_name.clone(), main_item);
+        table.insert(helper_name.clone(), helper_item);
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(main_name.clone(), Ok(main_fn));
+        funcs.insert(helper_name.clone(), Ok(helper_fn));
+
+        let mut repr_bodies = BTreeMap::new();
+        repr_bodies.insert(
+            helper_name.clone(),
+            NativeBody {
+                parameters: vec!["m".to_owned(), "k".to_owned(), "v".to_owned()],
+                statements: vec![Stmt::Return(Some(Expr::Undefined))],
+            },
+        );
+
+        let live = BTreeSet::from([main_name, helper_name]);
+        let heap = enabled_heap(Some(f.t_node));
+        plan(&table, &funcs, &repr_bodies, &live, &speed_opts(), &heap)
+    };
+
+    let soa_by_val = run_case(false);
+    assert!(
+        soa_by_val.layouts.contains_key(&TypeId(6)),
+        "by-value HashMap<u32, Node>::insert repr_body must preserve SoA for Vec<Node>"
+    );
+
+    let soa_mut_ref = run_case(true);
+    assert!(
+        !soa_mut_ref.layouts.contains_key(&TypeId(6)),
+        "OccupiedEntry::into_mut -> &mut Node repr_body MUST disqualify SoA (fail-closed soundness)"
+    );
+}
+
+#[test]
 fn stale_item_refs_dealloc_does_not_disqualify_soa_while_live_dealloc_call_does() {
     let run_case = |call_dealloc_in_ir: bool| -> SoaPlan {
         let mut f = build_node_fixture();

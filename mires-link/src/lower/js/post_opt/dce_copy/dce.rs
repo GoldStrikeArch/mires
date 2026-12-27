@@ -2,11 +2,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use mires_jsast::jsast::{self, AssignTarget, BinOp, Expr, Stmt, UnOp, Visit, VisitMut};
+use mires_jsast::jsast::{self, ArgOrElem, AssignTarget, BinOp, Expr, Stmt, UnOp, Visit, VisitMut};
 use mires_jsast::ptr;
+use mires_runtime::rt_helper::ShimHelper;
 
 use super::super::super::ast_util::{
-    any_local_stmt, scan_local_rw_usage, visit_local_writes_stmts, LocalWrite,
+    any_local_stmt, rt_shim_member, scan_local_rw_usage, visit_local_writes_stmts, LocalWrite,
 };
 use super::{apply_active_subst_stmt, visit_ident_reads_stmt};
 
@@ -14,11 +15,51 @@ use super::{apply_active_subst_stmt, visit_ident_reads_stmt};
 // Dead local assignment & single-write local copy cleanup inside loops
 // =============================================================================================
 
+/// True iff `expr` is a pure, non-throwing constant zero-length dangling slice call
+/// (`__rt.sfp(align, 0)` or `__rt.slice_from_parts(align, 0[, ±1])` with finite integer
+/// `1 <= align < 4096` and `len === 0`). Verified against `runtime/shim/01_slots_boxes.js`:
+/// when `len === 0` and `0 < p < 4096`, neither helper can ever throw or mutate observable state.
+fn is_pure_const_empty_slice_call(expr: &Expr) -> bool {
+    let Expr::Call(callee, args) = expr else {
+        return false;
+    };
+    if !matches!(
+        rt_shim_member(callee),
+        Some(ShimHelper::Sfp | ShimHelper::SliceFromParts)
+    ) {
+        return false;
+    }
+    let valid_align = |e: &Expr| {
+        matches!(
+            e,
+            Expr::Num(a)
+                if a.is_finite()
+                    && a.fract() == 0.0
+                    && !a.is_sign_negative()
+                    && *a >= 1.0
+                    && *a < 4096.0
+        )
+    };
+    let is_zero = |e: &Expr| matches!(e, Expr::Num(n) if *n == 0.0 && !n.is_sign_negative());
+    match args.as_slice() {
+        [ArgOrElem::Value(a), ArgOrElem::Value(len)] => valid_align(a) && is_zero(len),
+        [ArgOrElem::Value(a), ArgOrElem::Value(len), ArgOrElem::Value(byte)] => {
+            valid_align(a)
+                && is_zero(len)
+                && matches!(
+                    byte,
+                    Expr::Num(b) if *b == 1.0 || *b == -1.0
+                )
+        }
+        _ => false,
+    }
+}
+
 fn is_trivially_pure_rhs(expr: &Expr) -> bool {
     matches!(
         expr,
         Expr::Ident(_) | Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined
-    )
+    ) || is_pure_const_empty_slice_call(expr)
 }
 
 fn stmts_have_any_loop(stmts: &[Stmt]) -> bool {
@@ -515,6 +556,7 @@ fn is_droppable_pure_expr_stmt(
             it.as_value()
                 .is_some_and(|v| is_droppable_pure_expr_stmt(v, local_names, non_null_locals))
         }),
+        Expr::Call(..) => is_pure_const_empty_slice_call(expr),
         _ => false,
     }
 }
@@ -653,6 +695,19 @@ fn drop_dead_pure_expr_stmts_in_block(
             Stmt::ExprStmt(expr) if is_droppable_pure_expr_stmt(expr, local_names, &non_null) => {
                 drop_stmt = true;
                 changed = true;
+            }
+            Stmt::ExprStmt(Expr::Seq(arms)) => {
+                let before = arms.len();
+                arms.retain(|arm| !is_droppable_pure_expr_stmt(arm, local_names, &non_null));
+                if arms.len() != before {
+                    changed = true;
+                    if arms.is_empty() {
+                        drop_stmt = true;
+                    } else if arms.len() == 1 {
+                        let sole = arms.pop().expect("single arm");
+                        stmts[read_idx] = Stmt::ExprStmt(sole);
+                    }
+                }
             }
             Stmt::Block(inner) => {
                 changed |= drop_dead_pure_expr_stmts_in_block(inner, local_names, &non_null);

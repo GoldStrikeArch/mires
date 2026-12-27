@@ -2924,6 +2924,7 @@ impl<'a> PhaseCLowered<'a> {
                         native_map_iters: (!committed_iter_types.is_empty())
                             .then_some(committed_iter_types),
                         committed_collections: Some(&self.stage_b1.committed_collections),
+                        heap: Some(&self.core.heap),
                         string_capacity_observed: Some(self.core.heap.string_capacity_observed()),
                     },
                 )

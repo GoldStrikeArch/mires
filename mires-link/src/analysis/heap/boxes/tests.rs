@@ -5599,3 +5599,399 @@ fn ptr_adt_generic_wrapper_slot_keys_isolate_distinct_payload_types() {
         "PtrOpaque MUST fail closed and box all generic PtrAdt containers"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers RawView immut dyn downcast with inlined field projection, direct scalar, ZST, and fail-closed mutable cases"
+)]
+fn raw_view_immut_dyn_downcast_field_proj_direct_and_zst_vs_fail_closed() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        RawViewFieldProj,
+        DirectU32Target,
+        ZstTarget,
+        FailMutRawView,
+        FailMutFieldProj,
+    }
+
+    let run = |mode: Mode| {
+        let mut interns = Interns::new();
+        let o0 = OriginId(0);
+        let u32_ty = TypeId(1);
+        let zst_ty = TypeId(2);
+        let impl_any_ty = TypeId(10);
+        let ref_u32_ty = TypeId(11);
+        let raw_u32_const_ty = TypeId(12);
+        let ref_zst_ty = TypeId(13);
+        let raw_zst_const_ty = TypeId(14);
+        let ref_any_ty = TypeId(20);
+        let raw_any_const_ty = TypeId(21);
+        let ref_dyn_any_ty = TypeId(30);
+        let mut_ref_dyn_any_ty = TypeId(31);
+        let raw_dyn_any_const_ty = TypeId(32);
+        let raw_dyn_any_mut_ty = TypeId(33);
+        let dyn_any_ty = TypeId(34);
+        let mut_ref_u32_ty = TypeId(35);
+
+        let def_any = DefinitionId {
+            crate_id: 1,
+            local_hash: 101,
+        };
+        let tr_any = DefinitionId {
+            crate_id: 2,
+            local_hash: 201,
+        };
+        let fn_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 300,
+            },
+            instantiation: 0,
+        };
+        let s_impl = interns.intern_str("ImplAny");
+        let s_x = interns.intern_str("x");
+
+        interns.types.insert(mk_desc(
+            u32_ty,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            None,
+        ));
+        interns
+            .types
+            .insert(mk_desc(zst_ty, TypeKind::Tuple(vec![]), 0, false, None));
+        interns.types.insert(mk_desc(
+            impl_any_ty,
+            TypeKind::Adt {
+                def: def_any,
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_impl,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_x),
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            4,
+            true,
+            None,
+        ));
+        interns.types.insert(TypeDescriptor {
+            id: dyn_any_ty,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(tr_any),
+                auto: vec![],
+            },
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(dyn_any_ty)
+            },
+        });
+        for (ty, pointee, mutable, raw) in [
+            (ref_u32_ty, u32_ty, false, false),
+            (mut_ref_u32_ty, u32_ty, true, false),
+            (raw_u32_const_ty, u32_ty, false, true),
+            (ref_zst_ty, zst_ty, false, false),
+            (raw_zst_const_ty, zst_ty, false, true),
+            (ref_any_ty, impl_any_ty, false, false),
+            (raw_any_const_ty, impl_any_ty, false, true),
+            (ref_dyn_any_ty, dyn_any_ty, false, false),
+            (mut_ref_dyn_any_ty, dyn_any_ty, true, false),
+            (raw_dyn_any_const_ty, dyn_any_ty, false, true),
+            (raw_dyn_any_mut_ty, dyn_any_ty, true, true),
+        ] {
+            let sz = if pointee == dyn_any_ty { 8 } else { 4 };
+            let kind = if raw {
+                TypeKind::RawPointer { pointee, mutable }
+            } else {
+                TypeKind::Reference { pointee, mutable }
+            };
+            interns
+                .types
+                .insert(mk_desc(ty, kind, sz, false, Some(PointerForm::Slot)));
+        }
+
+        let sig = Signature {
+            arguments: vec![ref_any_ty, ref_u32_ty, ref_zst_ty, mut_ref_dyn_any_ty],
+            result: zst_ty,
+            abi: AbiSignature::default(),
+        };
+        let mut fb = FuncBuilder::new(fn_item, sig);
+        let e = FuncBuilder::ENTRY;
+        let p_any = fb.param(ref_any_ty, o0);
+        let p_u32 = fb.param(ref_u32_ty, o0);
+        let p_zst = fb.param(ref_zst_ty, o0);
+        let p_mut_dyn = fb.param(mut_ref_dyn_any_ty, o0);
+        let d_any = fb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: p_any,
+                from: ref_any_ty,
+                to: ref_dyn_any_ty,
+            },
+            ref_dyn_any_ty,
+            o0,
+        );
+        let d_u32 = fb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: p_u32,
+                from: ref_u32_ty,
+                to: ref_dyn_any_ty,
+            },
+            ref_dyn_any_ty,
+            o0,
+        );
+        let d_zst = fb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: p_zst,
+                from: ref_zst_ty,
+                to: ref_dyn_any_ty,
+            },
+            ref_dyn_any_ty,
+            o0,
+        );
+
+        match mode {
+            Mode::RawViewFieldProj => {
+                // `RawView { mutable: false }` -> `PtrToPtr` -> inlined `[Deref, Field(0)]`!
+                let raw_any = fb.op(
+                    e,
+                    OpKind::RawView {
+                        root: Root::Value(d_any),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                    raw_dyn_any_const_ty,
+                    o0,
+                );
+                let raw_conc = fb.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: raw_any,
+                        from: raw_dyn_any_const_ty,
+                        to: raw_any_const_ty,
+                    },
+                    raw_any_const_ty,
+                    o0,
+                );
+                let _field_ref = fb.op(
+                    e,
+                    OpKind::BorrowView {
+                        root: Root::Value(raw_conc),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 0,
+                                ty: u32_ty,
+                            },
+                        ],
+                        mutable: false,
+                    },
+                    ref_u32_ty,
+                    o0,
+                );
+            }
+            Mode::DirectU32Target => {
+                let raw_any = fb.op(
+                    e,
+                    OpKind::RawView {
+                        root: Root::Value(d_u32),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                    raw_dyn_any_const_ty,
+                    o0,
+                );
+                let raw_u32 = fb.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: raw_any,
+                        from: raw_dyn_any_const_ty,
+                        to: raw_u32_const_ty,
+                    },
+                    raw_u32_const_ty,
+                    o0,
+                );
+                let _val = fb.op(e, OpKind::Deref(raw_u32), u32_ty, o0);
+            }
+            Mode::ZstTarget => {
+                let raw_any = fb.op(
+                    e,
+                    OpKind::RawView {
+                        root: Root::Value(d_zst),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                    raw_dyn_any_const_ty,
+                    o0,
+                );
+                let raw_zst = fb.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: raw_any,
+                        from: raw_dyn_any_const_ty,
+                        to: raw_zst_const_ty,
+                    },
+                    raw_zst_const_ty,
+                    o0,
+                );
+                let _ref_zst = fb.op(
+                    e,
+                    OpKind::BorrowView {
+                        root: Root::Value(raw_zst),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                    ref_zst_ty,
+                    o0,
+                );
+            }
+            Mode::FailMutRawView => {
+                let raw_mut = fb.op(
+                    e,
+                    OpKind::RawView {
+                        root: Root::Value(p_mut_dyn),
+                        path: vec![Proj::Deref],
+                        mutable: true,
+                    },
+                    raw_dyn_any_mut_ty,
+                    o0,
+                );
+                let raw_conc = fb.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: raw_mut,
+                        from: raw_dyn_any_mut_ty,
+                        to: raw_any_const_ty,
+                    },
+                    raw_any_const_ty,
+                    o0,
+                );
+                let _reborrow = fb.op(
+                    e,
+                    OpKind::BorrowView {
+                        root: Root::Value(raw_conc),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                    ref_any_ty,
+                    o0,
+                );
+            }
+            Mode::FailMutFieldProj => {
+                let raw_any = fb.op(
+                    e,
+                    OpKind::RawView {
+                        root: Root::Value(d_any),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                    raw_dyn_any_const_ty,
+                    o0,
+                );
+                let raw_conc = fb.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: raw_any,
+                        from: raw_dyn_any_const_ty,
+                        to: raw_any_const_ty,
+                    },
+                    raw_any_const_ty,
+                    o0,
+                );
+                let _mut_field = fb.op(
+                    e,
+                    OpKind::BorrowView {
+                        root: Root::Value(raw_conc),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 0,
+                                ty: u32_ty,
+                            },
+                        ],
+                        mutable: true,
+                    },
+                    mut_ref_u32_ty,
+                    o0,
+                );
+            }
+        }
+        let u = fb.op(e, OpKind::Const(ConstTree::Unit), zst_ty, o0);
+        fb.terminate(e, RTerm::Return(Some(u)));
+        let func = fb.finish();
+
+        let mut acc = BoxScanAcc::default();
+        scan_func_for_boxes(&func, &interns.types, &interns, false, &mut acc);
+        let plan = acc.clone().finalize(BoxFinalizeCtx {
+            typed_heap_enabled: true,
+            raw_alloc_reach: RawAllocReach::None,
+            byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+            has_fallback_fn: false,
+        });
+        (acc, plan, def_any, tr_any)
+    };
+
+    for (label, mode) in [
+        (
+            "RawView immut downcast with inlined field projection",
+            Mode::RawViewFieldProj,
+        ),
+        (
+            "RawView immut downcast to direct u32",
+            Mode::DirectU32Target,
+        ),
+        ("RawView immut downcast to ZST ()", Mode::ZstTarget),
+    ] {
+        let (acc, plan, def_any, tr_any) = run(mode);
+        assert!(
+            !acc.dyn_unref_principals.contains(&tr_any),
+            "{label} must NOT poison dyn_unref_principals"
+        );
+        assert!(
+            !plan.boxed_defs.contains(&def_any),
+            "{label} must leave ImplAny unboxed"
+        );
+    }
+
+    for (label, mode) in [
+        ("RawView mutable=true on &mut dyn Any", Mode::FailMutRawView),
+        (
+            "BorrowView mutable=true on downcasted *const T field",
+            Mode::FailMutFieldProj,
+        ),
+    ] {
+        let (acc, plan, def_any, tr_any) = run(mode);
+        assert!(
+            acc.dyn_unref_principals.contains(&tr_any),
+            "SOUNDNESS: {label} MUST fail closed and record dyn_unref_principals"
+        );
+        assert!(
+            plan.boxed_defs.contains(&def_any),
+            "SOUNDNESS: {label} MUST box ImplAny"
+        );
+    }
+}

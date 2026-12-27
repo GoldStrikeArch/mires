@@ -9441,3 +9441,532 @@ fn threads_two_level_tag_switches_and_eliminates_loop_invariant_phi_with_witness
         );
     }
 }
+
+#[test]
+fn wave6_dce_sweeps_pure_rc_deref_and_preserves_rc_clone_drop() {
+    use mires_object::jir::semantic::{CallSemantic, StandardOperation};
+    use mires_object::jir::types::{JsShape, PointerForm};
+
+    const UNIT: TypeId = TypeId(2);
+    let mut tbl = table();
+    let sized = LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap());
+    let rc_ty = TypeId(10);
+    let ref_rc = TypeId(11);
+    let ref_i32 = TypeId(12);
+    tbl.insert(TypeDescriptor {
+        id: UNIT,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::sized(0, std::num::NonZeroU64::MIN),
+        js: JsFacts::plain(UNIT),
+    });
+    tbl.insert(TypeDescriptor {
+        id: rc_ty,
+        name: None,
+        kind: TypeKind::Tuple(vec![I32]),
+        layout: sized,
+        js: JsFacts::plain(rc_ty),
+    });
+    tbl.insert(TypeDescriptor {
+        id: ref_rc,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: rc_ty,
+            mutable: false,
+        },
+        layout: sized,
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Slot),
+            ..JsFacts::plain(ref_rc)
+        },
+    });
+    tbl.insert(TypeDescriptor {
+        id: ref_i32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: I32,
+            mutable: false,
+        },
+        layout: sized,
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Thin),
+            ..JsFacts::plain(ref_i32)
+        },
+    });
+
+    let mk_item = |h| ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: h,
+        },
+        instantiation: 0,
+    };
+
+    // 1. Positive: dead `RcDeref` and `NativeRcDeref` + feeding `BorrowView` are swept cleanly!
+    {
+        let mut b = FuncBuilder::new(
+            mk_item(9920),
+            Signature {
+                arguments: vec![rc_ty, I32],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let rc = b.param(rc_ty, NO_ORIGIN);
+        let x = b.param(I32, NO_ORIGIN);
+        let c = b.cell(rc_ty, true, NO_ORIGIN);
+        b.effect(e, OpKind::CellAlloc(c), NO_ORIGIN);
+        b.effect(e, OpKind::CellStore { cell: c, v: rc }, NO_ORIGIN);
+        let bv1 = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(c),
+                path: Vec::new(),
+                mutable: false,
+            },
+            ref_rc,
+            NO_ORIGIN,
+        );
+        let _dead_rc = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(9921),
+                    link_name: StrId(9921),
+                },
+                args: vec![bv1],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcDeref),
+            },
+            ref_i32,
+            NO_ORIGIN,
+        );
+        let bv2 = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(c),
+                path: Vec::new(),
+                mutable: false,
+            },
+            ref_rc,
+            NO_ORIGIN,
+        );
+        let _dead_native = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(9922),
+                    link_name: StrId(9922),
+                },
+                args: vec![bv2],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeRcDeref),
+            },
+            ref_i32,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(x)));
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre verify dead RcDeref");
+        let mut witnesses = Vec::new();
+        assert!(run_with(
+            &mut func,
+            &tbl,
+            &Options::default(),
+            &mut witnesses
+        ));
+        func.verify(&tbl).expect("post verify dead RcDeref");
+        for w in &witnesses {
+            w.check(&tbl).expect("dead RcDeref witness checks");
+        }
+        assert!(
+            func.blocks[e].plain_ops.is_empty(),
+            "dead RcDeref, NativeRcDeref, and feeding BorrowViews must all be swept: {:?}",
+            func.blocks[e].plain_ops
+        );
+    }
+
+    // 2. Negative (fail-closed): unused `RcClone` and `RcDrop` MUST NOT be swept by DCE!
+    {
+        let mut b = FuncBuilder::new(
+            mk_item(9923),
+            Signature {
+                arguments: vec![ref_rc, I32],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let r = b.param(ref_rc, NO_ORIGIN);
+        let x = b.param(I32, NO_ORIGIN);
+        let _clone = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(9924),
+                    link_name: StrId(9924),
+                },
+                args: vec![r],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcClone),
+            },
+            rc_ty,
+            NO_ORIGIN,
+        );
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(9925),
+                    link_name: StrId(9925),
+                },
+                args: vec![r],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcDrop),
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(x)));
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre verify RcClone/RcDrop");
+        let mut witnesses = Vec::new();
+        let _ = run_with(&mut func, &tbl, &Options::default(), &mut witnesses);
+        func.verify(&tbl).expect("post verify RcClone/RcDrop");
+        let call_count = func.blocks[e]
+            .plain_ops
+            .iter()
+            .filter(|op| matches!(op.kind, OpKind::Call { .. }))
+            .count();
+        assert_eq!(
+            call_count, 2,
+            "SOUNDNESS: RcClone and RcDrop have refcount side effects and must never be swept"
+        );
+    }
+}
+
+#[test]
+fn wave6_const_param_jump_thread_through_empty_single_pred_goto_trampoline() {
+    const BOOL: TypeId = TypeId(2);
+    let mut tbl = table();
+    tbl.insert(TypeDescriptor {
+        id: BOOL,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+        js: JsFacts::plain(BOOL),
+    });
+
+    let mk_item = |h| ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: h,
+        },
+        instantiation: 0,
+    };
+
+    // 1. Positive (`match_nodes` `BB7 -> Goto(BB3)` shape, with 2-hop empty trampoline chain):
+    //    `hdr(p_c, p_d)` branches into `bb7(tag, c, d)` which jumps via empty single-pred
+    //    `Goto(bb8, []) -> Goto(bb3, [])` where `bb3` holds `Switch(tag)`.
+    //    Must contract the trampoline, thread constant tags with valid `ClosedWitness::BranchFold`,
+    //    and collapse loop-invariant `p_c`!
+    {
+        let mut b = FuncBuilder::new(
+            mk_item(9930),
+            Signature {
+                arguments: vec![I32, I32],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let init_c = b.param(I32, NO_ORIGIN);
+        let n = b.param(I32, NO_ORIGIN);
+        let c0 = b.op(entry, constant(0), I32, NO_ORIGIN);
+        let c1 = b.op(entry, constant(1), I32, NO_ORIGIN);
+        let c2 = b.op(entry, constant(2), I32, NO_ORIGIN);
+
+        let hdr = b.block();
+        let p_c = b.block_param(hdr, I32, NO_ORIGIN);
+        let p_d = b.block_param(hdr, I32, NO_ORIGIN);
+        let bb7 = b.block();
+        let tag = b.block_param(bb7, I32, NO_ORIGIN);
+        let m_c = b.block_param(bb7, I32, NO_ORIGIN);
+        let m_d = b.block_param(bb7, I32, NO_ORIGIN);
+        let bb8 = b.block();
+        let bb3 = b.block();
+        let step = b.block();
+        let exit_done = b.block();
+        let exit_miss = b.block();
+
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(hdr, vec![init_c, c0])));
+        let done = b.op(
+            hdr,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: p_d,
+                r: n,
+                ty: I32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: done,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::new(
+                    1,
+                    BlockTarget::new(bb7, vec![c1, p_c, p_d]),
+                )],
+                default: BlockTarget::bare(step),
+            },
+        );
+        let next_d = b.op(
+            step,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: p_d,
+                r: c1,
+                ty: I32,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        let keep = b.op(
+            step,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: next_d,
+                r: n,
+                ty: I32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            step,
+            RTerm::Switch {
+                scrut: keep,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::new(
+                    1,
+                    BlockTarget::new(bb7, vec![c0, p_c, next_d]),
+                )],
+                default: BlockTarget::new(bb7, vec![c2, c0, next_d]),
+            },
+        );
+        // Empty 2-hop single-predecessor Goto trampoline chain: `bb7 -> bb8 -> bb3: Switch(tag)`.
+        b.terminate(bb7, RTerm::Goto(BlockTarget::bare(bb8)));
+        b.terminate(bb8, RTerm::Goto(BlockTarget::bare(bb3)));
+        b.terminate(
+            bb3,
+            RTerm::Switch {
+                scrut: tag,
+                scrut_ty: I32,
+                cases: vec![
+                    SwitchCase::new(0, BlockTarget::new(hdr, vec![m_c, m_d])),
+                    SwitchCase::bare(1, exit_done),
+                ],
+                default: BlockTarget::bare(exit_miss),
+            },
+        );
+        let res = b.op(
+            exit_done,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: p_c,
+                r: p_d,
+                ty: I32,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        b.terminate(exit_done, RTerm::Return(Some(res)));
+        b.terminate(exit_miss, RTerm::Return(Some(c0)));
+
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre verify trampoline thread");
+        let mut witnesses = Vec::new();
+        assert!(run_with(
+            &mut func,
+            &tbl,
+            &Options::default(),
+            &mut witnesses
+        ));
+        func.verify(&tbl).expect("post verify trampoline thread");
+        assert!(
+            !witnesses.is_empty(),
+            "trampoline tag threading must emit BranchFold witnesses"
+        );
+        for w in &witnesses {
+            w.check(&tbl).expect("trampoline BranchFold witness checks");
+        }
+        assert_eq!(
+            func.blocks[hdr].params.len(),
+            1,
+            "loop-invariant `p_c` must collapse once empty Goto trampoline is threaded"
+        );
+    }
+
+    // 2. Negative (fail-closed): multi-predecessor `bb3` (second predecessor from `entry`)
+    //    MUST NOT contract `bb7 -> bb3`!
+    {
+        let mut b = FuncBuilder::new(
+            mk_item(9931),
+            Signature {
+                arguments: vec![I32, BOOL],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let x = b.param(I32, NO_ORIGIN);
+        let sel = b.param(BOOL, NO_ORIGIN);
+        let c0 = b.op(entry, constant(0), I32, NO_ORIGIN);
+        let c1 = b.op(entry, constant(1), I32, NO_ORIGIN);
+        let bb7 = b.block();
+        let tag = b.block_param(bb7, I32, NO_ORIGIN);
+        let bb3 = b.block();
+        let a0 = b.block();
+        let a1 = b.block();
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: sel,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::new(1, BlockTarget::new(bb7, vec![c0]))],
+                default: BlockTarget::new(bb7, vec![c1]),
+            },
+        );
+        b.terminate(bb7, RTerm::Goto(BlockTarget::bare(bb3)));
+        // Add a side-effecting call in `bb3` before `Switch(tag)` to test side-effect refusal.
+        b.effect(
+            bb3,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(9932),
+                    link_name: StrId(9932),
+                },
+                args: vec![x],
+                track_caller: CallerLocation::None,
+                semantic: mires_object::jir::semantic::CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(
+            bb3,
+            RTerm::Switch {
+                scrut: tag,
+                scrut_ty: I32,
+                cases: vec![SwitchCase::bare(0, a0)],
+                default: BlockTarget::bare(a1),
+            },
+        );
+        b.terminate(a0, RTerm::Return(Some(c0)));
+        b.terminate(a1, RTerm::Return(Some(x)));
+
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre verify neg trampoline");
+        let mut witnesses = Vec::new();
+        let threaded = FuncMut::track(&mut func, |fm| {
+            super::jump_thread::thread_constant_param_switches(
+                fm,
+                &tbl,
+                &mut witnesses,
+                &mut CfgCache::new(),
+                &mut RoundCache::new(),
+            )
+        })
+        .0;
+        assert!(
+            !threaded && witnesses.is_empty(),
+            "SOUNDNESS: non-empty side-effecting bb3 behind Goto trampoline MUST NOT contract/thread"
+        );
+        func.verify(&tbl).expect("post verify neg trampoline");
+        assert!(
+            matches!(func.blocks[bb7].term, RTerm::Goto(_))
+                && matches!(func.blocks[bb3].term, RTerm::Switch { .. }),
+            "refused trampoline must leave bb7 Goto and bb3 Switch untouched"
+        );
+    }
+
+    // 3. Negative (fail-closed): `bb3` with >1 predecessor (`entry` also jumps to `bb3` with
+    //    `Switch(x)`) MUST NOT contract `bb7 -> bb3`!
+    {
+        let mut b = FuncBuilder::new(
+            mk_item(9933),
+            Signature {
+                arguments: vec![I32, BOOL],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let x = b.param(I32, NO_ORIGIN);
+        let sel = b.param(BOOL, NO_ORIGIN);
+        let c0 = b.op(entry, constant(0), I32, NO_ORIGIN);
+        let c1 = b.op(entry, constant(1), I32, NO_ORIGIN);
+        let bb7 = b.block();
+        let _p = b.block_param(bb7, I32, NO_ORIGIN);
+        let bb3 = b.block();
+        let a0 = b.block();
+        let a1 = b.block();
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: sel,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::new(1, BlockTarget::new(bb7, vec![c0]))],
+                default: BlockTarget::bare(bb3),
+            },
+        );
+        b.terminate(bb7, RTerm::Goto(BlockTarget::bare(bb3)));
+        b.terminate(
+            bb3,
+            RTerm::Switch {
+                scrut: x,
+                scrut_ty: I32,
+                cases: vec![SwitchCase::bare(0, a0)],
+                default: BlockTarget::bare(a1),
+            },
+        );
+        b.terminate(a0, RTerm::Return(Some(c0)));
+        b.terminate(a1, RTerm::Return(Some(c1)));
+
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre verify multi-pred trampoline");
+        let mut witnesses = Vec::new();
+        let threaded = FuncMut::track(&mut func, |fm| {
+            super::jump_thread::thread_constant_param_switches(
+                fm,
+                &tbl,
+                &mut witnesses,
+                &mut CfgCache::new(),
+                &mut RoundCache::new(),
+            )
+        })
+        .0;
+        assert!(
+            !threaded && witnesses.is_empty(),
+            "SOUNDNESS: multi-predecessor bb3 MUST NOT be contracted into bb7"
+        );
+        assert!(matches!(func.blocks[bb3].term, RTerm::Switch { .. }));
+    }
+}

@@ -577,6 +577,7 @@ pub fn clone_expr_with_pod_flat(
                 soa: None,
                 native_map_iters: None,
                 committed_collections: None,
+                heap: None,
                 string_capacity_observed: None,
             },
         },
@@ -851,6 +852,70 @@ fn vec_can_be_bare_arr(
     )
 }
 
+/// Returns `true` when `expr` is a pure side-effect-free local identifier or short static
+/// property chain rooted at a local identifier (e.g. `c`, `c.data`, `c.extended.ctrl`).
+fn is_pure_ident_member_chain(expr: &Expr, max_depth: u8) -> bool {
+    match expr {
+        Expr::Ident(_) => true,
+        Expr::Member(base, _) if max_depth > 0 => is_pure_ident_member_chain(base, max_depth - 1),
+        _ => false,
+    }
+}
+
+fn clone_vec_boxed_expr(value: Expr) -> Expr {
+    if is_pure_ident_member_chain(&value, 3) {
+        jsast::object_of(vec![
+            ("buf", jsast::member(value.clone(), "buf")),
+            ("len", jsast::member(value, "len")),
+        ])
+    } else {
+        clone_once(value, "$cv", |v| {
+            jsast::object_of(vec![
+                ("buf", jsast::member(v.clone(), "buf")),
+                ("len", jsast::member(v, "len")),
+            ])
+        })
+    }
+}
+
+fn clone_native_vec_inline(
+    table: &TypeTable,
+    interns: &Interns,
+    peeled_ty: TypeId,
+    plans: FlatPlans<'_>,
+    value: Expr,
+) -> Expr {
+    let is_soa = plans.soa.is_some_and(|soa| {
+        crate::analysis::heap::global_vec_elem_ty(table, peeled_ty)
+            .is_some_and(|e| soa.get(table, e).is_some())
+    });
+    if matches!(value, Expr::Array(_)) {
+        value
+    } else if is_soa {
+        clone_vec_boxed_expr(value)
+    } else if let Some(heap) = plans.heap.filter(|h| h.native_vec_enabled()) {
+        // Authoritative post-Phase-O `HeapPlan`: matches `zero.rs` and `call/native_vec.rs`.
+        if heap.is_bare_arr_vec(table, peeled_ty) {
+            value
+        } else {
+            clone_vec_boxed_expr(value)
+        }
+    } else if !vec_can_be_bare_arr(table, interns, peeled_ty, plans) {
+        clone_vec_boxed_expr(value)
+    } else {
+        clone_once(value, "$cv", |v| {
+            jsast::cond(
+                jsast::method_call(jsast::id("Array"), "isArray", vec![v.clone()]),
+                v.clone(),
+                jsast::object_of(vec![
+                    ("buf", jsast::member(v.clone(), "buf")),
+                    ("len", jsast::member(v, "len")),
+                ]),
+            )
+        })
+    }
+}
+
 pub(super) fn clone_struct_inline(
     cx: CloneCx<'_>,
     ty: TypeId,
@@ -947,27 +1012,7 @@ pub(super) fn clone_struct_inline(
                 && descriptor.allocator()
                     == mires_object::jir::types::AllocatorIdentity::Global =>
         {
-            if matches!(value, Expr::Array(_)) {
-                value
-            } else if !vec_can_be_bare_arr(table, interns, peeled_ty, plans) {
-                clone_once(value, "$cv", |v| {
-                    jsast::object_of(vec![
-                        ("buf", jsast::member(v.clone(), "buf")),
-                        ("len", jsast::member(v, "len")),
-                    ])
-                })
-            } else {
-                clone_once(value, "$cv", |v| {
-                    jsast::cond(
-                        jsast::method_call(jsast::id("Array"), "isArray", vec![v.clone()]),
-                        v.clone(),
-                        jsast::object_of(vec![
-                            ("buf", jsast::member(v.clone(), "buf")),
-                            ("len", jsast::member(v, "len")),
-                        ]),
-                    )
-                })
-            }
+            clone_native_vec_inline(table, interns, peeled_ty, plans, value)
         }
         RepresentationCandidate::String if nested_clone.native_string => {
             if plans.string_capacity_observed.unwrap_or(true) {
