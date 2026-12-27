@@ -1,12 +1,15 @@
 //! Root-place lowering and projection walking (`Deref`, `Field`, `Downcast`).
 
+use std::collections::BTreeSet;
+
 use crate::jir::decline::OpClass;
 use crate::opt::dynamic_witness;
-use mires_jir_ssa::repr::{Op, OpKind, Proj, Root, ValueId};
+use mires_jir_ssa::repr::{Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr};
 use mires_jsast::ptr::{self, BUF, META, OFF, PTR};
+use mires_object::jir::semantic::CastKind;
 use mires_object::jir::types::{
-    EnumRepr, FieldIdx, FieldKey, SpecializedEnumRepr, TypeId, TypeKind, VariantIdx,
+    AdtKind, EnumRepr, FieldIdx, FieldKey, SpecializedEnumRepr, TypeId, TypeKind, VariantIdx,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
@@ -631,6 +634,33 @@ impl<'a> JsCx<'a> {
                 } else {
                     SlotAccess::DirectScalar(pointee)
                 };
+                if step == 0
+                    && matches!(access, SlotAccess::DirectScalar(_))
+                    && !self.plans.byte_views.raw_byte_derefs()
+                {
+                    if let Root::Value(v) = root {
+                        if let Some((buf, off)) = parse_plain_slot_literal(&value) {
+                            let val_world = self.ptr_world_of_val(Some(*v));
+                            let expr_world = self.ptr_world_of_expr(&value);
+                            if jsast::is_droppable(&off)
+                                && !val_world.is_world2_linear()
+                                && !val_world.needs_w2_guard()
+                                && !expr_world.is_world2_linear()
+                                && !expr_world.needs_w2_guard()
+                            {
+                                if let Some(key_name) = self.resolve_const_field_slot_key(*v) {
+                                    state.current = JsPlace::Field {
+                                        base: buf,
+                                        name: key_name,
+                                    };
+                                    state.ty = pointee;
+                                    state.variant = None;
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                }
                 JsPlace::Slot {
                     pointer: value,
                     access,
@@ -649,6 +679,269 @@ impl<'a> JsCx<'a> {
         state.ty = pointee;
         state.variant = None;
         Ok(())
+    }
+
+    /// If every SSA definition reaching `seed` originates from a `BorrowView` ending on the exact
+    /// same plain-identifier, non-`"__proto__"` named struct/enum field (including through `Copy`,
+    /// `Move`, `Subtype`, same-pointee slot casts, local tuple/struct/closure `Aggregate` + `Field`,
+    /// slot reborrows `&*p`, and loop/branch `BlockParam` phis), returns that constant JS property
+    /// name so split physical-slot accesses `l[q]` lower directly to `l.x`.
+    fn resolve_const_field_slot_key(&mut self, seed: ValueId) -> Option<String> {
+        let table = self.table;
+        let func = self.func;
+        let mut queue = vec![seed];
+        let mut seen = BTreeSet::new();
+        let mut agreed_key: Option<String> = None;
+
+        while let Some(cur) = queue.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            if seen.len() > 64 {
+                return None;
+            }
+            let cur_ty = func.ty(cur)?;
+            if !is_slot(table, cur_ty) {
+                return None;
+            }
+            if let Some((block_id, param_pos)) =
+                func.blocks.iter_enumerated().find_map(|(bi, blk)| {
+                    blk.params
+                        .iter()
+                        .position(|&p| p == cur)
+                        .map(|pos| (bi, pos))
+                })
+            {
+                if block_id == RBlockId(0) {
+                    return None;
+                }
+                let mut found_edge = false;
+                for blk in &func.blocks {
+                    let mut push_edge = |target: &mires_jir_ssa::repr::BlockTarget| -> Option<()> {
+                        if target.block == block_id {
+                            found_edge = true;
+                            queue.push(*target.args.get(param_pos)?);
+                        }
+                        Some(())
+                    };
+                    match &blk.term {
+                        RTerm::Goto(t) => push_edge(t)?,
+                        RTerm::Switch { cases, default, .. } => {
+                            push_edge(default)?;
+                            for c in cases {
+                                push_edge(&c.target)?;
+                            }
+                        }
+                        RTerm::Invoke { normal, unwind, .. } => {
+                            push_edge(normal)?;
+                            push_edge(unwind)?;
+                        }
+                        RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => {}
+                    }
+                }
+                if !found_edge {
+                    return None;
+                }
+                continue;
+            }
+            let def = self.def_of(cur)?;
+            match &def.kind {
+                OpKind::Copy(src) | OpKind::Move(src) => queue.push(*src),
+                OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    ..
+                } => queue.push(*src),
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion | CastKind::PtrToPtr,
+                    v: src,
+                    from,
+                    to,
+                } if is_slot(table, *from)
+                    && is_slot(table, *to)
+                    && value::pointee_of(table, table.peeled(*from))
+                        .zip(value::pointee_of(table, table.peeled(*to)))
+                        .is_some_and(|(fp, tp)| table.peeled(fp) == table.peeled(tp)) =>
+                {
+                    queue.push(*src);
+                }
+                OpKind::Field {
+                    base,
+                    variant: None,
+                    field,
+                } => {
+                    let base_def = self.def_of(*base)?;
+                    let OpKind::Aggregate {
+                        ty,
+                        variant: 0,
+                        active_field: None,
+                        fields,
+                    } = &base_def.kind
+                    else {
+                        return None;
+                    };
+                    if !matches!(
+                        table.get(*ty).map(|d| &d.kind),
+                        Some(
+                            TypeKind::Tuple(_)
+                                | TypeKind::Adt {
+                                    kind: AdtKind::Struct { .. },
+                                    ..
+                                }
+                                | TypeKind::Closure { .. }
+                                | TypeKind::CoroutineClosure { .. }
+                        )
+                    ) {
+                        return None;
+                    }
+                    queue.push(*fields.get(*field as usize)?);
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                } if path.as_slice() == [Proj::Deref]
+                    && func.ty(*src).is_some_and(|t| is_slot(table, t)) =>
+                {
+                    queue.push(*src);
+                }
+                OpKind::BorrowView { root, path, .. } if !path.is_empty() => {
+                    let key = self.const_named_field_key_of_borrow(*root, path)?;
+                    match &agreed_key {
+                        None => agreed_key = Some(key),
+                        Some(prev) if prev == &key => {}
+                        Some(_) => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        agreed_key
+    }
+
+    fn const_named_field_key_of_borrow(&mut self, root: Root, path: &[Proj]) -> Option<String> {
+        let table = self.table;
+        let mut cur_ty = self.func.root_ty(root)?;
+        if let Root::Value(v) = root {
+            if self.state.has_soa_elem_or_sub(v)
+                || self.is_inline_soa_view(v)
+                || self.resolve_flat_fields_sub_ref(v).is_some()
+                || self.is_pod_flat_alias_field(v)
+            {
+                return None;
+            }
+        } else if let Root::Cell(c) = root {
+            if self.is_soa_boxed_cell(c) {
+                return None;
+            }
+        }
+        if self.soa_layout(cur_ty).is_some()
+            || self.pod_flat_layout(cur_ty).is_some()
+            || self.flat_i64_array_info(cur_ty).is_some()
+        {
+            return None;
+        }
+        let mut variant: Option<u32> = None;
+        let mut last_key: Option<String> = None;
+        let flat_fields = self.flat_fields_plan();
+        for proj in path {
+            match proj {
+                Proj::Deref => {
+                    cur_ty = value::pointee_of(table, cur_ty)?;
+                    if self.soa_layout(cur_ty).is_some()
+                        || self.pod_flat_layout(cur_ty).is_some()
+                        || self.flat_i64_array_info(cur_ty).is_some()
+                    {
+                        return None;
+                    }
+                    variant = None;
+                    last_key = None;
+                }
+                Proj::Downcast { variant: v } => {
+                    variant = Some(*v);
+                }
+                Proj::Field { field, ty } => {
+                    let fd = table.field(cur_ty, variant.map(VariantIdx), FieldIdx(*field))?;
+                    if matches!(fd.key, FieldKey::Transparent) && !table.is_zst(*ty) {
+                        cur_ty = *ty;
+                        variant = None;
+                        continue;
+                    }
+                    if table.is_zst(*ty)
+                        || !table.get(*ty).is_some_and(|d| d.layout.is_sized())
+                        || self.soa_layout(*ty).is_some()
+                        || self.pod_flat_layout(cur_ty).is_some()
+                        || self.pod_flat_layout(*ty).is_some()
+                    {
+                        return None;
+                    }
+                    let parent_peeled = table.peeled(cur_ty);
+                    if matches!(
+                        value::kind(table, parent_peeled),
+                        Some(TypeKind::Adt {
+                            kind: AdtKind::Union { .. },
+                            ..
+                        })
+                    ) {
+                        return None;
+                    }
+                    if variant.is_some()
+                        && matches!(
+                            table.enum_repr(parent_peeled),
+                            Some(EnumRepr::Specialized(SpecializedEnumRepr::TaggedInt(_)))
+                        )
+                    {
+                        return None;
+                    }
+                    if variant.is_none()
+                        && (self.is_smi_u32_field(cur_ty, *field)
+                            || self.is_split_i64_field(cur_ty, *field)
+                            || self.is_bare_arr_vec(parent_peeled)
+                            || flat_fields
+                                .and_then(|p| p.struct_layout(table, cur_ty))
+                                .and_then(|l| l.field(*field))
+                                .is_some())
+                    {
+                        return None;
+                    }
+                    let FieldKey::Name(name_id) = fd.key else {
+                        return None;
+                    };
+                    let name = self.interns.str(name_id)?;
+                    if !jsast::is_plain_ident(name) || name == jsast::PROTO_KEY {
+                        return None;
+                    }
+                    last_key = Some(name.to_owned());
+                    cur_ty = *ty;
+                    variant = None;
+                }
+                Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                    let peeled = table.peeled(cur_ty);
+                    if self.soa_array_layout(cur_ty).is_some()
+                        || self.soa_slice_layout(cur_ty).is_some()
+                        || self.flat_i64_array_info(cur_ty).is_some()
+                        || self.is_utf16_str_slice_ty(cur_ty)
+                        || flat_fields
+                            .and_then(|p| p.standalone_array(table, cur_ty))
+                            .is_some()
+                    {
+                        return None;
+                    }
+                    cur_ty = self.element_ty(peeled).ok()?;
+                    variant = None;
+                    last_key = None;
+                }
+                Proj::Subslice { .. } => return None,
+            }
+        }
+        if table.is_zst(cur_ty)
+            || table.is_indirect(cur_ty)
+            || table.crosses_transparent_union(cur_ty)
+            || self.flat_array_shape(table.peeled(cur_ty)).is_some()
+        {
+            return None;
+        }
+        last_key
     }
 
     /// Returns `true` iff the pointer being dereferenced at `step` is an unboxed `Box<T, Global>`
@@ -1718,5 +2011,22 @@ impl<'a> JsCx<'a> {
             | PlaceMeta::Str(_)
             | PlaceMeta::SmiU32Field => PlaceMeta::Plain,
         };
+    }
+}
+
+/// Extracts `(buf, off)` from a plain two-field slot object literal `{ $b: buf, $o: off }`
+/// (such as a `plan.physical_slots` binding `{ $b: x$buf, $o: x$off }`), failing closed on any
+/// metadata-bearing slot (`$bo`, `$ps`, `$s`, `$w`, `$es`, `$f`) or opaque identifier.
+fn parse_plain_slot_literal(expr: &Expr) -> Option<(Expr, Expr)> {
+    let Expr::Object(entries) = expr else {
+        return None;
+    };
+    if entries.len() != 2 {
+        return None;
+    }
+    if entries[0].0.as_str() == BUF && entries[1].0.as_str() == OFF {
+        Some((entries[0].1.clone(), entries[1].1.clone()))
+    } else {
+        None
     }
 }

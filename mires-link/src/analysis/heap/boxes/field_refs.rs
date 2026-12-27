@@ -908,8 +908,8 @@ pub(crate) fn path_uses_value(path: &[Proj], v: ValueId) -> bool {
         .any(|p| matches!(p, Proj::Index(idx) if *idx == v))
 }
 
-/// Classification of transitive uses of a direct-slot raw pointer `*const/*mut F`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Classification of transitive uses of a raw pointer `*const/*mut F` produced by `OpKind::RawView`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RawFieldPtrUseKind {
     /// Pointer may escape, cross a pointee-changing cast, or observe address/identity/ordering.
     Escapes,
@@ -921,6 +921,14 @@ pub(super) enum RawFieldPtrUseKind {
     /// producing `RawView` with zero intervening container-mutating operations — so no enclosing
     /// container can be overwritten while the raw field pointer is live.
     SameBlockInPlace,
+    /// Every transitive use stays within the same basic block after the producing `RawView` with
+    /// zero intervening container-mutating operations and terminates exclusively in in-place
+    /// `Deref`/`StoreThrough` or safe `BorrowView { path: [Proj::Deref] }` reborrows (e.g.
+    /// `&*UnsafeCell::raw_get(&raw const self.value)` in `RefCell::try_borrow` /
+    /// `RefCell::try_borrow_mut`). Carries the resulting safe `BorrowView` `ValueId`s so direct
+    /// field-slot borrows still register `field_slot_containers` when their safe refs are not
+    /// proven `field_ref_stays_safe`.
+    SameBlockSafeReborrow(Vec<ValueId>),
 }
 
 fn is_in_place_direct_slot_intrinsic(
@@ -1330,6 +1338,123 @@ pub(super) fn classify_raw_field_ptr_uses(
     RawFieldPtrUseKind::InPlaceOnly
 }
 
+/// Classifies a same-block `RawView` result `seed` whose pointee may be direct or indirect (e.g.
+/// `UnsafeCell::raw_get(&raw const self.value)` inside `RefCell::try_borrow` / `try_borrow_mut`
+/// or `BorrowFlagCell::get` / `set`). Succeeds with `SameBlockSafeReborrow(reborrows)` iff every
+/// transitive use of the raw pointer stays in `block` strictly after `raw_op_idx` with zero
+/// intervening container mutations, never changes the peeled pointee, and consumes the raw pointer
+/// exclusively via `BorrowView([Proj::Deref])` (forming a safe `&T` / `&mut T`) or `Deref` /
+/// `StoreThrough`, with at least one `BorrowView([Proj::Deref])`.
+pub(super) fn classify_same_block_raw_to_ref_view(
+    uses: &FnRefUses<'_>,
+    table: &TypeTable,
+    interns: &Interns,
+    seed: ValueId,
+    block: &RBlock,
+    raw_op_idx: usize,
+) -> Option<Vec<ValueId>> {
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    let mut queue = vec![seed];
+    let mut reborrows: Vec<ValueId> = Vec::new();
+    let mut max_use_idx = raw_op_idx;
+
+    while let Some(p) = queue.pop() {
+        if !seen.insert(p) {
+            continue;
+        }
+        let p_uses = uses.val_uses.get(p.0 as usize)?;
+        for &use_site in p_uses {
+            let FieldRefUse::Op(op) = use_site else {
+                return None;
+            };
+            let pos = block.all_ops().position(|bo| std::ptr::eq(bo, op))?;
+            if pos <= raw_op_idx {
+                return None;
+            }
+            if pos > max_use_idx {
+                max_use_idx = pos;
+            }
+            match &op.kind {
+                OpKind::Copy(u) | OpKind::Move(u) if *u == p => {
+                    queue.push(op.result?);
+                }
+                OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                } => {}
+                OpKind::Cast {
+                    kind: CastKind::Subtype | CastKind::PtrToPtr | CastKind::PointerCoercion,
+                    v: u,
+                    from,
+                    to,
+                } if *u == p
+                    && !target_is_dynamic(table, *to)
+                    && matches!(
+                        (
+                            value::pointee_of(table, *from),
+                            value::pointee_of(table, *to),
+                        ),
+                        (Some(fp), Some(tp))
+                            if table.peeled(fp) == table.peeled(tp)
+                                && !table.crosses_transparent_union(fp)
+                                && !table.crosses_transparent_union(tp)
+                    ) =>
+                {
+                    queue.push(op.result?);
+                }
+                OpKind::BorrowView { root, path, .. }
+                    if matches!(root, Root::Value(rv) if *rv == p)
+                        && matches!(path.as_slice(), [Proj::Deref]) =>
+                {
+                    reborrows.push(op.result?);
+                }
+                OpKind::Deref(ptr) if *ptr == p => {}
+                OpKind::StoreThrough { ptr, v } if *ptr == p && *v != p => {}
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => return None,
+            }
+        }
+    }
+
+    if reborrows.is_empty() || max_use_idx <= raw_op_idx {
+        return None;
+    }
+    let clean_intervening = block
+        .all_ops()
+        .enumerate()
+        .skip(raw_op_idx + 1)
+        .take(max_use_idx - raw_op_idx - 1)
+        .all(|(_, mid_op)| intervening_op_preserves_containers(mid_op, interns, &seen));
+    clean_intervening.then_some(reborrows)
+}
+
 /// Returns `true` iff `seed` (a raw pointer `*const/*mut F` to a direct field slot) has at least
 /// one in-place single-slot access use and NEVER escapes into any address/identity observation,
 /// call, return, or pointee-changing cast.
@@ -1339,7 +1464,10 @@ pub(super) fn raw_field_ptr_only_in_place_access(
     interns: &Interns,
     seed: ValueId,
 ) -> bool {
-    classify_raw_field_ptr_uses(uses, table, interns, seed, None) != RawFieldPtrUseKind::Escapes
+    matches!(
+        classify_raw_field_ptr_uses(uses, table, interns, seed, None),
+        RawFieldPtrUseKind::InPlaceOnly | RawFieldPtrUseKind::SameBlockInPlace
+    )
 }
 
 /// Returns `true` when `val` is a reference to the built-in `Global` allocator (`&Global` or

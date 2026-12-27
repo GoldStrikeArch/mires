@@ -8,8 +8,24 @@ use crate::analysis::reach::InterceptedOpPolicy;
 
 use super::StdOpArgAddrMode;
 
-/// Whether `op` can be intercepted at call sites under any `InterceptedOpPolicy` configuration.
+/// Whether `op` can be intercepted at call sites under any `InterceptedOpPolicy` configuration
+/// with semantics that diverge from its JIR body for address-observation purposes.
+///
+/// `FormatArgumentNewDisplay` / `FormatArgumentNewLowerHex` / `FormatArgumentNewUpperHex` are
+/// excluded because when intercepted (`Carrier != Baseline` under `fmt_kernel`), they format
+/// `arg 0` by value without observing `_boxes`/`$bo` or returning the reference (`NoAddrNoRet`),
+/// whereas when left on `Carrier::Baseline` they execute their monomorphized `core::fmt::rt` JIR
+/// body (`ArgumentType::Placeholder { value, formatter }`). Analyzing their JIR body therefore
+/// yields a summary that is conservatively sound under both `fmt_kernel` and baseline lowering.
 pub(crate) const fn is_ever_intercepted_std_op(op: StandardOperation) -> bool {
+    if matches!(
+        op,
+        StandardOperation::FormatArgumentNewDisplay
+            | StandardOperation::FormatArgumentNewLowerHex
+            | StandardOperation::FormatArgumentNewUpperHex
+    ) {
+        return false;
+    }
     InterceptedOpPolicy::all_intercepted().is_intercepted_call_site(op)
 }
 
@@ -176,6 +192,7 @@ pub(crate) const fn std_op_addr_free_arg_mode(
         | S::StringClear
         | S::StringDrop
         | S::StringFmtWriteChar
+        | S::StringFmtWriteFmt
         | S::F64FromStr
         | S::F32FromStr
         | S::F64SpecToString
@@ -422,7 +439,6 @@ pub(crate) const fn std_op_addr_free_arg_mode(
         | S::FormatArgumentNewLowerHex
         | S::FormatArgumentNewUpperHex
         | S::FormatArgsToString
-        | S::StringFmtWriteFmt
         | S::SliceSort
         | S::SliceSortCmp
         | S::SliceReverse

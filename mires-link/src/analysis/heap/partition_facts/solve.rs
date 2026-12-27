@@ -25,9 +25,9 @@ use super::dense_index::{
 };
 use super::{
     CompactBoxScanAcc, CompactBoxedSet, CompactTrackedZsts, HashFieldSlotKey, HashZstKey,
-    ItemHeapFact, PartFieldRefCallDep, PartFieldRefParamSummary, PartitionHeapFacts,
-    PartitionHeapSolveResult, FLAG_FB_SATURATE_NATIVE_RC, FLAG_FB_SATURATE_PACKED_ARR,
-    FLAG_FB_SATURATE_UNBOXED_BOX, FLAG_HAS_REACT_MEMO_ANCHOR,
+    ItemHeapFact, PartFieldRefCallDep, PartFieldRefParamSummary, PartRcHookTarget,
+    PartitionHeapFacts, PartitionHeapSolveResult, FLAG_FB_SATURATE_NATIVE_RC,
+    FLAG_FB_SATURATE_PACKED_ARR, FLAG_FB_SATURATE_UNBOXED_BOX, FLAG_HAS_REACT_MEMO_ANCHOR,
 };
 use crate::analysis::heap::addr_free::{
     solve_addr_free_ref_params_from_summaries_with_vtables,
@@ -40,7 +40,9 @@ use crate::analysis::heap::boxes::{
     BoxScanAcc, BoxedSet, FieldRefCallDep, FieldRefParamSummary, PendingFieldSlotBorrow,
 };
 use crate::analysis::heap::native_rc::{
-    close_disqualified_rcs_from_entries, native_rc_env_enabled, NativeRcAuditAcc, RcFamilyEntry,
+    close_disqualified_rcs_from_entries, close_native_rc_plan_from_entries, native_rc_env_enabled,
+    std_op_needs_rc_raw_map, std_op_observes_rc_count, NativeRcAuditAcc, NativeRcPlan,
+    RcFamilyEntry,
 };
 use crate::analysis::heap::{
     debug_enabled, AddrFreeRefParams, HeapAnalysis, HeapPlan, HeapPlanExt, HeapPlanFlags,
@@ -588,6 +590,17 @@ fn finalize_partition_heap_solve(
     // Compute `rc_retype_reachable` strictly from genuine `retype_rc` hits BEFORE merging
     // per-type disqualified `NativeRc`/`NativeWeak` handles into `ext.rc_retyped` (their key
     // spaces are disjoint: handles vs `RcInner`/slice tails), matching monolithic `finalize_plan`.
+    let native_rc_plan = if next_native_rc {
+        solve_native_rc_plan_dense(
+            facts,
+            index,
+            &scratch.reachable_jir_list,
+            &scratch.fallback_items_list,
+            has_fallback_fn,
+        )
+    } else {
+        NativeRcPlan::conservative()
+    };
     let rc_retype_reachable = reach.has(HeapReachFlags::RC_RETYPE_REACHABLE) || has_fallback_fn;
     if next_native_rc {
         rc_retyped.merge(native_rc_disqualified);
@@ -664,6 +677,7 @@ fn finalize_partition_heap_solve(
         std_crate_ids,
         vec_internally_accessed,
         rc_retyped,
+        native_rc_plan,
         isolated_raw_alloc_needs_byte_slice_ref,
         ptr_world,
     });
@@ -699,6 +713,7 @@ struct FinalHeapPlanParts {
     std_crate_ids: BTreeSet<u64>,
     vec_internally_accessed: TrackedSet<TypeId>,
     rc_retyped: TrackedSet<TypeId>,
+    native_rc_plan: NativeRcPlan,
     isolated_raw_alloc_needs_byte_slice_ref: bool,
     ptr_world: PtrWorldPlan,
 }
@@ -767,6 +782,7 @@ fn build_final_heap_plan(parts: FinalHeapPlanParts) -> HeapPlan {
         boxed_array_elems: parts.boxes.boxed_array_elems,
         isolated_raw_alloc_needs_byte_slice_ref: parts.isolated_raw_alloc_needs_byte_slice_ref,
         ptr_world: Some(parts.ptr_world),
+        native_rc: parts.native_rc_plan,
     });
     plan
 }
@@ -1065,6 +1081,183 @@ fn solve_native_rc_disqualified_dense(
         })
         .collect::<Vec<RcFamilyEntry>>();
     close_disqualified_rcs_from_entries(&acc, entries, fat_str)
+}
+
+fn merge_part_native_rc_plan_audit(acc: &mut NativeRcAuditAcc, audit: &super::PartNativeRcAudit) {
+    if audit.all {
+        acc.mark_all();
+        return;
+    }
+    acc.disqualified_handles
+        .extend_exact(audit.handles.iter().copied());
+    acc.disqualified_inners.extend(audit.inners.iter().copied());
+    acc.equiv_edges.extend(audit.equiv_edges.iter().copied());
+    if audit.raw_map_all {
+        acc.raw_map_handles.mark_all();
+    } else {
+        acc.raw_map_handles
+            .extend_exact(audit.raw_map_handles.iter().copied());
+    }
+    acc.raw_map_pointees
+        .extend(audit.raw_map_pointees.iter().copied());
+    acc.raw_ptr_cast_edges
+        .extend(audit.raw_ptr_cast_edges.iter().copied());
+    acc.raw_int_to_ptr_pointees
+        .extend(audit.raw_int_to_ptr_pointees.iter().copied());
+    if audit.count_obs_all {
+        acc.count_observed_handles.mark_all();
+    } else {
+        acc.count_observed_handles
+            .extend_exact(audit.count_obs_handles.iter().copied());
+    }
+    acc.count_observed_pointees
+        .extend(audit.count_obs_pointees.iter().copied());
+}
+
+fn solve_native_rc_plan_dense(
+    facts: &[&PartitionHeapFacts],
+    index: &DenseHeapIndex<'_>,
+    reachable_jir_list: &[u32],
+    fallback_items_list: &[u32],
+    has_fallback_fn: bool,
+) -> NativeRcPlan {
+    if has_fallback_fn {
+        return NativeRcPlan::conservative();
+    }
+    let mut acc = NativeRcAuditAcc::default();
+    let mut active_tables: BTreeSet<(u32, u32)> = BTreeSet::new();
+
+    for &idx in fallback_items_list {
+        let item = &index.items[idx as usize];
+        let part = facts[item.part_idx as usize];
+        if let Some(&tbl_idx) = part.item_rc_table.get(&item.local_idx) {
+            active_tables.insert((item.part_idx, tbl_idx));
+        }
+        if item.fact.has_flag(FLAG_FB_SATURATE_NATIVE_RC) {
+            return NativeRcPlan::conservative();
+        }
+        if let Some(audit) = part.native_rc_audit.get(&item.local_idx) {
+            merge_part_native_rc_plan_audit(&mut acc, audit);
+        }
+    }
+
+    for &idx in reachable_jir_list {
+        let item = &index.items[idx as usize];
+        let part = facts[item.part_idx as usize];
+        if let Some(&tbl_idx) = part.item_rc_table.get(&item.local_idx) {
+            active_tables.insert((item.part_idx, tbl_idx));
+        }
+        if let Some(audit) = part.native_rc_audit.get(&item.local_idx) {
+            merge_part_native_rc_plan_audit(&mut acc, audit);
+        }
+        // Catch cross-partition direct or address-taken references to `NativeRc*`/`NativeWeak*`
+        // hook items recorded in `bv_direct_refs` (reachable blocks only).
+        let str_map = &index.part_str_maps[item.part_idx as usize];
+        for &r_str in &item.fact.bv_direct_refs {
+            let target = str_map[r_str as usize] & TARGET_IDX_MASK;
+            if target == TARGET_NONE {
+                continue;
+            }
+            let t_item = &index.items[target as usize];
+            let Some(op) = t_item.fact.std_op else {
+                continue;
+            };
+            let needs_raw = std_op_needs_rc_raw_map(op);
+            let obs_count = std_op_observes_rc_count(op);
+            if !needs_raw && !obs_count {
+                continue;
+            }
+            if let Some(hook) = facts[t_item.part_idx as usize]
+                .item_rc_hooks
+                .get(&t_item.local_idx)
+            {
+                match hook.target {
+                    PartRcHookTarget::Handle(h) => {
+                        if needs_raw {
+                            if hook.is_dyn_pointee {
+                                acc.raw_map_handles.mark_all();
+                            } else {
+                                acc.raw_map_handles.insert(h);
+                            }
+                        }
+                        if obs_count {
+                            acc.count_observed_handles.insert(h);
+                        }
+                    }
+                    PartRcHookTarget::Pointee {
+                        pointee_ty,
+                        peeled_pointee_ty,
+                        ..
+                    } => {
+                        if needs_raw {
+                            if hook.is_dyn_pointee {
+                                acc.raw_map_handles.mark_all();
+                            } else {
+                                acc.raw_map_pointees.insert(pointee_ty);
+                                acc.raw_map_pointees.insert(peeled_pointee_ty);
+                            }
+                        }
+                        if obs_count {
+                            acc.count_observed_pointees.insert(pointee_ty);
+                            acc.count_observed_pointees.insert(peeled_pointee_ty);
+                        }
+                    }
+                }
+            } else if op.is_native_rc_or_weak() {
+                if needs_raw {
+                    acc.raw_map_handles.mark_all();
+                }
+                if obs_count {
+                    acc.count_observed_handles.mark_all();
+                }
+            }
+        }
+    }
+
+    let entries = active_tables
+        .into_iter()
+        .flat_map(|(part_idx, tbl_idx)| {
+            facts[part_idx as usize].rc_tables[tbl_idx as usize]
+                .iter()
+                .copied()
+        })
+        .collect::<Vec<RcFamilyEntry>>();
+    close_native_rc_plan_from_entries(&acc, entries, has_fallback_fn)
+}
+
+#[cfg(test)]
+pub(super) fn solve_native_rc_plan_from_partition_facts(
+    facts: &[&PartitionHeapFacts],
+    opts: &Opts,
+    fat_str: bool,
+) -> NativeRcPlan {
+    let empty_native = BTreeMap::new();
+    let index = DenseHeapIndex::build(facts, &empty_native, opts);
+    let mut scratch = DenseReachScratch::new(index.items.len(), index.seeds.len());
+    let policy = InterceptedOpPolicy::baseline()
+        .with_flag(InterceptedOpPolicy::TYPED_HEAP, true)
+        .with_flag(InterceptedOpPolicy::NATIVE_STRING, !fat_str)
+        .with_flag(InterceptedOpPolicy::NATIVE_VEC, true)
+        .with_flag(InterceptedOpPolicy::NATIVE_RC, true)
+        .with_flag(InterceptedOpPolicy::FAT_STR, fat_str)
+        .with_flag(InterceptedOpPolicy::SKIP_FAST_STR_HOOKS, true);
+    let empty_set = BTreeSet::new();
+    let reach = run_partition_heap_reachability_dense(
+        facts,
+        &index,
+        policy,
+        &empty_set,
+        &empty_set,
+        &empty_set,
+        &mut scratch,
+    );
+    solve_native_rc_plan_dense(
+        facts,
+        &index,
+        &scratch.reachable_jir_list,
+        &scratch.fallback_items_list,
+        reach.has(HeapReachFlags::HAS_FALLBACK_FN),
+    )
 }
 
 #[derive(Default)]

@@ -1267,22 +1267,73 @@ pub fn ty_effectively_needs_drop_with_rcfree(
 }
 
 /// Like [`ty_effectively_needs_drop_with_rcfree`], consulting per-`TypeId`
-/// [`super::HeapPlan::is_native_vec_ty`] on every `Vec<T, Global>` so disqualified `Vec`s always
-/// retain their drop glue while qualified `Vec`s recurse into their element type.
+/// [`super::HeapPlan::is_native_vec_ty`] on every `Vec<T, Global>` and
+/// [`super::HeapPlan::native_rc_is_count_observed`] on every `NativeRc<T>` so disqualified
+/// containers always retain their drop glue while qualified `Vec`s and count-unobserved
+/// `NativeRc`s recurse into their concrete element/pointee type (`dyn Trait` fails closed).
 pub fn ty_effectively_needs_drop_for_heap(
     table: &TypeTable,
     ty: TypeId,
     heap: &super::HeapPlan,
     committed_rcfree: &BTreeSet<TypeId>,
 ) -> bool {
-    fn go(
-        table: &TypeTable,
-        ty: TypeId,
-        heap: &super::HeapPlan,
-        committed_rcfree: &BTreeSet<TypeId>,
+    ty_effectively_needs_drop_for_heap_with_rc_plan(
+        table,
+        ty,
+        heap,
+        committed_rcfree,
+        heap.native_rc_plan(),
+    )
+}
+
+pub(super) fn ty_effectively_needs_drop_for_heap_with_rc_plan(
+    table: &TypeTable,
+    ty: TypeId,
+    heap: &super::HeapPlan,
+    committed_rcfree: &BTreeSet<TypeId>,
+    rc_plan: Option<&super::native_rc::NativeRcPlan>,
+) -> bool {
+    #[derive(Clone, Copy)]
+    struct DropWalkCtx<'a> {
+        table: &'a TypeTable,
+        heap: &'a super::HeapPlan,
+        committed_rcfree: &'a BTreeSet<TypeId>,
+        rc_plan: Option<&'a super::native_rc::NativeRcPlan>,
+    }
+
+    fn go_native_rc_pointee(
+        ctx: DropWalkCtx<'_>,
+        pointee: TypeId,
         visiting: &mut BTreeSet<TypeId>,
         known_no_drop: &mut BTreeSet<TypeId>,
     ) -> bool {
+        let Some(desc) = ctx.table.get(pointee) else {
+            return true;
+        };
+        if desc.layout.is_sized() {
+            return go(ctx, pointee, visiting, known_no_drop);
+        }
+        match ctx.table.get(ctx.table.peeled(pointee)).map(|d| &d.kind) {
+            Some(TypeKind::Str) => false,
+            Some(TypeKind::Slice(elem)) => go(ctx, *elem, visiting, known_no_drop),
+            // `dyn Trait` payloads may hide a concrete type with an observable `Drop` impl, and
+            // custom DSTs / opaque / foreign types must fail closed.
+            _ => true,
+        }
+    }
+
+    fn go(
+        ctx: DropWalkCtx<'_>,
+        ty: TypeId,
+        visiting: &mut BTreeSet<TypeId>,
+        known_no_drop: &mut BTreeSet<TypeId>,
+    ) -> bool {
+        let DropWalkCtx {
+            table,
+            heap,
+            committed_rcfree,
+            rc_plan,
+        } = ctx;
         let Some(desc) = table.get(ty) else {
             return true;
         };
@@ -1301,8 +1352,24 @@ pub fn ty_effectively_needs_drop_for_heap(
         } else if desc.candidate() == RepresentationCandidate::Vec {
             if desc.allocator() == AllocatorIdentity::Global && heap.is_native_vec_ty(table, ty) {
                 match &desc.kind {
-                    TypeKind::Adt { args, .. } => args.first().is_none_or(|&elem| {
-                        go(table, elem, heap, committed_rcfree, visiting, known_no_drop)
+                    TypeKind::Adt { args, .. } => args
+                        .first()
+                        .is_none_or(|&elem| go(ctx, elem, visiting, known_no_drop)),
+                    _ => true,
+                }
+            } else {
+                true
+            }
+        } else if matches!(
+            desc.candidate(),
+            RepresentationCandidate::Rc | RepresentationCandidate::Arc
+        ) {
+            if heap.is_native_rc_ty(table, ty)
+                && rc_plan.is_some_and(|plan| !plan.is_count_observed(ty))
+            {
+                match &desc.kind {
+                    TypeKind::Adt { args, .. } => args.first().is_none_or(|&pointee| {
+                        go_native_rc_pointee(ctx, pointee, visiting, known_no_drop)
                     }),
                     _ => true,
                 }
@@ -1314,27 +1381,19 @@ pub fn ty_effectively_needs_drop_for_heap(
         } else {
             match &desc.kind {
                 TypeKind::Tuple(elems) => {
-                    elems.is_empty()
-                        || elems
-                            .iter()
-                            .any(|&e| go(table, e, heap, committed_rcfree, visiting, known_no_drop))
+                    elems.is_empty() || elems.iter().any(|&e| go(ctx, e, visiting, known_no_drop))
                 }
-                TypeKind::Array { element, .. } | TypeKind::Slice(element) => go(
-                    table,
-                    *element,
-                    heap,
-                    committed_rcfree,
-                    visiting,
-                    known_no_drop,
-                ),
+                TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+                    go(ctx, *element, visiting, known_no_drop)
+                }
                 TypeKind::Adt {
                     kind: AdtKind::Struct { fields, .. },
                     ..
                 } => {
                     fields.is_empty()
-                        || fields.iter().any(|f| {
-                            go(table, f.ty, heap, committed_rcfree, visiting, known_no_drop)
-                        })
+                        || fields
+                            .iter()
+                            .any(|f| go(ctx, f.ty, visiting, known_no_drop))
                 }
                 TypeKind::Adt {
                     kind: AdtKind::Enum { variants, .. },
@@ -1342,16 +1401,13 @@ pub fn ty_effectively_needs_drop_for_heap(
                 } => {
                     variants.iter().all(|v| v.fields.is_empty())
                         || variants.iter().any(|v| {
-                            v.fields.iter().any(|f| {
-                                go(table, f.ty, heap, committed_rcfree, visiting, known_no_drop)
-                            })
+                            v.fields
+                                .iter()
+                                .any(|f| go(ctx, f.ty, visiting, known_no_drop))
                         })
                 }
                 TypeKind::Closure { upvars, .. } => {
-                    upvars.is_empty()
-                        || upvars
-                            .iter()
-                            .any(|&u| go(table, u, heap, committed_rcfree, visiting, known_no_drop))
+                    upvars.is_empty() || upvars.iter().any(|&u| go(ctx, u, visiting, known_no_drop))
                 }
                 _ => true,
             }
@@ -1362,16 +1418,15 @@ pub fn ty_effectively_needs_drop_for_heap(
         }
         res
     }
-    let mut visiting = BTreeSet::new();
-    let mut known_no_drop = BTreeSet::new();
-    go(
+    let ctx = DropWalkCtx {
         table,
-        ty,
         heap,
         committed_rcfree,
-        &mut visiting,
-        &mut known_no_drop,
-    )
+        rc_plan,
+    };
+    let mut visiting = BTreeSet::new();
+    let mut known_no_drop = BTreeSet::new();
+    go(ctx, ty, &mut visiting, &mut known_no_drop)
 }
 
 pub fn is_global_vec_drop_glue(item: Option<&LinkItem>) -> bool {

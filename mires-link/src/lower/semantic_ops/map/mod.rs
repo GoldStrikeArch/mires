@@ -38,13 +38,16 @@ pub(crate) use classify::{
     classify_entry_meta_with_proofs, classify_newtype_key_shape, classify_tier1_i64_layout,
     classify_tier1_layout_with_proofs, collection_kind_of, collection_value_ty,
     deref_collection_kind, drop_glue_collection_kind_of, is_default_random_state,
-    is_str_pair_key_map, is_u16_ty, is_u8_ty, native_vec_string_field,
-    required_value_drop_ty_with_rcfree, value_is_provably_non_undefined, BaselineStringLayout,
-    PackedTupleSpec,
+    is_str_pair_key_map, is_u16_ty, is_u8_ty, key_ty_is_adaptive_str, native_vec_string_field,
+    required_value_drop_ty_with_rcfree, ty_is_obj_id_raw_ptr_eligible,
+    value_is_provably_non_undefined, BaselineStringLayout, PackedTupleSpec,
+};
+pub(crate) use collection::{
+    emit_adaptive_promote_stmts, emit_pre_dict_stmts, rewrite_collection_with_proofs,
+    rewrite_hash_aux_with_proofs,
 };
 #[cfg(test)]
 pub(crate) use collection::{rewrite_collection, rewrite_collection_with_config, rewrite_hash_aux};
-pub(crate) use collection::{rewrite_collection_with_proofs, rewrite_hash_aux_with_proofs};
 pub(crate) use key_layout::{emit_pack_tuple, emit_unpack_tuple};
 pub(crate) use ssa::{try_build_ssa_op, try_build_ssa_op_with_proofs};
 
@@ -62,9 +65,66 @@ pub(crate) struct NewtypeKeyLayout {
     pub wrapper_prop: Option<String>,
 }
 
+/// How `MapOp::Clone` clones values `V` when `classify_clone_val`'s built-in `Zst` / `DirectCopy`
+/// / `NativeString` fast paths do not apply.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ValueClonePlan {
+    /// Direct call to resolved live `<V as Clone>::clone(&V) -> V` (never a pruned native hook).
+    CallFn {
+        fn_name: JsName,
+        val_is_indirect: bool,
+    },
+    /// Inline universal `NativeRc` (`Rc<T>` / `Arc<T>`) refcount increment when rustc inlined
+    /// `Rc::clone` down to `mires_rc_clone` inside `Map::clone`.
+    NativeRc {
+        val_is_indirect: bool,
+        ptr_field: String,
+        is_fat: bool,
+    },
+    /// Inline `rcfree` zero-refcount clone installed after `plan::rc_cell` commits `V`.
+    RcFree { rc_direct: bool },
+    /// Inline `rc_counted` refcount increment installed after `plan::rc_cell` commits `V`.
+    RcCounted { rc_direct: bool },
+}
+
+/// Provenance-backed canonical JS object-identity key mode for `StdHashMap<*const T, V>` /
+/// `StdHashSet<*const T>` (and `*mut T`) when `T` is a sized, non-ZST, indirect JS object.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ObjIdRawPtrMode {
+    /// Every key originates strictly from `NativeRc::as_ptr` (`cell.$v` bare JS object): key JS
+    /// `Map`/`Set` directly on `p` with zero `__rt.addr` and zero branch.
+    DirectObj,
+    /// Keys originate from `NativeRc::as_ptr` and/or immutable `std::ptr::from_ref(&T)` on
+    /// slot-stable `T`: unwrap `{ $b, $o }` slots via own-property `$b` check to the canonical
+    /// JS object with zero `__rt.addr` and zero `FinalizationRegistry`.
+    UnwrapSlotToObj,
+}
+
+/// Entry-count threshold at which [`MapStorage::AdaptiveStrMap`] promotes from JS `Map`/`Set`
+/// (`size < 64`) to a pre-dictionary-mode null-prototype object (`Object.create(null)`).
+pub(crate) const ADAPTIVE_STR_PROMOTE_THRESHOLD: f64 = 64.0;
+
+/// Single source of truth determining whether a typed SSA [`mires_jir_ssa::repr::NativeMapMeta`]
+/// uses [`MapStorage::AdaptiveStrMap`] (`{ m, d, size }`) rather than bare JS `Map`/`Set`.
+#[inline]
+pub(crate) fn is_adaptive_str_map_meta(
+    table: &crate::jir::types::TypeTable,
+    meta: mires_jir_ssa::repr::NativeMapMeta,
+) -> bool {
+    meta.checks_hash_capacity
+        && matches!(
+            meta.storage,
+            mires_jir_ssa::repr::NativeMapStorage::JsMap {
+                is_btree_str: false,
+                ..
+            } | mires_jir_ssa::repr::NativeMapStorage::JsSet
+        )
+        && key_ty_is_adaptive_str(table, meta.key_ty)
+}
+
 /// Whole-program proofs computed by `plan::native_types::audit` that unlock pure custom
-/// `BuildHasher`s and derived-`Eq`/`Hash` newtype keys without weakening `classify.rs`'s
-/// fail-closed defaults.
+/// `BuildHasher`s, derived-`Eq`/`Hash` newtype keys, non-trivial `V: Clone`, and object-identity
+/// raw-pointer keys without weakening `classify.rs`'s fail-closed defaults.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct MapProofs {
     /// `true` when `plan::native_types::audit` proved that a custom non-`RandomState` hasher `S`
@@ -75,6 +135,12 @@ pub(crate) struct MapProofs {
     /// Present when `plan::native_types::audit` proved that a newtype struct key `K` has pure
     /// exact-forwarding `PartialEq`/`Hash` (and `Borrow` when `Q != K`) to its inner leaf key.
     pub newtype_key: Option<NewtypeKeyLayout>,
+    /// Present when `plan::native_types` resolved how to clone non-trivial `V: Clone` values for
+    /// `MapOp::Clone` (e.g. `Rc<Element>`, `Vec<T>`, structs).
+    pub value_clone: Option<ValueClonePlan>,
+    /// Present when `plan::native_types::audit` proved that every key passed to a thin
+    /// raw-pointer-keyed `StdHashMap`/`StdHashSet` has canonical JS object identity.
+    pub obj_id_raw_ptr: Option<ObjIdRawPtrMode>,
 }
 
 /// Whole-map lowering options chosen by `plan/native_types.rs` for one committed
@@ -113,6 +179,7 @@ pub(crate) enum MapOp {
     WithCapacity,
     WithHasher,
     WithCapacityAndHasher,
+    FromIter,
     Clone,
     Len,
     IsEmpty,
@@ -290,6 +357,7 @@ pub(crate) struct MapEntryMeta {
     pub preserve_key: bool,
     pub key_encoding: EntryKeyEncoding,
     pub tier1: Option<Tier1Layout>,
+    pub adaptive_str: bool,
 }
 
 /// Call-site lowering metadata registered in `ReprOutcome::map_inline_ops` for committed
@@ -359,6 +427,13 @@ pub(crate) enum MapStorage {
         values: JsMapValueMode,
         iter: JsMapIterMode,
     },
+    /// Adaptive string-keyed `StdHashMap` / `StdHashSet`: `{ m: new Map()/Set(), d: null, size: 0 }`
+    /// below [`ADAPTIVE_STR_PROMOTE_THRESHOLD`] entries, promoting to a pre-dictionary-mode
+    /// `Object.create(null)` (`d._ = 1; delete d._`) at `size >= 64`.
+    AdaptiveStrMap {
+        values: JsMapValueMode,
+        iter: JsMapIterMode,
+    },
 }
 
 impl Default for MapStorage {
@@ -375,14 +450,19 @@ impl MapStorage {
     pub(crate) const fn tier1_layout(self) -> Option<Tier1Layout> {
         match self {
             Self::Tier1(layout) => Some(layout),
-            Self::JsMap { .. } | Self::Tier1I64 { .. } | Self::NestedStrMap { .. } => None,
+            Self::JsMap { .. }
+            | Self::Tier1I64 { .. }
+            | Self::NestedStrMap { .. }
+            | Self::AdaptiveStrMap { .. } => None,
         }
     }
 
     #[inline]
     pub(crate) const fn js_map_value_mode(self) -> JsMapValueMode {
         match self {
-            Self::JsMap { values, .. } | Self::NestedStrMap { values, .. } => values,
+            Self::JsMap { values, .. }
+            | Self::NestedStrMap { values, .. }
+            | Self::AdaptiveStrMap { values, .. } => values,
             Self::Tier1(_) | Self::Tier1I64 { .. } => JsMapValueMode::BoxedSlot,
         }
     }
@@ -397,8 +477,16 @@ impl MapStorage {
             } | Self::NestedStrMap {
                 values: JsMapValueMode::UnboxedDirect,
                 ..
+            } | Self::AdaptiveStrMap {
+                values: JsMapValueMode::UnboxedDirect,
+                ..
             }
         )
+    }
+
+    #[inline]
+    pub(crate) const fn is_adaptive_str(self) -> bool {
+        matches!(self, Self::AdaptiveStrMap { .. })
     }
 }
 

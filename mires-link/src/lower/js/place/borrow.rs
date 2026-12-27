@@ -17,9 +17,9 @@ use mires_object::jir::types::{AdtKind, FieldIdx, FieldKey, TypeId, TypeKind, Ty
 use mires_runtime::rt_helper::ShimHelper;
 
 use crate::analysis::heap::addr_free::{
-    aggregate_track_state, is_ever_intercepted_std_op, is_ref_or_raw_ptr,
-    std_op_addr_free_arg_mode, ty_may_contain_ptr, AddrTrackState, StdOpArgAddrMode,
-    DEEP_PARAM0_SLOT,
+    aggregate_track_state, is_ever_intercepted_std_op, is_ref_or_raw_ptr, local_view_is_addr_free,
+    std_op_addr_free_arg_mode, ty_may_contain_ptr, AddrTrackState, LocalAddrFreeOracle,
+    StdOpArgAddrMode, DEEP_PARAM0_SLOT,
 };
 
 use super::super::ptr::cast_aggregate::FieldRawViewMode;
@@ -326,6 +326,9 @@ impl<'a> JsCx<'a> {
         if !self.view_may_observe_addr(&[seed]) {
             return false;
         }
+        if self.local_view_addr_free_refined(seed) {
+            return false;
+        }
         if !mutable && self.shared_dyn_view_is_addr_free(seed) {
             return false;
         }
@@ -333,6 +336,17 @@ impl<'a> JsCx<'a> {
             return false;
         }
         true
+    }
+
+    fn local_view_addr_free_refined(&self, seed: ValueId) -> bool {
+        local_view_is_addr_free(
+            self.func,
+            self.table,
+            self.interns,
+            self.env.heap().std_crate_ids(),
+            self,
+            seed,
+        )
     }
 
     fn dyn_principal_of_ty(&self, ty: TypeId) -> Option<DefinitionId> {
@@ -1464,7 +1478,9 @@ impl<'a> JsCx<'a> {
         {
             return Ok(None);
         }
-        let track_addr = result.is_some_and(|r| self.view_may_observe_addr(&[r]));
+        let track_addr = result.is_some_and(|r| {
+            self.view_may_observe_addr(&[r]) && !self.local_view_addr_free_refined(r)
+        });
         let walk_prefix = self.walk_place_with(&cur_root, &cur_path[..k], track_addr)?;
         if matches!(
             walk_prefix.place,
@@ -1555,7 +1571,9 @@ impl<'a> JsCx<'a> {
         if let Some(view) = self.try_pod_elem_field_raw_view(result, root, path)? {
             return Ok(view);
         }
-        let track_addr = result.is_some_and(|r| self.view_may_observe_addr(&[r]));
+        let track_addr = result.is_some_and(|r| {
+            self.view_may_observe_addr(&[r]) && !self.local_view_addr_free_refined(r)
+        });
         // When the raw pointer's address/provenance is not observed, unfold single-use inlined
         // `BorrowView`/`RawView` chains (`&raw mut *(&mut slice[i])`, `&raw const *(&s.f)`)
         // targeting sized thin pointees so `raw_view_for` yields the backing `{ $b, $o }` slot
@@ -2338,11 +2356,44 @@ fn value_sole_view_use(func: &Func, root_v: ValueId, view_res: ValueId) -> bool 
     view_uses == 1
 }
 
+impl LocalAddrFreeOracle for JsCx<'_> {
+    fn pre_abi_arg_index(&self, item: ItemId, arg_idx: usize) -> Option<usize> {
+        JsCx::pre_abi_arg_index(self, item, arg_idx)
+    }
+
+    fn lookup_direct(&self, item: ItemId, link_name: StrId, slot_idx: usize) -> StdOpArgAddrMode {
+        self.lookup_addr_free_direct(item, link_name, slot_idx)
+    }
+
+    fn lookup_name(&self, name: &str, slot_idx: usize) -> StdOpArgAddrMode {
+        self.lookup_addr_free_name(name, slot_idx)
+    }
+
+    fn lookup_unsize(
+        &self,
+        concrete: TypeId,
+        peeled: TypeId,
+        principal: DefinitionId,
+        is_deep: bool,
+    ) -> bool {
+        self.env
+            .heap()
+            .lookup_unsize(concrete, peeled, principal, is_deep)
+    }
+
+    fn is_committed_fmt_kernel_arg_call(&self, op: &Op, cur: ValueId) -> bool {
+        JsCx::is_committed_fmt_kernel_arg_call(self, op, cur)
+    }
+}
+
 fn ty_is_provably_freeze(table: &TypeTable, ty: TypeId) -> bool {
     let mut stack = vec![ty];
     let mut seen = BTreeSet::new();
     while let Some(cur) = stack.pop() {
         if !seen.insert(cur) {
+            continue;
+        }
+        if table.is_freeze(cur) {
             continue;
         }
         match value::kind(table, cur) {

@@ -29,6 +29,306 @@ use super::same_width::SameWidthDirectCast;
 use super::{CastMaterialization, PointerCast, CAST_DEPTH};
 
 impl<'a> JsCx<'a> {
+    /// Returns `true` when a `*mut/*const MaybeUninit<T> -> *mut/*const T` cast (`result`) can
+    /// soundly elide `__rt.pod_init_slot` (`$_W`) without leaving any read or partial field write
+    /// observing `undefined`:
+    /// - Case 1 (immediate whole-slot overwrite): within the current basic block after the cast,
+    ///   before any other use of `result` and before any intervening side-effecting op, `result`
+    ///   is overwritten wholesale by `write_via_move` / `StoreThrough` / `copy_nonoverlapping`
+    ///   (with constant count `>= 1` and matching pointee `T`), which handles an `undefined` slot.
+    /// - Case 2 (already initialized local cell): `src` is a whole-cell `RawView`/`BorrowView`
+    ///   over a local `Root::Cell(c)` that was already whole-slot initialized earlier in the same
+    ///   basic block (e.g. the second cast `tmp.as_ptr()` in `core::ptr::swap`), with no
+    ///   intervening `CellAlloc(c)` or potentially uninitialized store to `c`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fail-closed forward overwrite and backward already-initialized cell verifier for pod_init_slot cast elision"
+    )]
+    pub(in super::super::super) fn can_elide_pod_init_slot_cast(
+        &self,
+        result: ValueId,
+        src: ValueId,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        from_pointee: TypeId,
+        to_pointee: TypeId,
+    ) -> bool {
+        use mires_jir_ssa::repr::{OpKind, Root};
+        use mires_object::jir::semantic::{BinaryOp, CastKind, ConstTree, DropGlue};
+        use mires_object::jir::types::PointerForm;
+
+        if !self.opts.is_optimized() {
+            return false;
+        }
+        let table = self.table;
+        let from = table.peeled(from_pointee);
+        let to = table.peeled(to_pointee);
+        if from != to
+            || !table.crosses_transparent_union(from_pointee)
+            || table.crosses_transparent_union(to_pointee)
+            || self.pod_flat_layout(to).is_some()
+            || self.type_contains_flat_fields(to)
+            || !is_slot_pointee(table, to)
+            || table.pointer_form(to_ty) != Some(PointerForm::Slot)
+            || table.is_indirect(from_pointee)
+        {
+            return false;
+        }
+        if !value::is_raw(table, from_ty)
+            && !matches!(
+                value::kind(table, table.peeled(from_ty)),
+                Some(TypeKind::Reference { .. })
+            )
+        {
+            return false;
+        }
+        let sum = self.ptr_summary_of_val(Some(result));
+        if sum.world.is_world2_linear()
+            || sum.world.needs_w2_guard()
+            || sum.byte_view.raw_byte_derefs()
+        {
+            return false;
+        }
+        let Some((block_id, cast_idx)) =
+            self.func.blocks.iter_enumerated().find_map(|(bid, blk)| {
+                blk.plain_ops
+                    .iter()
+                    .position(|op| op.result == Some(result))
+                    .map(|idx| (bid, idx))
+            })
+        else {
+            return false;
+        };
+        let block = &self.func.blocks[block_id];
+
+        let peel_ptr = |mut v: ValueId| -> ValueId {
+            for _ in 0..8 {
+                let Some(def) = self.def_of(v) else {
+                    break;
+                };
+                match def.kind {
+                    OpKind::Copy(inner)
+                    | OpKind::Move(inner)
+                    | OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                        v: inner,
+                        ..
+                    } => v = inner,
+                    _ => break,
+                }
+            }
+            v
+        };
+        let const_usize = |mut v: ValueId| -> Option<u64> {
+            for _ in 0..8 {
+                let def = self.def_of(v)?;
+                match def.kind {
+                    OpKind::Const(ConstTree::Scalar { bits, .. }) => {
+                        return u64::try_from(bits).ok()
+                    }
+                    OpKind::Copy(inner) | OpKind::Move(inner) => v = inner,
+                    _ => return None,
+                }
+            }
+            None
+        };
+        let whole_slot_overwrite_dst = |op: &mires_jir_ssa::repr::Op| -> Option<(ValueId, bool)> {
+            match &op.kind {
+                OpKind::StoreThrough { ptr: dst, v } => {
+                    let v_ty = self.func.values[*v].ty;
+                    (table.peeled(v_ty) == to && !table.crosses_transparent_union(v_ty))
+                        .then_some((*dst, false))
+                }
+                OpKind::Intrinsic {
+                    name, types, args, ..
+                } => match self.interns.str(*name)? {
+                    "write_via_move"
+                    | "volatile_store"
+                    | "unaligned_volatile_store"
+                    | "nontemporal_store"
+                        if args.len() == 2 =>
+                    {
+                        let pointee = types
+                            .first()
+                            .copied()
+                            .or_else(|| value::pointee_of(table, self.func.values[args[0]].ty))?;
+                        (table.peeled(pointee) == to && !table.crosses_transparent_union(pointee))
+                            .then_some((args[0], false))
+                    }
+                    "copy_nonoverlapping" if args.len() == 3 => {
+                        let src_pt = value::pointee_of(table, self.func.values[args[0]].ty)?;
+                        let dst_pt = value::pointee_of(table, self.func.values[args[1]].ty)?;
+                        (const_usize(args[2]).is_some_and(|c| c >= 1)
+                            && table.peeled(src_pt) == to
+                            && !table.crosses_transparent_union(src_pt)
+                            && table.peeled(dst_pt) == to
+                            && !table.crosses_transparent_union(dst_pt))
+                        .then_some((args[1], true))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+
+        // Case 1: forward scan in the current block for an immediate whole-slot overwrite of
+        // `result` before any other use of `result` or any intervening side-effecting op.
+        let op_uses_result = |op: &mires_jir_ssa::repr::Op| {
+            let mut found = false;
+            op.kind.for_each_use(|u| {
+                if u == result {
+                    found = true;
+                }
+            });
+            found
+        };
+        let is_pure_intervening = |kind: &OpKind| {
+            matches!(
+                kind,
+                OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::Cast { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Binary {
+                        op: BinaryOp::Add
+                            | BinaryOp::Sub
+                            | BinaryOp::Mul
+                            | BinaryOp::BitAnd
+                            | BinaryOp::BitOr
+                            | BinaryOp::BitXor
+                            | BinaryOp::Shl
+                            | BinaryOp::Shr
+                            | BinaryOp::Eq
+                            | BinaryOp::Ne
+                            | BinaryOp::Lt
+                            | BinaryOp::Le
+                            | BinaryOp::Gt
+                            | BinaryOp::Ge
+                            | BinaryOp::Cmp
+                            | BinaryOp::AddWithOverflow
+                            | BinaryOp::SubWithOverflow
+                            | BinaryOp::MulWithOverflow
+                            | BinaryOp::AddUnchecked
+                            | BinaryOp::SubUnchecked
+                            | BinaryOp::MulUnchecked
+                            | BinaryOp::ShlUnchecked
+                            | BinaryOp::ShrUnchecked,
+                        ..
+                    }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+            )
+        };
+        let matches_result = |mut v: ValueId| -> bool {
+            for _ in 0..8 {
+                if v == result {
+                    return true;
+                }
+                let Some(def) = self.def_of(v) else {
+                    break;
+                };
+                match def.kind {
+                    OpKind::Copy(inner)
+                    | OpKind::Move(inner)
+                    | OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                        v: inner,
+                        ..
+                    } => v = inner,
+                    _ => break,
+                }
+            }
+            v == result
+        };
+        for op in &block.plain_ops[cast_idx + 1..] {
+            if let Some((dst, is_copy)) = whole_slot_overwrite_dst(op) {
+                if matches_result(dst) {
+                    // Make sure the source operand does not itself read `result`.
+                    let src_uses_result = match &op.kind {
+                        OpKind::StoreThrough { v, .. } => *v == result,
+                        OpKind::Intrinsic { args, .. } if is_copy => {
+                            args[0] == result || args[2] == result
+                        }
+                        OpKind::Intrinsic { args, .. } => args[1] == result,
+                        _ => true,
+                    };
+                    if !src_uses_result {
+                        return true;
+                    }
+                }
+            }
+            if op_uses_result(op) {
+                // Allow pure pointer copies/casts of `result`? Keep strict: stop on any use.
+                break;
+            }
+            if !is_pure_intervening(&op.kind) {
+                break;
+            }
+        }
+
+        // Case 2: backward scan for an already-initialized local `Cell<MaybeUninit<T>>` (e.g.
+        // `tmp.as_ptr()` after `copy_nonoverlapping(x, tmp.as_mut_ptr(), 1)` in `core::ptr::swap`).
+        let root_cell = match self.def_of(peel_ptr(src)).map(|d| &d.kind) {
+            Some(OpKind::RawView {
+                root: Root::Cell(c),
+                path,
+                ..
+            })
+            | Some(OpKind::BorrowView {
+                root: Root::Cell(c),
+                path,
+                ..
+            }) if path.is_empty() => Some(*c),
+            _ => None,
+        };
+        if let Some(cell) = root_cell {
+            let ptr_targets_cell = |p: ValueId| -> bool {
+                matches!(
+                    self.def_of(peel_ptr(p)).map(|d| &d.kind),
+                    Some(
+                        OpKind::RawView {
+                            root: Root::Cell(c),
+                            path,
+                            ..
+                        } | OpKind::BorrowView {
+                            root: Root::Cell(c),
+                            path,
+                            ..
+                        }
+                    ) if *c == cell && path.is_empty()
+                )
+            };
+            for op in block.plain_ops[..cast_idx].iter().rev() {
+                if let Some((dst, _)) = whole_slot_overwrite_dst(op) {
+                    if ptr_targets_cell(dst) {
+                        return true;
+                    }
+                }
+                match &op.kind {
+                    OpKind::CellAlloc(c) if *c == cell => break,
+                    OpKind::CellStore { cell: c, .. } if *c == cell => break,
+                    OpKind::Call { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop {
+                        glue: DropGlue::Direct(_) | DropGlue::Dynamic,
+                        ..
+                    } => break,
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
     /// `value as *const to_pointee` (`ptr.rs::cast_pointer`).
     pub fn cast_pointer(
         &mut self,

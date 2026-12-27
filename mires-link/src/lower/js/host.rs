@@ -157,6 +157,22 @@ pub fn lower_call_lowered(cx: &mut JsCx<'_>, op: &Op) -> Res<super::call::Lowere
     };
     if !op.result.is_some_and(|r| cx.is_inline(r)) {
         match family(cx, op) {
+            Some(Family::Host(HostIntrinsic::BoxRef)) if cx.opts.is_optimized() => {
+                return super::host_box::lower_borrow_stmt(
+                    cx,
+                    op,
+                    super::host_box::BoxBorrowKind::Shared,
+                    args,
+                );
+            }
+            Some(Family::Host(HostIntrinsic::BoxMut)) if cx.opts.is_optimized() => {
+                return super::host_box::lower_borrow_stmt(
+                    cx,
+                    op,
+                    super::host_box::BoxBorrowKind::Mutable,
+                    args,
+                );
+            }
             Some(Family::Host(HostIntrinsic::BadRead)) => {
                 if args.len() > 2 {
                     return Err(decline(
@@ -164,10 +180,11 @@ pub fn lower_call_lowered(cx: &mut JsCx<'_>, op: &Op) -> Res<super::call::Lowere
                         format!("`{}` takes at most two arguments", HostIntrinsic::BadRead),
                     ));
                 }
+                let mut seen_cse = BTreeSet::new();
                 let mut call_args = Vec::with_capacity(args.len());
                 for &arg in args {
                     let expr = cx.expr_of(arg)?;
-                    call_args.push(host_argument(cx, arg, expr)?);
+                    call_args.push(host_argument_with_cse(cx, op, arg, expr, &mut seen_cse)?);
                 }
                 return Ok(super::call::Lowered::Done(vec![jsast::throw(
                     jsast::rt_call(ShimHelper::HostBadRead.js_name(), call_args),
@@ -190,7 +207,8 @@ pub fn lower_call_lowered(cx: &mut JsCx<'_>, op: &Op) -> Res<super::call::Lowere
                     ));
                 };
                 let expr = cx.expr_of(*arg)?;
-                let val = host_argument(cx, *arg, expr)?;
+                let mut seen_cse = BTreeSet::new();
+                let val = host_argument_with_cse(cx, op, *arg, expr, &mut seen_cse)?;
                 return Ok(super::call::Lowered::Done(vec![jsast::throw(val)]));
             }
             _ => {}
@@ -533,11 +551,12 @@ pub fn lower_host(cx: &mut JsCx<'_>, op: &Op) -> Res<Expr> {
 
 /// Lowers `HostIntrinsic::Invoke` marker calls, folding `undefined`-receiver calls with empty or
 /// small fixed-arity (`0..=4`) argument slices directly to `callee(a0, ...)` without `Reflect.apply`.
-fn lower_invoke_marker(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+fn lower_invoke_marker(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
+    let mut seen_cse = BTreeSet::new();
     let callee_raw = cx.expr_of(args[0])?;
-    let callee = host_argument(cx, args[0], callee_raw)?;
+    let callee = host_argument_with_cse(cx, op, args[0], callee_raw, &mut seen_cse)?;
     let receiver_raw = cx.expr_of(args[1])?;
-    let receiver = host_argument(cx, args[1], receiver_raw)?;
+    let receiver = host_argument_with_cse(cx, op, args[1], receiver_raw, &mut seen_cse)?;
     if is_provably_undefined_host_val(cx, args[1], &receiver) {
         if is_pure_empty_slice_val(cx, args[2]) {
             return Ok(direct_invoke_expr(callee, Vec::new()));
@@ -612,10 +631,11 @@ fn host_marker(
 
     let wrong = |what: &str| Err(decline(OpClass::Host, format!("`{intrinsic}` {what}")));
     let values = |cx: &mut JsCx<'_>| -> Res<Vec<Expr>> {
+        let mut seen_cse = BTreeSet::new();
         args.iter()
             .map(|arg| {
                 let expr = cx.expr_of(*arg)?;
-                host_argument(cx, *arg, expr)
+                host_argument_with_cse(cx, op, *arg, expr, &mut seen_cse)
             })
             .collect()
     };
@@ -726,12 +746,12 @@ fn host_marker(
             }
             return Ok(jsast::undefined());
         }
-        HostIntrinsic::ObjLit => return lower_obj_lit(cx, args),
-        HostIntrinsic::ArrLit => return lower_arr_lit(cx, args),
-        HostIntrinsic::SlotGet => return lower_slot_get(cx, args),
-        HostIntrinsic::SlotSet => return lower_slot_set(cx, args),
-        HostIntrinsic::PropGet => return lower_prop_get(cx, args),
-        HostIntrinsic::PropSet => return lower_prop_set(cx, args),
+        HostIntrinsic::ObjLit => return lower_obj_lit(cx, op, args),
+        HostIntrinsic::ArrLit => return lower_arr_lit(cx, op, args),
+        HostIntrinsic::SlotGet => return lower_slot_get(cx, op, args),
+        HostIntrinsic::SlotSet => return lower_slot_set(cx, op, args),
+        HostIntrinsic::PropGet => return lower_prop_get(cx, op, args),
+        HostIntrinsic::PropSet => return lower_prop_set(cx, op, args),
         HostIntrinsic::VecArr => {
             let [vec_id] = args else {
                 return wrong("takes one Vec argument");
@@ -744,16 +764,36 @@ fn host_marker(
         _ => {}
     }
 
-    if cx.opts.is_optimized()
-        && intrinsic == HostIntrinsic::IsNull
-        && args.len() == 1
-        && is_dominated_host_object(cx, op, args[0])
-    {
-        return Ok(jsast::boolean(false));
+    if cx.opts.is_optimized() && args.len() == 1 {
+        match intrinsic {
+            HostIntrinsic::IsString => {
+                if let Some(known) = dominated_host_string_state(cx, op, args[0]) {
+                    return Ok(jsast::boolean(known));
+                }
+            }
+            HostIntrinsic::IsNull => {
+                if is_dominated_host_object(cx, op, args[0])
+                    || dominated_host_string_state(cx, op, args[0]) == Some(true)
+                {
+                    return Ok(jsast::boolean(false));
+                }
+            }
+            HostIntrinsic::IsUndefined
+            | HostIntrinsic::IsObject
+            | HostIntrinsic::IsBoolean
+            | HostIntrinsic::IsNumber
+            | HostIntrinsic::IsBigInt
+            | HostIntrinsic::IsFunction
+                if dominated_host_string_state(cx, op, args[0]) == Some(true) =>
+            {
+                return Ok(jsast::boolean(false));
+            }
+            _ => {}
+        }
     }
 
     if intrinsic == HostIntrinsic::Invoke && args.len() == 3 {
-        return lower_invoke_marker(cx, args);
+        return lower_invoke_marker(cx, op, args);
     }
 
     let values = values(cx)?;
@@ -788,7 +828,10 @@ fn host_marker(
             let Some(result) = op.result else {
                 return Ok(value);
             };
-            boundary_value(cx, cx.ty_of(result)?, value)
+            let guarantee = args
+                .first()
+                .map_or(StrGuarantee::None, |&src| value_str_guarantee(cx, src));
+            boundary_value_with_guarantee(cx, cx.ty_of(result)?, value, guarantee)
         }
         HostIntrinsic::Throw => Ok(throw_expr(one()?)),
         other => Err(decline(
@@ -809,7 +852,7 @@ fn throw_expr(value: Expr) -> Expr {
 
 /// Lowers `mires.host.objlit(k0, v0, ...)` to a pure-AST JS object literal when all keys are
 /// compile-time constant strings, or a temp-initialized comma sequence for dynamic keys.
-fn lower_obj_lit(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+fn lower_obj_lit(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
     if !args.len().is_multiple_of(2) {
         return Err(decline(
             OpClass::Host,
@@ -824,6 +867,7 @@ fn lower_obj_lit(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     let mut key_exprs: Vec<Option<Expr>> = Vec::with_capacity(pair_count);
     let mut val_exprs: Vec<Expr> = Vec::with_capacity(pair_count);
     let mut all_static = true;
+    let mut seen_cse = BTreeSet::new();
 
     let (pairs, _) = args.as_chunks::<2>();
     for &[key_id, val_id] in pairs {
@@ -832,7 +876,7 @@ fn lower_obj_lit(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
             key_exprs.push(None);
         } else {
             let raw_key = cx.expr_of(key_id)?;
-            let host_key = host_argument(cx, key_id, raw_key)?;
+            let host_key = host_argument_with_cse(cx, op, key_id, raw_key, &mut seen_cse)?;
             if let Expr::Str(s) = host_key {
                 static_keys.push(Some(s));
                 key_exprs.push(None);
@@ -843,7 +887,13 @@ fn lower_obj_lit(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
             }
         }
         let raw_val = cx.expr_of(val_id)?;
-        val_exprs.push(host_argument(cx, val_id, raw_val)?);
+        val_exprs.push(host_argument_with_cse(
+            cx,
+            op,
+            val_id,
+            raw_val,
+            &mut seen_cse,
+        )?);
     }
 
     if all_static {
@@ -896,47 +946,55 @@ fn lower_obj_lit(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
 }
 
 /// Lowers `mires.host.arrlit(v0, v1, ...)` to a pure-AST JS array literal `[v0, v1, ...]`.
-fn lower_arr_lit(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+fn lower_arr_lit(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
+    let mut seen_cse = BTreeSet::new();
     let elems = args
         .iter()
         .map(|arg| {
             let expr = cx.expr_of(*arg)?;
-            host_argument(cx, *arg, expr)
+            host_argument_with_cse(cx, op, *arg, expr, &mut seen_cse)
         })
         .collect::<Res<Vec<Expr>>>()?;
     Ok(jsast::array(elems))
 }
 
-/// Lowers `arg` and converts any `&str` crossing to host UTF-16 text.
-fn lower_host_arg(cx: &mut JsCx<'_>, arg: ValueId) -> Res<Expr> {
+/// Lowers `arg` and converts any `&str` crossing to host UTF-16 text, applying `bstr_out` CSE.
+fn lower_host_arg_cse(
+    cx: &mut JsCx<'_>,
+    op: &Op,
+    arg: ValueId,
+    seen_cse: &mut BTreeSet<ValueId>,
+) -> Res<Expr> {
     let expr = cx.expr_of(arg)?;
-    host_argument(cx, arg, expr)
+    host_argument_with_cse(cx, op, arg, expr, seen_cse)
 }
 
 /// Lowers `mires.host.slotget(arr, idx)` to `arr[idx]`.
-fn lower_slot_get(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+fn lower_slot_get(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
     let [arr, idx] = args else {
         return Err(decline(
             OpClass::Host,
             "`mires.host.slotget` takes an array and an index",
         ));
     };
-    let arr_expr = lower_host_arg(cx, *arr)?;
-    let idx_expr = lower_host_arg(cx, *idx)?;
+    let mut seen_cse = BTreeSet::new();
+    let arr_expr = lower_host_arg_cse(cx, op, *arr, &mut seen_cse)?;
+    let idx_expr = lower_host_arg_cse(cx, op, *idx, &mut seen_cse)?;
     Ok(Expr::Index(Box::new(arr_expr), Box::new(idx_expr)))
 }
 
 /// Lowers `mires.host.slotset(arr, idx, val)` to `arr[idx] = val`.
-fn lower_slot_set(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+fn lower_slot_set(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
     let [arr, idx, val] = args else {
         return Err(decline(
             OpClass::Host,
             "`mires.host.slotset` takes an array, an index, and a value",
         ));
     };
-    let arr_expr = lower_host_arg(cx, *arr)?;
-    let idx_expr = lower_host_arg(cx, *idx)?;
-    let val_expr = lower_host_arg(cx, *val)?;
+    let mut seen_cse = BTreeSet::new();
+    let arr_expr = lower_host_arg_cse(cx, op, *arr, &mut seen_cse)?;
+    let idx_expr = lower_host_arg_cse(cx, op, *idx, &mut seen_cse)?;
+    let val_expr = lower_host_arg_cse(cx, op, *val, &mut seen_cse)?;
     Ok(jsast::assign(
         jsast::AssignTarget::Index(Box::new(arr_expr), Box::new(idx_expr)),
         val_expr,
@@ -946,14 +1004,15 @@ fn lower_slot_set(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
 /// Lowers `mires.host.propget(obj, key)` to `obj.key` (plain ident) or `obj[key]`.
 ///
 /// Uses `jsast::member` so reads out of inline object literals may fold.
-fn lower_prop_get(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+fn lower_prop_get(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
     let [obj, key] = args else {
         return Err(decline(
             OpClass::Host,
             "`mires.host.propget` takes an object and a property key",
         ));
     };
-    let obj_expr = lower_host_arg(cx, *obj)?;
+    let mut seen_cse = BTreeSet::new();
+    let obj_expr = lower_host_arg_cse(cx, op, *obj, &mut seen_cse)?;
     if let Some(static_key) = super::module_ops::const_str_arg(cx, *key) {
         return Ok(if jsast::is_plain_ident(static_key) {
             jsast::member(obj_expr, static_key.to_owned())
@@ -961,7 +1020,7 @@ fn lower_prop_get(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
             Expr::Index(Box::new(obj_expr), Box::new(jsast::string(static_key)))
         });
     }
-    let key_expr = lower_host_arg(cx, *key)?;
+    let key_expr = lower_host_arg_cse(cx, op, *key, &mut seen_cse)?;
     if let Expr::Str(s) = &key_expr {
         if jsast::is_plain_ident(s) {
             return Ok(jsast::member(obj_expr, s.clone()));
@@ -971,14 +1030,15 @@ fn lower_prop_get(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
 }
 
 /// Lowers `mires.host.propset(obj, key, val)` to `obj.key = val` (plain ident) or `obj[key] = val`.
-fn lower_prop_set(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+fn lower_prop_set(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
     let [obj, key, val] = args else {
         return Err(decline(
             OpClass::Host,
             "`mires.host.propset` takes an object, a property key, and a value",
         ));
     };
-    let obj_expr = lower_host_arg(cx, *obj)?;
+    let mut seen_cse = BTreeSet::new();
+    let obj_expr = lower_host_arg_cse(cx, op, *obj, &mut seen_cse)?;
     let target = if let Some(static_key) = super::module_ops::const_str_arg(cx, *key) {
         match jsast::PropName::from_str_checked(static_key) {
             Some(prop) if jsast::is_plain_ident(prop.as_str()) => {
@@ -989,10 +1049,10 @@ fn lower_prop_set(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
             }
         }
     } else {
-        let key_expr = lower_host_arg(cx, *key)?;
+        let key_expr = lower_host_arg_cse(cx, op, *key, &mut seen_cse)?;
         jsast::AssignTarget::index(obj_expr, key_expr)
     };
-    let val_expr = lower_host_arg(cx, *val)?;
+    let val_expr = lower_host_arg_cse(cx, op, *val, &mut seen_cse)?;
     Ok(jsast::assign(target, val_expr))
 }
 
@@ -1580,8 +1640,47 @@ fn future_driver(
     Ok(jsast::rt_call(helper_name, vec![future, poll, drop]))
 }
 
+/// Statically proven UTF-16 well-formedness / ASCII guarantee on a JS host string value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StrGuarantee {
+    None,
+    /// Guaranteed well-formed UTF-16 (no lone surrogates — skips `__rt.hstr_in` / `toWellFormed`).
+    WellFormedUtf16,
+    /// Guaranteed pure ASCII (`<= 0x7F` — skips both `__rt.hstr_in` and `__rt.bstr_in`).
+    Ascii,
+}
+
+impl StrGuarantee {
+    const fn meet(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Ascii, Self::Ascii) => Self::Ascii,
+            (Self::None, _) | (_, Self::None) => Self::None,
+            _ => Self::WellFormedUtf16,
+        }
+    }
+}
+
 /// A host result can contain strings nested inside other values.
 fn boundary_value(cx: &JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
+    boundary_value_with_guarantee(cx, ty, value, StrGuarantee::None)
+}
+
+fn boundary_value_with_guarantee(
+    cx: &JsCx<'_>,
+    ty: TypeId,
+    value: Expr,
+    guarantee: StrGuarantee,
+) -> Res<Expr> {
+    if value::is_const_str_ptr(cx.table, ty) {
+        match (cx.str_repr, guarantee) {
+            (
+                crate::lower::StrWireRepr::HostUtf16,
+                StrGuarantee::WellFormedUtf16 | StrGuarantee::Ascii,
+            )
+            | (crate::lower::StrWireRepr::Bytes, StrGuarantee::Ascii) => return Ok(value),
+            _ => {}
+        }
+    }
     if crate::lower::bstr::reaches_str(cx.table, ty) {
         return crossing(cx, ty, value, crate::lower::bstr::Crossing::In);
     }
@@ -1589,6 +1688,222 @@ fn boundary_value(cx: &JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
         Some(32) => jsast::fround(value),
         _ => value,
     })
+}
+
+fn is_rust_owned_string_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let peeled = table.peeled(ty);
+    table
+        .get(peeled)
+        .is_some_and(|d| d.candidate() == mires_object::jir::types::RepresentationCandidate::String)
+}
+
+fn is_js_string_ty(table: &TypeTable, ty: TypeId) -> bool {
+    table
+        .get(ty)
+        .is_some_and(|d| d.boundary_kind() == mires_object::jir::types::BoundaryKind::JsString)
+}
+
+fn is_ascii_only_rust_scalar_ty(table: &TypeTable, ty: TypeId) -> bool {
+    // Do NOT peel transparent wrappers here: host handles (`JsValue`, `JsString`, `JsFn`,
+    // `HostBox`, `#[js_interface]`, etc.) are `#[repr(transparent)]` over integer scalars and
+    // can hold arbitrary non-ASCII JS values!
+    matches!(
+        table.get(ty).map(|d| (d.boundary_kind(), &d.kind)),
+        Some((
+            mires_object::jir::types::BoundaryKind::None,
+            TypeKind::Bool | TypeKind::Integer { .. } | TypeKind::Float(_),
+        ))
+    )
+}
+
+fn is_known_ascii_str_arg(cx: &JsCx<'_>, arg: ValueId) -> bool {
+    if super::module_ops::const_str_arg(cx, arg).is_some_and(str::is_ascii) {
+        return true;
+    }
+    let mut cur = arg;
+    for _ in 0..8 {
+        if cx.is_known_ascii(cur) {
+            return true;
+        }
+        let Some(def) = cx.def_of(cur) else {
+            break;
+        };
+        match def.kind {
+            OpKind::Copy(src) | OpKind::Move(src) => cur = src,
+            _ => break,
+        }
+    }
+    false
+}
+
+fn rust_value_str_guarantee(cx: &JsCx<'_>, v: ValueId) -> StrGuarantee {
+    let Ok(ty) = cx.ty_of(v) else {
+        return StrGuarantee::None;
+    };
+    if is_ascii_only_rust_scalar_ty(cx.table, ty) {
+        return StrGuarantee::Ascii;
+    }
+    if value::is_const_str_ptr(cx.table, ty) {
+        return if is_known_ascii_str_arg(cx, v) {
+            StrGuarantee::Ascii
+        } else {
+            StrGuarantee::WellFormedUtf16
+        };
+    }
+    if is_rust_owned_string_ty(cx.table, ty) {
+        return if cx.is_known_ascii(v) {
+            StrGuarantee::Ascii
+        } else {
+            StrGuarantee::WellFormedUtf16
+        };
+    }
+    if matches!(
+        cx.table.get(ty).map(|d| (d.boundary_kind(), &d.kind)),
+        Some((mires_object::jir::types::BoundaryKind::None, TypeKind::Char))
+    ) {
+        return StrGuarantee::WellFormedUtf16;
+    }
+    if is_js_string_ty(cx.table, ty) {
+        return value_str_guarantee(cx, v);
+    }
+    StrGuarantee::None
+}
+
+fn obj_lit_keys_str_guarantee(cx: &JsCx<'_>, obj_val: ValueId) -> StrGuarantee {
+    let mut cur = obj_val;
+    for _ in 0..8 {
+        let Some(def) = cx.def_of(cur) else {
+            return StrGuarantee::None;
+        };
+        match &def.kind {
+            OpKind::Copy(src) | OpKind::Move(src) => cur = *src,
+            OpKind::Call { args, .. }
+                if matches!(family(cx, def), Some(Family::Host(HostIntrinsic::ObjLit)))
+                    && args.len().is_multiple_of(2) =>
+            {
+                let mut acc = StrGuarantee::Ascii;
+                for pair in args.as_chunks::<2>().0 {
+                    let key_g = rust_value_str_guarantee(cx, pair[0]);
+                    acc = acc.meet(key_g);
+                    if acc == StrGuarantee::None {
+                        return StrGuarantee::None;
+                    }
+                }
+                return acc;
+            }
+            _ => return StrGuarantee::None,
+        }
+    }
+    StrGuarantee::None
+}
+
+fn extern_result_str_guarantee(
+    cx: &JsCx<'_>,
+    descriptor: &Descriptor,
+    args: &[ValueId],
+) -> StrGuarantee {
+    let segments = descriptor.segments();
+    match &descriptor.op {
+        JsOp::Call { .. } if !descriptor.acts_on_argument() => match segments.as_slice() {
+            ["btoa" | "encodeURI" | "encodeURIComponent"] => StrGuarantee::Ascii,
+            ["String"] if args.len() == 1 => rust_value_str_guarantee(cx, args[0]),
+            _ => StrGuarantee::None,
+        },
+        JsOp::Method { .. } if descriptor.acts_on_argument() => match segments.as_slice() {
+            ["toISOString" | "toFixed" | "toExponential" | "toPrecision"] => StrGuarantee::Ascii,
+            ["toWellFormed"] => StrGuarantee::WellFormedUtf16,
+            ["toLowerCase" | "toUpperCase" | "trim" | "trimStart" | "trimEnd"] => args
+                .first()
+                .map_or(StrGuarantee::None, |&recv| value_str_guarantee(cx, recv)),
+            _ => StrGuarantee::None,
+        },
+        JsOp::Index { .. } if descriptor.acts_on_argument() && segments.is_empty() => {
+            args.first().map_or(StrGuarantee::None, |&arr| {
+                object_keys_array_guarantee(cx, arr)
+            })
+        }
+        _ => StrGuarantee::None,
+    }
+}
+
+fn object_keys_array_guarantee(cx: &JsCx<'_>, arr_val: ValueId) -> StrGuarantee {
+    let mut cur = arr_val;
+    for _ in 0..8 {
+        let Some(def) = cx.def_of(cur) else {
+            return StrGuarantee::None;
+        };
+        match &def.kind {
+            OpKind::Copy(src) | OpKind::Move(src) => cur = *src,
+            OpKind::Call { args, .. } => match family(cx, def) {
+                Some(Family::Host(HostIntrinsic::Read | HostIntrinsic::Erase))
+                    if args.len() == 1 =>
+                {
+                    cur = args[0];
+                }
+                Some(Family::Extern(bytes)) if args.len() == 1 => {
+                    let is_object_keys = std::str::from_utf8(bytes)
+                        .ok()
+                        .and_then(|text| Descriptor::decode(text).ok())
+                        .is_some_and(|desc| {
+                            matches!(desc.op, JsOp::Call { .. })
+                                && !desc.acts_on_argument()
+                                && desc.segments().as_slice() == ["Object", "keys"]
+                        });
+                    return if is_object_keys {
+                        obj_lit_keys_str_guarantee(cx, args[0])
+                    } else {
+                        StrGuarantee::None
+                    };
+                }
+                _ => return StrGuarantee::None,
+            },
+            _ => return StrGuarantee::None,
+        }
+    }
+    StrGuarantee::None
+}
+
+fn value_str_guarantee(cx: &JsCx<'_>, v: ValueId) -> StrGuarantee {
+    let mut cur = v;
+    for _ in 0..8 {
+        if let Ok(ty) = cx.ty_of(cur) {
+            if value::is_const_str_ptr(cx.table, ty) {
+                return if is_known_ascii_str_arg(cx, cur) {
+                    StrGuarantee::Ascii
+                } else {
+                    StrGuarantee::WellFormedUtf16
+                };
+            }
+        }
+        let Some(def) = cx.def_of(cur) else {
+            return StrGuarantee::None;
+        };
+        match &def.kind {
+            OpKind::Copy(src) | OpKind::Move(src) => cur = *src,
+            OpKind::Call { args, .. } => match family(cx, def) {
+                Some(Family::Host(HostIntrinsic::Erase)) if args.len() == 1 => {
+                    return rust_value_str_guarantee(cx, args[0]);
+                }
+                Some(Family::Host(HostIntrinsic::Read)) if args.len() == 1 => {
+                    cur = args[0];
+                }
+                Some(Family::Host(HostIntrinsic::SlotGet)) if args.len() == 2 => {
+                    return object_keys_array_guarantee(cx, args[0]);
+                }
+                Some(Family::Extern(bytes)) => {
+                    return std::str::from_utf8(bytes)
+                        .ok()
+                        .and_then(|text| Descriptor::decode(text).ok())
+                        .map_or(StrGuarantee::None, |desc| {
+                            extern_result_str_guarantee(cx, &desc, args)
+                        });
+                }
+                _ => return StrGuarantee::None,
+            },
+            _ => return StrGuarantee::None,
+        }
+    }
+    StrGuarantee::None
 }
 
 /// Recognizes `core::option::Option<T>` in the type table and returns `(none_idx, some_idx, inner_ty)`.
@@ -1802,6 +2117,255 @@ fn host_argument_for_ty(
     })
 }
 
+/// Walks `Copy`/`Move` hops to the canonical root SSA value.
+fn canonical_copy_move_root(cx: &JsCx<'_>, mut v: ValueId) -> ValueId {
+    for _ in 0..8 {
+        let Some(def) = cx.def_of(v) else {
+            break;
+        };
+        match def.kind {
+            OpKind::Copy(src) | OpKind::Move(src) if src != v => v = src,
+            _ => break,
+        }
+    }
+    v
+}
+
+/// Computes a collision-free deterministic prelude temp name for caching `__rt.bstr_out(canon)`.
+fn bstr_out_cse_temp_name(cx: &JsCx<'_>, canon: ValueId) -> String {
+    let base = format!("$bo{}", canon.0);
+    let collides = |cand: &str| {
+        cx.plan.globals.contains(cand)
+            || cx.state.formal_param_names.contains(cand)
+            || cx.plan.names.values().any(|n| n == cand)
+            || cx.plan.cell_names.values().any(|n| n == cand)
+    };
+    if !collides(&base) {
+        return base;
+    }
+    let mut suffix = 1u32;
+    loop {
+        let cand = format!("{base}${suffix}");
+        if !collides(&cand) {
+            return cand;
+        }
+        suffix += 1;
+    }
+}
+
+/// Counts how many direct `&str` arguments of host call `cand_op` unconditionally decode `canon`
+/// via `bstr_out`.
+fn op_unconditional_bstr_out_uses(cx: &JsCx<'_>, cand_op: &Op, canon: ValueId) -> usize {
+    let OpKind::Call { args, .. } = &cand_op.kind else {
+        return 0;
+    };
+    let Some(fam) = family(cx, cand_op) else {
+        return 0;
+    };
+    let check_arg = |arg: ValueId| -> bool {
+        cx.ty_of(arg)
+            .ok()
+            .is_some_and(|ty| value::is_const_str_ptr(cx.table, ty))
+            && canonical_copy_move_root(cx, arg) == canon
+    };
+    match fam {
+        Family::Extern(bytes) => {
+            let variadic = std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|t| Descriptor::decode(t).ok())
+                .is_some_and(|d| d.is_variadic());
+            let slice_end = if variadic {
+                args.len().saturating_sub(1)
+            } else {
+                args.len()
+            };
+            args[..slice_end].iter().filter(|&&a| check_arg(a)).count()
+        }
+        Family::Block(_) => args.iter().filter(|&&a| check_arg(a)).count(),
+        Family::Host(
+            HostIntrinsic::ObjLit
+            | HostIntrinsic::ArrLit
+            | HostIntrinsic::SlotGet
+            | HostIntrinsic::SlotSet
+            | HostIntrinsic::PropGet
+            | HostIntrinsic::PropSet
+            | HostIntrinsic::Erase
+            | HostIntrinsic::Add
+            | HostIntrinsic::StrictEq
+            | HostIntrinsic::BadRead
+            | HostIntrinsic::Throw,
+        ) => args.iter().filter(|&&a| check_arg(a)).count(),
+        Family::Host(HostIntrinsic::Invoke) => {
+            args.iter().take(2).filter(|&&a| check_arg(a)).count()
+        }
+        _ => 0,
+    }
+}
+
+fn bstr_out_producer_dominates(
+    cfg: &crate::opt::cfg::Cfg,
+    func: &mires_jir_ssa::repr::Func,
+    prod_bb: mires_jir_ssa::repr::RBlockId,
+    prod_oi: u32,
+    use_bb: mires_jir_ssa::repr::RBlockId,
+    use_oi: u32,
+) -> bool {
+    if prod_bb == use_bb {
+        return prod_oi < use_oi;
+    }
+    if !func.blocks[prod_bb].is_invoke_op(prod_oi as usize) {
+        return cfg.doms.dominates(prod_bb, use_bb);
+    }
+    matches!(
+        &func.blocks[prod_bb].term,
+        mires_jir_ssa::repr::RTerm::Invoke { normal, unwind, .. }
+            if normal.block != unwind.block && cfg.doms.dominates(normal.block, use_bb)
+    )
+}
+
+/// Common-subexpression elimination for repeated `__rt.bstr_out(v)` on the same canonical `&str`
+/// SSA value across a basic block or dominating CFG path in optimized `Bytes` mode.
+///
+/// Soundness: every non-inlined dominating producer assigns the deterministic prelude temp `$boN`,
+/// and every strictly dominated use reads `$boN` (remaining safe under structured block duplication
+/// because every copy of the producer block still executes the assignment before its dominated
+/// uses, and safe under loops because `def_bb(canon)` dominates every producer so each loop
+/// iteration refreshes `$boN`).
+fn try_cse_bstr_out(
+    cx: &mut JsCx<'_>,
+    op: &Op,
+    arg: ValueId,
+    value: &Expr,
+    seen_in_op: &mut BTreeSet<ValueId>,
+) -> Option<Expr> {
+    if !cx.opts.is_optimized() || !cx.str_repr.is_bytes() {
+        return None;
+    }
+    let (cur_bb, cur_oi) = cx.state.cur_op_loc?;
+    if !matches!(value, Expr::Ident(_)) {
+        return None;
+    }
+    let canon = canonical_copy_move_root(cx, arg);
+    if cx.is_inline(canon) {
+        return None;
+    }
+    if !cx
+        .ty_of(canon)
+        .ok()
+        .is_some_and(|ty| value::is_const_str_ptr(cx.table, ty))
+    {
+        return None;
+    }
+    if is_known_ascii_str_arg(cx, canon) {
+        return None;
+    }
+    let temp_name = bstr_out_cse_temp_name(cx, canon);
+    if seen_in_op.contains(&canon) {
+        return Some(jsast::id(temp_name));
+    }
+
+    let cfg = crate::opt::cfg::Cfg::of(cx.func);
+
+    // 1. Check whether any strictly dominating non-inlined host op already computed `$boN`.
+    let mut walk_bb = Some(cur_bb);
+    while let Some(bb) = walk_bb {
+        let block = &cx.func.blocks[bb];
+        for (oi_usize, cand) in block.all_ops().enumerate() {
+            let oi = oi_usize as u32;
+            if bb == cur_bb && oi >= cur_oi {
+                break;
+            }
+            if cand.result.is_some_and(|r| cx.is_inline(r)) {
+                continue;
+            }
+            if op_unconditional_bstr_out_uses(cx, cand, canon) > 0
+                && bstr_out_producer_dominates(&cfg, cx.func, bb, oi, cur_bb, cur_oi)
+            {
+                if !cx.state.temps.contains(&temp_name) {
+                    cx.state.temps.push(temp_name.clone());
+                }
+                seen_in_op.insert(canon);
+                return Some(jsast::id(temp_name));
+            }
+        }
+        walk_bb = cfg.doms.idom[bb];
+    }
+
+    // 2. No strictly dominating producer exists: if THIS op is non-inlined and dominates at least
+    //    one subsequent `bstr_out(canon)` use (or uses `canon` twice itself), assign `$boN`.
+    if op.result.is_some_and(|r| cx.is_inline(r)) {
+        return None;
+    }
+    let self_uses = op_unconditional_bstr_out_uses(cx, op, canon);
+    if self_uses == 0 {
+        return None;
+    }
+    let mut has_later_dominated_use = self_uses >= 2;
+    if !has_later_dominated_use {
+        'scan: for (bb_id, block) in cx.func.blocks.iter_enumerated() {
+            if bb_id != cur_bb && !cfg.doms.dominates(cur_bb, bb_id) {
+                continue;
+            }
+            for (oi_usize, cand) in block.all_ops().enumerate() {
+                let oi = oi_usize as u32;
+                if bstr_out_producer_dominates(&cfg, cx.func, cur_bb, cur_oi, bb_id, oi)
+                    && op_unconditional_bstr_out_uses(cx, cand, canon) > 0
+                {
+                    has_later_dominated_use = true;
+                    break 'scan;
+                }
+            }
+        }
+    }
+    if !has_later_dominated_use {
+        return None;
+    }
+    if !cx.state.temps.contains(&temp_name) {
+        cx.state.temps.push(temp_name.clone());
+    }
+    seen_in_op.insert(canon);
+    let converted = crate::lower::bstr::host_out_for(value.clone(), cx.str_repr);
+    Some(jsast::assign(
+        jsast::AssignTarget::ident(temp_name),
+        converted,
+    ))
+}
+
+/// What the host is handed for the Rust value `arg`, spelled `value`, with static ASCII literal
+/// bypass and per-block / dominating-path `bstr_out` CSE.
+fn host_argument_with_cse(
+    cx: &mut JsCx<'_>,
+    op: &Op,
+    arg: ValueId,
+    value: Expr,
+    seen_in_op: &mut BTreeSet<ValueId>,
+) -> Res<Expr> {
+    let carrier = cx
+        .func
+        .values
+        .get(arg)
+        .map(|v| v.carrier)
+        .unwrap_or(mires_jir_ssa::repr::Carrier::Baseline);
+    let ty = cx.ty_of(arg)?;
+    if value::is_const_str_ptr(cx.table, ty) {
+        if let Some(static_s) = super::module_ops::const_str_arg(cx, arg) {
+            if static_s.is_ascii() && jsast::is_droppable(&value) {
+                return Ok(jsast::string(static_s));
+            }
+        }
+    }
+    let known_ascii = is_known_ascii_str_arg(cx, arg);
+    if !known_ascii
+        && carrier != mires_jir_ssa::repr::Carrier::FmtKernel
+        && value::is_const_str_ptr(cx.table, ty)
+    {
+        if let Some(cse_expr) = try_cse_bstr_out(cx, op, arg, &value, seen_in_op) {
+            return Ok(cse_expr);
+        }
+    }
+    host_argument_for_ty(cx, ty, value, known_ascii, carrier, 0)
+}
+
 /// What the host is handed for the Rust value `arg`, spelled `value`.
 ///
 /// Unwraps `Option<T>` parameters (`Some(v)` -> lowered `v`, `None` -> `undefined`) across all
@@ -1814,7 +2378,14 @@ fn host_argument(cx: &JsCx<'_>, arg: ValueId, value: Expr) -> Res<Expr> {
         .map(|v| v.carrier)
         .unwrap_or(mires_jir_ssa::repr::Carrier::Baseline);
     let ty = cx.ty_of(arg)?;
-    let known_ascii = cx.is_known_ascii(arg);
+    if value::is_const_str_ptr(cx.table, ty) {
+        if let Some(static_s) = super::module_ops::const_str_arg(cx, arg) {
+            if static_s.is_ascii() && jsast::is_droppable(&value) {
+                return Ok(jsast::string(static_s));
+            }
+        }
+    }
+    let known_ascii = is_known_ascii_str_arg(cx, arg);
     host_argument_for_ty(cx, ty, value, known_ascii, carrier, 0)
 }
 
@@ -1858,11 +2429,12 @@ fn js_block(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<E
     let value = match block.slots {
         0 => jsast::raw_expr(block.text),
         slots => {
+            let mut seen_cse = BTreeSet::new();
             let captures: Res<Vec<Expr>> = args
                 .iter()
                 .map(|arg| {
                     let expr = cx.expr_of(*arg)?;
-                    host_argument(cx, *arg, expr)
+                    host_argument_with_cse(cx, op, *arg, expr, &mut seen_cse)
                 })
                 .collect();
             let params = (0..slots).map(block::slot_name).collect();
@@ -2123,6 +2695,7 @@ fn js_extern(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<
     };
 
     let last_idx = args.len().saturating_sub(1);
+    let mut seen_cse = BTreeSet::new();
     let lowered: Vec<Expr> = args
         .iter()
         .enumerate()
@@ -2134,7 +2707,7 @@ fn js_extern(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<
             if variadic_slice.is_some() && index == last_idx {
                 Ok(expr)
             } else {
-                host_argument(cx, *arg, expr)
+                host_argument_with_cse(cx, op, *arg, expr, &mut seen_cse)
             }
         })
         .collect::<Res<Vec<Expr>>>()?;
@@ -2165,16 +2738,7 @@ fn js_extern(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<
         passed.push(jsast::spread(spread_target));
     }
 
-    js_extern_value(
-        cx,
-        op,
-        &descriptor,
-        &arguments,
-        passed,
-        args.get(required).copied(),
-        &mut setup,
-    )
-    .and_then(|value| {
+    js_extern_value(cx, op, &descriptor, args, &arguments, passed, &mut setup).and_then(|value| {
         super::call::Lowered::Value(setup, value)
             .into_expr()
             .ok_or_else(|| decline(OpClass::Host, "host argument capture is not an expression"))
@@ -2351,6 +2915,201 @@ fn is_dominated_host_object(cx: &JsCx<'_>, op: &Op, target: ValueId) -> bool {
     false
 }
 
+fn is_known_host_string_producer(cx: &JsCx<'_>, v: ValueId) -> bool {
+    if cx
+        .ty_of(v)
+        .ok()
+        .is_some_and(|ty| value::is_const_str_ptr(cx.table, ty) || is_js_string_ty(cx.table, ty))
+    {
+        return true;
+    }
+    let Some(def_op) = cx.def_of(v) else {
+        return false;
+    };
+    match (&def_op.kind, family(cx, def_op)) {
+        (OpKind::Call { args, .. }, Some(Family::Host(HostIntrinsic::Erase)))
+            if args.len() == 1 =>
+        {
+            cx.ty_of(args[0]).ok().is_some_and(|ty| {
+                value::is_const_str_ptr(cx.table, ty)
+                    || is_rust_owned_string_ty(cx.table, ty)
+                    || is_js_string_ty(cx.table, ty)
+            })
+        }
+        (OpKind::Call { args, .. }, Some(Family::Extern(bytes))) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| Descriptor::decode(text).ok())
+            .is_some_and(|desc| {
+                extern_result_str_guarantee(cx, &desc, args) != StrGuarantee::None
+                    || (matches!(desc.op, JsOp::Call { .. })
+                        && !desc.acts_on_argument()
+                        && matches!(
+                            desc.segments().as_slice(),
+                            ["String"] | ["String", "fromCharCode"] | ["String", "fromCodePoint"]
+                        ))
+            }),
+        _ => false,
+    }
+}
+
+fn cond_proves_host_string_state(
+    cx: &JsCx<'_>,
+    mut cond: ValueId,
+    mut expected: bool,
+    target_equiv: &[ValueId],
+) -> Option<bool> {
+    for _ in 0..6 {
+        let def_op = cx.def_of(cond)?;
+        match &def_op.kind {
+            OpKind::Copy(src) | OpKind::Move(src) => cond = *src,
+            OpKind::Unary {
+                op: mires_object::jir::semantic::UnaryOp::Not,
+                v,
+                ..
+            } => {
+                expected = !expected;
+                cond = *v;
+            }
+            OpKind::Call { args, .. } if args.len() == 1 => match family(cx, def_op) {
+                Some(Family::Host(HostIntrinsic::IsString)) => {
+                    let arg_chain = unwrap_copy_move_chain(cx, args[0]);
+                    if arg_chain.iter().any(|u| target_equiv.contains(u)) {
+                        return Some(expected);
+                    }
+                    return None;
+                }
+                Some(Family::Host(
+                    HostIntrinsic::IsObject
+                    | HostIntrinsic::IsNull
+                    | HostIntrinsic::IsUndefined
+                    | HostIntrinsic::IsBoolean
+                    | HostIntrinsic::IsNumber
+                    | HostIntrinsic::IsBigInt
+                    | HostIntrinsic::IsFunction,
+                )) if expected => {
+                    let arg_chain = unwrap_copy_move_chain(cx, args[0]);
+                    if arg_chain.iter().any(|u| target_equiv.contains(u)) {
+                        return Some(false);
+                    }
+                    return None;
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Returns `Some(true)` when `target` is statically proven to satisfy `typeof target === "string"`
+/// at `op`, `Some(false)` when proven `typeof target !== "string"` (dominated by a negated
+/// `IsString` guard or a positive disjoint type guard such as `IsObject`), or `None` if unknown.
+fn dominated_host_string_state(cx: &JsCx<'_>, op: &Op, target: ValueId) -> Option<bool> {
+    let equiv = unwrap_copy_move_chain(cx, target);
+    if equiv.iter().any(|&v| is_known_host_string_producer(cx, v)) {
+        return Some(true);
+    }
+    if equiv.iter().any(|&v| is_non_null_object_producer(cx, v)) {
+        return Some(false);
+    }
+    let has_type_guard = cx.func.blocks.iter().any(|block| {
+        block.all_ops().any(|cand| {
+            matches!(
+                family(cx, cand),
+                Some(Family::Host(
+                    HostIntrinsic::IsString
+                        | HostIntrinsic::IsObject
+                        | HostIntrinsic::IsNull
+                        | HostIntrinsic::IsUndefined
+                        | HostIntrinsic::IsBoolean
+                        | HostIntrinsic::IsNumber
+                        | HostIntrinsic::IsBigInt
+                        | HostIntrinsic::IsFunction
+                ))
+            )
+        })
+    });
+    if !has_type_guard {
+        return None;
+    }
+    let op_bb = op_block_of(cx, op)?;
+    let cfg = crate::opt::cfg::Cfg::of(cx.func);
+    let mut cur = op_bb;
+    loop {
+        let block = &cx.func.blocks[cur];
+        for cand in &block.plain_ops {
+            if cur == op_bb && std::ptr::eq(cand, op) {
+                break;
+            }
+            if let OpKind::Assert { cond, expected, .. } = &cand.kind {
+                if let Some(state) = cond_proves_host_string_state(cx, *cond, *expected, &equiv) {
+                    return Some(state);
+                }
+            }
+        }
+        let Some(idom) = cfg.doms.idom[cur] else {
+            break;
+        };
+        let mut preds = cfg.reachable_preds(cur);
+        let is_sole_pred = matches!((preds.next(), preds.next()), (Some(p), None) if p == idom);
+        if is_sole_pred {
+            if let mires_jir_ssa::repr::RTerm::Switch {
+                scrut,
+                scrut_ty,
+                cases,
+                default,
+            } = &cx.func.blocks[idom].term
+            {
+                let is_bool = matches!(
+                    cx.table.get(cx.table.peeled(*scrut_ty)).map(|d| &d.kind),
+                    Some(TypeKind::Bool)
+                );
+                if is_bool {
+                    let default_matches = default.block == cur;
+                    let mut matched: Option<u128> = None;
+                    let mut multi = false;
+                    for case in cases {
+                        if case.target.block != cur {
+                            continue;
+                        }
+                        let val = case.value & 1;
+                        match matched {
+                            None => matched = Some(val),
+                            Some(prev) if prev == val => {}
+                            Some(_) => {
+                                multi = true;
+                                break;
+                            }
+                        }
+                    }
+                    let forced = if !default_matches {
+                        (!multi).then_some(matched).flatten().map(|v| v != 0)
+                    } else if matched.is_none() {
+                        let has_zero = cases.iter().any(|c| (c.value & 1) == 0);
+                        let has_one = cases.iter().any(|c| (c.value & 1) == 1);
+                        match (has_zero, has_one) {
+                            (true, false) => Some(true),
+                            (false, true) => Some(false),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(expected) = forced {
+                        if let Some(state) =
+                            cond_proves_host_string_state(cx, *scrut, expected, &equiv)
+                        {
+                            return Some(state);
+                        }
+                    }
+                }
+            }
+        }
+        cur = idom;
+    }
+    None
+}
+
 fn is_safe_ascii_ident(name: &str) -> bool {
     let bytes = name.as_bytes();
     if bytes.is_empty() || name == "__proto__" {
@@ -2369,11 +3128,14 @@ fn js_extern_value(
     cx: &mut JsCx<'_>,
     op: &Op,
     descriptor: &Descriptor,
+    raw_args: &[ValueId],
     acted_on: &[Expr],
     passed: Vec<jsast::ArgOrElem>,
-    first_passed_arg: Option<ValueId>,
     setup: &mut Vec<jsast::Stmt>,
 ) -> Res<Expr> {
+    let first_passed_arg = raw_args
+        .get(usize::from(descriptor.acts_on_argument()))
+        .copied();
     let mut operands = acted_on.iter();
     let root = match descriptor.acts_on_argument() {
         true => operands.next().cloned().unwrap_or_else(jsast::undefined),
@@ -2519,6 +3281,7 @@ fn js_extern_value(
         None => return Ok(value),
     };
 
+    let guarantee = extern_result_str_guarantee(cx, descriptor, raw_args);
     match descriptor.return_kind() {
         ReturnKind::Fallible => {
             // The destination a `#[js(fallible)]` declaration promises is
@@ -2539,14 +3302,14 @@ fn js_extern_value(
                         .to_owned(),
                 ));
             }
-            let value = boundary_value(cx, ok_ty, value)?;
+            let value = boundary_value_with_guarantee(cx, ok_ty, value, guarantee)?;
             Ok(jsast::rt_call(
                 ShimHelper::HostTry.js_name(),
                 vec![jsast::arrow(Vec::new(), value)],
             ))
         }
-        ReturnKind::Nullable => nullable(cx, result_ty, value),
-        ReturnKind::Plain => boundary_value(cx, result_ty, value),
+        ReturnKind::Nullable => nullable_with_guarantee(cx, result_ty, value, guarantee),
+        ReturnKind::Plain => boundary_value_with_guarantee(cx, result_ty, value, guarantee),
     }
 }
 
@@ -2571,7 +3334,12 @@ fn js_binding(descriptor: &Descriptor) -> Expr {
 }
 
 /// `#[js(nullable)]`: `null` and `undefined` become `None`, anything else `Some`.
-fn nullable(cx: &mut JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
+fn nullable_with_guarantee(
+    cx: &mut JsCx<'_>,
+    ty: TypeId,
+    value: Expr,
+    guarantee: StrGuarantee,
+) -> Res<Expr> {
     let peeled = cx.table.peeled(ty);
     let variants = cx.table.variants(peeled);
     let index = |name: &str| -> Option<u32> {
@@ -2607,7 +3375,10 @@ fn nullable(cx: &mut JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
         cx.interns,
         peeled,
         some,
-        vec![("_0".to_owned(), boundary_value(cx, value_ty, held.clone())?)],
+        vec![(
+            "_0".to_owned(),
+            boundary_value_with_guarantee(cx, value_ty, held.clone(), guarantee)?,
+        )],
     )
     .ok_or_else(|| decline(OpClass::Host, "an `Option` with no enum representation"))?;
     let none = value::enum_value(cx.table, cx.interns, peeled, none, Vec::new())
@@ -6577,5 +7348,222 @@ console.log("FAST_AST_MARKERS_OK");
             jsast::expr_to_string(&direct_invoke_expr(jsast::id("eval"), vec![jsast::id("s")])),
             "(0, eval)(s)"
         );
+    }
+
+    #[test]
+    fn host_codec_ascii_bypass_bstr_out_cse_is_string_dom_and_well_formed_elision() {
+        let mut interns = Interns::default();
+        let t_str = TypeId(1);
+        let t_ref_str = TypeId(2);
+        let t_js = TypeId(3);
+        let t_bool = TypeId(4);
+        interns.intern_type(type_desc(t_str, TypeKind::Str, false, false));
+        interns.intern_type(type_desc(
+            t_ref_str,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_str,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(type_desc(
+            t_js,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(type_desc(t_bool, TypeKind::Bool, false, false));
+
+        let s_prop_get = interns.intern_str("mires.host.propget");
+        let s_ext_link = interns.intern_str("ext_call");
+        let b_js_foo = interns.intern_bytes(b"3.c-.-.0,3.foo");
+        let s_is_str = interns.intern_str("mires.host.isstring");
+        let s_is_num = interns.intern_str("mires.host.isnumber");
+        let s_ascii = interns.intern_str("field_name");
+        let s_utf8 = interns.intern_str("caf\u{00e9}");
+        let b_btoa = interns.intern_bytes(b"3.c-.-.0,4.btoa");
+        let b_obj_keys = interns.intern_bytes(b"3.c-.-.0,11.Object.keys");
+
+        let mk_marker =
+            |n: u64, section: mires_object::jir::StrId, args: Vec<ValueId>| OpKind::Call {
+                callee: mires_jir_ssa::repr::RCallee::Direct {
+                    item: item(n),
+                    link_name: section,
+                },
+                args,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section,
+                    def: def(n),
+                    helpers: Vec::new(),
+                }),
+                track_caller: CallerLocation::None,
+            };
+        let mk_extern =
+            |n: u64, bytes: mires_object::jir::BytesId, args: Vec<ValueId>| OpKind::Call {
+                callee: mires_jir_ssa::repr::RCallee::Direct {
+                    item: item(n),
+                    link_name: s_ext_link,
+                },
+                args,
+                semantic: CallSemantic::Host(HostPayload::Extern(bytes)),
+                track_caller: CallerLocation::None,
+            };
+
+        let mut b = FuncBuilder::new(
+            item(100),
+            Signature {
+                arguments: vec![t_js, t_ref_str],
+                result: t_js,
+                abi: AbiSignature::default(),
+            },
+        );
+        let b0 = FuncBuilder::ENTRY;
+        let b_str = b.block();
+        let b_not_str = b.block();
+        let obj = b.param(t_js, NO_ORIGIN);
+        let dyn_key = b.param(t_ref_str, NO_ORIGIN);
+
+        // Static ASCII vs non-ASCII `&str` literals.
+        let lit_ascii = b.op(
+            b0,
+            OpKind::Const(mires_object::jir::semantic::ConstTree::Str(s_ascii)),
+            t_ref_str,
+            NO_ORIGIN,
+        );
+        let lit_utf8 = b.op(
+            b0,
+            OpKind::Const(mires_object::jir::semantic::ConstTree::Str(s_utf8)),
+            t_ref_str,
+            NO_ORIGIN,
+        );
+        let get_ascii = b.op(b0, mk_extern(1, b_js_foo, vec![lit_ascii]), t_js, NO_ORIGIN);
+        let get_utf8 = b.op(b0, mk_extern(2, b_js_foo, vec![lit_utf8]), t_js, NO_ORIGIN);
+        // Repeated `bstr_out(dyn_key)` in the same block -> CSE into `$bo*`.
+        let get_dyn1 = b.op(
+            b0,
+            mk_marker(3, s_prop_get, vec![obj, dyn_key]),
+            t_js,
+            NO_ORIGIN,
+        );
+        let get_dyn2 = b.op(
+            b0,
+            mk_marker(4, s_prop_get, vec![obj, dyn_key]),
+            t_js,
+            NO_ORIGIN,
+        );
+        // Well-formed producer (`btoa`) vs arbitrary `Object.keys(obj)`.
+        let btoa_res = b.op(b0, mk_extern(5, b_btoa, vec![obj]), t_js, NO_ORIGIN);
+        let keys_unknown = b.op(b0, mk_extern(6, b_obj_keys, vec![obj]), t_js, NO_ORIGIN);
+
+        let is_s = b.op(b0, mk_marker(7, s_is_str, vec![obj]), t_bool, NO_ORIGIN);
+        b.terminate(
+            b0,
+            RTerm::Switch {
+                scrut: is_s,
+                scrut_ty: t_bool,
+                cases: vec![mires_jir_ssa::repr::SwitchCase::bare(1, b_str)],
+                default: mires_jir_ssa::repr::BlockTarget::bare(b_not_str),
+            },
+        );
+
+        let dom_is_str_true = b.op(b_str, mk_marker(8, s_is_str, vec![obj]), t_bool, NO_ORIGIN);
+        let dom_is_num_false = b.op(b_str, mk_marker(9, s_is_num, vec![obj]), t_bool, NO_ORIGIN);
+        b.terminate(b_str, RTerm::Return(Some(get_dyn2)));
+
+        let dom_is_str_false = b.op(
+            b_not_str,
+            mk_marker(10, s_is_str, vec![obj]),
+            t_bool,
+            NO_ORIGIN,
+        );
+        b.terminate(b_not_str, RTerm::Return(Some(get_dyn1)));
+
+        let func = b.finish();
+        let mut plan = Plan::default();
+        plan.names.insert(obj, "obj".to_owned());
+        plan.names.insert(dyn_key, "k".to_owned());
+        plan.names.insert(lit_ascii, "la".to_owned());
+        plan.names.insert(lit_utf8, "lu".to_owned());
+        plan.names.insert(get_ascii, "ga".to_owned());
+        plan.names.insert(get_utf8, "gu".to_owned());
+        plan.names.insert(get_dyn1, "gd1".to_owned());
+        plan.names.insert(get_dyn2, "gd2".to_owned());
+        plan.names.insert(btoa_res, "br".to_owned());
+        plan.names.insert(keys_unknown, "ku".to_owned());
+        plan.names.insert(is_s, "is_s".to_owned());
+        plan.names.insert(dom_is_str_true, "dst".to_owned());
+        plan.names.insert(dom_is_num_false, "dnf".to_owned());
+        plan.names.insert(dom_is_str_false, "dsf".to_owned());
+
+        let opts = Opts::default().with_optimized();
+        let summary = empty_summary();
+        let mut cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig::default(),
+        );
+
+        // 1. Static ASCII bypass vs non-ASCII `bstr_out`.
+        cx.state.cur_op_loc = Some((b0, 2));
+        let js_ascii =
+            jsast::expr_to_string(&lower_call(&mut cx, &func.blocks[b0].plain_ops[2]).unwrap());
+        assert!(
+            !js_ascii.contains("bstr_out"),
+            "static ASCII &str literal must bypass bstr_out: {js_ascii}"
+        );
+        cx.state.cur_op_loc = Some((b0, 3));
+        let js_utf8 =
+            jsast::expr_to_string(&lower_call(&mut cx, &func.blocks[b0].plain_ops[3]).unwrap());
+        assert!(
+            js_utf8.contains("bstr_out"),
+            "non-ASCII &str literal must keep bstr_out: {js_utf8}"
+        );
+
+        // 2. CSE repeated `bstr_out(dyn_key)`: first binds `$bo*`, second reuses `$bo*`.
+        cx.state.cur_op_loc = Some((b0, 4));
+        let js_d1 =
+            jsast::expr_to_string(&lower_call(&mut cx, &func.blocks[b0].plain_ops[4]).unwrap());
+        cx.state.cur_op_loc = Some((b0, 5));
+        let js_d2 =
+            jsast::expr_to_string(&lower_call(&mut cx, &func.blocks[b0].plain_ops[5]).unwrap());
+        assert!(
+            js_d1.contains("bstr_out") && js_d1.contains("$bo"),
+            "first bstr_out(dyn_key) must populate CSE temp: {js_d1}"
+        );
+        assert!(
+            !js_d2.contains("bstr_out") && js_d2.contains("$bo"),
+            "second bstr_out(dyn_key) must reuse CSE temp without calling bstr_out: {js_d2}"
+        );
+
+        // 3. `btoa` produces guaranteed ASCII (`StrGuarantee::Ascii`); arbitrary `Object.keys(obj)`
+        // fails closed (`StrGuarantee::None`, because JS object keys can hold lone surrogates).
+        assert_eq!(value_str_guarantee(&cx, btoa_res), StrGuarantee::Ascii);
+        assert_eq!(
+            object_keys_array_guarantee(&cx, keys_unknown),
+            StrGuarantee::None
+        );
+
+        // 4. Dominated `IsString` folding & mutually exclusive `IsNumber` folding.
+        cx.state.cur_op_loc = Some((b_str, 0));
+        let js_dom_true =
+            jsast::expr_to_string(&lower_call(&mut cx, &func.blocks[b_str].plain_ops[0]).unwrap());
+        assert_eq!(js_dom_true, "true");
+        cx.state.cur_op_loc = Some((b_str, 1));
+        let js_dom_num =
+            jsast::expr_to_string(&lower_call(&mut cx, &func.blocks[b_str].plain_ops[1]).unwrap());
+        assert_eq!(js_dom_num, "false");
+        cx.state.cur_op_loc = Some((b_not_str, 0));
+        let js_dom_false = jsast::expr_to_string(
+            &lower_call(&mut cx, &func.blocks[b_not_str].plain_ops[0]).unwrap(),
+        );
+        assert_eq!(js_dom_false, "false");
     }
 }

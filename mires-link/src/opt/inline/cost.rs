@@ -13,16 +13,46 @@ use super::{
     is_speed_tiny_exempt, InlineDecline, Site, BUDGET_FLOOR, MIN_SITE_CHARGE,
     PROGRAM_BUDGET_DENOMINATOR, SIZE_CALLER_CAP, SPEED_BUDGET_FLOOR, SPEED_CALLER_CAP,
     SPEED_FLAT_MUTATOR_FOOTPRINT, SPEED_HOT_LOOP_CALLER_CAP, SPEED_HOT_LOOP_CLOSURE_CALLER_CAP,
-    SPEED_HOT_LOOP_CLOSURE_FOOTPRINT, SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT,
-    SPEED_LOOP_CALLEE_FOOTPRINT, SPEED_MULTI_RET_LOOP_FOOTPRINT, SPEED_MULTI_RET_WRAPPER_FOOTPRINT,
-    SPEED_RECURSIVE_CALLEE_CAP, SPEED_RECURSIVE_CALLER_CAP, SPEED_RECURSIVE_HINT_CALLEE_CAP,
-    SPEED_RECURSIVE_LOOP_CALLER_CAP, SPEED_REPR_SOLE_CALLEE_FOOTPRINT, SPEED_REPR_SOLE_CALLER_CAP,
-    SPEED_SMALL_SOLE_CALLER_CAP, SPEED_SOLE_WRAPPER_CALLER_CAP,
+    SPEED_HOT_LOOP_CLOSURE_FOOTPRINT, SPEED_IN_LOOP_TINY_REF_LEAF_FOOTPRINT,
+    SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT, SPEED_LOOP_CALLEE_FOOTPRINT,
+    SPEED_MULTI_RET_LOOP_FOOTPRINT, SPEED_MULTI_RET_WRAPPER_FOOTPRINT, SPEED_RECURSIVE_CALLEE_CAP,
+    SPEED_RECURSIVE_CALLER_CAP, SPEED_RECURSIVE_COMPACT_LOOP_LEAF_FOOTPRINT,
+    SPEED_RECURSIVE_HINT_CALLEE_CAP, SPEED_RECURSIVE_LOOP_CALLER_CAP,
+    SPEED_REPR_SOLE_CALLEE_FOOTPRINT, SPEED_REPR_SOLE_CALLER_CAP, SPEED_SMALL_SOLE_CALLER_CAP,
+    SPEED_SOLE_WRAPPER_CALLER_CAP, SPEED_TINY_REF_LEAF_CALLER_CAP,
 };
+
+/// Whether `callee_func` is a compact single-loop inline leaf (`1` natural loop,
+/// `callee_is_inline_leaf`, `<= SPEED_RECURSIVE_COMPACT_LOOP_LEAF_FOOTPRINT`).
+pub(super) fn is_compact_single_loop_leaf(callee_func: &Func, callee_bytes: u64) -> bool {
+    callee_bytes <= SPEED_RECURSIVE_COMPACT_LOOP_LEAF_FOOTPRINT
+        && callee_is_inline_leaf(callee_func)
+        && callee_loop_shape(callee_func).0 == 1
+}
+
+/// Whether a site is a tiny (`<= SPEED_IN_LOOP_TINY_REF_LEAF_FOOTPRINT`), `#[inline]` acyclic
+/// leaf called inside a loop with ref/slot arguments, allowed to inline past `SPEED_CALLER_CAP`
+/// up to [`SPEED_TINY_REF_LEAF_CALLER_CAP`].
+pub(super) fn is_speed_in_loop_tiny_ref_leaf(
+    flags: SiteFlags,
+    callee_func: &Func,
+    callee_bytes: u64,
+    caller_bytes: u64,
+) -> bool {
+    flags.has(SiteFlags::IN_LOOP)
+        && !flags.has(SiteFlags::CALLER_RECURSIVE)
+        && flags.has(SiteFlags::CALLEE_HAS_REF_PARAM)
+        && callee_bytes <= SPEED_IN_LOOP_TINY_REF_LEAF_FOOTPRINT
+        && caller_bytes <= SPEED_TINY_REF_LEAF_CALLER_CAP
+        && callee_func.sig.abi.inline.wants_inline()
+        && !callee_has_loop(callee_func)
+        && callee_is_inline_leaf(callee_func)
+}
 
 /// Caller size ceiling for a non-tiny inline into a recursive / mutual-SCC caller under
 /// `ReleaseSpeed`: non-loop sites stay strictly bounded by `SPEED_RECURSIVE_CALLER_CAP`, while
-/// loop-nested small acyclic callees (`<= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT`) receive
+/// loop-nested small acyclic callees (`<= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT`) and compact
+/// single-loop leaves (`<= SPEED_RECURSIVE_COMPACT_LOOP_LEAF_FOOTPRINT`) receive
 /// `SPEED_RECURSIVE_LOOP_CALLER_CAP`.
 pub(super) fn speed_recursive_caller_cap(
     in_loop: bool,
@@ -30,8 +60,8 @@ pub(super) fn speed_recursive_caller_cap(
     callee_bytes: u64,
 ) -> u64 {
     if in_loop
-        && !callee_has_loop(callee_func)
-        && callee_bytes <= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT
+        && ((!callee_has_loop(callee_func) && callee_bytes <= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT)
+            || is_compact_single_loop_leaf(callee_func, callee_bytes))
     {
         SPEED_RECURSIVE_LOOP_CALLER_CAP
     } else {
@@ -248,6 +278,7 @@ impl SiteFlags {
     pub(super) const CALLEE_IS_CLOSURE: u16 = 1 << 11;
     pub(super) const CALLEE_TAKES_CLOSURE: u16 = 1 << 12;
     pub(super) const COLD_FALLBACK_SITE: u16 = 1 << 13;
+    pub(super) const CALLEE_HAS_REF_PARAM: u16 = 1 << 14;
 
     #[inline]
     pub(super) const fn has(self, flag: u16) -> bool {
@@ -404,15 +435,20 @@ impl CostModel {
             && !cold_branch_multi_loop
             && !callee_has_loop(q.callee_func)
             && q.callee_bytes <= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT;
+        let compact_single_loop_leaf = in_loop
+            && !cold_branch_multi_loop
+            && is_compact_single_loop_leaf(q.callee_func, q.callee_bytes);
         let speed_sole_loop = is_sole
             && ((in_loop
                 && !cold_branch_multi_loop
                 && (q.callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT || loop_acyclic_helper))
                 || (caller_recursive
-                    && (loop_acyclic_helper || q.callee_bytes <= SPEED_SOLE_RECURSIVE_FOOTPRINT)
+                    && (loop_acyclic_helper
+                        || compact_single_loop_leaf
+                        || q.callee_bytes <= SPEED_SOLE_RECURSIVE_FOOTPRINT)
                     && (tiny_for_recursive || q.caller_bytes <= rec_caller_cap)));
         let speed_recursive_loop_helper = caller_recursive
-            && loop_acyclic_helper
+            && (loop_acyclic_helper || compact_single_loop_leaf)
             && (tiny_for_recursive || q.caller_bytes <= rec_caller_cap);
         let hot_loop_closure_helper = loop_acyclic_helper && f.has(SiteFlags::CALLEE_TAKES_CLOSURE);
         let repr_sole_exempt = f.has(SiteFlags::REPR_SOLE_EXEMPT)
@@ -700,12 +736,24 @@ impl CostModel {
         } else {
             0
         };
+        let tiny_ref_loop_leaf = speed
+            && is_speed_in_loop_tiny_ref_leaf(
+                f,
+                input.callee_func,
+                input.callee_bytes,
+                input.bytes,
+            );
         let size_limit =
             if speed_tiny_exempt || small_sole_exempt || repr_sole_exempt || flat_mutator_exempt {
                 input
                     .limit
                     .max(SPEED_HOT_LOOP_CALLER_CAP)
                     .max(input.bytes.saturating_add(effective_callee_bytes))
+            } else if tiny_ref_loop_leaf {
+                input
+                    .limit
+                    .max(SPEED_TINY_REF_LEAF_CALLER_CAP)
+                    .max(shrink_cap)
             } else if hot_loop_closure {
                 input.limit.max(SPEED_HOT_LOOP_CLOSURE_CALLER_CAP)
             } else if speed_budget_free {
@@ -1278,5 +1326,170 @@ mod tests {
             ..hot_helper_cold
         };
         assert!(speed_cost.evaluate_site(&hot_helper_nmap).is_ok());
+    }
+
+    #[test]
+    fn compact_single_loop_leaf_inlines_into_recursive_loop_and_tiny_ref_leaf_passes_speed_cap() {
+        use crate::jir::repr::{BlockTarget, SwitchCase};
+
+        let speed_cost = CostModel::new(CostPolicy::SpeedFirst, 100_000);
+        let one_loop_leaf = func_with_natural_loops(1);
+        let two_loop_leaf = func_with_natural_loops(2);
+        let caller_name = JsName::new("diff_element".to_owned());
+        let site = Site {
+            block: RBlockId(1),
+            op: 0,
+            callee: JsName::new("slice_iter_find".to_owned()),
+            has_track_caller: false,
+            host_boundary: false,
+        };
+
+        // 1. Compact single-loop leaf (<= 512 B) inside a recursive-SCC caller's loop gets
+        //    `SPEED_RECURSIVE_LOOP_CALLER_CAP` (8_192 B) instead of `4_096 B`.
+        assert_eq!(
+            speed_recursive_caller_cap(true, &one_loop_leaf, 250),
+            SPEED_RECURSIVE_LOOP_CALLER_CAP
+        );
+        // Oversized (> 512 B), multi-loop, or non-loop sites stay at `SPEED_RECURSIVE_CALLER_CAP`.
+        assert_eq!(
+            speed_recursive_caller_cap(true, &one_loop_leaf, 600),
+            SPEED_RECURSIVE_CALLER_CAP
+        );
+        assert_eq!(
+            speed_recursive_caller_cap(true, &two_loop_leaf, 250),
+            SPEED_RECURSIVE_CALLER_CAP
+        );
+        assert_eq!(
+            speed_recursive_caller_cap(false, &one_loop_leaf, 250),
+            SPEED_RECURSIVE_CALLER_CAP
+        );
+
+        let rec_loop_ok = SiteCostInput {
+            caller: &caller_name,
+            site: &site,
+            criterion: Criterion::LoopVirtualizable,
+            flags: SiteFlags::default()
+                .with_if(SiteFlags::CALLER_RECURSIVE, true)
+                .with_if(SiteFlags::IN_LOOP, true),
+            limit: speed_cost.caller_limit(5_200),
+            bytes: 5_200,
+            after: 5_450,
+            callee_bytes: 250,
+            removed: 0,
+            callee_func: &one_loop_leaf,
+        };
+        assert!(speed_cost.evaluate_site(&rec_loop_ok).is_ok());
+
+        let rec_loop_too_big = SiteCostInput {
+            callee_bytes: 600,
+            after: 5_800,
+            ..rec_loop_ok
+        };
+        assert_eq!(
+            speed_cost.evaluate_site(&rec_loop_too_big).err(),
+            Some(InlineDecline::CostRejected)
+        );
+
+        // 2. Late tiny `#[inline]` leaf (136 B <= 160 B, > 120 B, > 2 blocks so not
+        //    `is_speed_tiny_exempt`) with ref/slot params in a loop inlines past
+        //    `SPEED_HOT_LOOP_CALLER_CAP` (18_432 B) up to `SPEED_TINY_REF_LEAF_CALLER_CAP`.
+        let ty = TypeId(1);
+        let mk_tiny_inline_leaf = |hint: InlineHint| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 990,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: hint,
+                    },
+                    arguments: vec![ty],
+                    result: ty,
+                },
+            );
+            let p = b.param(ty, OriginId(0));
+            let b1 = b.block();
+            let b2 = b.block();
+            let b3 = b.block();
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: p,
+                    scrut_ty: ty,
+                    cases: vec![SwitchCase::bare(0, b1)],
+                    default: BlockTarget::bare(b2),
+                },
+            );
+            b.terminate(b1, RTerm::Goto(BlockTarget::bare(b3)));
+            b.terminate(b2, RTerm::Goto(BlockTarget::bare(b3)));
+            b.terminate(b3, RTerm::Return(Some(p)));
+            b.finish()
+        };
+        let inline_leaf = mk_tiny_inline_leaf(InlineHint::Hint);
+        let plain_leaf = mk_tiny_inline_leaf(InlineHint::None);
+        assert!(!is_speed_tiny_exempt(&inline_leaf, 136, false));
+
+        let late_ref_ok = SiteCostInput {
+            caller: &caller_name,
+            site: &site,
+            criterion: Criterion::InlineHint,
+            flags: SiteFlags::default()
+                .with_if(SiteFlags::IN_LOOP, true)
+                .with_if(SiteFlags::CALLEE_HAS_REF_PARAM, true),
+            limit: speed_cost.caller_limit(19_000),
+            bytes: 19_000,
+            after: 19_136,
+            callee_bytes: 136,
+            removed: 0,
+            callee_func: &inline_leaf,
+        };
+        assert!(speed_cost.evaluate_site(&late_ref_ok).is_ok());
+
+        // Without ref/slot param, without `#[inline]`, > 160 B, or past hard ceiling must reject.
+        assert_eq!(
+            speed_cost
+                .evaluate_site(&SiteCostInput {
+                    flags: SiteFlags::default().with_if(SiteFlags::IN_LOOP, true),
+                    ..late_ref_ok
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+        assert_eq!(
+            speed_cost
+                .evaluate_site(&SiteCostInput {
+                    callee_func: &plain_leaf,
+                    ..late_ref_ok
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+        assert_eq!(
+            speed_cost
+                .evaluate_site(&SiteCostInput {
+                    callee_bytes: 170,
+                    after: 19_170,
+                    ..late_ref_ok
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+        assert_eq!(
+            speed_cost
+                .evaluate_site(&SiteCostInput {
+                    bytes: SPEED_TINY_REF_LEAF_CALLER_CAP,
+                    after: SPEED_TINY_REF_LEAF_CALLER_CAP + 136,
+                    ..late_ref_ok
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
     }
 }

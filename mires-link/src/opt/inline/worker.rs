@@ -20,10 +20,11 @@ use super::super::copy_elide::FreshOwnedTypeCache;
 use super::super::dce::{DceRunOutcome, DceScope};
 use super::cost::{
     callee_is_heavy_multi_loop, callee_is_multi_loop, is_cold_fallback_site,
-    is_compact_inline_always_non_loop_helper, is_speed_hot_loop_callee, speed_recursive_caller_cap,
-    BudgetTicket, CostModel, SiteCostInput, SiteFlags, SpeedExemptFacts, SpeedExemptQuery,
-    SPEED_NON_LOOP_GROWTH_CAP, SPEED_NON_LOOP_INLINE_ALWAYS_DELTA, SPEED_NON_LOOP_TINY_DELTA,
-    SPEED_V8_CLIFF_MIN_DELTA, SPEED_V8_HOT_HELPER_CLIFF, SPEED_V8_SMALL_CALLER_BYTES,
+    is_compact_inline_always_non_loop_helper, is_speed_hot_loop_callee,
+    is_speed_in_loop_tiny_ref_leaf, speed_recursive_caller_cap, BudgetTicket, CostModel,
+    SiteCostInput, SiteFlags, SpeedExemptFacts, SpeedExemptQuery, SPEED_NON_LOOP_GROWTH_CAP,
+    SPEED_NON_LOOP_INLINE_ALWAYS_DELTA, SPEED_NON_LOOP_TINY_DELTA, SPEED_V8_CLIFF_MIN_DELTA,
+    SPEED_V8_HOT_HELPER_CLIFF, SPEED_V8_SMALL_CALLER_BYTES,
 };
 use super::driver::{
     AcceptedUpdate, CallSiteAbi, CallerIr, CallerState, CallerWorkResult, ImportBackend,
@@ -32,8 +33,8 @@ use super::driver::{
 use super::eligibility::{
     bind_caller_location_param, bounded_iterator_step, callee_always_diverges,
     callee_copies_bytes_from_arg, callee_has_call_free_fast_path, callee_has_copy,
-    callee_has_flat_multi_return, callee_has_loop, callee_is_closure, callee_is_inline_leaf,
-    callee_is_tiny_for_recursive_caller, callee_is_tiny_sole_mutual_helper,
+    callee_has_flat_multi_return, callee_has_loop, callee_has_ref_or_slot_param, callee_is_closure,
+    callee_is_inline_leaf, callee_is_tiny_for_recursive_caller, callee_is_tiny_sole_mutual_helper,
     callee_may_unlock_payload_merge, callee_takes_closure_param, callee_total_ops,
     clean_candidate_scoped, cold_diverging_blocks, count_item_refs, is_compact_acyclic_leaf,
     is_optional_assert, is_small_flat_struct_mutator, rewrite_forwarded_track_caller,
@@ -64,7 +65,8 @@ use super::{
     SPEED_RECURSIVE_CALLER_CAP, SPEED_RECURSIVE_HINT_CALLEE_CAP, SPEED_RECURSIVE_LOOP_CALLER_CAP,
     SPEED_REPR_SOLE_CALLEE_FOOTPRINT, SPEED_REPR_SOLE_CALLER_CAP, SPEED_SHARED_CALLEE_FOOTPRINT,
     SPEED_SMALL_SOLE_CALLER_CAP, SPEED_SOLE_WRAPPER_CALLER_CAP, SPEED_STR_BYTE_COPY_FOOTPRINT,
-    SPEED_TRACK_CALLER_SHARED_FOOTPRINT, TRACK_CALLER_SHARED_FOOTPRINT,
+    SPEED_TINY_REF_LEAF_CALLER_CAP, SPEED_TRACK_CALLER_SHARED_FOOTPRINT,
+    TRACK_CALLER_SHARED_FOOTPRINT,
 };
 
 #[inline]
@@ -2901,11 +2903,24 @@ where
             } else {
                 0
             };
+            let caller_recursive = self.recursive.contains(state.caller);
+            let tiny_ref_loop_leaf = is_speed_in_loop_tiny_ref_leaf(
+                info.flags
+                    .with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive),
+                info.callee_func,
+                info.callee_bytes,
+                current_bytes,
+            );
             let size_limit = if speed_tiny_exempt || flat_mutator_exempt {
                 state
                     .limit
                     .max(SPEED_HOT_LOOP_CALLER_CAP)
                     .max(max_growth_bound)
+            } else if tiny_ref_loop_leaf {
+                state
+                    .limit
+                    .max(SPEED_TINY_REF_LEAF_CALLER_CAP)
+                    .max(shrink_cap)
             } else if speed_budget_free {
                 state.limit.max(SPEED_HOT_LOOP_CALLER_CAP).max(shrink_cap)
             } else if net <= 0 && (is_sole || after <= current_bytes) {
@@ -2917,7 +2932,6 @@ where
             } else {
                 state.limit
             };
-            let caller_recursive = self.recursive.contains(state.caller);
             let tiny_for_rec =
                 speed_tiny_exempt || callee_is_tiny_for_recursive_caller(info.callee_func);
             let max_rec_callee = if info.callee_func.sig.abi.inline.wants_inline()
@@ -3047,6 +3061,7 @@ where
         let flat_mutator = self.callee_is_flat_mutator(lookup, callee, callee_func);
         let callee_is_closure = self.callee_is_closure_func(lookup, callee, callee_func);
         let callee_takes_closure = self.callee_takes_closure_func(lookup, callee, callee_func);
+        let callee_has_ref_param = self.callee_has_ref_param(lookup, callee, callee_func);
         let all_conditional_in_loop = first_in_loop
             && callee_is_multi_loop(callee_func)
             && batch_indices
@@ -3073,6 +3088,7 @@ where
                 .with_if(SiteFlags::HAS_TRACK_CALLER, all_track_caller)
                 .with_if(SiteFlags::CALLEE_HAS_MULTI_RET, callee_has_multi_ret)
                 .with_if(SiteFlags::CONDITIONAL_IN_LOOP, all_conditional_in_loop)
+                .with_if(SiteFlags::CALLEE_HAS_REF_PARAM, callee_has_ref_param)
                 .with_if(SiteFlags::FLAT_MUTATOR, flat_mutator)
                 .with_if(SiteFlags::CALLEE_IS_CLOSURE, callee_is_closure)
                 .with_if(SiteFlags::CALLEE_TAKES_CLOSURE, callee_takes_closure)
@@ -3281,6 +3297,23 @@ where
         ) == 1
     }
 
+    fn callee_has_ref_param(
+        &self,
+        lookup: SiteLookup<'_, '_>,
+        callee: &JsName,
+        callee_func: &Func,
+    ) -> bool {
+        self.cost.is_speed()
+            && lookup.metadata(callee).is_some_and(|meta| {
+                callee_has_ref_or_slot_param(
+                    callee_func,
+                    self.backend
+                        .callee_view(meta, lookup.delta(callee))
+                        .base_types(),
+                )
+            })
+    }
+
     fn callee_has_multi_ret(
         &self,
         lookup: SiteLookup<'_, '_>,
@@ -3353,11 +3386,28 @@ where
             return None;
         }
         Some(if speed {
+            let can_shrink_past_speed_cap = current_bytes <= SIZE_CALLER_CAP
+                && (is_sole || trivial_leaf || q.callee_bytes <= SPEED_SHARED_CALLEE_FOOTPRINT);
+            if is_speed_in_loop_tiny_ref_leaf(
+                f.with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive),
+                q.callee_func,
+                q.callee_bytes,
+                current_bytes,
+            ) {
+                let ref_limit = state.limit.max(SPEED_TINY_REF_LEAF_CALLER_CAP);
+                return Some(if can_shrink_past_speed_cap {
+                    ref_limit.max(CostModel::shrink_caller_limit(
+                        state.limit,
+                        current_bytes,
+                        is_sole,
+                    ))
+                } else {
+                    ref_limit
+                });
+            }
             if hot_loop_closure {
                 return Some(state.limit.max(SPEED_HOT_LOOP_CLOSURE_CALLER_CAP));
             }
-            let can_shrink_past_speed_cap = current_bytes <= SIZE_CALLER_CAP
-                && (is_sole || trivial_leaf || q.callee_bytes <= SPEED_SHARED_CALLEE_FOOTPRINT);
             if facts.has(SpeedExemptFacts::SPEED_BUDGET_FREE) {
                 let hot_limit = state.limit.max(SPEED_HOT_LOOP_CALLER_CAP);
                 if can_shrink_past_speed_cap {
@@ -3465,6 +3515,7 @@ where
         let callee_is_closure = self.callee_is_closure_func(lookup, &site.callee, callee_func);
         let callee_takes_closure =
             self.callee_takes_closure_func(lookup, &site.callee, callee_func);
+        let callee_has_ref_param = self.callee_has_ref_param(lookup, &site.callee, callee_func);
         let cold_fallback = self.cost.is_speed()
             && !in_loop
             && state.bytes() <= SPEED_V8_SMALL_CALLER_BYTES
@@ -3482,7 +3533,8 @@ where
             .with_if(SiteFlags::FLAT_MUTATOR, flat_mutator)
             .with_if(SiteFlags::CALLEE_IS_CLOSURE, callee_is_closure)
             .with_if(SiteFlags::CALLEE_TAKES_CLOSURE, callee_takes_closure)
-            .with_if(SiteFlags::COLD_FALLBACK_SITE, cold_fallback);
+            .with_if(SiteFlags::COLD_FALLBACK_SITE, cold_fallback)
+            .with_if(SiteFlags::CALLEE_HAS_REF_PARAM, callee_has_ref_param);
         let cap_query = SiteCapQuery {
             callee_func,
             callee_bytes,

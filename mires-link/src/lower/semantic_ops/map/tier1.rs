@@ -24,15 +24,17 @@ use super::classify::{
     ValidatedCollection,
 };
 use super::key_layout::{
-    bind_receiver, check_usize_return, check_usize_ty, classify_clone_val, decode_part,
+    bind_receiver, check_usize_return, check_usize_ty, classify_clone_val,
+    classify_from_iter_source, decode_part, emit_clone_val_expr,
     emit_decode_owned_key_for_validated, emit_key, entry_enum_layout,
     lookup_key_lowering_for_validated, none_expr, option_layout, owned_key_lowering_for_validated,
     size_hint_layout, some_expr, some_expr_for, unsigned_part, zst_ref_expr, ExpectedOptionPayload,
+    FromIterElem, FromIterSource,
 };
 use super::{
     emit_rt_call, receiver, receiver_access, HashAuxOp, HashIterFamily, MapLowerConfig, MapOp,
     MapProofs, NativeCollectionKind, Tier1KeyHelpers as _, Tier1Layout, Tier1ValKind,
-    TypedArrayKind, HASH_MAX_ITEMS_32,
+    TypedArrayKind, ValueClonePlan, HASH_MAX_ITEMS_32,
 };
 
 fn coerce_tier1_key(expr: Expr, layout: Tier1Layout) -> Expr {
@@ -217,6 +219,7 @@ fn emit_tier1_drop_loop(
 }
 
 #[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "single dispatch table covering all Tier-1 flat TypedArray collection operations"
 )]
@@ -226,6 +229,7 @@ pub(super) fn emit_tier1_op(
     op: MapOp,
     layout: Tier1Layout,
     validated: &ValidatedCollection<'_>,
+    proofs: &MapProofs,
     helpers: &mut BTreeSet<ShimHelper>,
     refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
@@ -246,6 +250,58 @@ pub(super) fn emit_tier1_op(
                 ShimHelper::T1New,
                 vec![k_code, v_code, jsast::id("$native0")],
             ))])
+        }
+        MapOp::FromIter => {
+            if !is_set || validated.newtype_wrapper_prop().is_some() {
+                return Err(SemanticDecline::WrongArgumentType(0));
+            }
+            let (source, elem) = classify_from_iter_source(cx, validated.k_desc, validated.k_kind)?;
+            if !matches!(elem, FromIterElem::Direct) {
+                return Err(SemanticDecline::WrongArgumentType(0));
+            }
+            let mut stmts = Vec::new();
+            let (buf_expr, len_expr) = match source {
+                FromIterSource::Array { len: 0 } => {
+                    return Ok(vec![jsast::ret(emit_rt_call(
+                        helpers,
+                        ShimHelper::T1New,
+                        vec![k_code, v_code, jsast::num(0)],
+                    ))]);
+                }
+                FromIterSource::Array { len } => (jsast::id("$native0"), jsast::num(len as f64)),
+                FromIterSource::NativeVec => (
+                    jsast::member(jsast::id("$native0"), "buf"),
+                    jsast::member(jsast::id("$native0"), "len"),
+                ),
+            };
+            stmts.push(jsast::const_("$nb", buf_expr));
+            stmts.push(jsast::const_("$nl", len_expr));
+            stmts.push(jsast::const_(
+                "$nm",
+                emit_rt_call(
+                    helpers,
+                    ShimHelper::T1New,
+                    vec![k_code, v_code, jsast::id("$nl")],
+                ),
+            ));
+            stmts.push(jsast::let_("$ni", jsast::num(0)));
+            let k_elem = coerce_tier1_key(jsast::index(jsast::id("$nb"), jsast::id("$ni")), layout);
+            stmts.push(jsast::while_(
+                jsast::binary(BinOp::Lt, jsast::id("$ni"), jsast::id("$nl")),
+                vec![
+                    jsast::expr_stmt(emit_rt_call(
+                        helpers,
+                        layout.key.put_helper(),
+                        vec![jsast::id("$nm"), k_elem, jsast::num(0)],
+                    )),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident("$ni"),
+                        jsast::binary(BinOp::Add, jsast::id("$ni"), jsast::num(1)),
+                    ),
+                ],
+            ));
+            stmts.push(jsast::ret(jsast::id("$nm")));
+            Ok(stmts)
         }
         MapOp::Clone => {
             let (recv, _) = receiver_access(cx)?;
@@ -271,8 +327,130 @@ pub(super) fn emit_tier1_op(
                 },
                 preserve_key: false,
             };
-            let val_kind = classify_clone_val(cx, v_desc, clone_cfg)
+            let val_kind = classify_clone_val(cx, v_desc, clone_cfg, proofs)
                 .ok_or(SemanticDecline::WrongArgumentType(0))?;
+            if let (CloneValKind::Plan(ValueClonePlan::CallFn { .. }), Some(glue)) =
+                (&val_kind, cx.element_glue)
+            {
+                // Throwing `V::clone` with non-trivial `V::drop` needs an unwind guard to drop
+                // already-cloned slots before rethrowing.
+                if layout.val != Tier1ValKind::JsArray {
+                    return Err(SemanticDecline::WrongArgumentType(0));
+                }
+                refs.insert(glue.clone());
+                let (clone_stmts, clone_expr) = emit_clone_val_expr(
+                    &val_kind,
+                    jsast::index(jsast::id("$ov"), jsast::id("$ci")),
+                    false,
+                    refs,
+                );
+                let mut stmts = vec![
+                    jsast::const_("$om", recv),
+                    jsast::if_(
+                        jsast::binary(
+                            BinOp::Lt,
+                            jsast::member(jsast::id("$om"), "m"),
+                            jsast::num(0),
+                        ),
+                        vec![jsast::ret(emit_rt_call(
+                            helpers,
+                            ShimHelper::T1New,
+                            vec![k_code, v_code, jsast::num(0)],
+                        ))],
+                    ),
+                    jsast::const_(
+                        "$oc",
+                        jsast::method_call(jsast::member(jsast::id("$om"), "c"), "slice", vec![]),
+                    ),
+                    jsast::const_(
+                        "$ok",
+                        jsast::method_call(jsast::member(jsast::id("$om"), "k"), "slice", vec![]),
+                    ),
+                    jsast::const_("$ov", jsast::member(jsast::id("$om"), "v")),
+                    jsast::const_("$len", jsast::member(jsast::id("$ov"), "length")),
+                    jsast::const_(
+                        "$nv",
+                        jsast::new(jsast::id("Array"), vec![jsast::id("$len")]),
+                    ),
+                    jsast::let_("$ci", jsast::num(0)),
+                ];
+                let mut inner = clone_stmts;
+                inner.push(jsast::assign_stmt(
+                    jsast::AssignTarget::index(jsast::id("$nv"), jsast::id("$ci")),
+                    clone_expr,
+                ));
+                let clone_loop = jsast::while_(
+                    jsast::binary(BinOp::Lt, jsast::id("$ci"), jsast::id("$len")),
+                    vec![
+                        jsast::if_(
+                            jsast::binary(
+                                BinOp::Ge,
+                                jsast::index(jsast::id("$oc"), jsast::id("$ci")),
+                                jsast::num(128),
+                            ),
+                            inner,
+                        ),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident("$ci"),
+                            jsast::binary(BinOp::Add, jsast::id("$ci"), jsast::num(1)),
+                        ),
+                    ],
+                );
+                let make_drop_loop = || {
+                    jsast::while_(
+                        jsast::binary(BinOp::Lt, jsast::id("$di"), jsast::id("$ci")),
+                        vec![
+                            jsast::const_("$cur", jsast::id("$di")),
+                            jsast::assign_stmt(
+                                jsast::AssignTarget::ident("$di"),
+                                jsast::binary(BinOp::Add, jsast::id("$di"), jsast::num(1)),
+                            ),
+                            jsast::if_(
+                                jsast::binary(
+                                    BinOp::Ge,
+                                    jsast::index(jsast::id("$oc"), jsast::id("$cur")),
+                                    jsast::num(128),
+                                ),
+                                vec![jsast::expr_stmt(jsast::call(
+                                    jsast::id(glue.as_str()),
+                                    vec![if v_desc.js.is_indirect {
+                                        jsast::index(jsast::id("$nv"), jsast::id("$cur"))
+                                    } else {
+                                        ptr::slot(jsast::id("$nv"), jsast::id("$cur"))
+                                    }],
+                                ))],
+                            ),
+                        ],
+                    )
+                };
+                stmts.push(Stmt::TryCatch {
+                    body: vec![clone_loop],
+                    binding: "$ce".to_owned(),
+                    handler: vec![
+                        jsast::let_("$di", jsast::num(0)),
+                        Stmt::TryCatch {
+                            body: vec![make_drop_loop()],
+                            binding: "$ce2".to_owned(),
+                            handler: vec![jsast::expr_stmt(emit_rt_call(
+                                helpers,
+                                ShimHelper::JsAbort,
+                                vec![jsast::string("panic in a destructor during cleanup")],
+                            ))],
+                        },
+                        jsast::throw(jsast::id("$ce")),
+                    ],
+                });
+                stmts.push(jsast::ret(jsast::object_of(vec![
+                    ("c", jsast::id("$oc")),
+                    ("k", jsast::id("$ok")),
+                    ("v", jsast::id("$nv")),
+                    ("m", jsast::member(jsast::id("$om"), "m")),
+                    ("size", jsast::member(jsast::id("$om"), "size")),
+                    ("tomb", jsast::member(jsast::id("$om"), "tomb")),
+                    ("s", jsast::member(jsast::id("$om"), "s")),
+                ])));
+                return Ok(stmts);
+            }
             let args = match val_kind {
                 CloneValKind::Zst | CloneValKind::DirectCopy => vec![recv, k_code, v_code],
                 CloneValKind::NativeString => {
@@ -287,6 +465,16 @@ pub(super) fn emit_tier1_op(
                         ]),
                     );
                     vec![recv, k_code, v_code, clone_str]
+                }
+                CloneValKind::Plan(_) => {
+                    if layout.val != Tier1ValKind::JsArray {
+                        return Err(SemanticDecline::WrongArgumentType(0));
+                    }
+                    let (mut body, expr) =
+                        emit_clone_val_expr(&val_kind, jsast::id("$nv"), false, refs);
+                    body.push(jsast::ret(expr));
+                    let clone_fn = jsast::arrow_block(vec!["$nv".to_owned()], body);
+                    vec![recv, k_code, v_code, clone_fn]
                 }
             };
             Ok(vec![jsast::ret(emit_rt_call(
@@ -1881,6 +2069,7 @@ pub(super) fn emit_tier1_i64_op(
     val: Tier1ValKind,
     signed: bool,
     validated: &ValidatedCollection<'_>,
+    proofs: &MapProofs,
     helpers: &mut BTreeSet<ShimHelper>,
     refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
@@ -1890,6 +2079,7 @@ pub(super) fn emit_tier1_i64_op(
         MapOp::New | MapOp::WithHasher => {
             Ok(vec![jsast::ret(emit_i64_table_object(val, jsast::num(8)))])
         }
+        MapOp::FromIter => Err(SemanticDecline::WrongArgumentType(0)),
         MapOp::WithCapacity | MapOp::WithCapacityAndHasher => {
             check_usize_ty(cx.table, slot_type(cx.sig, SignatureSlot::Argument(0))?)?;
             let mut stmts = vec![
@@ -1955,11 +2145,63 @@ pub(super) fn emit_tier1_i64_op(
                     },
                     preserve_key: false,
                 };
-                let val_kind = classify_clone_val(cx, v_desc, clone_cfg)
+                let val_kind = classify_clone_val(cx, v_desc, clone_cfg, proofs)
                     .ok_or(SemanticDecline::WrongArgumentType(0))?;
                 match val_kind {
                     CloneValKind::Zst | CloneValKind::DirectCopy => {
                         emit_val_array_clone(val, jsast::member(m.clone(), "v"))
+                    }
+                    CloneValKind::Plan(_) if val != Tier1ValKind::JsArray => {
+                        return Err(SemanticDecline::WrongArgumentType(0));
+                    }
+                    CloneValKind::Plan(ValueClonePlan::CallFn { .. })
+                        if cx.element_glue.is_some() =>
+                    {
+                        return Err(SemanticDecline::WrongArgumentType(0));
+                    }
+                    CloneValKind::Plan(_) => {
+                        stmts.push(jsast::const_("$oc", jsast::member(m.clone(), "c")));
+                        stmts.push(jsast::const_("$ov", jsast::member(m.clone(), "v")));
+                        stmts.push(jsast::const_(
+                            "$nv",
+                            jsast::new(
+                                jsast::id("Array"),
+                                vec![jsast::member(jsast::id("$oc"), "length")],
+                            ),
+                        ));
+                        stmts.push(jsast::let_("$ci", jsast::num(0)));
+                        let (mut inner, cloned) = emit_clone_val_expr(
+                            &val_kind,
+                            jsast::index(jsast::id("$ov"), jsast::id("$ci")),
+                            false,
+                            refs,
+                        );
+                        inner.push(jsast::assign_stmt(
+                            jsast::AssignTarget::index(jsast::id("$nv"), jsast::id("$ci")),
+                            cloned,
+                        ));
+                        stmts.push(jsast::while_(
+                            jsast::binary(
+                                BinOp::Lt,
+                                jsast::id("$ci"),
+                                jsast::member(jsast::id("$oc"), "length"),
+                            ),
+                            vec![
+                                jsast::if_(
+                                    jsast::binary(
+                                        BinOp::Ge,
+                                        jsast::index(jsast::id("$oc"), jsast::id("$ci")),
+                                        jsast::num(128),
+                                    ),
+                                    inner,
+                                ),
+                                jsast::assign_stmt(
+                                    jsast::AssignTarget::ident("$ci"),
+                                    jsast::binary(BinOp::Add, jsast::id("$ci"), jsast::num(1)),
+                                ),
+                            ],
+                        ));
+                        jsast::id("$nv")
                     }
                     CloneValKind::NativeString => {
                         stmts.push(jsast::const_("$oc", jsast::member(m.clone(), "c")));

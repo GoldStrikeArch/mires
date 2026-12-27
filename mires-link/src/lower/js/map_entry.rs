@@ -598,6 +598,18 @@ impl<'a> JsCx<'a> {
                     super::emit::native_map::tier1_find_helper(layout.key),
                     vec![jsast::id(map_var), jsast::id(key_var)],
                 )
+            } else if meta.adaptive_str {
+                let m = jsast::id(map_var);
+                let k = jsast::id(key_var);
+                jsast::cond(
+                    jsast::binary(
+                        BinOp::StrictNe,
+                        jsast::member(m.clone(), "d"),
+                        jsast::null(),
+                    ),
+                    jsast::index(jsast::member(m.clone(), "d"), k.clone()),
+                    jsast::method_call(jsast::member(m, "m"), "get", vec![k]),
+                )
             } else {
                 jsast::method_call(jsast::id(map_var), "get", vec![jsast::id(key_var)])
             };
@@ -672,6 +684,10 @@ impl<'a> JsCx<'a> {
     }
 
     /// Lowers direct calls to `OccupiedEntry::*` / `VacantEntry::*` on a scalarized entry handle.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles all OccupiedEntry and VacantEntry inline operations across Tier-1, JsMap, and AdaptiveStrMap"
+    )]
     pub(super) fn try_lower_scalar_entry_call(
         &mut self,
         callee: &RCallee,
@@ -753,8 +769,29 @@ impl<'a> JsCx<'a> {
                     let (v_stmt, v_id) = self.temp(val_expr);
                     let update_state =
                         jsast::assign_stmt(jsast::AssignTarget::ident(state_var), v_id.clone());
-                    let set_stmt =
-                        jsast::expr_stmt(jsast::method_call(map_id, "set", vec![key_id, v_id]));
+                    let set_stmt = if meta.adaptive_str {
+                        jsast::if_else(
+                            jsast::binary(
+                                BinOp::StrictNe,
+                                jsast::member(map_id.clone(), "d"),
+                                jsast::null(),
+                            ),
+                            vec![jsast::assign_stmt(
+                                jsast::AssignTarget::index(
+                                    jsast::member(map_id.clone(), "d"),
+                                    key_id.clone(),
+                                ),
+                                v_id.clone(),
+                            )],
+                            vec![jsast::expr_stmt(jsast::method_call(
+                                jsast::member(map_id, "m"),
+                                "set",
+                                vec![key_id, v_id],
+                            ))],
+                        )
+                    } else {
+                        jsast::expr_stmt(jsast::method_call(map_id, "set", vec![key_id, v_id]))
+                    };
                     Ok(Some(Lowered::Value(
                         vec![old_stmt, v_stmt, update_state, set_stmt],
                         old_id,
@@ -798,6 +835,42 @@ impl<'a> JsCx<'a> {
                         ));
                     }
                     Ok(Some(Lowered::Value(stmts, ret_expr)))
+                } else if meta.adaptive_str {
+                    let del_stmt = jsast::if_else(
+                        jsast::binary(
+                            BinOp::StrictNe,
+                            jsast::member(map_id.clone(), "d"),
+                            jsast::null(),
+                        ),
+                        vec![
+                            jsast::expr_stmt(jsast::method_call(
+                                jsast::id("Reflect"),
+                                "deleteProperty",
+                                vec![jsast::member(map_id.clone(), "d"), key_id.clone()],
+                            )),
+                            jsast::expr_stmt(jsast::compound_assign(
+                                CompoundOp::Sub,
+                                jsast::AssignTarget::member(map_id.clone(), "size"),
+                                jsast::num(1),
+                            )),
+                        ],
+                        vec![jsast::if_(
+                            jsast::method_call(
+                                jsast::member(map_id.clone(), "m"),
+                                "delete",
+                                vec![key_id],
+                            ),
+                            vec![jsast::expr_stmt(jsast::compound_assign(
+                                CompoundOp::Sub,
+                                jsast::AssignTarget::member(map_id, "size"),
+                                jsast::num(1),
+                            ))],
+                        )],
+                    );
+                    Ok(Some(Lowered::Value(
+                        vec![del_stmt],
+                        tier2_val_owned_expr(state_id, meta),
+                    )))
                 } else {
                     let del_stmt =
                         jsast::expr_stmt(jsast::method_call(map_id, "delete", vec![key_id]));
@@ -848,11 +921,59 @@ impl<'a> JsCx<'a> {
                         jsast::array(vec![val_expr])
                     };
                     let (nv_stmt, nv_id) = self.temp(stored);
-                    let set_stmt = jsast::expr_stmt(jsast::method_call(
-                        map_id,
-                        "set",
-                        vec![key_id, nv_id.clone()],
-                    ));
+                    let set_stmt = if meta.adaptive_str {
+                        jsast::if_else(
+                            jsast::binary(
+                                BinOp::StrictNe,
+                                jsast::member(map_id.clone(), "d"),
+                                jsast::null(),
+                            ),
+                            vec![
+                                jsast::assign_stmt(
+                                    jsast::AssignTarget::index(
+                                        jsast::member(map_id.clone(), "d"),
+                                        key_id.clone(),
+                                    ),
+                                    nv_id.clone(),
+                                ),
+                                jsast::expr_stmt(jsast::compound_assign(
+                                    CompoundOp::Add,
+                                    jsast::AssignTarget::member(map_id.clone(), "size"),
+                                    jsast::num(1),
+                                )),
+                            ],
+                            vec![
+                                jsast::expr_stmt(jsast::method_call(
+                                    jsast::member(map_id.clone(), "m"),
+                                    "set",
+                                    vec![key_id, nv_id.clone()],
+                                )),
+                                jsast::expr_stmt(jsast::compound_assign(
+                                    CompoundOp::Add,
+                                    jsast::AssignTarget::member(map_id.clone(), "size"),
+                                    jsast::num(1),
+                                )),
+                                jsast::if_(
+                                    jsast::binary(
+                                        BinOp::Ge,
+                                        jsast::member(map_id.clone(), "size"),
+                                        jsast::num(
+                                            crate::lower::semantic_ops::map::ADAPTIVE_STR_PROMOTE_THRESHOLD,
+                                        ),
+                                    ),
+                                    crate::lower::semantic_ops::map::emit_adaptive_promote_stmts(
+                                        map_id, false,
+                                    ),
+                                ),
+                            ],
+                        )
+                    } else {
+                        jsast::expr_stmt(jsast::method_call(
+                            map_id,
+                            "set",
+                            vec![key_id, nv_id.clone()],
+                        ))
+                    };
                     let ret_expr = tier2_val_ref_expr(nv_id, meta);
                     Ok(Some(Lowered::Value(vec![nv_stmt, set_stmt], ret_expr)))
                 }

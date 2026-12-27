@@ -615,6 +615,43 @@ impl SignedAnalysis {
                     },
                 )
             }
+            OpKind::Field {
+                base,
+                variant: None,
+                field: 0,
+            } => {
+                if let Some(OpKind::Binary {
+                    op: bin_op,
+                    l,
+                    r,
+                    ty,
+                }) = unsigned.def_kind(func, unsigned.canon(*base))
+                {
+                    if table.int_info(*ty) == Some((true, bits)) {
+                        let mapped = match bin_op {
+                            BinaryOp::AddWithOverflow => Some(BinaryOp::Add),
+                            BinaryOp::SubWithOverflow => Some(BinaryOp::Sub),
+                            BinaryOp::MulWithOverflow => Some(BinaryOp::Mul),
+                            _ => None,
+                        };
+                        if let Some(mapped) = mapped {
+                            return self.transfer_signed_binary(
+                                func,
+                                table,
+                                unsigned,
+                                block,
+                                BinTransfer {
+                                    op: mapped,
+                                    l: *l,
+                                    r: *r,
+                                    bits,
+                                },
+                            );
+                        }
+                    }
+                }
+                top
+            }
             _ => top,
         }
     }
@@ -678,6 +715,42 @@ impl SignedAnalysis {
                     .and_then(|d| SignedDomain::point_from_diff(d, bin.bits))
                 {
                     return Some(pt);
+                }
+            }
+            // Two's-complement wrapping cancellation: `((r + x) mod 2^W - r) mod 2^W == x`.
+            let l_add = match unsigned.def_kind(func, unsigned.canon(bin.l)) {
+                Some(OpKind::Binary {
+                    op: BinaryOp::Add | BinaryOp::AddUnchecked,
+                    l: al,
+                    r: ar,
+                    ty: aty,
+                }) if table.int_info(*aty) == Some((true, bin.bits)) => Some((*al, *ar)),
+                Some(OpKind::Field {
+                    base,
+                    variant: None,
+                    field: 0,
+                }) => match unsigned.def_kind(func, unsigned.canon(*base)) {
+                    Some(OpKind::Binary {
+                        op: BinaryOp::AddWithOverflow,
+                        l: al,
+                        r: ar,
+                        ty: aty,
+                    }) if table.int_info(*aty) == Some((true, bin.bits)) => Some((*al, *ar)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((al, ar)) = l_add {
+                let rc = unsigned.canon(bin.r);
+                if unsigned.canon(al) == rc && self.width(ar) == Some(bin.bits) {
+                    if let Some(ar_iv) = self.interval_in(unsigned, ar, block) {
+                        return Some(ar_iv);
+                    }
+                }
+                if unsigned.canon(ar) == rc && self.width(al) == Some(bin.bits) {
+                    if let Some(al_iv) = self.interval_in(unsigned, al, block) {
+                        return Some(al_iv);
+                    }
                 }
             }
         }

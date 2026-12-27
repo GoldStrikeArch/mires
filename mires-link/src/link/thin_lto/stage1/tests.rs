@@ -5684,3 +5684,253 @@ fn weak_getrandom_stub_preserves_thin_summary_and_cha_completeness() {
     assert!(bad_plan.any_missing_summary());
     assert!(bad_plan.cha_targets.is_empty());
 }
+
+#[test]
+fn deep_iterator_adapter_hops_import_leaf_closures_and_propagate_in_loop_across_local_bridge() {
+    let edge = |callee: &str, in_loop: bool| ThinCallEdge {
+        callee: JsName::new(callee.to_owned()),
+        in_loop,
+        const_arg_mask: 0,
+        call_count: 1,
+    };
+
+    // Scenario A (5-hop iterator adapter chain):
+    // `driver` (crate_a) -(loop)-> `adapter_1` (core) -> `adapter_2` -> `adapter_3`
+    //   -> `adapter_4` -> `leaf_pred` (crate_b, 300 B, > general 256 B, <= in_loop/deep_hop 512 B).
+    let mut driver_thin = base_thin(200);
+    fn_thin_mut(&mut driver_thin)
+        .call_edges
+        .push(edge("adapter_1", true));
+    let mut driver = fn_item(
+        "driver",
+        "crate_a",
+        "crate_a::driver",
+        &["adapter_1"],
+        b"drv",
+        Some(driver_thin),
+    );
+    driver.linkage = Linkage::exported(driver.name.clone());
+    let pid_a = partition_id_for(&driver);
+
+    let mut a1_thin = base_thin(200);
+    fn_thin_mut(&mut a1_thin)
+        .call_edges
+        .push(edge("adapter_2", false));
+    let a1 = fn_item(
+        "adapter_1",
+        "core_iter",
+        "core_iter::flatten_next",
+        &["adapter_2"],
+        b"a1",
+        Some(a1_thin),
+    );
+
+    let mut a2_thin = base_thin(200);
+    fn_thin_mut(&mut a2_thin)
+        .call_edges
+        .push(edge("adapter_3", false));
+    let a2 = fn_item(
+        "adapter_2",
+        "core_iter",
+        "core_iter::filter_next",
+        &["adapter_3"],
+        b"a2",
+        Some(a2_thin),
+    );
+
+    let mut a3_thin = base_thin(200);
+    fn_thin_mut(&mut a3_thin)
+        .call_edges
+        .push(edge("adapter_4", false));
+    let a3 = fn_item(
+        "adapter_3",
+        "core_iter",
+        "core_iter::take_while_next",
+        &["adapter_4"],
+        b"a3",
+        Some(a3_thin),
+    );
+
+    let mut a4_thin = base_thin(200);
+    fn_thin_mut(&mut a4_thin)
+        .call_edges
+        .push(edge("leaf_pred", false));
+    let a4 = fn_item(
+        "adapter_4",
+        "core_iter",
+        "core_iter::copied_next",
+        &["leaf_pred"],
+        b"a4",
+        Some(a4_thin),
+    );
+
+    let mut leaf_pred_thin = base_thin(300);
+    fn_thin_mut(&mut leaf_pred_thin).inline_hint = InlineHint::Hint;
+    let leaf_pred = fn_item(
+        "leaf_pred",
+        "crate_b",
+        "crate_b::leaf_pred",
+        &[],
+        b"lp",
+        Some(leaf_pred_thin),
+    );
+
+    // Scenario B (transitive `in_loop` propagation across adapter loop -> local closure -> external
+    // helper):
+    // `finder` (crate_a) -(non-loop)-> `chain_find` (core_iter) -(loop)-> `local_closure` (crate_a,
+    //   220 B, non-loop) -> `ext_matcher` (crate_c, 1215 B, > general 256 B, <= in_loop 2048 B).
+    // `ext_matcher` also has a second unrelated caller so it cannot qualify via `sole_caller`.
+    let mut finder_thin = base_thin(200);
+    fn_thin_mut(&mut finder_thin)
+        .call_edges
+        .push(edge("chain_find", false));
+    let mut finder = fn_item(
+        "finder",
+        "crate_a",
+        "crate_a::mod_b::finder",
+        &["chain_find"],
+        b"fnd",
+        Some(finder_thin),
+    );
+    finder.linkage = Linkage::exported(finder.name.clone());
+    let pid_b = partition_id_for(&finder);
+
+    let mut chain_find_thin = base_thin(220);
+    fn_thin_mut(&mut chain_find_thin)
+        .call_edges
+        .push(edge("local_closure", true));
+    let chain_find = fn_item(
+        "chain_find",
+        "core_iter",
+        "core_iter::chain_find",
+        &["local_closure"],
+        b"cf",
+        Some(chain_find_thin),
+    );
+
+    let mut local_closure_thin = base_thin(220);
+    fn_thin_mut(&mut local_closure_thin)
+        .call_edges
+        .push(edge("ext_matcher", false));
+    let local_closure = fn_item(
+        "local_closure",
+        "crate_a",
+        "crate_a::mod_b::local_closure",
+        &["ext_matcher"],
+        b"lc",
+        Some(local_closure_thin),
+    );
+
+    let ext_matcher = fn_item(
+        "ext_matcher",
+        "crate_c",
+        "crate_c::ext_matcher",
+        &[],
+        b"em",
+        Some(base_thin(1_215)),
+    );
+
+    // Cold oversized local bridge (`3000 B > in_loop_max_bytes: 2048 B`) must NOT propagate
+    // `in_loop` to `ext_cold_large` (1215 B).
+    let mut loop_caller_thin = base_thin(200);
+    fn_thin_mut(&mut loop_caller_thin)
+        .call_edges
+        .push(edge("huge_local_bridge", true));
+    let mut loop_caller = fn_item(
+        "loop_caller",
+        "crate_a",
+        "crate_a::mod_c::loop_caller",
+        &["huge_local_bridge"],
+        b"lcal",
+        Some(loop_caller_thin),
+    );
+    loop_caller.linkage = Linkage::exported(loop_caller.name.clone());
+    let pid_c = partition_id_for(&loop_caller);
+
+    let mut huge_local_thin = base_thin(3_000);
+    fn_thin_mut(&mut huge_local_thin)
+        .call_edges
+        .push(edge("ext_cold_large", false));
+    let huge_local = fn_item(
+        "huge_local_bridge",
+        "crate_a",
+        "crate_a::mod_c::huge_local_bridge",
+        &["ext_cold_large"],
+        b"hlb",
+        Some(huge_local_thin),
+    );
+
+    let ext_cold_large = fn_item(
+        "ext_cold_large",
+        "crate_c",
+        "crate_c::ext_cold_large",
+        &[],
+        b"ecl",
+        Some(base_thin(1_215)),
+    );
+
+    // Second caller in `crate_d` keeps `ext_matcher`, `ext_cold_large`, and `leaf_pred` non-sole.
+    let mut other_thin = base_thin(200);
+    fn_thin_mut(&mut other_thin)
+        .call_edges
+        .push(edge("ext_matcher", false));
+    fn_thin_mut(&mut other_thin)
+        .call_edges
+        .push(edge("ext_cold_large", false));
+    fn_thin_mut(&mut other_thin)
+        .call_edges
+        .push(edge("leaf_pred", false));
+    let mut other = fn_item(
+        "other_user",
+        "crate_d",
+        "crate_d::other_user",
+        &["ext_matcher", "ext_cold_large", "leaf_pred"],
+        b"ou",
+        Some(other_thin),
+    );
+    other.linkage = Linkage::exported(other.name.clone());
+
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    for item in [
+        driver,
+        a1,
+        a2,
+        a3,
+        a4,
+        leaf_pred,
+        finder,
+        chain_find,
+        local_closure,
+        ext_matcher,
+        loop_caller,
+        huge_local,
+        ext_cold_large,
+        other,
+    ] {
+        table.insert(item.name.clone(), item);
+    }
+    let reach: Vec<JsName> = table.keys().cloned().collect();
+    let plan = solve_stage1_with_str_prov_mode(
+        &table,
+        &reach,
+        &Opts::for_profile(Profile::ReleaseSpeed),
+        None,
+        StrProvenanceMode::Auto,
+    );
+    let imports_a = &plan.slices[&pid_a].inline_imports;
+    let imports_b = &plan.slices[&pid_b].inline_imports;
+    let imports_c = &plan.slices[&pid_c].inline_imports;
+    assert!(
+        imports_a.contains(&JsName::from("adapter_4"))
+            && imports_a.contains(&JsName::from("leaf_pred")),
+        "5-hop iterator adapter chain must import adapter_4 and leaf_pred into crate_a: {imports_a:?}"
+    );
+    assert!(
+        imports_b.contains(&JsName::from("ext_matcher")),
+        "in_loop must propagate through core adapter loop and compact local closure to ext_matcher (1215 B): {imports_b:?}"
+    );
+    assert!(
+        !imports_c.contains(&JsName::from("ext_cold_large")),
+        "oversized local bridge (> in_loop_max_bytes) must NOT propagate in_loop to cold 1215 B callees: {imports_c:?}"
+    );
+}

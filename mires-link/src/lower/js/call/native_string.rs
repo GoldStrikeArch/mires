@@ -1128,10 +1128,55 @@ impl JsCx<'_> {
         let Some(err_payload) = self.build_from_utf16_error_val(err_field.ty) else {
             return Ok(None);
         };
-        let mut setup = Vec::new();
-        let slice_expr = self.expr_of(*slice_v)?;
-        let sl = self.bind_atom(&mut setup, slice_expr).into_expr();
         if self.utf16_str_enabled() {
+            if let Some(&vec_ref_v) = self.utf16_chains.typed_array_as_slice_vec_refs.get(slice_v) {
+                let mut setup = Vec::new();
+                let v_expr = self.expr_of(vec_ref_v)?;
+                let v = self.bind_atom(&mut setup, v_expr).into_expr();
+                let helper = if self.is_host_utf16() {
+                    ShimHelper::HstrFromUtf16
+                } else {
+                    ShimHelper::BstrFromUtf16
+                };
+                let call = shim_call(
+                    helper,
+                    vec![
+                        jsast::member(v.clone(), "buf"),
+                        jsast::num(0),
+                        jsast::member(v, "len"),
+                    ],
+                );
+                let (bind_s, s_id) = self.temp(call);
+                setup.push(bind_s);
+                let nstr = self.native_str_obj(s_id.clone(), jsast::member(s_id.clone(), "length"));
+                let Some(ok_val) = value::enum_value(
+                    self.table,
+                    self.interns,
+                    res_ty,
+                    ok_i as u32,
+                    vec![(ok_key, nstr)],
+                ) else {
+                    return Ok(None);
+                };
+                let Some(err_val) = value::enum_value(
+                    self.table,
+                    self.interns,
+                    res_ty,
+                    err_i as u32,
+                    vec![(err_key, err_payload)],
+                ) else {
+                    return Ok(None);
+                };
+                let cond = jsast::cond(
+                    jsast::binary(jsast::BinOp::StrictEq, s_id, jsast::null()),
+                    err_val,
+                    ok_val,
+                );
+                return Ok(Some(Lowered::Value(setup, cond)));
+            }
+            let mut setup = Vec::new();
+            let slice_expr = self.expr_of(*slice_v)?;
+            let sl = self.bind_atom(&mut setup, slice_expr).into_expr();
             let ok_val = if self.is_host_utf16() {
                 let nstr = self.native_str_obj(sl.clone(), jsast::member(sl.clone(), "length"));
                 let Some(v) = value::enum_value(
@@ -1196,6 +1241,9 @@ impl JsCx<'_> {
             );
             return Ok(Some(Lowered::Value(setup, cond)));
         }
+        let mut setup = Vec::new();
+        let slice_expr = self.expr_of(*slice_v)?;
+        let sl = self.bind_atom(&mut setup, slice_expr).into_expr();
         let helper = if self.is_host_utf16() {
             ShimHelper::HstrFromUtf16
         } else {
@@ -1246,10 +1294,8 @@ impl JsCx<'_> {
         let [s_v] = args else {
             return Ok(None);
         };
-        let host_or_utf16 =
-            self.is_host_utf16() || (self.utf16_str_enabled() && !self.is_fat_str());
         let Some(result) = op.result else {
-            if host_or_utf16 {
+            if self.is_host_utf16() || (self.heap().native_string_enabled() && !self.is_fat_str()) {
                 let s_expr = self.expr_of(*s_v)?;
                 let mut setup = Vec::new();
                 if !jsast::is_droppable(&s_expr) {
@@ -1268,7 +1314,7 @@ impl JsCx<'_> {
         {
             return Ok(Some(Lowered::value(jsast::undefined())));
         }
-        if !host_or_utf16 {
+        if !self.can_intercept_encode_utf16(result) {
             return Ok(None);
         }
         let res_ty = self.ty_of(result)?;
@@ -1277,12 +1323,14 @@ impl JsCx<'_> {
         };
         let mut setup = Vec::new();
         let s_expr = self.expr_of(*s_v)?;
-        let s_host =
-            if self.is_host_utf16() || matches!(&s_expr, jsast::Expr::Str(lit) if lit.is_ascii()) {
-                s_expr
-            } else {
-                shim_call(ShimHelper::BstrOut, vec![s_expr])
-            };
+        let s_host = if self.is_host_utf16()
+            || self.is_known_ascii_str_val(*s_v)
+            || matches!(&s_expr, jsast::Expr::Str(lit) if lit.is_ascii())
+        {
+            s_expr
+        } else {
+            shim_call(ShimHelper::BstrOut, vec![s_expr])
+        };
         let s = self.bind_atom(&mut setup, s_host).into_expr();
         let chars_obj = jsast::object_of(vec![
             ("s", s.clone()),
@@ -1298,12 +1346,12 @@ impl JsCx<'_> {
         op: &mires_jir_ssa::repr::Op,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
-        if !self.is_host_utf16() && !(self.utf16_str_enabled() && !self.is_fat_str()) {
-            return Ok(None);
-        }
         let [iter_ref_v] = args else {
             return Ok(None);
         };
+        if !self.can_intercept_encode_utf16(*iter_ref_v) {
+            return Ok(None);
+        }
         let iter_ty = self.peel_ref_pointee(self.ty_of(*iter_ref_v)?)?;
         let Some((chars_key, _extra_key)) = self.encode_utf16_outer_keys(iter_ty) else {
             return Ok(None);
@@ -1392,12 +1440,12 @@ impl JsCx<'_> {
         op: &mires_jir_ssa::repr::Op,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
-        if !self.is_host_utf16() && !(self.utf16_str_enabled() && !self.is_fat_str()) {
-            return Ok(None);
-        }
         let [iter_ref_v] = args else {
             return Ok(None);
         };
+        if !self.can_intercept_encode_utf16(*iter_ref_v) {
+            return Ok(None);
+        }
         let iter_ty = self.peel_ref_pointee(self.ty_of(*iter_ref_v)?)?;
         let Some((chars_key, _extra_key)) = self.encode_utf16_outer_keys(iter_ty) else {
             return Ok(None);
@@ -1445,12 +1493,12 @@ impl JsCx<'_> {
     }
 
     fn lower_encode_utf16_count(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
-        if !self.is_host_utf16() && !(self.utf16_str_enabled() && !self.is_fat_str()) {
-            return Ok(None);
-        }
         let [iter_v] = args else {
             return Ok(None);
         };
+        if !self.can_intercept_encode_utf16(*iter_v) {
+            return Ok(None);
+        }
         let iter_ty = self.ty_of(*iter_v)?;
         let Some((chars_key, _extra_key)) = self.encode_utf16_outer_keys(iter_ty) else {
             return Ok(None);
@@ -1487,7 +1535,11 @@ impl JsCx<'_> {
         let [iter_v] = args else {
             return Ok(None);
         };
-        if self.utf16_str_enabled() {
+        let use_utf16_str_vec = self.utf16_str_enabled()
+            && !op
+                .result
+                .is_some_and(|r| self.utf16_chains.typed_array_u16_values.contains(&r));
+        if use_utf16_str_vec {
             let mut setup = Vec::new();
             let Some(s_id) = self.lower_encode_utf16_as_host_str(*iter_v, &mut setup)? else {
                 return Ok(None);
@@ -1500,14 +1552,17 @@ impl JsCx<'_> {
                 ]),
             )));
         }
-        let helper = if self.is_host_utf16() {
-            ShimHelper::HstrToU16Vec
-        } else {
-            ShimHelper::BstrToU16Vec
-        };
         if let Some(s_v) = self.direct_encode_utf16_str_arg(*iter_v) {
             let mut setup = Vec::new();
             let s_expr = self.expr_of(s_v)?;
+            let helper = if self.is_host_utf16()
+                || self.is_known_ascii_str_val(s_v)
+                || matches!(&s_expr, jsast::Expr::Str(lit) if lit.is_ascii())
+            {
+                ShimHelper::HstrToU16Vec
+            } else {
+                ShimHelper::BstrToU16Vec
+            };
             let s_id = self.bind_atom(&mut setup, s_expr).into_expr();
             let call = shim_call(
                 helper,
@@ -1520,7 +1575,7 @@ impl JsCx<'_> {
             );
             return Ok(Some(Lowered::Value(setup, call)));
         }
-        if !self.is_host_utf16() {
+        if !self.can_intercept_encode_utf16(*iter_v) {
             return Ok(None);
         }
         let iter_ty = self.ty_of(*iter_v)?;
@@ -1532,8 +1587,10 @@ impl JsCx<'_> {
         let iter_id = self.bind_atom(&mut setup, iter_expr).into_expr();
         let (bind_c, c_id) = self.temp(jsast::member(iter_id.clone(), chars_key));
         setup.push(bind_c);
+        // `c.s` is already a host UTF-16 JS string (even in `Bytes` mode, because
+        // `lower_str_encode_utf16` already decoded it via `BstrOut`).
         let call = shim_call(
-            helper,
+            ShimHelper::HstrToU16Vec,
             vec![
                 jsast::member(c_id.clone(), "s"),
                 jsast::member(c_id.clone(), "i"),
@@ -1556,7 +1613,9 @@ impl JsCx<'_> {
         if !vec_is_native || self.is_fat_str() {
             return Ok(None);
         }
-        if self.utf16_str_enabled() {
+        let use_utf16_str_vec = self.utf16_str_enabled()
+            && !self.utf16_chains.typed_array_u16_values.contains(vec_ref_v);
+        if use_utf16_str_vec {
             // Validate eligibility before emitting vec_id setup so declined paths stay clean.
             if self.direct_encode_utf16_str_arg(*iter_v).is_none()
                 && self.encode_utf16_outer_keys(self.ty_of(*iter_v)?).is_none()
@@ -1588,16 +1647,19 @@ impl JsCx<'_> {
             ));
             return Ok(Some(Lowered::Done(setup)));
         }
-        let helper = if self.is_host_utf16() {
-            ShimHelper::HstrExtendU16Vec
-        } else {
-            ShimHelper::BstrExtendU16Vec
-        };
         if let Some(s_v) = self.direct_encode_utf16_str_arg(*iter_v) {
             let mut setup = Vec::new();
             let vec_expr = self.expr_of(*vec_ref_v)?;
             let vec_id = self.bind_atom(&mut setup, vec_expr).into_expr();
             let s_expr = self.expr_of(s_v)?;
+            let helper = if self.is_host_utf16()
+                || self.is_known_ascii_str_val(s_v)
+                || matches!(&s_expr, jsast::Expr::Str(lit) if lit.is_ascii())
+            {
+                ShimHelper::HstrExtendU16Vec
+            } else {
+                ShimHelper::BstrExtendU16Vec
+            };
             let s_id = self.bind_atom(&mut setup, s_expr).into_expr();
             setup.push(jsast::expr_stmt(shim_call(
                 helper,
@@ -1611,7 +1673,7 @@ impl JsCx<'_> {
             )));
             return Ok(Some(Lowered::Done(setup)));
         }
-        if !self.is_host_utf16() {
+        if !self.can_intercept_encode_utf16(*iter_v) {
             return Ok(None);
         }
         let iter_ty = self.ty_of(*iter_v)?;
@@ -1626,7 +1688,7 @@ impl JsCx<'_> {
         let (bind_c, c_id) = self.temp(jsast::member(iter_id.clone(), chars_key));
         setup.push(bind_c);
         setup.push(jsast::expr_stmt(shim_call(
-            helper,
+            ShimHelper::HstrExtendU16Vec,
             vec![
                 vec_id,
                 jsast::member(c_id.clone(), "s"),
@@ -1647,7 +1709,10 @@ impl JsCx<'_> {
     ) -> Res<Option<jsast::Expr>> {
         if let Some(s_v) = self.direct_encode_utf16_str_arg(iter_v) {
             let s_expr = self.expr_of(s_v)?;
-            let s_id = if self.is_host_utf16() {
+            let s_id = if self.is_host_utf16()
+                || self.is_known_ascii_str_val(s_v)
+                || matches!(&s_expr, jsast::Expr::Str(lit) if lit.is_ascii())
+            {
                 self.bind_atom(setup, s_expr).into_expr()
             } else {
                 let (bind_s, id) = self.temp(shim_call(ShimHelper::BstrOut, vec![s_expr]));
@@ -1656,7 +1721,7 @@ impl JsCx<'_> {
             };
             return Ok(Some(s_id));
         }
-        if !self.is_host_utf16() && !(self.utf16_str_enabled() && !self.is_fat_str()) {
+        if !self.can_intercept_encode_utf16(iter_v) {
             return Ok(None);
         }
         let iter_ty = self.ty_of(iter_v)?;
@@ -1695,10 +1760,30 @@ impl JsCx<'_> {
         let [slice_v] = args else {
             return Ok(None);
         };
-        let mut setup = Vec::new();
-        let slice_expr = self.expr_of(*slice_v)?;
-        let sl = self.bind_atom(&mut setup, slice_expr).into_expr();
         if self.utf16_str_enabled() {
+            if let Some(&vec_ref_v) = self.utf16_chains.typed_array_as_slice_vec_refs.get(slice_v) {
+                let mut setup = Vec::new();
+                let v_expr = self.expr_of(vec_ref_v)?;
+                let v = self.bind_atom(&mut setup, v_expr).into_expr();
+                let helper = if self.is_host_utf16() {
+                    ShimHelper::HstrFromUtf16Lossy
+                } else {
+                    ShimHelper::BstrFromUtf16Lossy
+                };
+                let call = shim_call(
+                    helper,
+                    vec![
+                        jsast::member(v.clone(), "buf"),
+                        jsast::num(0),
+                        jsast::member(v, "len"),
+                    ],
+                );
+                let nstr = self.native_str_obj_from_expr(call, &mut setup);
+                return Ok(Some(Lowered::Value(setup, nstr)));
+            }
+            let mut setup = Vec::new();
+            let slice_expr = self.expr_of(*slice_v)?;
+            let sl = self.bind_atom(&mut setup, slice_expr).into_expr();
             let wf = shim_call(ShimHelper::HstrToWellFormed, vec![sl]);
             let call = if self.is_host_utf16() {
                 wf
@@ -1708,6 +1793,9 @@ impl JsCx<'_> {
             let nstr = self.native_str_obj_from_expr(call, &mut setup);
             return Ok(Some(Lowered::Value(setup, nstr)));
         }
+        let mut setup = Vec::new();
+        let slice_expr = self.expr_of(*slice_v)?;
+        let sl = self.bind_atom(&mut setup, slice_expr).into_expr();
         let helper = if self.is_host_utf16() {
             ShimHelper::HstrFromUtf16Lossy
         } else {
@@ -1958,6 +2046,312 @@ impl JsCx<'_> {
             return Ok(None);
         };
         Ok(Some((opt_ty, some_idx as u32, some_key)))
+    }
+
+    /// True when `EncodeUtf16` operations on `seed` may be lowered via the fast JS UTF-16
+    /// `{ chars: { s, i, e }, extra: 0 }` representation (`HostUtf16` region, `Utf16StrPlan`, or
+    /// any `native_string_enabled()` function where the `EncodeUtf16` equivalence class is strictly
+    /// local and every producer/consumer is intercepted).
+    fn can_intercept_encode_utf16(&self, seed: ValueId) -> bool {
+        if self.is_host_utf16() || (self.utf16_str_enabled() && !self.is_fat_str()) {
+            return true;
+        }
+        self.heap().native_string_enabled()
+            && !self.is_fat_str()
+            && self.encode_utf16_is_local_intercepted(seed)
+    }
+
+    fn direct_call_uses_flat_result(&self, callee: &mires_jir_ssa::repr::RCallee) -> bool {
+        if let mires_jir_ssa::repr::RCallee::Direct { item, .. } = callee {
+            self.abi_plan().is_some_and(|abi| {
+                abi.call_signature(*item)
+                    .is_some_and(|sig| sig.result.is_some())
+            })
+        } else {
+            false
+        }
+    }
+
+    /// Fail-closed per-function equivalence-class audit proving that every producer in `seed`'s
+    /// `EncodeUtf16` value/cell component is an intercepted `StrEncodeUtf16` call and every
+    /// consumer is one of the intercepted `EncodeUtf16*` / `Vec*EncodeUtf16` / no-op `Drop` ops
+    /// (never crossing function boundaries, fields, raw pointers, or unintercepted calls).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "iterative value/cell equivalence-class audit for local EncodeUtf16 interception"
+    )]
+    fn encode_utf16_is_local_intercepted(&self, seed: ValueId) -> bool {
+        use mires_jir_ssa::repr::{CellId, OpKind, Proj, RBlockId, RTerm, Root};
+        use mires_object::jir::semantic::{CallSemantic, CastKind, DropGlue};
+        use std::collections::BTreeSet;
+
+        let num_vals = self.func.values.len();
+        let num_cells = self.func.cells.len();
+        let mut def_site: Vec<Option<(RBlockId, usize)>> = vec![None; num_vals];
+        let mut uses: Vec<Vec<(RBlockId, usize)>> = vec![Vec::new(); num_vals];
+        let mut cell_uses: Vec<Vec<(RBlockId, usize)>> = vec![Vec::new(); num_cells];
+        for (bi, block) in self.func.blocks.iter().enumerate() {
+            let blk = RBlockId(bi as u32);
+            for (oi, op) in block.all_ops().enumerate() {
+                if let Some(res) = op.result {
+                    def_site[res.0 as usize] = Some((blk, oi));
+                }
+                op.kind.for_each_use(|v| uses[v.0 as usize].push((blk, oi)));
+                match &op.kind {
+                    OpKind::CellAlloc(c)
+                    | OpKind::CellLoad(c)
+                    | OpKind::CellStore { cell: c, .. }
+                    | OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::Drop {
+                        root: Root::Cell(c),
+                        ..
+                    } => {
+                        cell_uses[c.0 as usize].push((blk, oi));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut visited_vals: BTreeSet<ValueId> = BTreeSet::new();
+        let mut visited_cells: BTreeSet<CellId> = BTreeSet::new();
+        let mut val_queue: Vec<ValueId> = vec![seed];
+        let mut cell_queue: Vec<CellId> = Vec::new();
+        let mut saw_producer = false;
+
+        while !val_queue.is_empty() || !cell_queue.is_empty() {
+            while let Some(v) = val_queue.pop() {
+                if !visited_vals.insert(v) {
+                    continue;
+                }
+                let Ok(v_ty) = self.ty_of(v) else {
+                    return false;
+                };
+                let Ok(iter_ty) = self.peel_ref_pointee(v_ty) else {
+                    return false;
+                };
+                if self.encode_utf16_outer_keys(iter_ty).is_none() {
+                    return false;
+                }
+                // 1. Audit definition of `v`.
+                match def_site[v.0 as usize] {
+                    None => {
+                        if self.func.blocks[RBlockId(0)].params.contains(&v) {
+                            return false;
+                        }
+                        let Some((owner_bb, param_idx)) =
+                            self.func.blocks.iter().enumerate().find_map(|(bi, b)| {
+                                b.params
+                                    .iter()
+                                    .position(|&p| p == v)
+                                    .map(|idx| (RBlockId(bi as u32), idx))
+                            })
+                        else {
+                            return false;
+                        };
+                        let mut saw_in = false;
+                        for blk in &self.func.blocks {
+                            blk.term.for_each_target(|t| {
+                                if t.block == owner_bb {
+                                    if let Some(&arg) = t.args.get(param_idx) {
+                                        saw_in = true;
+                                        val_queue.push(arg);
+                                    }
+                                }
+                            });
+                        }
+                        if !saw_in {
+                            return false;
+                        }
+                    }
+                    Some((blk, oi)) => {
+                        let Some(op) = self.func.blocks[blk].all_ops().nth(oi) else {
+                            return false;
+                        };
+                        match &op.kind {
+                            OpKind::Copy(src) | OpKind::Move(src) => val_queue.push(*src),
+                            OpKind::Cast {
+                                kind: CastKind::Subtype,
+                                v: src,
+                                ..
+                            } => val_queue.push(*src),
+                            OpKind::CellLoad(c) => cell_queue.push(*c),
+                            OpKind::BorrowView { root, path, .. } => match root {
+                                Root::Cell(c) if path.is_empty() => cell_queue.push(*c),
+                                Root::Value(src)
+                                    if path.is_empty()
+                                        || matches!(path.as_slice(), [Proj::Deref]) =>
+                                {
+                                    val_queue.push(*src);
+                                }
+                                _ => return false,
+                            },
+                            OpKind::Call {
+                                callee,
+                                args,
+                                semantic: CallSemantic::Standard(StandardOperation::StrEncodeUtf16),
+                                ..
+                            } if args.len() == 1 && !self.direct_call_uses_flat_result(callee) => {
+                                saw_producer = true;
+                            }
+                            _ => return false,
+                        }
+                    }
+                }
+
+                // 2. Audit all terminator uses of `v`.
+                for blk in &self.func.blocks {
+                    match &blk.term {
+                        RTerm::Return(Some(rv)) if *rv == v => return false,
+                        RTerm::Throw(Some(tv)) if *tv == v => return false,
+                        RTerm::Switch { scrut, .. } if *scrut == v => return false,
+                        _ => {}
+                    }
+                    blk.term.for_each_target(|t| {
+                        for (idx, &arg) in t.args.iter().enumerate() {
+                            if arg == v {
+                                if let Some(&param) = self.func.blocks[t.block].params.get(idx) {
+                                    val_queue.push(param);
+                                }
+                            }
+                        }
+                    });
+                }
+
+                // 3. Audit all op uses of `v`.
+                for &(blk, oi) in &uses[v.0 as usize] {
+                    let Some(op) = self.func.blocks[blk].all_ops().nth(oi) else {
+                        return false;
+                    };
+                    match &op.kind {
+                        OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            ..
+                        } => {
+                            if let Some(res) = op.result {
+                                val_queue.push(res);
+                            }
+                        }
+                        OpKind::CellStore { cell, v: sv } if *sv == v => {
+                            cell_queue.push(*cell);
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(rv),
+                            path,
+                            ..
+                        } if *rv == v
+                            && (path.is_empty() || matches!(path.as_slice(), [Proj::Deref])) =>
+                        {
+                            if let Some(res) = op.result {
+                                val_queue.push(res);
+                            }
+                        }
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        } => {}
+                        OpKind::Call {
+                            callee,
+                            args,
+                            semantic: CallSemantic::Standard(std_op),
+                            ..
+                        } if !self.direct_call_uses_flat_result(callee) => match *std_op {
+                            StandardOperation::EncodeUtf16Next if args.as_slice() == [v] => {
+                                if let Some(res) = op.result {
+                                    if self.option_variants(res).ok().flatten().is_none() {
+                                        return false;
+                                    }
+                                }
+                            }
+                            StandardOperation::EncodeUtf16SizeHint if args.as_slice() == [v] => {
+                                if let Some(res) = op.result {
+                                    if self.size_hint_some_layout(res).ok().flatten().is_none() {
+                                        return false;
+                                    }
+                                }
+                            }
+                            StandardOperation::EncodeUtf16Count if args.as_slice() == [v] => {}
+                            StandardOperation::VecFromEncodeUtf16 if args.as_slice() == [v] => {
+                                let ok = op.result.is_some_and(|r| {
+                                    self.ty_of(r).is_ok_and(|vt| {
+                                        self.heap().is_native_vec_ty(self.table, vt)
+                                    })
+                                });
+                                if !ok {
+                                    return false;
+                                }
+                            }
+                            StandardOperation::VecExtendEncodeUtf16
+                                if args.len() == 2 && args[1] == v && args[0] != v =>
+                            {
+                                let ok = self
+                                    .ty_of(args[0])
+                                    .ok()
+                                    .and_then(|t| value::pointee_of(self.table, t))
+                                    .is_some_and(|vt| self.heap().is_native_vec_ty(self.table, vt));
+                                if !ok {
+                                    return false;
+                                }
+                            }
+                            _ => return false,
+                        },
+                        _ => return false,
+                    }
+                }
+            }
+
+            while let Some(c) = cell_queue.pop() {
+                if !visited_cells.insert(c) {
+                    continue;
+                }
+                if self
+                    .encode_utf16_outer_keys(self.func.cells[c].ty)
+                    .is_none()
+                {
+                    return false;
+                }
+                for &(blk, oi) in &cell_uses[c.0 as usize] {
+                    let Some(op) = self.func.blocks[blk].all_ops().nth(oi) else {
+                        return false;
+                    };
+                    match &op.kind {
+                        OpKind::CellAlloc(_) => {}
+                        OpKind::CellLoad(_) => {
+                            if let Some(res) = op.result {
+                                val_queue.push(res);
+                            }
+                        }
+                        OpKind::CellStore { v: sv, .. } => {
+                            val_queue.push(*sv);
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Cell(_),
+                            path,
+                            ..
+                        } if path.is_empty() => {
+                            if let Some(res) = op.result {
+                                val_queue.push(res);
+                            }
+                        }
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        } => {}
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        saw_producer
     }
 
     /// True if `iter_val` (returned by `StrEncodeUtf16`) is consumed solely by a single
@@ -4122,6 +4516,315 @@ mod tests {
             out.status.success(),
             "Node Unicode case const-folding test failed:\n{}",
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds synthetic Bytes-mode EncodeUtf16 local and escaping functions to verify unlock and fail-closed fallback"
+    )]
+    fn bytes_mode_local_encode_utf16_unlocks_and_escaping_fails_closed() {
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, RCallee, RTerm, Root};
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, DefinitionId, DropGlue, FnBody, ItemId,
+            Signature, StandardOperation,
+        };
+        use mires_object::jir::summary::ItemSummary;
+        use mires_object::jir::types::{
+            AdtKind, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, JsFacts, LayoutFacts,
+            NominalAbi, PinnedBoundary, StructMeta, TypeDescriptor, TypeId, TypeKind,
+            VariantDescriptor, WireEnumRepr,
+        };
+
+        let mut interns = Interns::default();
+        let sym_chars = interns.intern_str("chars");
+        let sym_extra = interns.intern_str("extra");
+        let sym_enc = interns.intern_str("core::str::iter::EncodeUtf16");
+        let sym_none = interns.intern_str("None");
+        let sym_some = interns.intern_str("Some");
+        let sym_f0 = interns.intern_str("$0");
+        let sym_str_enc = interns.intern_str("std_str_encode_utf16");
+        let sym_enc_next = interns.intern_str("std_encode_utf16_next");
+
+        let sized =
+            |sz: u64, al: u64| LayoutFacts::sized(sz, std::num::NonZeroU64::new(al).unwrap());
+        let t_u16 = TypeId(10);
+        let t_str = TypeId(11);
+        let t_ref_str = TypeId(12);
+        let t_enc = TypeId(13);
+        let t_mut_enc = TypeId(14);
+        let t_opt_u16 = TypeId(15);
+
+        interns.intern_type(TypeDescriptor {
+            id: t_u16,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16,
+            },
+            layout: sized(2, 2),
+            js: JsFacts::plain(t_u16),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_str),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_str,
+            },
+            layout: sized(16, 8),
+            js: JsFacts::plain(t_ref_str),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_enc,
+            name: Some(sym_enc),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 13,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_enc,
+                    fields: mires_object::index_vec::IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_chars),
+                            ty: t_ref_str,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_extra),
+                            ty: t_u16,
+                            offset: 16,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(24, 8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_enc)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_mut_enc,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: true,
+                pointee: t_enc,
+            },
+            layout: sized(8, 8),
+            js: JsFacts::plain(t_mut_enc),
+        });
+        let mut opt_u16_desc = TypeDescriptor {
+            id: t_opt_u16,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 15,
+                },
+                args: vec![t_u16],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: mires_object::index_vec::IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: sym_none,
+                            logical_discr: 0,
+                            fields: mires_object::index_vec::IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: sym_some,
+                            logical_discr: 1,
+                            fields: mires_object::index_vec::IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(sym_f0),
+                                    ty: t_u16,
+                                    offset: 0,
+                                },
+                            ]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: mires_object::jir::types::EnumMeta::default(),
+                },
+            },
+            layout: sized(4, 2),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_opt_u16)
+            },
+        };
+        opt_u16_desc.js.shape =
+            mires_object::jir::types::JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        interns.intern_type(opt_u16_desc);
+
+        let mk_call = |h: u64,
+                       sym: mires_object::jir::StrId,
+                       op: StandardOperation,
+                       args: Vec<ValueId>| OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: h,
+                    },
+                    instantiation: 0,
+                },
+                link_name: sym,
+            },
+            args,
+            semantic: CallSemantic::Standard(op),
+            track_caller: CallerLocation::None,
+        };
+
+        let lower_fn = |name: &str, escape_iter: bool| -> String {
+            let ret_ty = if escape_iter { t_enc } else { t_opt_u16 };
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: if escape_iter { 2 } else { 1 },
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_ref_str],
+                    result: ret_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: mires_object::jir::semantic::InlineHint::None,
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let s = b.param(t_ref_str, OriginId(0));
+            let it = b.op(
+                e,
+                mk_call(10, sym_str_enc, StandardOperation::StrEncodeUtf16, vec![s]),
+                t_enc,
+                OriginId(0),
+            );
+            let c_it = b.cell(t_enc, false, OriginId(0));
+            b.effect(e, OpKind::CellAlloc(c_it), OriginId(0));
+            b.effect(e, OpKind::CellStore { cell: c_it, v: it }, OriginId(0));
+            let r_it = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(c_it),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                t_mut_enc,
+                OriginId(0),
+            );
+            let next_v = b.op(
+                e,
+                mk_call(
+                    11,
+                    sym_enc_next,
+                    StandardOperation::EncodeUtf16Next,
+                    vec![r_it],
+                ),
+                t_opt_u16,
+                OriginId(0),
+            );
+            if escape_iter {
+                let loaded = b.op(e, OpKind::CellLoad(c_it), t_enc, OriginId(0));
+                b.terminate(e, RTerm::Return(Some(loaded)));
+            } else {
+                b.effect(
+                    e,
+                    OpKind::Drop {
+                        root: Root::Cell(c_it),
+                        path: Vec::new(),
+                        glue: DropGlue::None,
+                    },
+                    OriginId(0),
+                );
+                b.terminate(e, RTerm::Return(Some(next_v)));
+            }
+            let func = b.finish();
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: mires_object::index_vec::IndexVec::new(),
+                blocks: mires_object::index_vec::IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let js_name = crate::item::JsName::new(name.to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+            let opts = crate::opts::Opts::default()
+                .with_optimizer(crate::opts::OptimizerConfig::on())
+                .with_profile(Some(crate::opts::Profile::ReleaseSpeed));
+            let items = crate::lower::js::host::ItemIndex::new();
+            let vtables = crate::lower::js::unsize::VtableIndex::new();
+            let mut heap = crate::analysis::heap::HeapPlan::default()
+                .with_native_string(true)
+                .with_native_vec(true);
+            heap.set_utf16_str_enabled(false);
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func_probe(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
+        };
+
+        let js_local = lower_fn("local_enc", false);
+        assert!(
+            js_local.contains("charCodeAt")
+                && !js_local.contains("std_str_encode_utf16")
+                && !js_local.contains("std_encode_utf16_next"),
+            "Bytes mode local EncodeUtf16 must unlock charCodeAt lowering:\n{js_local}"
+        );
+        let js_escape = lower_fn("escape_enc", true);
+        assert!(
+            js_escape.contains("std_str_encode_utf16")
+                && js_escape.contains("std_encode_utf16_next"),
+            "Bytes mode escaping EncodeUtf16 MUST fail closed to Rust fallback:\n{js_escape}"
         );
     }
 }

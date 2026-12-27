@@ -345,6 +345,35 @@ pub(super) fn is_host_opaque_boundary(desc: &TypeDescriptor) -> bool {
             && desc.js.transparent.is_some())
 }
 
+/// Whether `item` is a non-exported, compiler-lowered JS codec/marshal body
+/// (`#[derive(ToJs, FromJs)]` or `mires.export.{tojs,fromjs}.v1`) whose entire JS body is
+/// synthesized directly by `export_boundary` from the active `TypeTable`.
+///
+/// Such items always convert `BoundaryKind::Option` via `option_rust_to_js` / `option_js_to_rust`
+/// (`enum_variant_test` / `value::enum_value`), so seeding `EXPORTED` without `HOST_BOUNDARY`
+/// keeps containing structs/newtypes/other enums pinned while letting internal `Option<T>` still
+/// specialize to `NullNiche` / `ZeroNicheU32`.
+#[inline]
+pub(super) fn is_compiler_codec_only_item(
+    item: &LinkItem,
+    body: &Body,
+    item_is_offered: bool,
+) -> bool {
+    item_is_offered
+        && !item.linkage.is_exported()
+        && item.kind != ItemKind::Import
+        && item.dts.is_none()
+        && matches!(
+            body.semantic(),
+            Some(
+                BodySemantic::JsCodecToJs
+                    | BodySemantic::JsCodecFromJs
+                    | BodySemantic::JsMarshalToJs
+                    | BodySemantic::JsMarshalFromJs
+            )
+        )
+}
+
 /// Propagates `seeds` transitively across `global_types` AND `fn_sig_edges`, populating both
 /// `audit.flags` and `audit.closure_done` identically to ThinLTO `propagate_closure_seeds_dense`.
 pub(super) fn propagate_closure_seeds(
@@ -873,6 +902,10 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
 
         // 2. Exported / imported / DTS-bearing / async export-out items cross the JS boundary.
         let item_is_offered = self.ctx.offered_set.contains(item.name.as_str());
+        if is_compiler_codec_only_item(item, body, item_is_offered) {
+            self.seed_signature_closure(body, TypeEscapeFlags::EXPORTED, interns);
+            return;
+        }
         if is_js_boundary_item(item) {
             self.walk_signature_exported(body, interns);
         } else if !item_is_offered {

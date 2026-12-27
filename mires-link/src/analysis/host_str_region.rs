@@ -112,7 +112,29 @@ fn is_shared_string_ref(table: &TypeTable, ty: TypeId) -> bool {
     )
 }
 
-/// Whether `ty` is `core::str::iter::EncodeUtf16<'_>` (or a reference to it).
+/// If `ty` (after peeling transparent wrappers) is `core::str::iter::EncodeUtf16<'_>`, returns
+/// its `chars` field `TypeId`.
+fn encode_utf16_chars_field_ty(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<TypeId> {
+    let cur = table.peeled(ty);
+    match table.get(cur).map(|d| &d.kind) {
+        Some(TypeKind::Adt {
+            kind: AdtKind::Struct { name, fields, .. },
+            ..
+        }) if interns.str(*name) == Some("EncodeUtf16")
+            && fields
+                .iter()
+                .any(|f| value::key_name(interns, f.key).as_deref() == Some("extra")) =>
+        {
+            fields
+                .iter()
+                .find(|f| value::key_name(interns, f.key).as_deref() == Some("chars"))
+                .map(|f| f.ty)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `ty` is `core::str::iter::EncodeUtf16<'_>` (or a reference/pointer to it).
 fn is_encode_utf16_ty(table: &TypeTable, interns: &Interns, ty: TypeId) -> bool {
     let mut cur = table.peeled(ty);
     if let Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) =
@@ -120,21 +142,119 @@ fn is_encode_utf16_ty(table: &TypeTable, interns: &Interns, ty: TypeId) -> bool 
     {
         cur = table.peeled(*pointee);
     }
-    match table.get(cur).map(|d| &d.kind) {
-        Some(TypeKind::Adt {
-            kind: AdtKind::Struct { name, fields, .. },
-            ..
-        }) => {
-            interns.str(*name) == Some("EncodeUtf16")
-                && fields
-                    .iter()
-                    .any(|f| value::key_name(interns, f.key).as_deref() == Some("chars"))
-                && fields
-                    .iter()
-                    .any(|f| value::key_name(interns, f.key).as_deref() == Some("extra"))
+    encode_utf16_chars_field_ty(table, interns, cur).is_some()
+}
+
+/// Whether `ty` transitively contains `core::str::iter::EncodeUtf16<'_>`.
+fn ty_contains_encode_utf16(table: &TypeTable, interns: &Interns, ty: TypeId) -> bool {
+    fn walk(table: &TypeTable, interns: &Interns, ty: TypeId, seen: &mut BTreeSet<TypeId>) -> bool {
+        let peeled = table.peeled(ty);
+        if !seen.insert(peeled) {
+            return false;
         }
-        _ => false,
+        if encode_utf16_chars_field_ty(table, interns, peeled).is_some() {
+            return true;
+        }
+        let Some(desc) = table.get(peeled) else {
+            return false;
+        };
+        match &desc.kind {
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                walk(table, interns, *pointee, seen)
+            }
+            TypeKind::Tuple(elems) => elems.iter().any(|e| walk(table, interns, *e, seen)),
+            TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+                walk(table, interns, *element, seen)
+            }
+            TypeKind::Adt { args, kind, .. } => {
+                args.iter().any(|a| walk(table, interns, *a, seen))
+                    || match kind {
+                        AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                            fields.iter().any(|f| walk(table, interns, f.ty, seen))
+                        }
+                        AdtKind::Enum { variants, .. } => variants
+                            .iter()
+                            .any(|v| v.fields.iter().any(|f| walk(table, interns, f.ty, seen))),
+                        AdtKind::Opaque => false,
+                    }
+            }
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                upvars.iter().any(|u| walk(table, interns, *u, seen))
+            }
+            TypeKind::Coroutine(coro) => coro
+                .upvars
+                .iter()
+                .copied()
+                .chain(coro.saved_locals.iter().map(|s| s.ty))
+                .any(|u| walk(table, interns, u, seen)),
+            _ => false,
+        }
     }
+    walk(table, interns, ty, &mut BTreeSet::new())
+}
+
+/// Whether `ty` carrying `EncodeUtf16` cannot be flattened into its Rust fields by `abi_flat`
+/// when `EncodeUtf16` is not in `abi_opaque_types`:
+/// - `&EncodeUtf16` / `&mut EncodeUtf16` only require `chars` to be indirect (`flat_shape` rejects
+///   indirect fields, and `recursive_shape` never runs on references);
+/// - by-value `EncodeUtf16` (or aggregates containing it) require `chars` to be both indirect and
+///   transparent (`product_node_with_opaque` rejects `transparent.is_some()`).
+fn encode_utf16_sig_ty_is_abi_safe(table: &TypeTable, interns: &Interns, ty: TypeId) -> bool {
+    fn walk(
+        table: &TypeTable,
+        interns: &Interns,
+        ty: TypeId,
+        under_ref: bool,
+        seen: &mut BTreeSet<(TypeId, bool)>,
+    ) -> bool {
+        let peeled = table.peeled(ty);
+        if !seen.insert((peeled, under_ref)) {
+            return true;
+        }
+        if let Some(chars_ty) = encode_utf16_chars_field_ty(table, interns, peeled) {
+            let Some(chars_desc) = table.get(chars_ty) else {
+                return false;
+            };
+            return chars_desc.js.is_indirect && (under_ref || chars_desc.js.transparent.is_some());
+        }
+        let Some(desc) = table.get(peeled) else {
+            return true;
+        };
+        match &desc.kind {
+            TypeKind::Reference { pointee, .. } => walk(table, interns, *pointee, true, seen),
+            TypeKind::RawPointer { pointee, .. } => {
+                !ty_contains_encode_utf16(table, interns, *pointee)
+            }
+            TypeKind::Tuple(elems) => elems
+                .iter()
+                .all(|e| walk(table, interns, *e, under_ref, seen)),
+            TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+                walk(table, interns, *element, under_ref, seen)
+            }
+            TypeKind::Adt { kind, .. } => match kind {
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => fields
+                    .iter()
+                    .all(|f| walk(table, interns, f.ty, under_ref, seen)),
+                AdtKind::Enum { variants, .. } => variants.iter().all(|v| {
+                    v.fields
+                        .iter()
+                        .all(|f| walk(table, interns, f.ty, under_ref, seen))
+                }),
+                AdtKind::Opaque => true,
+            },
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => upvars
+                .iter()
+                .all(|u| walk(table, interns, *u, under_ref, seen)),
+            TypeKind::Coroutine(coro) => coro
+                .upvars
+                .iter()
+                .copied()
+                .chain(coro.saved_locals.iter().map(|s| s.ty))
+                .all(|u| walk(table, interns, u, under_ref, seen)),
+            _ => true,
+        }
+    }
+    walk(table, interns, ty, false, &mut BTreeSet::new())
 }
 
 /// Whether `ty` is `core::str::iter::Chars<'_>` (or a reference to it).
@@ -304,6 +424,7 @@ pub(crate) fn func_has_host_win_or_non_bridgeable_str_sig(func: &Func, interns: 
                                 | StandardOperation::StrToUppercase
                                 | StandardOperation::StrFromUtf16
                                 | StandardOperation::StrFromUtf16Lossy
+                                | StandardOperation::StrEncodeUtf16
                                 | StandardOperation::VecFromEncodeUtf16
                                 | StandardOperation::VecExtendEncodeUtf16
                                 | StandardOperation::StrReplace
@@ -1437,13 +1558,18 @@ fn cast_requires_bytes(types: &TypeTable, kind: CastKind, from: TypeId, to: Type
 /// callees outlined when their fallback bodies will run directly.
 pub(crate) fn func_locally_requires_bytes(func: &Func, interns: &Interns) -> bool {
     let types = &interns.types;
-    if is_encode_utf16_ty(types, interns, func.sig.result)
-        || is_str_chars_ty(types, interns, func.sig.result)
+    if is_str_chars_ty(types, interns, func.sig.result)
         || func
             .sig
             .arguments
             .iter()
-            .any(|&t| is_encode_utf16_ty(types, interns, t) || is_str_chars_ty(types, interns, t))
+            .any(|&t| is_str_chars_ty(types, interns, t))
+        || (ty_contains_encode_utf16(types, interns, func.sig.result)
+            && !encode_utf16_sig_ty_is_abi_safe(types, interns, func.sig.result))
+        || func.sig.arguments.iter().any(|&t| {
+            ty_contains_encode_utf16(types, interns, t)
+                && !encode_utf16_sig_ty_is_abi_safe(types, interns, t)
+        })
     {
         return true;
     }
@@ -1451,7 +1577,11 @@ pub(crate) fn func_locally_requires_bytes(func: &Func, interns: &Interns) -> boo
         for op in block.all_ops() {
             match &op.kind {
                 OpKind::Cast { kind, from, to, .. } => {
-                    if cast_requires_bytes(types, *kind, *from, *to) {
+                    if cast_requires_bytes(types, *kind, *from, *to)
+                        || (!matches!(kind, CastKind::Subtype)
+                            && (ty_contains_encode_utf16(types, interns, *from)
+                                || ty_contains_encode_utf16(types, interns, *to)))
+                    {
                         return true;
                     }
                 }
@@ -1584,10 +1714,10 @@ fn sig_carries_js_str(item: &LinkItem) -> bool {
         .zip(item.jir.interns())
         .is_some_and(|(sig, ci)| {
             ty_carries_js_str(&ci.types, sig.result)
-                || sig
-                    .arguments
-                    .iter()
-                    .any(|&a| ty_carries_js_str(&ci.types, a))
+                || ty_contains_encode_utf16(&ci.types, ci, sig.result)
+                || sig.arguments.iter().any(|&a| {
+                    ty_carries_js_str(&ci.types, a) || ty_contains_encode_utf16(&ci.types, ci, a)
+                })
         })
 }
 
@@ -1622,6 +1752,40 @@ impl FuncScanCx<'_> {
         result: Option<ValueId>,
         scan: &mut FuncScan,
     ) {
+        if args
+            .iter()
+            .any(|&a| ty_contains_encode_utf16(self.types, self.interns, self.func.values[a].ty))
+            || result.is_some_and(|r| {
+                ty_contains_encode_utf16(self.types, self.interns, self.func.values[r].ty)
+            })
+        {
+            scan.requires_bytes = true;
+        }
+        // Couple `OpaqueToJs`/`OpaqueFromJs`/`RawToJs`/`RawFromJs` transfers of string-carrying
+        // types across functions (e.g., `Callback<String>` / `Callback<&str>` emit vs handler) so
+        // producer and consumer always agree on `StrWireRepr`.
+        if let HostPayload::Marker { section, .. } = payload {
+            if matches!(
+                self.interns.str(*section),
+                Some(
+                    "mires.host.opaquetojs"
+                        | "mires.host.opaquefromjs"
+                        | "mires.host.rawtojs"
+                        | "mires.host.rawfromjs"
+                )
+            ) {
+                for ty in args
+                    .iter()
+                    .map(|&a| self.func.values[a].ty)
+                    .chain(result.map(|r| self.func.values[r].ty))
+                {
+                    if ty_carries_js_str(self.types, ty) {
+                        scan.str_repr_types.insert(ty);
+                        scan.str_repr_types.insert(self.types.peeled(ty));
+                    }
+                }
+            }
+        }
         for (_, helper) in payload.helpers() {
             if let Some(hname) = self.interns.str(helper.link_name) {
                 scan.coupled_items.insert(JsName::new(hname.to_owned()));
@@ -1681,9 +1845,9 @@ impl FuncScanCx<'_> {
     ) {
         let touches_encode_u16 = args
             .iter()
-            .any(|&a| is_encode_utf16_ty(self.types, self.interns, self.func.values[a].ty))
+            .any(|&a| ty_contains_encode_utf16(self.types, self.interns, self.func.values[a].ty))
             || op.result.is_some_and(|r| {
-                is_encode_utf16_ty(self.types, self.interns, self.func.values[r].ty)
+                ty_contains_encode_utf16(self.types, self.interns, self.func.values[r].ty)
             });
         let is_known_encode_op = matches!(
             semantic,
@@ -1699,8 +1863,25 @@ impl FuncScanCx<'_> {
             semantic,
             CallSemantic::Standard(std_op) if is_str_chars_op(*std_op)
         );
-        if (touches_encode_u16 && !is_known_encode_op) || (touches_chars && !is_known_chars_op) {
+        if touches_chars && !is_known_chars_op {
             scan.requires_bytes = true;
+        }
+        if touches_encode_u16 && !is_known_encode_op {
+            let direct_abi_safe = matches!(callee, RCallee::Direct { .. })
+                && !matches!(semantic, CallSemantic::Host(_))
+                && args
+                    .iter()
+                    .map(|&a| self.func.values[a].ty)
+                    .chain(op.result.map(|r| self.func.values[r].ty))
+                    .all(|ty| {
+                        !ty_contains_encode_utf16(self.types, self.interns, ty)
+                            || encode_utf16_sig_ty_is_abi_safe(self.types, self.interns, ty)
+                    });
+            if !direct_abi_safe {
+                scan.requires_bytes = true;
+            } else {
+                scan.str_presence.mark_real();
+            }
         }
 
         match callee {
@@ -1732,6 +1913,7 @@ impl FuncScanCx<'_> {
                             | StandardOperation::StrToUppercase
                             | StandardOperation::StrFromUtf16
                             | StandardOperation::StrFromUtf16Lossy
+                            | StandardOperation::StrEncodeUtf16
                             | StandardOperation::VecFromEncodeUtf16
                             | StandardOperation::VecExtendEncodeUtf16
                             | StandardOperation::StrReplace
@@ -1771,6 +1953,10 @@ impl FuncScanCx<'_> {
                         scan.str_presence.mark_erased();
                     }
                     if self.repr_bodies.contains_key(&cname) {
+                        if touches_encode_u16 {
+                            scan.requires_bytes = true;
+                            return;
+                        }
                         if args.len() == 1 && is_rc_from_box_str(target_item) {
                             // Direct 1-arg calls to committed `rcfree` `RcFromBox(Box<str>)` lower
                             // inline via `__rt.fstr_out` under `HostUtf16` and `__rt.bstr_of` under
@@ -1894,7 +2080,11 @@ impl FuncScanCx<'_> {
                 }
             }
             _ => {
-                if cast_requires_bytes(self.types, kind, from, to) {
+                if cast_requires_bytes(self.types, kind, from, to)
+                    || (!matches!(kind, CastKind::Subtype)
+                        && (ty_contains_encode_utf16(self.types, self.interns, from)
+                            || ty_contains_encode_utf16(self.types, self.interns, to)))
+                {
                     scan.requires_bytes = true;
                     let from_is_fn = matches!(
                         self.types.get(self.types.peeled(from)).map(|d| &d.kind),
@@ -2092,7 +2282,12 @@ impl FuncScanCx<'_> {
                     iname,
                     "needs_drop" | "size_of" | "align_of" | "min_align_of"
                 );
-                if !harmless && self.call_carries_js_str(args, op.result) {
+                let intr_touches_encode = args.iter().any(|&a| {
+                    ty_contains_encode_utf16(self.types, self.interns, self.func.values[a].ty)
+                }) || op.result.is_some_and(|r| {
+                    ty_contains_encode_utf16(self.types, self.interns, self.func.values[r].ty)
+                });
+                if !harmless && (self.call_carries_js_str(args, op.result) || intr_touches_encode) {
                     scan.requires_bytes = true;
                 }
             }
@@ -2150,7 +2345,9 @@ fn scan_func(
     };
     let types = &interns.types;
 
-    // Exported JS functions with string params/returns directly benefit from HostUtf16.
+    // Exported JS functions with string params/returns directly benefit from HostUtf16, while
+    // exported signatures exposing `EncodeUtf16` must stay in `Bytes` (host cannot see our custom
+    // iterator layout).
     if item.linkage.is_exported() {
         let sig_has_str = ty_carries_js_str(types, func.sig.result)
             || func
@@ -2162,18 +2359,41 @@ fn scan_func(
             scan.str_presence.mark_erased();
             scan.has_host_win = true;
         }
+        if ty_contains_encode_utf16(types, interns, func.sig.result)
+            || func
+                .sig
+                .arguments
+                .iter()
+                .any(|&t| ty_contains_encode_utf16(types, interns, t))
+        {
+            scan.requires_bytes = true;
+        }
     }
-    // Functions taking or returning `EncodeUtf16` or `Chars` cannot use HostUtf16's custom
-    // iterator layout across arbitrary boundaries.
-    if is_encode_utf16_ty(types, interns, func.sig.result)
-        || is_str_chars_ty(types, interns, func.sig.result)
+    // Functions taking or returning `Chars` stay in `Bytes`; `EncodeUtf16` is allowed across
+    // direct Rust calls within `HostUtf16` as long as its signature is ABI-safe (cannot be
+    // flattened into Rust fields by `abi_flat`) and all callers/callees agree on `StrWireRepr`.
+    if is_str_chars_ty(types, interns, func.sig.result)
         || func
             .sig
             .arguments
             .iter()
-            .any(|&t| is_encode_utf16_ty(types, interns, t) || is_str_chars_ty(types, interns, t))
+            .any(|&t| is_str_chars_ty(types, interns, t))
     {
         scan.requires_bytes = true;
+    }
+    for &sig_ty in func
+        .sig
+        .arguments
+        .iter()
+        .chain(std::iter::once(&func.sig.result))
+    {
+        if ty_contains_encode_utf16(types, interns, sig_ty) {
+            if !encode_utf16_sig_ty_is_abi_safe(types, interns, sig_ty) {
+                scan.requires_bytes = true;
+            } else {
+                scan.str_presence.mark_real();
+            }
+        }
     }
 
     if func.sig.abi.caller_location
@@ -2187,14 +2407,14 @@ fn scan_func(
         scan.str_presence.mark_real();
     }
     for v in func.values.iter() {
-        if ty_contains_real_str(types, v.ty) {
+        if ty_contains_real_str(types, v.ty) || ty_contains_encode_utf16(types, interns, v.ty) {
             scan.str_presence.mark_real();
         } else if ty_carries_js_str(types, v.ty) {
             scan.str_presence.mark_erased();
         }
     }
     for c in func.cells.iter() {
-        if ty_contains_real_str(types, c.ty) {
+        if ty_contains_real_str(types, c.ty) || ty_contains_encode_utf16(types, interns, c.ty) {
             scan.str_presence.mark_real();
         } else if ty_carries_js_str(types, c.ty) {
             scan.str_presence.mark_erased();
@@ -2294,7 +2514,13 @@ impl RegionFixpointCx<'_> {
         }
         let mut params = Vec::with_capacity(sig.arguments.len());
         for &arg_ty in &sig.arguments {
+            if ty_contains_encode_utf16(types, interns, arg_ty) {
+                return None;
+            }
             params.push(bridge_kind_for_ty(types, arg_ty)?);
+        }
+        if ty_contains_encode_utf16(types, interns, sig.result) {
+            return None;
         }
         let result = bridge_kind_for_ty(types, sig.result)?;
         Some(HostToBytesAdapter {
@@ -2311,10 +2537,11 @@ impl RegionFixpointCx<'_> {
             .is_some_and(|(sig, ci)| {
                 sig.abi.caller_location
                     || ty_carries_js_str(&ci.types, sig.result)
-                    || sig
-                        .arguments
-                        .iter()
-                        .any(|&a| ty_carries_js_str(&ci.types, a))
+                    || ty_contains_encode_utf16(&ci.types, ci, sig.result)
+                    || sig.arguments.iter().any(|&a| {
+                        ty_carries_js_str(&ci.types, a)
+                            || ty_contains_encode_utf16(&ci.types, ci, a)
+                    })
             })
     }
 
@@ -5828,6 +6055,325 @@ mod tests {
             matches!(indirect_region, HostStrRegion::Disabled)
                 || matches!(&indirect_region, HostStrRegion::Partitioned(a) if !a.host_items.contains(&n_caller)),
             "indirect fn-ptr to RcFromBox(Box<str>) must fail closed to Bytes, got {indirect_region:?}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs synthetic EncodeUtf16/Chars types and helper funcs to test HostUtf16 region and Field fail-closed fallback"
+    )]
+    fn encode_utf16_stays_in_host_utf16_for_abi_safe_direct_calls_and_fails_closed_on_field_access()
+    {
+        let mut interns = Interns::default();
+        let sym_chars = interns.intern_str("chars");
+        let sym_extra = interns.intern_str("extra");
+        let sym_iter = interns.intern_str("iter");
+        let sym_enc_name = interns.intern_str("EncodeUtf16");
+        let sym_chars_name = interns.intern_str("Chars");
+        let sym_str_enc = interns.intern_str("std_str_encode_utf16");
+        let sym_enc_next = interns.intern_str("std_encode_utf16_next");
+        let sym_helper = interns.intern_str("helper_step");
+
+        let t_u16 = TypeId(10);
+        interns.intern_type(TypeDescriptor {
+            id: t_u16,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W16,
+            },
+            layout: LayoutFacts::sized(2, std::num::NonZeroU64::new(2).unwrap()),
+            js: JsFacts::plain(t_u16),
+        });
+        let t_str = TypeId(11);
+        interns.intern_type(TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_str),
+        });
+        let t_ref_str = TypeId(12);
+        interns.intern_type(TypeDescriptor {
+            id: t_ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_str,
+            },
+            layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(8).unwrap()),
+            js: JsFacts::plain(t_ref_str),
+        });
+        let t_chars = TypeId(13);
+        let mut chars_desc = TypeDescriptor {
+            id: t_chars,
+            name: Some(sym_chars_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 13,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_chars_name,
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(sym_iter),
+                        ty: t_ref_str,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                transparent: Some(mires_object::jir::types::TransparentField {
+                    field: mires_object::jir::types::FieldIdx(0),
+                    ty: t_ref_str,
+                }),
+                peeled: t_chars,
+                ..JsFacts::plain(t_chars)
+            },
+        };
+        chars_desc.js.needs_clone = true;
+        interns.intern_type(chars_desc);
+
+        let t_enc = TypeId(14);
+        interns.intern_type(TypeDescriptor {
+            id: t_enc,
+            name: Some(sym_enc_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 14,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_enc_name,
+                    fields: mires_object::index_vec::IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_chars),
+                            ty: t_chars,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(sym_extra),
+                            ty: t_u16,
+                            offset: 16,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_enc)
+            },
+        });
+        let t_mut_enc = TypeId(15);
+        interns.intern_type(TypeDescriptor {
+            id: t_mut_enc,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: true,
+                pointee: t_enc,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+            js: JsFacts::plain(t_mut_enc),
+        });
+        let t_opt_u16 = TypeId(16);
+        interns.intern_type(TypeDescriptor {
+            id: t_opt_u16,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(t_opt_u16),
+        });
+
+        let shared = Arc::new(interns);
+        let mk_id = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: h,
+            },
+            instantiation: u128::from(h),
+        };
+        let root_id = mk_id(1);
+        let helper_id = mk_id(2);
+        let enc_call_id = mk_id(3);
+        let next_call_id = mk_id(4);
+
+        let helper_sig = Signature {
+            arguments: vec![t_mut_enc],
+            result: t_opt_u16,
+            abi: AbiSignature::default(),
+        };
+        let helper_ok = {
+            let mut b = FuncBuilder::new(helper_id, helper_sig.clone());
+            let p_it = b.param(t_mut_enc, OriginId(0));
+            let step = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: next_call_id,
+                        link_name: sym_enc_next,
+                    },
+                    args: vec![p_it],
+                    semantic: CallSemantic::Standard(StandardOperation::EncodeUtf16Next),
+                    track_caller: CallerLocation::None,
+                },
+                t_opt_u16,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(step)));
+            b.finish()
+        };
+        let root_sig = Signature {
+            arguments: vec![t_ref_str],
+            result: t_opt_u16,
+            abi: AbiSignature::default(),
+        };
+        let root_func = {
+            let mut b = FuncBuilder::new(root_id, root_sig.clone());
+            let p_s = b.param(t_ref_str, OriginId(0));
+            let it = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: enc_call_id,
+                        link_name: sym_str_enc,
+                    },
+                    args: vec![p_s],
+                    semantic: CallSemantic::Standard(StandardOperation::StrEncodeUtf16),
+                    track_caller: CallerLocation::None,
+                },
+                t_enc,
+                OriginId(0),
+            );
+            let c_it = b.cell(t_enc, false, OriginId(0));
+            b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(c_it), OriginId(0));
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::CellStore { cell: c_it, v: it },
+                OriginId(0),
+            );
+            let r_it = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Cell(c_it),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                t_mut_enc,
+                OriginId(0),
+            );
+            let out = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: helper_id,
+                        link_name: sym_helper,
+                    },
+                    args: vec![r_it],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::None,
+                },
+                t_opt_u16,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+            b.finish()
+        };
+
+        let n_root = JsName::new("exp_root".to_owned());
+        let n_helper = JsName::new("helper_step".to_owned());
+        let table = BTreeMap::from([
+            (
+                n_root.clone(),
+                mk_test_str_link_item("exp_root", root_id, root_sig, &shared, true),
+            ),
+            (
+                n_helper.clone(),
+                mk_test_str_link_item("helper_step", helper_id, helper_sig.clone(), &shared, false),
+            ),
+        ]);
+        let funcs_ok = BTreeMap::from([
+            (n_root.clone(), Ok(&root_func)),
+            (n_helper.clone(), Ok(&helper_ok)),
+        ]);
+        let ok_region = compute_host_str_region(HostStrRegionInput {
+            table: &table,
+            funcs: &funcs_ok,
+            repr_bodies: &BTreeMap::new(),
+            item_index: &ItemIndex::new(),
+            drop_glue: &DropGlueIndex::new(),
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            string_capacity_observed: false,
+        });
+        assert!(
+            matches!(ok_region, HostStrRegion::WholeProgram)
+                || matches!(&ok_region, HostStrRegion::Partitioned(a)
+                    if a.host_items.contains(&n_root) && a.host_items.contains(&n_helper)),
+            "ABI-safe EncodeUtf16 + EncodeUtf16Next helper must stay HostUtf16, got {ok_region:?}"
+        );
+
+        // Direct `OpKind::Field` access on `EncodeUtf16` inside `helper_step` must fail closed
+        // for both `helper_step` and its coupled caller `exp_root`.
+        let helper_bad = {
+            let mut b = FuncBuilder::new(helper_id, helper_sig);
+            let p_it = b.param(t_mut_enc, OriginId(0));
+            let d_it = b.op(FuncBuilder::ENTRY, OpKind::Deref(p_it), t_enc, OriginId(0));
+            let _extra = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Field {
+                    base: d_it,
+                    variant: None,
+                    field: 1,
+                },
+                t_u16,
+                OriginId(0),
+            );
+            let zero = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: mires_object::jir::types::IntWidth::W32,
+                }),
+                t_opt_u16,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(zero)));
+            b.finish()
+        };
+        let funcs_bad = BTreeMap::from([
+            (n_root.clone(), Ok(&root_func)),
+            (n_helper.clone(), Ok(&helper_bad)),
+        ]);
+        let bad_region = compute_host_str_region(HostStrRegionInput {
+            table: &table,
+            funcs: &funcs_bad,
+            repr_bodies: &BTreeMap::new(),
+            item_index: &ItemIndex::new(),
+            drop_glue: &DropGlueIndex::new(),
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            string_capacity_observed: false,
+        });
+        assert!(
+            matches!(bad_region, HostStrRegion::Disabled)
+                || matches!(&bad_region, HostStrRegion::Partitioned(a)
+                    if !a.host_items.contains(&n_root) && !a.host_items.contains(&n_helper)),
+            "direct Field access on EncodeUtf16 must fail closed to Bytes, got {bad_region:?}"
         );
     }
 }

@@ -185,7 +185,9 @@ pub(super) struct ImportThresholds {
     pub(super) cleanup_sole_caller_max_bytes: u64,
     pub(super) cleanup_general_max_bytes: u64,
     pub(super) drop_glue_max_bytes: u64,
+    pub(super) deep_hop_small_max_bytes: u64,
     pub(super) max_imports_per_partition: usize,
+    pub(super) max_deep_hop_imports_per_partition: usize,
 }
 
 impl ImportThresholds {
@@ -202,7 +204,9 @@ impl ImportThresholds {
         cleanup_sole_caller_max_bytes: 2_048,
         cleanup_general_max_bytes: 256,
         drop_glue_max_bytes: 768,
+        deep_hop_small_max_bytes: 512,
         max_imports_per_partition: 1_024,
+        max_deep_hop_imports_per_partition: 256,
     };
 
     const COMPACT: Self = Self {
@@ -218,11 +222,14 @@ impl ImportThresholds {
         cleanup_sole_caller_max_bytes: IMPORT_CLEANUP_SMALL_MAX_BYTES,
         cleanup_general_max_bytes: IMPORT_CLEANUP_SMALL_MAX_BYTES,
         drop_glue_max_bytes: IMPORT_CLEANUP_SMALL_MAX_BYTES,
+        deep_hop_small_max_bytes: 256,
         max_imports_per_partition: 256,
+        max_deep_hop_imports_per_partition: 64,
     };
 
     const SIZE: Self = Self {
         max_imports_per_partition: 192,
+        max_deep_hop_imports_per_partition: 48,
         ..Self::COMPACT
     };
 
@@ -236,7 +243,12 @@ impl ImportThresholds {
 }
 
 pub(super) const IMPORT_CLEANUP_SMALL_MAX_BYTES: u64 = 128;
-pub(super) const MAX_IMPORT_HOPS: u8 = 3;
+/// Initial BFS hops using full cross-partition import thresholds (`hop` in `0..BASE_IMPORT_HOPS`).
+pub(super) const BASE_IMPORT_HOPS: u8 = 3;
+/// Total BFS import hops (`hop` in `0..MAX_IMPORT_HOPS`), extending hops `3..6` for compact,
+/// `#[inline]`, sole-caller, and loop-nested callees (e.g. multi-layer iterator adapters and
+/// leaf predicate closures) under a dedicated deep-hop budget cap.
+pub(super) const MAX_IMPORT_HOPS: u8 = 6;
 
 /// Per-partition narrow slice of [`ThinLtoPlan`] whose `full_key` keys the Stage 2 disk cache.
 ///

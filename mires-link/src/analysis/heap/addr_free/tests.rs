@@ -3857,3 +3857,1447 @@ fn host_intrinsic_addr_free_allows_map_and_predicates_and_fails_closed() {
         "HostPayload::Block must fail closed"
     );
 }
+
+#[test]
+fn field_sensitive_wrapped_agg_heap_boundary_and_format_argument_display() {
+    use mires_jir_ssa::repr::FuncBuilder;
+    use mires_object::jir::semantic::StandardOperation;
+    use mires_object::jir::types::{
+        EnumTagLayout, HeapAllocator, SigAbi, SigDescriptor, StructCandidate, VariantDescriptor,
+    };
+
+    const CORE_CRATE: u64 = 1;
+    const USER_CRATE: u64 = 9;
+    let std_crate_ids: BTreeSet<u64> = [CORE_CRATE].into_iter().collect();
+
+    let mut interns = Interns::new();
+    let s_schema = interns.intern_str("Schema");
+    let s_obj = interns.intern_str("ObjectDef");
+    let s_node = interns.intern_str("OwnedNode");
+    let s_ctx = interns.intern_str("Ctx");
+    let s_rc = interns.intern_str("Rc");
+    let s_box = interns.intern_str("Box");
+    let s_vec = interns.intern_str("Vec");
+    let s_str_ty = interns.intern_str("String");
+    let s_frag = interns.intern_str("Fragment");
+    let s_bad_frag = interns.intern_str("BadFragment");
+    let s_placeholder = interns.intern_str("Placeholder");
+    let s_count = interns.intern_str("Count");
+    let s_value = interns.intern_str("value");
+    let s_formatter = interns.intern_str("formatter");
+    let s_f0 = interns.intern_str("f0");
+    let s_f1 = interns.intern_str("f1");
+    let s_f2 = interns.intern_str("f2");
+    let s_f3 = interns.intern_str("f3");
+    let s_ptr = interns.intern_str("ptr");
+    let s_frag_fmt = interns.intern_str("frag_fmt");
+    let s_bad_fmt = interns.intern_str("bad_fmt");
+    let s_arg_new_ok = interns.intern_str("arg_new_display_ok");
+    let s_arg_new_bad = interns.intern_str("arg_new_display_bad");
+    let s_rc_deref = interns.intern_str("rc_deref");
+    let s_vec_len = interns.intern_str("vec_len");
+    let s_write_fmt = interns.intern_str("string_write_fmt");
+    let s_ext = interns.intern_str("ext_sink");
+
+    let t_unit = TypeId(1);
+    let t_u32 = TypeId(2);
+    let t_usize = TypeId(3);
+    let t_schema = TypeId(4);
+    let t_obj = TypeId(5);
+    let t_ref_schema = TypeId(6);
+    let t_ref_obj = TypeId(7);
+    let t_tup_pair = TypeId(8);
+    let t_raw_schema = TypeId(9);
+    let t_node = TypeId(10);
+    let t_raw_node = TypeId(11);
+    let t_rc_node = TypeId(12);
+    let t_box_node = TypeId(13);
+    let t_vec_rc_node = TypeId(14);
+    let t_string = TypeId(15);
+    let t_ctx = TypeId(16);
+    let t_ref_ctx = TypeId(17);
+    let t_ref_rc_node = TypeId(18);
+    let t_ref_vec_rc_node = TypeId(19);
+    let t_ref_node = TypeId(20);
+    let t_rc_ref_obj = TypeId(21);
+    let t_box_ref_obj = TypeId(22);
+    let t_raw_ref_obj = TypeId(23);
+    let t_frag = TypeId(24);
+    let t_ref_frag = TypeId(25);
+    let t_raw_frag = TypeId(26);
+    let t_bad_frag = TypeId(27);
+    let t_ref_bad_frag = TypeId(28);
+    let t_raw_bad_frag = TypeId(29);
+    let t_raw_unit = TypeId(30);
+    let t_fn_ptr = TypeId(31);
+    let t_fndef_ok = TypeId(32);
+    let t_fndef_bad = TypeId(33);
+    let t_core_arg_type = TypeId(34);
+    let t_mut_string = TypeId(35);
+    let t_dyn_debug = TypeId(36);
+    let t_ref_dyn_debug = TypeId(37);
+    let t_ref_ref_dyn_debug = TypeId(38);
+    let t_closure_dbg = TypeId(39);
+
+    let ptr_layout = LayoutFacts::sized(4, NonZeroU64::new(4).expect("align"));
+    let ptr_js = |id, form| JsFacts {
+        shape: JsShape::Pointer(form),
+        ..JsFacts::plain(id)
+    };
+    let mk_struct = |id: TypeId,
+                     name: StrId,
+                     def: DefinitionId,
+                     args: Vec<TypeId>,
+                     fields: Vec<FieldDescriptor>,
+                     candidate: StructCandidate,
+                     indirect: bool,
+                     peeled: TypeId| TypeDescriptor {
+        id,
+        name: Some(name),
+        kind: TypeKind::Adt {
+            def,
+            args,
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name,
+                fields: IndexVec::from(fields),
+                meta: StructMeta {
+                    candidate,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(8, NonZeroU64::new(4).expect("align")),
+        js: JsFacts {
+            is_indirect: indirect,
+            needs_clone: indirect,
+            peeled,
+            ..JsFacts::plain(id)
+        },
+    };
+
+    interns.intern_type(TypeDescriptor {
+        id: t_unit,
+        name: None,
+        kind: TypeKind::Tuple(vec![]),
+        layout: LayoutFacts::sized(0, NonZeroU64::new(1).expect("align")),
+        js: JsFacts::plain(t_unit),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("align")),
+        js: JsFacts {
+            shape: JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            ..JsFacts::plain(t_u32)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_usize,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("align")),
+        js: JsFacts {
+            shape: JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            ..JsFacts::plain(t_usize)
+        },
+    });
+    interns.intern_type(mk_struct(
+        t_schema,
+        s_schema,
+        DefinitionId {
+            crate_id: USER_CRATE,
+            local_hash: 1,
+        },
+        vec![],
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_f0),
+            ty: t_u32,
+            offset: 0,
+        }],
+        StructCandidate::None,
+        true,
+        t_schema,
+    ));
+    interns.intern_type(mk_struct(
+        t_obj,
+        s_obj,
+        DefinitionId {
+            crate_id: USER_CRATE,
+            local_hash: 2,
+        },
+        vec![],
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_f0),
+            ty: t_u32,
+            offset: 0,
+        }],
+        StructCandidate::None,
+        true,
+        t_obj,
+    ));
+    interns.intern_type(TypeDescriptor {
+        id: t_ref_schema,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_schema,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_ref_schema, PointerForm::Thin),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_ref_obj,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_obj,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_ref_obj, PointerForm::Thin),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_raw_schema,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: t_schema,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_raw_schema, PointerForm::Slot),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_tup_pair,
+        name: None,
+        kind: TypeKind::Tuple(vec![t_ref_schema, t_ref_obj]),
+        layout: LayoutFacts::sized(8, NonZeroU64::new(4).expect("align")),
+        js: JsFacts {
+            is_indirect: true,
+            shape: JsShape::PositionalFields(IndexVec::from(vec![
+                FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: t_ref_schema,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Index(1),
+                    ty: t_ref_obj,
+                    offset: 4,
+                },
+            ])),
+            ..JsFacts::plain(t_tup_pair)
+        },
+    });
+    interns.intern_type(mk_struct(
+        t_node,
+        s_node,
+        DefinitionId {
+            crate_id: USER_CRATE,
+            local_hash: 3,
+        },
+        vec![],
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_f0),
+            ty: t_u32,
+            offset: 0,
+        }],
+        StructCandidate::None,
+        true,
+        t_node,
+    ));
+    interns.intern_type(TypeDescriptor {
+        id: t_raw_node,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: t_node,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_raw_node, PointerForm::Slot),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_ref_node,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_node,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_ref_node, PointerForm::Thin),
+    });
+    interns.intern_type(mk_struct(
+        t_rc_node,
+        s_rc,
+        DefinitionId {
+            crate_id: CORE_CRATE,
+            local_hash: 10,
+        },
+        vec![t_node],
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_ptr),
+            ty: t_raw_node,
+            offset: 0,
+        }],
+        StructCandidate::Rc(HeapAllocator::Global),
+        true,
+        t_rc_node,
+    ));
+    interns.intern_type(mk_struct(
+        t_box_node,
+        s_box,
+        DefinitionId {
+            crate_id: CORE_CRATE,
+            local_hash: 11,
+        },
+        vec![t_node],
+        vec![FieldDescriptor {
+            key: FieldKey::Transparent,
+            ty: t_raw_node,
+            offset: 0,
+        }],
+        StructCandidate::Box(HeapAllocator::Global),
+        false,
+        t_raw_node,
+    ));
+    interns.intern_type(mk_struct(
+        t_vec_rc_node,
+        s_vec,
+        DefinitionId {
+            crate_id: CORE_CRATE,
+            local_hash: 12,
+        },
+        vec![t_rc_node],
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_ptr),
+            ty: t_raw_node,
+            offset: 0,
+        }],
+        StructCandidate::Vec(HeapAllocator::Global),
+        true,
+        t_vec_rc_node,
+    ));
+    interns.intern_type(mk_struct(
+        t_string,
+        s_str_ty,
+        DefinitionId {
+            crate_id: CORE_CRATE,
+            local_hash: 13,
+        },
+        vec![],
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_ptr),
+            ty: t_raw_node,
+            offset: 0,
+        }],
+        StructCandidate::String,
+        true,
+        t_string,
+    ));
+    interns.intern_type(mk_struct(
+        t_ctx,
+        s_ctx,
+        DefinitionId {
+            crate_id: USER_CRATE,
+            local_hash: 14,
+        },
+        vec![],
+        vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_f0),
+                ty: t_ref_obj,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_f1),
+                ty: t_rc_node,
+                offset: 4,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_f2),
+                ty: t_vec_rc_node,
+                offset: 8,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_f3),
+                ty: t_string,
+                offset: 12,
+            },
+        ],
+        StructCandidate::None,
+        true,
+        t_ctx,
+    ));
+    interns.intern_type(TypeDescriptor {
+        id: t_ref_ctx,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_ctx,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_ref_ctx, PointerForm::Thin),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_ref_rc_node,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_rc_node,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_ref_rc_node, PointerForm::Thin),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_ref_vec_rc_node,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_vec_rc_node,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_ref_vec_rc_node, PointerForm::Thin),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_raw_ref_obj,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: t_ref_obj,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_raw_ref_obj, PointerForm::Slot),
+    });
+    interns.intern_type(mk_struct(
+        t_rc_ref_obj,
+        s_rc,
+        DefinitionId {
+            crate_id: CORE_CRATE,
+            local_hash: 10,
+        },
+        vec![t_ref_obj],
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_ptr),
+            ty: t_raw_ref_obj,
+            offset: 0,
+        }],
+        StructCandidate::Rc(HeapAllocator::Global),
+        true,
+        t_rc_ref_obj,
+    ));
+    interns.intern_type(mk_struct(
+        t_box_ref_obj,
+        s_box,
+        DefinitionId {
+            crate_id: CORE_CRATE,
+            local_hash: 11,
+        },
+        vec![t_ref_obj],
+        vec![FieldDescriptor {
+            key: FieldKey::Transparent,
+            ty: t_raw_ref_obj,
+            offset: 0,
+        }],
+        StructCandidate::Box(HeapAllocator::Global),
+        false,
+        t_raw_ref_obj,
+    ));
+    interns.intern_type(mk_struct(
+        t_frag,
+        s_frag,
+        DefinitionId {
+            crate_id: USER_CRATE,
+            local_hash: 20,
+        },
+        vec![],
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_f0),
+            ty: t_vec_rc_node,
+            offset: 0,
+        }],
+        StructCandidate::None,
+        true,
+        t_frag,
+    ));
+    interns.intern_type(TypeDescriptor {
+        id: t_ref_frag,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_frag,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_ref_frag, PointerForm::Thin),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_raw_frag,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: t_frag,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_raw_frag, PointerForm::Slot),
+    });
+    interns.intern_type(mk_struct(
+        t_bad_frag,
+        s_bad_frag,
+        DefinitionId {
+            crate_id: USER_CRATE,
+            local_hash: 21,
+        },
+        vec![],
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_f0),
+            ty: t_u32,
+            offset: 0,
+        }],
+        StructCandidate::None,
+        true,
+        t_bad_frag,
+    ));
+    interns.intern_type(TypeDescriptor {
+        id: t_ref_bad_frag,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_bad_frag,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_ref_bad_frag, PointerForm::Thin),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_raw_bad_frag,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: t_bad_frag,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_raw_bad_frag, PointerForm::Slot),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_raw_unit,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: t_unit,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_raw_unit, PointerForm::Thin),
+    });
+    let sig_id = interns.intern_sig(SigDescriptor {
+        inputs: vec![t_raw_unit],
+        output: t_unit,
+        abi: SigAbi::Rust,
+        track_caller: false,
+        unwind: false,
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_fn_ptr,
+        name: None,
+        kind: TypeKind::FnPtr { sig: sig_id },
+        layout: ptr_layout,
+        js: JsFacts::plain(t_fn_ptr),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_fndef_ok,
+        name: None,
+        kind: TypeKind::FnDef {
+            def: DefinitionId {
+                crate_id: USER_CRATE,
+                local_hash: 30,
+            },
+            sig: sig_id,
+            instance: Some(DirectItemRef {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: USER_CRATE,
+                        local_hash: 30,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_frag_fmt,
+            }),
+        },
+        layout: LayoutFacts::sized(0, NonZeroU64::new(1).expect("align")),
+        js: JsFacts::plain(t_fndef_ok),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_fndef_bad,
+        name: None,
+        kind: TypeKind::FnDef {
+            def: DefinitionId {
+                crate_id: USER_CRATE,
+                local_hash: 31,
+            },
+            sig: sig_id,
+            instance: Some(DirectItemRef {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: USER_CRATE,
+                        local_hash: 31,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_bad_fmt,
+            }),
+        },
+        layout: LayoutFacts::sized(0, NonZeroU64::new(1).expect("align")),
+        js: JsFacts::plain(t_fndef_bad),
+    });
+    let mut ph_fields = IndexVec::new();
+    ph_fields.push(FieldDescriptor {
+        key: FieldKey::Name(s_value),
+        ty: t_raw_unit,
+        offset: 0,
+    });
+    ph_fields.push(FieldDescriptor {
+        key: FieldKey::Name(s_formatter),
+        ty: t_fn_ptr,
+        offset: 4,
+    });
+    let mut count_fields = IndexVec::new();
+    count_fields.push(FieldDescriptor {
+        key: FieldKey::Index(0),
+        ty: t_u32,
+        offset: 0,
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_core_arg_type,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: CORE_CRATE,
+                local_hash: 40,
+            },
+            args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_placeholder,
+                        logical_discr: 0,
+                        fields: ph_fields,
+                    },
+                    VariantDescriptor {
+                        name: s_count,
+                        logical_discr: 1,
+                        fields: count_fields,
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, NonZeroU64::new(4).expect("align")),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(t_core_arg_type)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_mut_string,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_string,
+            mutable: true,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_mut_string, PointerForm::Thin),
+    });
+    let trait_debug = DefinitionId {
+        crate_id: CORE_CRATE,
+        local_hash: 900,
+    };
+    interns.intern_type(TypeDescriptor {
+        id: t_dyn_debug,
+        name: None,
+        kind: TypeKind::Dynamic {
+            principal: Some(trait_debug),
+            auto: vec![],
+        },
+        layout: LayoutFacts::unsized_layout(0, NonZeroU64::MIN),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(t_dyn_debug)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_ref_dyn_debug,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_dyn_debug,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, NonZeroU64::new(4).expect("align")),
+        js: JsFacts::plain(t_ref_dyn_debug),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_ref_ref_dyn_debug,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_ref_dyn_debug,
+            mutable: false,
+        },
+        layout: ptr_layout,
+        js: ptr_js(t_ref_ref_dyn_debug, PointerForm::Slot),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_closure_dbg,
+        name: None,
+        kind: TypeKind::Closure {
+            def: DefinitionId {
+                crate_id: CORE_CRATE,
+                local_hash: 901,
+            },
+            upvars: vec![t_ref_schema, t_ref_ref_dyn_debug],
+            fn_pointer_shim: None,
+        },
+        layout: LayoutFacts::sized(8, NonZeroU64::new(4).expect("align")),
+        js: JsFacts {
+            is_indirect: true,
+            shape: JsShape::PositionalFields(IndexVec::from(vec![
+                FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: t_ref_schema,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Index(1),
+                    ty: t_ref_ref_dyn_debug,
+                    offset: 4,
+                },
+            ])),
+            ..JsFacts::plain(t_closure_dbg)
+        },
+    });
+
+    // 1. Verify `ty_may_contain_tracked_ref` stops at owning heap containers of ref-free payloads
+    //    and fails closed on `Rc<&'a Obj>` / `Box<&'a Obj>`.
+    assert!(
+        !ty_may_contain_tracked_ref(&interns.types, t_rc_node),
+        "Rc<OwnedNode> cannot hold a caller-tracked ref"
+    );
+    assert!(
+        !ty_may_contain_tracked_ref(&interns.types, t_box_node),
+        "Box<OwnedNode> cannot hold a caller-tracked ref"
+    );
+    assert!(
+        !ty_may_contain_tracked_ref(&interns.types, t_vec_rc_node),
+        "Vec<Rc<OwnedNode>> cannot hold a caller-tracked ref"
+    );
+    assert!(
+        !ty_may_contain_tracked_ref(&interns.types, t_string),
+        "String cannot hold a caller-tracked ref"
+    );
+    assert!(
+        ty_may_contain_tracked_ref(&interns.types, t_rc_ref_obj),
+        "Rc<&ObjectDef> MUST fail closed"
+    );
+    assert!(
+        ty_may_contain_tracked_ref(&interns.types, t_box_ref_obj),
+        "Box<&ObjectDef> MUST fail closed"
+    );
+
+    let interns = Arc::new(interns);
+    let mk_std_item = |name: &str, hash: u64, sem: BodySemantic| -> LinkItem {
+        let mut item = mk_item(name, interns.clone(), hash);
+        let summary = item.jir.summary().expect("summary").clone();
+        let body = Body::Function(FnBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: USER_CRATE,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            },
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: sem,
+            signature: Signature {
+                arguments: vec![],
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+        });
+        item.jir =
+            LinkJir::from_decoded(summary, body, OriginTable::empty(StrId(0)), interns.clone());
+        item
+    };
+
+    // 2. Field-sensitive tuple: `pair_fn(schema: &Schema, obj: &ObjectDef)` puts both into
+    //    `(&Schema, &ObjectDef)`, exposes `pair.0` (`&Schema`) via `PointerExposeProvenance`,
+    //    and only dereferences `pair.1` (`&ObjectDef`).
+    let f_pair = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: USER_CRATE,
+                    local_hash: 910,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_ref_schema, t_ref_obj],
+                result: t_usize,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p_schema = b.param(t_ref_schema, O);
+        let p_obj = b.param(t_ref_obj, O);
+        let tup = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_tup_pair,
+                variant: 0,
+                active_field: None,
+                fields: vec![p_schema, p_obj],
+            },
+            t_tup_pair,
+            O,
+        );
+        let f0 = b.op(
+            e,
+            OpKind::Field {
+                base: tup,
+                variant: None,
+                field: 0,
+            },
+            t_ref_schema,
+            O,
+        );
+        let f1 = b.op(
+            e,
+            OpKind::Field {
+                base: tup,
+                variant: None,
+                field: 1,
+            },
+            t_ref_obj,
+            O,
+        );
+        let _r1 = b.op(e, OpKind::Deref(f1), t_obj, O);
+        let raw0 = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: f0,
+                from: t_ref_schema,
+                to: t_raw_schema,
+            },
+            t_raw_schema,
+            O,
+        );
+        let addr = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: raw0,
+                from: t_raw_schema,
+                to: t_usize,
+            },
+            t_usize,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(addr)));
+        b.finish()
+    };
+
+    // 3. Heap-boundary cut inside `&Ctx` (`RefToWrappedAgg` -> `&ctx.rc_node` -> `RcDeref`,
+    //    `&ctx.vec_nodes` -> `VecLen`): `ctx_read(&Ctx)` must prove `DEEP_PARAM0_SLOT` `NoAddrNoRet`!
+    let f_ctx_read = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: USER_CRATE,
+                    local_hash: 911,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_ref_ctx],
+                result: t_usize,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p_ctx = b.param(t_ref_ctx, O);
+        let r_rc = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(p_ctx),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 1,
+                        ty: t_rc_node,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_rc_node,
+            O,
+        );
+        let _node_ref = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: CORE_CRATE,
+                            local_hash: 501,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_rc_deref,
+                },
+                args: vec![r_rc],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcDeref),
+            },
+            t_ref_node,
+            O,
+        );
+        let r_vec = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(p_ctx),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 2,
+                        ty: t_vec_rc_node,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_vec_rc_node,
+            O,
+        );
+        let len = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: CORE_CRATE,
+                            local_hash: 502,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_vec_len,
+                },
+                args: vec![r_vec],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::VecLen),
+            },
+            t_usize,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(len)));
+        b.finish()
+    };
+
+    // 4. `Display::fmt` / `FormatArgumentNewDisplay`:
+    //    - `frag_fmt(&Fragment)` reads `self.content.len()` -> `NoAddrNoRet`.
+    //    - `bad_fmt(&BadFragment)` exposes `self` address -> fails closed!
+    //    - `arg_new_display_ok(&Fragment)` & `arg_new_display_bad(&BadFragment)` tagged
+    //      `BodySemantic::Standard(FormatArgumentNewDisplay)`.
+    let f_frag_fmt = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: USER_CRATE,
+                    local_hash: 30,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_ref_frag],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p_frag = b.param(t_ref_frag, O);
+        let r_vec = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(p_frag),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t_vec_rc_node,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_vec_rc_node,
+            O,
+        );
+        let _ = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: CORE_CRATE,
+                            local_hash: 502,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_vec_len,
+                },
+                args: vec![r_vec],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::VecLen),
+            },
+            t_usize,
+            O,
+        );
+        b.terminate(e, RTerm::Return(None));
+        b.finish()
+    };
+    let f_bad_fmt = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: USER_CRATE,
+                    local_hash: 31,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_ref_bad_frag],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p_bad = b.param(t_ref_bad_frag, O);
+        let raw = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: p_bad,
+                from: t_ref_bad_frag,
+                to: t_raw_bad_frag,
+            },
+            t_raw_bad_frag,
+            O,
+        );
+        let _addr = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: raw,
+                from: t_raw_bad_frag,
+                to: t_usize,
+            },
+            t_usize,
+            O,
+        );
+        b.terminate(e, RTerm::Return(None));
+        b.finish()
+    };
+    let mk_arg_new = |hash: u64, ref_ty: TypeId, raw_ty: TypeId, fndef_ty: TypeId| {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: CORE_CRATE,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![ref_ty],
+                result: t_core_arg_type,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p = b.param(ref_ty, O);
+        let r1 = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: p,
+                from: ref_ty,
+                to: raw_ty,
+            },
+            raw_ty,
+            O,
+        );
+        let r2 = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: r1,
+                from: raw_ty,
+                to: t_raw_unit,
+            },
+            t_raw_unit,
+            O,
+        );
+        let f_cell = b.cell(t_fn_ptr, false, O);
+        let fd = b.op(e, OpKind::Const(ConstTree::Unit), fndef_ty, O);
+        let fp = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: fd,
+                from: fndef_ty,
+                to: t_fn_ptr,
+            },
+            t_fn_ptr,
+            O,
+        );
+        b.effect(
+            e,
+            OpKind::CellStore {
+                cell: f_cell,
+                v: fp,
+            },
+            O,
+        );
+        let fp_loaded = b.op(e, OpKind::CellLoad(f_cell), t_fn_ptr, O);
+        let ph = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_core_arg_type,
+                variant: 0,
+                active_field: None,
+                fields: vec![r2, fp_loaded],
+            },
+            t_core_arg_type,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(ph)));
+        b.finish()
+    };
+    let f_arg_new_ok = mk_arg_new(912, t_ref_frag, t_raw_frag, t_fndef_ok);
+    let f_arg_new_bad = mk_arg_new(913, t_ref_bad_frag, t_raw_bad_frag, t_fndef_bad);
+
+    let mk_fmt_caller = |hash: u64, ref_ty: TypeId, arg_new_hash: u64, arg_new_sym: StrId| {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: USER_CRATE,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_mut_string, ref_ty],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p_buf = b.param(t_mut_string, O);
+        let p_val = b.param(ref_ty, O);
+        let arg = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: CORE_CRATE,
+                            local_hash: arg_new_hash,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: arg_new_sym,
+                },
+                args: vec![p_val],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::FormatArgumentNewDisplay),
+            },
+            t_core_arg_type,
+            O,
+        );
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: CORE_CRATE,
+                            local_hash: 503,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_write_fmt,
+                },
+                args: vec![p_buf, arg],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::StringFmtWriteFmt),
+            },
+            O,
+        );
+        b.terminate(e, RTerm::Return(None));
+        b.finish()
+    };
+    let f_caller_ok = mk_fmt_caller(914, t_ref_frag, 912, s_arg_new_ok);
+    let f_caller_bad = mk_fmt_caller(915, t_ref_bad_frag, 913, s_arg_new_bad);
+
+    // 5. `DebugStruct::field` closure shape: `debug_field(schema: &Schema, value: &dyn Debug)`
+    //    captures `(&Schema, &&dyn Debug)` in a closure, escapes field 0 (`&Schema`), and calls
+    //    virtual `value.fmt(...)` on `*closure.1` -> `param 1` (`value`) MUST be `NoAddrNoRet`!
+    let f_debug_field = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: CORE_CRATE,
+                    local_hash: 916,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_ref_schema, t_ref_dyn_debug],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p_schema = b.param(t_ref_schema, O);
+        let p_dyn = b.param(t_ref_dyn_debug, O);
+        let c_dyn = b.cell(t_ref_dyn_debug, false, O);
+        b.effect(
+            e,
+            OpKind::CellStore {
+                cell: c_dyn,
+                v: p_dyn,
+            },
+            O,
+        );
+        let r_dyn = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(c_dyn),
+                path: vec![],
+                mutable: false,
+            },
+            t_ref_ref_dyn_debug,
+            O,
+        );
+        let cl = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_closure_dbg,
+                variant: 0,
+                active_field: None,
+                fields: vec![p_schema, r_dyn],
+            },
+            t_closure_dbg,
+            O,
+        );
+        let f0 = b.op(
+            e,
+            OpKind::Field {
+                base: cl,
+                variant: None,
+                field: 0,
+            },
+            t_ref_schema,
+            O,
+        );
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: USER_CRATE,
+                            local_hash: 999,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_ext,
+                },
+                args: vec![f0],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        let f1 = b.op(
+            e,
+            OpKind::Field {
+                base: cl,
+                variant: None,
+                field: 1,
+            },
+            t_ref_ref_dyn_debug,
+            O,
+        );
+        let loaded_dyn = b.op(e, OpKind::Deref(f1), t_ref_dyn_debug, O);
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: RCallee::Virtual {
+                    slot: 3,
+                    receiver: t_ref_dyn_debug,
+                },
+                args: vec![loaded_dyn],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        b.terminate(e, RTerm::Return(None));
+        b.finish()
+    };
+
+    let entries = [
+        (
+            JsName::from("pair_fn"),
+            mk_item("pair_fn", interns.clone(), 910),
+            f_pair,
+        ),
+        (
+            JsName::from("ctx_read"),
+            mk_item("ctx_read", interns.clone(), 911),
+            f_ctx_read,
+        ),
+        (
+            JsName::from("frag_fmt"),
+            mk_item("frag_fmt", interns.clone(), 30),
+            f_frag_fmt,
+        ),
+        (
+            JsName::from("bad_fmt"),
+            mk_item("bad_fmt", interns.clone(), 31),
+            f_bad_fmt,
+        ),
+        (
+            JsName::from("arg_new_display_ok"),
+            mk_std_item(
+                "arg_new_display_ok",
+                912,
+                BodySemantic::Standard(StandardOperation::FormatArgumentNewDisplay),
+            ),
+            f_arg_new_ok,
+        ),
+        (
+            JsName::from("arg_new_display_bad"),
+            mk_std_item(
+                "arg_new_display_bad",
+                913,
+                BodySemantic::Standard(StandardOperation::FormatArgumentNewDisplay),
+            ),
+            f_arg_new_bad,
+        ),
+        (
+            JsName::from("fmt_caller_ok"),
+            mk_item("fmt_caller_ok", interns.clone(), 914),
+            f_caller_ok,
+        ),
+        (
+            JsName::from("fmt_caller_bad"),
+            mk_item("fmt_caller_bad", interns.clone(), 915),
+            f_caller_bad,
+        ),
+        (
+            JsName::from("debug_field"),
+            mk_item("debug_field", interns.clone(), 916),
+            f_debug_field,
+        ),
+    ];
+    let refs: Vec<(&JsName, &LinkItem, &Func, &Interns)> = entries
+        .iter()
+        .map(|(n, it, f)| (n, it, f, interns.as_ref()))
+        .collect();
+    let solved = compute_addr_free_ref_params_with_vtables(&refs, &[], &std_crate_ids).params;
+
+    assert_eq!(
+        solved.lookup("pair_fn", 0),
+        StdOpArgAddrMode::MayObserveOrEscape,
+        "addr-observed tuple capture 0 (&Schema) MUST fail closed"
+    );
+    assert_eq!(
+        solved.lookup("pair_fn", 1),
+        StdOpArgAddrMode::NoAddrNoRet,
+        "read-only sibling tuple capture 1 (&ObjectDef) must prove NoAddrNoRet"
+    );
+    assert_eq!(
+        solved.lookup("ctx_read", DEEP_PARAM0_SLOT),
+        StdOpArgAddrMode::NoAddrNoRet,
+        "Rc<OwnedNode> and Vec<Rc<OwnedNode>> fields inside &Ctx must stop DEEP_PARAM0_SLOT propagation"
+    );
+    assert_eq!(
+        solved.lookup("arg_new_display_ok", 0),
+        StdOpArgAddrMode::NoAddrNoRet,
+        "FormatArgumentNewDisplay with safe Display::fmt must prove NoAddrNoRet"
+    );
+    assert_eq!(
+        solved.lookup("fmt_caller_ok", 0),
+        StdOpArgAddrMode::NoAddrNoRet,
+        "StringFmtWriteFmt receiver arg 0 (&mut String) must prove NoAddrNoRet"
+    );
+    assert_eq!(
+        solved.lookup("fmt_caller_ok", 1),
+        StdOpArgAddrMode::NoAddrNoRet,
+        "caller formatting &Fragment via safe Display::fmt must prove NoAddrNoRet"
+    );
+    assert_eq!(
+        solved.lookup("arg_new_display_bad", 0),
+        StdOpArgAddrMode::MayObserveOrEscape,
+        "FormatArgumentNewDisplay with address-observing Display::fmt MUST fail closed"
+    );
+    assert_eq!(
+        solved.lookup("fmt_caller_bad", 1),
+        StdOpArgAddrMode::MayObserveOrEscape,
+        "caller formatting &BadFragment with address-observing Display::fmt MUST fail closed"
+    );
+    assert_eq!(
+        solved.lookup("debug_field", 0),
+        StdOpArgAddrMode::MayObserveOrEscape,
+        "escaping sibling closure capture 0 (&Schema) MUST fail closed"
+    );
+    assert_eq!(
+        solved.lookup("debug_field", 1),
+        StdOpArgAddrMode::NoAddrNoRet,
+        "DebugStruct::field closure capturing &&dyn Debug must prove param 1 NoAddrNoRet"
+    );
+}

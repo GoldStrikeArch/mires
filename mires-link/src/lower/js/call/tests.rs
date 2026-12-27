@@ -4892,7 +4892,13 @@ mod native_rc_tests {
         let script = format!(
             "{js}\n\
 const assert = require('node:assert/strict');\n\
-const __rt = {{ js_abort(msg) {{ throw new Error('ABORT:' + msg); }} }};\n\
+let _rcRawMap = null;\n\
+let _rcDeadCell = null;\n\
+const __rt = {{\n\
+  js_abort(msg) {{ throw new Error('ABORT:' + msg); }},\n\
+  rc_raw_map() {{ return _rcRawMap || (_rcRawMap = new WeakMap()); }},\n\
+  rc_dead_cell() {{ return _rcDeadCell || (_rcDeadCell = {{ $rc: 0, $wc: 0, $v: undefined }}); }},\n\
+}};\n\
 const slot = (v) => ({{ $b: [v], $o: 0 }});\n\
 const dropped = [];\n\
 let activeWeakDuringDrop = null;\n\
@@ -5355,9 +5361,13 @@ console.log('OK');\n"
             "{js}\n\
 const assert = require('node:assert/strict');\n\
 let unwindDepth = 0;\n\
+let _rcRawMap = null;\n\
+let _rcDeadCell = null;\n\
 const __rt = {{\n\
   js_abort(msg) {{ throw new Error('ABORT:' + msg); }},\n\
   is_abort(e) {{ return e instanceof Error && String(e.message).startsWith('ABORT:'); }},\n\
+  rc_raw_map() {{ return _rcRawMap || (_rcRawMap = new WeakMap()); }},\n\
+  rc_dead_cell() {{ return _rcDeadCell || (_rcDeadCell = {{ $rc: 0, $wc: 0, $v: undefined }}); }},\n\
   unwind_enter() {{ unwindDepth++; }},\n\
   unwind_exit() {{ unwindDepth--; }},\n\
   bstr_bytes_mut(s) {{\n\

@@ -1340,3 +1340,350 @@ fn unsized_dyn_byte_access_disables_tier_a_except_std_dealloc() {
         assert_eq!(res.plan.typed_heap_mode(), TypedHeapMode::Unregistered);
     }
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end synthetic fixture for const-folded two-arg needs_realloc Tier-A isolation"
+)]
+fn dead_shrink_behind_two_arg_const_false_needs_realloc_keeps_tier_a() {
+    use crate::analysis::heap::HeapAnalysis;
+    use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, SwitchCase};
+    use mires_object::jir::semantic::ConstTree;
+    use std::num::NonZeroU64;
+
+    let run_case = |const_false: bool| -> HeapAnalysis {
+        let mut interns = Interns::new();
+        let s_needs = interns.intern_str("alloc$vec$in_place_collect$needs_realloc");
+        let s_realloc = interns.intern_str("__rust_realloc");
+
+        let unit_ty = TypeId(1);
+        let bool_ty = TypeId(2);
+        let usize_ty = TypeId(3);
+        let u8_ty = TypeId(4);
+        let u32_ty = TypeId(5);
+        let ptr_u8 = TypeId(6);
+        let ptr_u32 = TypeId(7);
+
+        interns.intern_type(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(vec![]),
+            layout: LayoutFacts::sized(0, NonZeroU64::new(1).expect("align")),
+            js: JsFacts::plain(unit_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::new(1).expect("align")),
+            js: JsFacts::plain(bool_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: usize_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("align")),
+            js: JsFacts::plain(usize_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: u8_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, NonZeroU64::new(1).expect("align")),
+            js: JsFacts::plain(u8_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("align")),
+            js: JsFacts::plain(u32_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ptr_u8,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: u8_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("align")),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(ptr_u8)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ptr_u32,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: u32_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("align")),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(ptr_u32)
+            },
+        });
+
+        let needs_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 700,
+            },
+            instantiation: 0,
+        };
+        let caller_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 701,
+            },
+            instantiation: 0,
+        };
+
+        // 1. 2-arg `needs_realloc(src_cap, dst_cap) -> bool`:
+        //    When `const_false == true`: ignores runtime params, switches on const `1` and returns
+        //    `false` (matching `alloc::vec::in_place_collect::needs_realloc` for same-size T -> U).
+        //    When `const_false == false`: switches on runtime `src_cap` -> NOT constant (must fail closed!).
+        let needs_sig = Signature {
+            arguments: vec![usize_ty, usize_ty],
+            result: bool_ty,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+        let mut nb = FuncBuilder::new(needs_item, needs_sig.clone());
+        let ne = FuncBuilder::ENTRY;
+        let p_src = nb.param(usize_ty, OriginId(0));
+        let _p_dst = nb.param(usize_ty, OriginId(0));
+        let bb_ret_false = nb.block();
+        let bb_ret_true = nb.block();
+        let scrut = if const_false {
+            nb.op(
+                ne,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W8,
+                }),
+                bool_ty,
+                OriginId(0),
+            )
+        } else {
+            p_src
+        };
+        nb.terminate(
+            ne,
+            RTerm::Switch {
+                scrut,
+                scrut_ty: if const_false { bool_ty } else { usize_ty },
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget {
+                        block: bb_ret_false,
+                        args: vec![],
+                    },
+                }],
+                default: BlockTarget {
+                    block: bb_ret_true,
+                    args: vec![],
+                },
+            },
+        );
+        let c_false = nb.op(
+            bb_ret_false,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W8,
+            }),
+            bool_ty,
+            OriginId(0),
+        );
+        nb.terminate(bb_ret_false, RTerm::Return(Some(c_false)));
+        let c_true = nb.op(
+            bb_ret_true,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W8,
+            }),
+            bool_ty,
+            OriginId(0),
+        );
+        nb.terminate(bb_ret_true, RTerm::Return(Some(c_true)));
+        let needs_func = nb.finish();
+
+        // 2. Caller: `if needs_realloc(cap, cap) { let q = __rust_realloc(p); let _ = q as *mut u32; }`
+        let caller_sig = Signature {
+            arguments: vec![ptr_u8, usize_ty],
+            result: unit_ty,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+        let mut cb = FuncBuilder::new(caller_item, caller_sig.clone());
+        let ce = FuncBuilder::ENTRY;
+        let p_buf = cb.param(ptr_u8, OriginId(0));
+        let p_cap = cb.param(usize_ty, OriginId(0));
+        let bb_shrink = cb.block();
+        let bb_done = cb.block();
+        let cond = cb.op(
+            ce,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: needs_item,
+                    link_name: s_needs,
+                },
+                args: vec![p_cap, p_cap],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            bool_ty,
+            OriginId(0),
+        );
+        cb.terminate(
+            ce,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: bool_ty,
+                cases: vec![SwitchCase {
+                    value: 0,
+                    target: BlockTarget {
+                        block: bb_done,
+                        args: vec![],
+                    },
+                }],
+                default: BlockTarget {
+                    block: bb_shrink,
+                    args: vec![],
+                },
+            },
+        );
+        let shrunk = cb.op(
+            bb_shrink,
+            OpKind::Call {
+                callee: RCallee::Foreign {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 702,
+                    },
+                    symbol: s_realloc,
+                },
+                args: vec![p_buf],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            ptr_u8,
+            OriginId(0),
+        );
+        let _retyped = cb.op(
+            bb_shrink,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: shrunk,
+                from: ptr_u8,
+                to: ptr_u32,
+            },
+            ptr_u32,
+            OriginId(0),
+        );
+        cb.terminate(bb_shrink, RTerm::Return(None));
+        cb.terminate(bb_done, RTerm::Return(None));
+        let caller_func = cb.finish();
+
+        let shared_interns = std::sync::Arc::new(interns);
+        let mk_item = |name: &str, item: ItemId, sig: Signature, rooted: bool| -> LinkItem {
+            let js_name = JsName::new(name.to_owned());
+            let linkage = if rooted {
+                Linkage::rooted(js_name.clone())
+            } else {
+                Linkage::internal()
+            };
+            let body = Body::Function(FnBody {
+                item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: sig,
+            });
+            let summary =
+                crate::jir::summary::ItemSummary::synthetic_available(js_name.clone(), Some(item))
+                    .with_kind(ItemKind::Fn)
+                    .with_linkage(linkage.clone());
+            let jir = LinkJir::from_decoded(
+                summary,
+                body,
+                crate::jir::origin::OriginTable::empty(mires_object::jir::StrId(0)),
+                shared_interns.clone(),
+            );
+            LinkItem {
+                name: js_name,
+                kind: ItemKind::Fn,
+                crate_name: "alloc".to_owned(),
+                debug_path: name.to_owned(),
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage,
+                synthesized: None,
+                map: Default::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: AllocatorProvider::Default,
+                jir,
+            }
+        };
+
+        let n_needs = JsName::new("alloc$vec$in_place_collect$needs_realloc".to_owned());
+        let n_caller = JsName::new("alloc$vec$in_place_collect$collect".to_owned());
+        let mut table = BTreeMap::new();
+        let mut caller_item_entry = mk_item(n_caller.as_str(), caller_item, caller_sig, true);
+        caller_item_entry.refs.insert(n_needs.clone());
+        table.insert(n_caller.clone(), caller_item_entry);
+        table.insert(
+            n_needs.clone(),
+            mk_item(n_needs.as_str(), needs_item, needs_sig, false),
+        );
+        let mut funcs = BTreeMap::new();
+        funcs.insert(n_caller.clone(), Ok(caller_func));
+        funcs.insert(n_needs, Ok(needs_func));
+        let native_bodies = BTreeMap::new();
+        let opts = Opts::default()
+            .with_optimized()
+            .with_roots(vec![n_caller.as_str().to_owned()]);
+        analyze_reachable_with_str_prov_and_pod_flat_ex(HeapAnalysisInput {
+            table: &table,
+            funcs: &funcs,
+            native_bodies: &native_bodies,
+            opts: &opts,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            fat_str: false,
+            string_provenance_observed: false,
+            pod_flat: None,
+        })
+    };
+
+    let dead = run_case(true);
+    assert!(
+        dead.plan.typed_heap_enabled(),
+        "dead __rust_realloc + byte retype behind 2-arg const-false needs_realloc must keep Tier-A"
+    );
+    assert_eq!(dead.plan.typed_heap_mode(), TypedHeapMode::Unregistered);
+
+    let live = run_case(false);
+    assert!(
+        !live.plan.typed_heap_enabled(),
+        "live param-dependent needs_realloc MUST fail closed and disable Unregistered Tier-A"
+    );
+    assert_eq!(live.plan.typed_heap_mode(), TypedHeapMode::BlkRegistered);
+}

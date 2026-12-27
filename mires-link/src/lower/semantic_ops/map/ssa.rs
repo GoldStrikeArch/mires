@@ -23,7 +23,7 @@ use crate::lower::semantic_ops::{slot_type, type_get, LowerCx, SignatureSlot};
 use super::classify::{
     collection_kind_of, collection_ty_from_sig, validate_collection_desc_with_proofs, KeyKind,
 };
-use super::{MapLowerConfig, MapOp, MapProofs, MapStorage, NativeCollectionKind};
+use super::{MapLowerConfig, MapOp, MapProofs, MapStorage, NativeCollectionKind, ObjIdRawPtrMode};
 
 const NO_ORIGIN: OriginId = OriginId(0);
 
@@ -71,17 +71,22 @@ fn build_meta(
             key: t1.key,
             key_is_bool: t1.key_is_bool,
         },
-        (NativeCollectionKind::StdHashSet, MapStorage::JsMap { .. }) => NativeMapStorage::JsSet,
+        (
+            NativeCollectionKind::StdHashSet,
+            MapStorage::JsMap { .. } | MapStorage::AdaptiveStrMap { .. },
+        ) => NativeMapStorage::JsSet,
         (_, MapStorage::Tier1(layout)) => NativeMapStorage::Tier1Map {
             val_ty: raw_v_ty?,
             layout,
         },
-        (_, MapStorage::JsMap { .. }) => NativeMapStorage::JsMap {
-            val_ty: raw_v_ty?,
-            unboxed_values: storage.is_unboxed_js_map(),
-            preserve_key: cfg.preserve_key,
-            is_btree_str,
-        },
+        (_, MapStorage::JsMap { .. } | MapStorage::AdaptiveStrMap { .. }) => {
+            NativeMapStorage::JsMap {
+                val_ty: raw_v_ty?,
+                unboxed_values: storage.is_unboxed_js_map(),
+                preserve_key: cfg.preserve_key,
+                is_btree_str,
+            }
+        }
         (_, MapStorage::Tier1I64 { .. } | MapStorage::NestedStrMap { .. }) => return None,
     };
     let checks_hash_capacity = matches!(
@@ -125,8 +130,9 @@ fn emit_ssa_lookup_key(
         | KeyKind::IntPair64(_)
         | KeyKind::RcStr
         | KeyKind::CowStr
-        | KeyKind::ThinRawPtr { .. } => None,
-        KeyKind::JsString => {
+        | KeyKind::ThinRawPtr { .. }
+        | KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::UnwrapSlotToObj) => None,
+        KeyKind::JsString | KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::DirectObj) => {
             if q_ty != k_desc.id {
                 return None;
             }
@@ -292,11 +298,14 @@ fn emit_ssa_owned_key(
         | KeyKind::IntPair64(_)
         | KeyKind::RcStr
         | KeyKind::CowStr
-        | KeyKind::ThinRawPtr { .. } => None,
-        KeyKind::JsString => Some(NativeMapKey::Direct {
-            val: arg.val,
-            is_bool: false,
-        }),
+        | KeyKind::ThinRawPtr { .. }
+        | KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::UnwrapSlotToObj) => None,
+        KeyKind::JsString | KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::DirectObj) => {
+            Some(NativeMapKey::Direct {
+                val: arg.val,
+                is_bool: false,
+            })
+        }
         KeyKind::Primitive => Some(NativeMapKey::Direct {
             val: arg.val,
             is_bool: k_desc.kind == TypeKind::Bool,

@@ -9,7 +9,9 @@ use crate::jir::repr::{
     BlockTarget, Carrier, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
 };
 use crate::jir::semantic::{CallSemantic, CastKind, DropGlue, TypeId, UnaryOp};
-use crate::jir::types::{AdtKind, PinnedBoundary, TypeKind};
+use crate::jir::types::{
+    AdtKind, AllocatorIdentity, PinnedBoundary, RepresentationCandidate, TypeKind,
+};
 use crate::jir::TypeTable;
 use crate::lower::fuse::{op_purity, Purity};
 
@@ -446,7 +448,81 @@ impl FreshOwnedTypeCache {
         self.is_fresh_at_depth(table, ty, 0)
     }
 
-    pub(crate) fn is_fresh_owned_call_kind(
+    /// Like [`Self::is_fresh_owned_call_result_ty`], additionally recognizing canonical global
+    /// owned containers (`Vec<T, Global>`, `String`, `Box<T, Global>`) and arbitrary non-union
+    /// structs/tuples/arrays/enums composed of fresh values and global owned containers.
+    pub(crate) fn is_fresh_owned_or_container_ty(&mut self, table: &TypeTable, ty: TypeId) -> bool {
+        self.is_fresh_owned_or_container_ty_at(table, ty, 8)
+    }
+
+    fn is_fresh_owned_or_container_ty_at(
+        &mut self,
+        table: &TypeTable,
+        ty: TypeId,
+        depth: u8,
+    ) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        if self.is_fresh_owned_call_result_ty(table, ty) {
+            return true;
+        }
+        let Some(desc) = table.get(ty) else {
+            return false;
+        };
+        if !desc.layout.is_sized()
+            || desc.boundary() != PinnedBoundary::None
+            || desc.js.crosses_transparent_union
+        {
+            return false;
+        }
+        if desc.layout.is_zst() {
+            return true;
+        }
+        if matches!(
+            desc.candidate(),
+            RepresentationCandidate::Vec
+                | RepresentationCandidate::String
+                | RepresentationCandidate::Box
+        ) && desc.allocator() == AllocatorIdentity::Global
+        {
+            return true;
+        }
+        if let Some(inner) = desc.js.transparent {
+            if desc.js.needs_clone {
+                return false;
+            }
+            return self.is_fresh_owned_or_container_ty_at(table, inner.ty, depth - 1);
+        }
+        match &desc.kind {
+            TypeKind::Pattern(base) => {
+                self.is_fresh_owned_or_container_ty_at(table, *base, depth - 1)
+            }
+            TypeKind::Tuple(elems) => elems
+                .iter()
+                .all(|&e| self.is_fresh_owned_or_container_ty_at(table, e, depth - 1)),
+            TypeKind::Array { element, .. } => {
+                self.is_fresh_owned_or_container_ty_at(table, *element, depth - 1)
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => fields
+                .iter()
+                .all(|f| self.is_fresh_owned_or_container_ty_at(table, f.ty, depth - 1)),
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } => variants.iter().all(|v| {
+                v.fields
+                    .iter()
+                    .all(|f| self.is_fresh_owned_or_container_ty_at(table, f.ty, depth - 1))
+            }),
+            _ => false,
+        }
+    }
+
+    fn is_fresh_owned_call_kind_with_containers(
         &mut self,
         kind: &OpKind,
         res_ty: TypeId,
@@ -462,7 +538,7 @@ impl FreshOwnedTypeCache {
             callee,
             RCallee::Direct { .. } | RCallee::Indirect { .. } | RCallee::Virtual { .. }
         ) && matches!(semantic, CallSemantic::Ordinary | CallSemantic::Standard(_))
-            && self.is_fresh_owned_call_result_ty(table, res_ty)
+            && self.is_fresh_owned_or_container_ty(table, res_ty)
     }
 }
 
@@ -1025,6 +1101,39 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache(
     // is uniquely fresh-owned (same-block consumption).
     let mut origin_block: Vec<Option<RBlockId>> = vec![None; n_values];
 
+    // Seed uniquely owned move-only (`needs_drop`) by-value function entry parameters (such as
+    // `Payload` / `Issue` / `Vec` / `String` aggregates) when `ENTRY` has no incoming back-edge.
+    // Move-only by-value parameters cannot alias sibling `&mut` parameters in sound Rust.
+    if cfg_ref
+        .doms
+        .preds
+        .get(RBlockId(0))
+        .is_none_or(Vec::is_empty)
+    {
+        for &param in &func.blocks[RBlockId(0)].params {
+            let pi = param.0 as usize;
+            let p_def = func.values[param];
+            if p_def.carrier != Carrier::Baseline
+                || is_ptr_or_ref(table, p_def.ty)
+                || !(total_uses.get(pi).copied() == Some(1)
+                    || disjoint_field_ok.get(pi).copied().unwrap_or(false))
+            {
+                continue;
+            }
+            if let Some(desc) = table.get(p_def.ty) {
+                if desc.layout.is_sized()
+                    && desc.layout.needs_drop()
+                    && desc.boundary() == PinnedBoundary::None
+                    && !desc.js.crosses_transparent_union
+                    && fresh_types.is_fresh_owned_or_container_ty(table, p_def.ty)
+                {
+                    fresh_owned[pi] = true;
+                    origin_block[pi] = Some(RBlockId(0));
+                }
+            }
+        }
+    }
+
     // Seed `RTerm::Invoke { op: Call(..), normal: (n_blk, _) }` results into `n_blk` when `n_blk`
     // is a private non-entry continuation (`preds == [b_id]` and `normal != unwind`), so a
     // single-use `Copy(call_res)` in the immediate normal continuation behaves like a same-block
@@ -1044,7 +1153,8 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache(
                     if res_def.carrier == Carrier::Baseline
                         && (total_uses.get(ri).copied() == Some(1)
                             || disjoint_field_ok.get(ri).copied().unwrap_or(false))
-                        && fresh_types.is_fresh_owned_call_kind(&op.kind, res_def.ty, table)
+                        && fresh_types
+                            .is_fresh_owned_call_kind_with_containers(&op.kind, res_def.ty, table)
                     {
                         origin_block[ri] = Some(n_blk);
                         fresh_owned[ri] = true;
@@ -1188,7 +1298,9 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache(
                             .get(res.0 as usize)
                             .copied()
                             .unwrap_or(false))
-                        && fresh_types.is_fresh_owned_call_kind(&op.kind, res_def.ty, table) =>
+                        && fresh_types.is_fresh_owned_call_kind_with_containers(
+                            &op.kind, res_def.ty, table,
+                        ) =>
                 {
                     fresh_owned[res.0 as usize] = true;
                     origin_block[res.0 as usize] = Some(bb);
@@ -2675,6 +2787,211 @@ mod tests {
                     ..
                 } if r == src
             ));
+        }
+    }
+
+    #[test]
+    fn elides_single_use_needs_drop_entry_param_and_owned_user_enum_copies() {
+        use mires_jir_ssa::repr::FuncBuilder;
+        use mires_object::jir::origin::OriginId;
+        use mires_object::jir::semantic::{AbiSignature, ItemId, Signature};
+
+        const U32: TypeId = TypeId(1);
+        const OWNED_VEC: TypeId = TypeId(2);
+        const USER_ENUM: TypeId = TypeId(3);
+        const UNIT: TypeId = TypeId(4);
+        const O: OriginId = OriginId(0);
+
+        let mut table = TypeTable::new();
+        table.insert(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(UNIT),
+        });
+        table.insert(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(U32),
+        });
+        let mut vec_layout = LayoutFacts::sized(12, NonZeroU64::new(4).unwrap());
+        vec_layout.drop = mires_object::jir::types::DropKind::Own;
+        table.insert(TypeDescriptor {
+            id: OWNED_VEC,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def_id(700),
+                args: vec![U32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(1),
+                    fields: IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta {
+                        candidate: mires_object::jir::types::StructCandidate::Vec(
+                            mires_object::jir::types::HeapAllocator::Global,
+                        ),
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
+                },
+            },
+            layout: vec_layout,
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(OWNED_VEC)
+            },
+        });
+        let mut enum_layout = LayoutFacts::sized(16, NonZeroU64::new(4).unwrap());
+        enum_layout.drop = mires_object::jir::types::DropKind::Structural;
+        table.insert(TypeDescriptor {
+            id: USER_ENUM,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def_id(701),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        mires_object::jir::types::VariantDescriptor {
+                            name: StrId(2),
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        mires_object::jir::types::VariantDescriptor {
+                            name: StrId(3),
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: OWNED_VEC,
+                                offset: 4,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: mires_object::jir::types::EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: mires_object::jir::types::EnumMeta::default(),
+                },
+            },
+            layout: enum_layout,
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(USER_ENUM)
+            },
+        });
+
+        // 1. Positive: single-use move-only (`needs_drop`) entry param `Copy` -> `Move`.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_id(710),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![USER_ENUM],
+                    result: USER_ENUM,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(USER_ENUM, O);
+            let c = b.op(e, OpKind::Copy(p), USER_ENUM, O);
+            b.terminate(e, RTerm::Return(Some(c)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify");
+            let mut cfg = CfgCache::new();
+            let mut cache = FreshOwnedTypeCache::default();
+            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+                &mut func, &table, &mut cfg, &mut cache
+            ));
+            func.verify(&table).expect("post verify");
+            assert!(matches!(func.blocks[e].plain_ops[0].kind, OpKind::Move(v) if v == p));
+        }
+
+        // 2. Positive: fresh call returning a user enum containing `Vec` -> `Copy` elided to `Move`.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_id(711),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature::default(),
+                    arguments: Vec::new(),
+                    result: USER_ENUM,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let val = b.op(
+                e,
+                OpKind::Call {
+                    callee: mires_jir_ssa::repr::RCallee::Direct {
+                        item: ItemId {
+                            definition: def_id(712),
+                            instantiation: 0,
+                        },
+                        link_name: StrId(4),
+                    },
+                    args: Vec::new(),
+                    track_caller: mires_object::jir::origin::CallerLocation::None,
+                    semantic: mires_object::jir::semantic::CallSemantic::Ordinary,
+                },
+                USER_ENUM,
+                O,
+            );
+            let c = b.op(e, OpKind::Copy(val), USER_ENUM, O);
+            b.terminate(e, RTerm::Return(Some(c)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify");
+            let mut cfg = CfgCache::new();
+            let mut cache = FreshOwnedTypeCache::default();
+            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+                &mut func, &table, &mut cfg, &mut cache
+            ));
+            func.verify(&table).expect("post verify");
+            assert!(matches!(func.blocks[e].plain_ops[1].kind, OpKind::Move(v) if v == val));
+        }
+
+        // 3. Negative: entry param used twice MUST stay `Copy`.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_id(713),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![OWNED_VEC],
+                    result: OWNED_VEC,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(OWNED_VEC, O);
+            let c1 = b.op(e, OpKind::Copy(p), OWNED_VEC, O);
+            let _c2 = b.op(e, OpKind::Copy(p), OWNED_VEC, O);
+            b.terminate(e, RTerm::Return(Some(c1)));
+            let mut func = b.finish();
+            let mut cfg = CfgCache::new();
+            let mut cache = FreshOwnedTypeCache::default();
+            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+                &mut func, &table, &mut cfg, &mut cache
+            ));
+            assert!(matches!(func.blocks[e].plain_ops[0].kind, OpKind::Copy(v) if v == p));
         }
     }
 }

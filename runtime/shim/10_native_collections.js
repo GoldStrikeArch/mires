@@ -323,11 +323,31 @@ globalThis.__rt.arr_repeat_fn = (n, f) => {
   return a;
 };
 globalThis.__rt._mk_arr = (n) => {
+  if (n <= 0) return [];
+  switch (n) {
+    case 1: return [undefined];
+    case 2: return [undefined, undefined];
+    case 3: return [undefined, undefined, undefined];
+    case 4: return [undefined, undefined, undefined, undefined];
+    case 5: return [undefined, undefined, undefined, undefined, undefined];
+    case 6: return [undefined, undefined, undefined, undefined, undefined, undefined];
+    case 7: return [undefined, undefined, undefined, undefined, undefined, undefined, undefined];
+    case 8: return [undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined];
+  }
   if (n > 4096) return new Array(n);
-  const a = [];
-  for (let i = 0; i < n; i++) a.push(undefined);
-  return a;
+  if (_mk_arr_tpl === null) {
+    const t = [];
+    for (let i = 0; i < 64; i++) t.push(undefined);
+    _mk_arr_tpl = t;
+  }
+  while (_mk_arr_tpl.length < n) {
+    const cap = _mk_arr_tpl.length * 2;
+    const lim = cap > 4096 ? 4096 : cap;
+    for (let i = _mk_arr_tpl.length; i < lim; i++) _mk_arr_tpl.push(undefined);
+  }
+  return _mk_arr_tpl.slice(0, n);
 };
+let _mk_arr_tpl = null;
 globalThis.__rt._grow_arr = (a, next) => {
   if (next - a.length > 4096) {
     a.length = next;

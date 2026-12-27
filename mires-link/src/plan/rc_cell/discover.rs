@@ -4,9 +4,12 @@
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use mires_jir_ssa::repr::{Func, OpKind, PreAbi, RCallee, VerifiedFunc};
+use mires_jir_ssa::repr::{Func, OpKind, PreAbi, RBlockId, RCallee, RTerm, ValueId, VerifiedFunc};
 use mires_object::jir::interns::Interns;
-use mires_object::jir::semantic::{BodySemantic, Signature, StandardOperation};
+use mires_object::jir::origin::CallerLocation;
+use mires_object::jir::semantic::{
+    BodySemantic, CastKind, ConstTree, DropGlue, Signature, StandardOperation,
+};
 use mires_object::jir::types::{
     AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, IntRepr, IntWidth,
     IteratorIdentity, NominalAbi, PinnedBoundary, RepresentationCandidate, TypeId, TypeKind,
@@ -74,9 +77,10 @@ fn rc_payload_kind(
     let desc = table.get(payload_ty)?;
     if desc.layout.is_sized() {
         let peeled = table.peeled(payload_ty);
+        let zst = table.is_zst(peeled);
         return Some(RcPayloadKind::Sized {
-            indirect: table.is_indirect(peeled),
-            zst: table.is_zst(peeled),
+            indirect: !zst && table.is_indirect(peeled),
+            zst,
         });
     }
     let peeled = table.peeled(payload_ty);
@@ -89,7 +93,8 @@ fn rc_payload_kind(
             let elem_peeled = table.peeled(*elem_ty);
             let elem_zst = table.is_zst(elem_peeled);
             let elem_align = elem_desc.layout.align().unwrap_or(1).max(1);
-            let elem_indirect = table.is_indirect(elem_peeled) || table.needs_clone(elem_peeled);
+            let elem_indirect =
+                !elem_zst && (table.is_indirect(elem_peeled) || table.needs_clone(elem_peeled));
             let elem_ta = (!elem_zst && !elem_indirect)
                 .then(|| TypedArrayKind::from_native_vec_elem(table, interns, *elem_ty))
                 .flatten();
@@ -763,17 +768,184 @@ fn classify_rc_result_repr(
     }
 }
 
+/// Returns `true` when `item`/`func` is a stdlib (`core`/`alloc`/`std`) helper monomorphized
+/// either in a stdlib CGU (`item.crate_name`) or in a downstream crate (`definition.crate_id`
+/// in `std_crate_ids`), and whose signature takes `&mut rc_ty` or `&payload_ty` (matching
+/// `NativeRcMakeMutOps::rc_make_mut`, `Rc::clone_from_ref_in`, `RcCloneFromRef::clone_to_rc_global`,
+/// `CloneToUninit::clone_to_uninit`, and `core::clone::uninit::CopySpec::clone_one`).
+fn is_std_make_mut_clone_helper(
+    item: &LinkItem,
+    func: &Func,
+    interns: &Interns,
+    rc_ty: TypeId,
+    payload_ty: TypeId,
+    std_crate_ids: &BTreeSet<u64>,
+) -> bool {
+    if item.jir.semantic() != Some(BodySemantic::Ordinary) {
+        return false;
+    }
+    let in_std_crate = matches!(
+        item.crate_name.as_str(),
+        "core" | "alloc" | "std" | "mires_std"
+    ) || std_crate_ids.contains(&func.item.definition.crate_id)
+        || (std_crate_ids.is_empty() && {
+            let (_, path) = crate::lower::semantic_ops::item_origin_info(item, interns);
+            path.starts_with("core::")
+                || path.starts_with("alloc::")
+                || path.starts_with("std::")
+                || path.starts_with("<core::")
+                || path.starts_with("<alloc::")
+                || path.starts_with("<std::")
+                || path.contains(" as core::")
+                || path.contains(" as alloc::")
+                || path.contains(" as std::")
+        });
+    if !in_std_crate {
+        return false;
+    }
+    let types = &interns.types;
+    func.sig.arguments.iter().any(|&arg_ty| {
+        matches!(
+            types.get(arg_ty).map(|d| &d.kind),
+            Some(TypeKind::Reference {
+                pointee,
+                mutable: true,
+            }) if *pointee == rc_ty
+        ) || matches!(
+            types.get(arg_ty).map(|d| &d.kind),
+            Some(TypeKind::Reference {
+                pointee,
+                mutable: false,
+            }) if *pointee == payload_ty
+        )
+    })
+}
+
+/// Returns `true` when `func` is a pure stdlib `CopySpec::clone_one` specialization for a
+/// `TrivialClone` direct scalar payload (`(&T, *mut T) -> ()` whose only memory effect is a
+/// single-element `copy_nonoverlapping` or `StoreThrough` from `src` to `dst`).
+fn is_trivial_clone_one_body(func: &Func, interns: &Interns, payload_ty: TypeId) -> bool {
+    let types = &interns.types;
+    let peeled = types.peeled(payload_ty);
+    if types.is_indirect(peeled) || types.needs_clone(peeled) || types.is_zst(peeled) {
+        return false;
+    }
+    if func.blocks.len() != 1 || func.sig.arguments.len() != 2 {
+        return false;
+    }
+    let arg0_ok = matches!(
+        types.get(func.sig.arguments[0]).map(|d| &d.kind),
+        Some(TypeKind::Reference {
+            pointee,
+            mutable: false,
+        }) if *pointee == payload_ty
+    );
+    let arg1_ok = matches!(
+        types.get(func.sig.arguments[1]).map(|d| &d.kind),
+        Some(TypeKind::RawPointer {
+            pointee,
+            mutable: true,
+        }) if *pointee == payload_ty
+    );
+    if !arg0_ok || !arg1_ok || !types.is_zst(func.sig.result) {
+        return false;
+    }
+    let block = &func.blocks[RBlockId(0)];
+    if !matches!(block.term, RTerm::Return(_)) {
+        return false;
+    }
+    let mut saw_copy = false;
+    for op in &block.plain_ops {
+        match &op.kind {
+            OpKind::Intrinsic { name, .. }
+                if matches!(
+                    interns.str(*name),
+                    Some("copy_nonoverlapping" | "copy" | "write_via_move" | "read_via_copy")
+                ) =>
+            {
+                saw_copy = true;
+            }
+            OpKind::Deref(_) | OpKind::StoreThrough { .. } => {
+                saw_copy = true;
+            }
+            OpKind::Const(_)
+            | OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Cast {
+                kind:
+                    CastKind::PtrToPtr
+                    | CastKind::PointerCoercion
+                    | CastKind::Subtype
+                    | CastKind::Transmute,
+                ..
+            }
+            | OpKind::Drop {
+                glue: DropGlue::None,
+                ..
+            } => {}
+            OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast {
+                kind:
+                    CastKind::IntToInt
+                    | CastKind::FloatToInt
+                    | CastKind::IntToFloat
+                    | CastKind::FloatToFloat
+                    | CastKind::PointerExposeProvenance
+                    | CastKind::PointerWithExposedProvenance
+                    | CastKind::FnPtrToPtr
+                    | CastKind::DynUpcast { .. },
+                ..
+            }
+            | OpKind::Call { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop {
+                glue: DropGlue::Direct(_) | DropGlue::Dynamic,
+                ..
+            }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => return false,
+        }
+    }
+    saw_copy
+}
+
 /// Resolves how `Rc::make_mut` / `Arc::make_mut` clones `payload_ty` when `$rc !== 1` (fail-closed).
 ///
 /// Unpeeled primitive scalars (`bool`, `char`, integers, floats) always have pure bitwise-copy
 /// `Clone` in `core`. Every other type (including ZST structs and transparent newtypes, which may
 /// carry a custom side-effecting `impl Clone`) MUST have a unique direct `(&T) -> T` callee
-/// reachable within bounded depth through `alloc`/`core` helper wrappers inside `make_mut`.
+/// reachable within bounded depth through `alloc`/`core` helper wrappers inside `make_mut`
+/// (including `NativeRcMakeMutOps::rc_make_mut` -> `RcCloneFromRef::clone_to_rc_global` ->
+/// `CloneToUninit::clone_to_uninit` -> `CopySpec::clone_one` -> `T::clone`), or a verified pure
+/// `TrivialClone` bitwise-copy specialization for a non-indirect scalar type.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fail-closed clone callee resolution threads target types, std crate ids, and whole-program tables"
+)]
 fn resolve_rc_make_mut_clone<F: Borrow<Func>>(
     name: &JsName,
+    rc_ty: TypeId,
     payload_ty: TypeId,
     types: &TypeTable,
     _interns: &Interns,
+    std_crate_ids: &BTreeSet<u64>,
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     live: &BTreeSet<JsName>,
@@ -784,11 +956,12 @@ fn resolve_rc_make_mut_clone<F: Borrow<Func>>(
     ) {
         return Some(RcMakeMutClone::CopyScalar);
     }
-    const MAX_DEPTH: u8 = 4;
-    const MAX_VISITED: usize = 16;
+    const MAX_DEPTH: u8 = 8;
+    const MAX_VISITED: usize = 32;
     let mut visited: BTreeSet<JsName> = BTreeSet::new();
     let mut queue: VecDeque<(JsName, u8)> = VecDeque::new();
     let mut matched: BTreeSet<JsName> = BTreeSet::new();
+    let mut saw_trivial_copy = false;
     visited.insert(name.clone());
     queue.push_back((name.clone(), 0));
 
@@ -804,6 +977,10 @@ fn resolve_rc_make_mut_clone<F: Borrow<Func>>(
         };
         let cur_func = cur_func_ref.borrow();
         let cur_types = &cur_interns.types;
+        if depth > 0 && is_trivial_clone_one_body(cur_func, cur_interns, payload_ty) {
+            saw_trivial_copy = true;
+            continue;
+        }
         for block in &cur_func.blocks {
             for op in block.all_ops() {
                 let OpKind::Call {
@@ -868,19 +1045,30 @@ fn resolve_rc_make_mut_clone<F: Borrow<Func>>(
                 }
                 if depth < MAX_DEPTH && visited.len() < MAX_VISITED {
                     if let Some((next_key, next_item)) = table.get_key_value(callee_str) {
-                        let is_std_helper = next_item.jir.semantic()
-                            == Some(BodySemantic::Ordinary)
-                            && matches!(next_item.crate_name.as_str(), "core" | "alloc" | "std");
-                        if is_std_helper && visited.insert(next_key.clone()) {
-                            queue.push_back((next_key.clone(), depth + 1));
+                        if let (Some(Ok(next_func_ref)), Some(next_interns)) =
+                            (funcs.get(next_key), next_item.jir.interns())
+                        {
+                            if is_std_make_mut_clone_helper(
+                                next_item,
+                                next_func_ref.borrow(),
+                                next_interns,
+                                rc_ty,
+                                payload_ty,
+                                std_crate_ids,
+                            ) && visited.insert(next_key.clone())
+                            {
+                                queue.push_back((next_key.clone(), depth + 1));
+                            }
                         }
                     }
                 }
             }
         }
     }
-    if matched.len() == 1 {
+    if matched.len() == 1 && !saw_trivial_copy {
         Some(RcMakeMutClone::Call(matched.into_iter().next()?))
+    } else if matched.is_empty() && saw_trivial_copy {
+        Some(RcMakeMutClone::CopyScalar)
     } else {
         None
     }
@@ -1569,6 +1757,188 @@ enum RcOpValidation {
     Decline(&'static str),
 }
 
+/// Recognizes a single-block pure forwarding wrapper (such as
+/// `<Global as NativeRcOps<T>>::rc_deref`, `rc_clone`, `rc_drop`, `rc_from_vec`,
+/// `rc_strong_count`, `rc_try_unwrap`, `rc_ptr_eq`, `rc_ptr_eq_global`, or
+/// `<str as RcCloneFromRef>::clone_to_rc_global`) whose sole call forwards its parameters 1:1
+/// to a directly-called `supported_rc_items` entry with identical signature and returns its
+/// result directly.
+fn match_pure_rc_forwarding_wrapper(
+    func: &Func,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+    supported_rc_items: &BTreeMap<JsName, SupportedRcItem>,
+) -> Option<SupportedRcItem> {
+    if func.blocks.len() != 1 || func.sig.abi.caller_location || func.sig.abi.spread.is_some() {
+        return None;
+    }
+    let block = &func.blocks[RBlockId(0)];
+    let RTerm::Return(ret_val) = block.term else {
+        return None;
+    };
+    let mut alias: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    let mut unit_consts: BTreeSet<ValueId> = BTreeSet::new();
+    let mut sole_call: Option<(&str, &[ValueId], Option<ValueId>)> = None;
+
+    let resolve = |mut v: ValueId, alias: &BTreeMap<ValueId, ValueId>| -> ValueId {
+        for _ in 0..16 {
+            match alias.get(&v) {
+                Some(&src) if src != v => v = src,
+                _ => break,
+            }
+        }
+        v
+    };
+
+    for op in &block.plain_ops {
+        match &op.kind {
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: src,
+                ..
+            } => {
+                if let Some(res) = op.result {
+                    let root = resolve(*src, &alias);
+                    alias.insert(res, root);
+                }
+            }
+            OpKind::Const(ConstTree::Unit) => {
+                if let Some(res) = op.result {
+                    unit_consts.insert(res);
+                }
+            }
+            OpKind::Drop {
+                glue: DropGlue::None,
+                ..
+            } => {}
+            OpKind::Call {
+                callee: RCallee::Direct { link_name, .. },
+                args,
+                track_caller,
+                semantic,
+            } => {
+                if sole_call.is_some()
+                    || semantic.is_host()
+                    || !matches!(
+                        track_caller,
+                        CallerLocation::None | CallerLocation::NotTracked
+                    )
+                {
+                    return None;
+                }
+                let callee_name = interns.str(*link_name)?;
+                sole_call = Some((callee_name, args.as_slice(), op.result));
+            }
+            OpKind::Const(
+                ConstTree::Scalar { .. }
+                | ConstTree::Str(_)
+                | ConstTree::Address(_)
+                | ConstTree::SliceAddress { .. }
+                | ConstTree::Aggregate(_)
+                | ConstTree::Variant { .. }
+                | ConstTree::Slice(_)
+                | ConstTree::Reference(_)
+                | ConstTree::ConstSlot { .. }
+                | ConstTree::Dyn { .. }
+                | ConstTree::Global { .. }
+                | ConstTree::StaticField { .. }
+                | ConstTree::StaticSlice { .. },
+            )
+            | OpKind::Call {
+                callee:
+                    RCallee::Foreign { .. }
+                    | RCallee::Indirect { .. }
+                    | RCallee::Virtual { .. }
+                    | RCallee::Runtime { .. }
+                    | RCallee::Nop,
+                ..
+            }
+            | OpKind::Cast {
+                kind:
+                    CastKind::IntToInt
+                    | CastKind::FloatToInt
+                    | CastKind::IntToFloat
+                    | CastKind::FloatToFloat
+                    | CastKind::PtrToPtr
+                    | CastKind::PointerCoercion
+                    | CastKind::PointerExposeProvenance
+                    | CastKind::PointerWithExposedProvenance
+                    | CastKind::FnPtrToPtr
+                    | CastKind::Transmute
+                    | CastKind::DynUpcast { .. },
+                ..
+            }
+            | OpKind::Drop {
+                glue: DropGlue::Direct(_) | DropGlue::Dynamic,
+                ..
+            }
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => return None,
+        }
+    }
+
+    let (callee_name, call_args, call_res) = sole_call?;
+    let target_info = supported_rc_items.get(callee_name)?;
+    if target_info.op == RcOpKind::DropGlue {
+        return None;
+    }
+    let callee_sig = table.get(callee_name)?.jir.fn_signature()?;
+    if callee_sig.abi.caller_location
+        || callee_sig.abi.spread.is_some()
+        || func.sig.arguments != callee_sig.arguments
+        || func.sig.result != callee_sig.result
+        || func.sig.abi.parameters != callee_sig.abi.parameters
+    {
+        return None;
+    }
+    let params = func.params();
+    if call_args.len() != params.len() {
+        return None;
+    }
+    for (i, &arg) in call_args.iter().enumerate() {
+        if resolve(arg, &alias) != params[i] {
+            return None;
+        }
+    }
+    let ret_ok = if interns.types.is_zst(func.sig.result) {
+        match ret_val {
+            None => true,
+            Some(rv) => {
+                let rr = resolve(rv, &alias);
+                call_res.is_some_and(|cr| rr == cr) || unit_consts.contains(&rr)
+            }
+        }
+    } else {
+        let rv = ret_val?;
+        let cr = call_res?;
+        resolve(rv, &alias) == cr
+    };
+    ret_ok.then(|| target_info.clone())
+}
+
 /// Stateful two-pass candidate discovery builder for `Rc`/`Arc` and `RefCell`/`Mutex`/`RwLock`.
 struct DiscoveryBuilder<'a, F> {
     table: &'a BTreeMap<JsName, LinkItem>,
@@ -1576,6 +1946,7 @@ struct DiscoveryBuilder<'a, F> {
     live: &'a BTreeSet<JsName>,
     cx: &'a ReprCx<'a>,
     default_allocator: bool,
+    std_crate_ids: BTreeSet<u64>,
     existing_bodies: &'a BTreeMap<JsName, NativeBody>,
     existing_ssa_bodies: &'a BTreeMap<JsName, VerifiedFunc<PreAbi>>,
     rc_candidates: BTreeMap<TypeId, RcCandidate>,
@@ -1600,12 +1971,18 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
         existing_bodies: &'a BTreeMap<JsName, NativeBody>,
         existing_ssa_bodies: &'a BTreeMap<JsName, VerifiedFunc<PreAbi>>,
     ) -> Self {
+        let std_crate_ids = if cx.heap.std_crate_ids().is_empty() {
+            crate::analysis::byte_views::collect_std_crate_ids(table)
+        } else {
+            cx.heap.std_crate_ids().clone()
+        };
         Self {
             table,
             funcs,
             live,
             cx,
             default_allocator,
+            std_crate_ids,
             existing_bodies,
             existing_ssa_bodies,
             rc_candidates: BTreeMap::new(),
@@ -1919,7 +2296,15 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                     );
                 }
                 let Some(clone_mode) = resolve_rc_make_mut_clone(
-                    name, payload_ty, types, interns, self.table, self.funcs, self.live,
+                    name,
+                    rc_ty,
+                    payload_ty,
+                    types,
+                    interns,
+                    &self.std_crate_ids,
+                    self.table,
+                    self.funcs,
+                    self.live,
                 ) else {
                     return RcOpValidation::Decline(
                         "legality.rc-make-mut cannot resolve T::clone callee from make_mut body",
@@ -2515,6 +2900,64 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                         self.register_rc_std_op(hook_name, sig, interns, spec);
                     }
                 }
+            }
+        }
+        self.register_rc_forwarding_wrappers();
+    }
+
+    /// Recognizes single-block pure forwarding wrappers (such as
+    /// `<Global as NativeRcOps<T>>::rc_deref`, `rc_clone`, `rc_drop`, `rc_from_vec`,
+    /// `rc_strong_count`, `rc_try_unwrap`, `rc_ptr_eq`, `rc_ptr_eq_global`, and
+    /// `<str as RcCloneFromRef>::clone_to_rc_global`) whose entire body passes its parameters 1:1
+    /// to an already-registered `supported_rc_items` entry and returns its result directly.
+    ///
+    /// Registering them in `supported_rc_items` ensures direct calls to these wrappers inline
+    /// directly via `ReprOutcome::rc_cell_ops` with zero JS wrapper-call overhead once the target
+    /// `Rc<T>`/`Arc<T>` commits.
+    fn register_rc_forwarding_wrappers(&mut self) {
+        if !self.default_allocator || self.supported_rc_items.is_empty() {
+            return;
+        }
+        // Bounded passes catch multi-hop chains such as `NativeRcPtrEqOps::rc_ptr_eq` ->
+        // `RcPtrEqGlobal::rc_ptr_eq_global` -> `mires_rc_ptr_eq`.
+        for _ in 0..4 {
+            let mut newly_matched: Vec<(JsName, SupportedRcItem)> = Vec::new();
+            for name in self.live {
+                if self.supported_rc_items.contains_key(name)
+                    || self.supported_cell_items.contains_key(name)
+                    || self.existing_bodies.contains_key(name)
+                    || self.existing_ssa_bodies.contains_key(name)
+                {
+                    continue;
+                }
+                let Some(item) = self.table.get(name) else {
+                    continue;
+                };
+                if item.linkage.is_exported()
+                    || item.linkage.is_root()
+                    || item.jir.semantic() != Some(BodySemantic::Ordinary)
+                {
+                    continue;
+                }
+                let (Some(Ok(func_ref)), Some(interns)) =
+                    (self.funcs.get(name), item.jir.interns())
+                else {
+                    continue;
+                };
+                if let Some(info) = match_pure_rc_forwarding_wrapper(
+                    func_ref.borrow(),
+                    interns,
+                    self.table,
+                    &self.supported_rc_items,
+                ) {
+                    newly_matched.push((name.clone(), info));
+                }
+            }
+            if newly_matched.is_empty() {
+                break;
+            }
+            for (name, info) in newly_matched {
+                self.supported_rc_items.insert(name, info);
             }
         }
     }

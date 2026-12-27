@@ -14,8 +14,8 @@ use crate::lower::semantic_ops::{slot_type, type_get, LowerCx, SemanticDecline, 
 
 use super::{
     EntryKeyEncoding, EntryValLayout, MapEntryMeta, MapLowerConfig, MapOp, MapProofs, MapStorage,
-    NativeCollectionKind, NewtypeKeyLayout, Tier1KeyKind, Tier1Layout, Tier1ValKind,
-    TypedArrayKind,
+    NativeCollectionKind, NewtypeKeyLayout, ObjIdRawPtrMode, Tier1KeyKind, Tier1Layout,
+    Tier1ValKind, TypedArrayKind, ValueClonePlan,
 };
 
 fn direct_collection_kind(desc: &TypeDescriptor) -> Option<NativeCollectionKind> {
@@ -569,6 +569,10 @@ pub(super) enum KeyKind {
     ThinRawPtr {
         pointee_size: u64,
     },
+    /// Proven canonical JS object-identity thin raw pointer (`*const T` / `*mut T` to sized,
+    /// non-ZST, indirect JS object `T`), keyed directly in Tier-2 JS `Map`/`Set` without
+    /// `__rt.addr` or `FinalizationRegistry`.
+    ObjIdRawPtr(ObjIdRawPtrMode),
     /// `&[u16]` slice key bijected losslessly to a JS UTF-16 string via `__rt.u16_key`.
     U16SliceRef,
     /// Canonical global `Vec<u16>` key bijected losslessly to a JS UTF-16 string via `__rt.u16_key`.
@@ -595,7 +599,7 @@ pub(super) enum IterReceiver {
     MutableOrValue,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum CloneValKind {
     /// Zero-sized value (`()`, `SetValZST`): stored as sentinel `0`.
     Zst,
@@ -603,6 +607,9 @@ pub(super) enum CloneValKind {
     DirectCopy,
     /// Universal native `{ s, cap }` `String` (`native_string_enabled && bstr && !fat_str`).
     NativeString,
+    /// General value cloning plan resolved by `plan::native_types` (live `<V as Clone>::clone`,
+    /// universal `NativeRc`, `rcfree`, or `rc_counted`).
+    Plan(ValueClonePlan),
 }
 
 pub(super) enum KeyLowering {
@@ -625,6 +632,11 @@ pub(super) enum KeyLowering {
     ThinRawPtr { pointee_size: u64 },
     /// Argument is a `{ $b, $o }` slot holding a thin `*const T` / `*mut T` (`&*const T`).
     ThinRawPtrSlotDeref { pointee_size: u64 },
+    /// Argument is an owned `*const T` / `*mut T` keyed by canonical JS object identity.
+    ObjIdRawPtr(ObjIdRawPtrMode),
+    /// Argument is a `{ $b, $o }` slot holding a `*const T` / `*mut T` (`&*const T`) keyed by
+    /// canonical JS object identity.
+    ObjIdRawPtrSlotDeref(ObjIdRawPtrMode),
     /// Argument is a fat-slice `&str` (`{ $b, $o, $l }`) converted to a JS byte string via `__rt.bstr_of`.
     FatStrRef,
     /// Argument is a `{ $b, $o }` slot holding a fat-slice `&str` (`&&str` under `fat_str`).
@@ -1111,6 +1123,78 @@ pub(crate) fn classify_tier1_layout(
     )
 }
 
+/// Returns `Some(peeled_pointee_ty)` iff `k_desc` is a thin raw pointer (`*const T` / `*mut T`)
+/// whose pointee `T` is a sized, non-ZST, indirect JS object whose runtime representation is
+/// guaranteed to be a distinct JS object per instance (never a primitive, `null`, sentinel, or
+/// shared fieldless enum constant).
+pub(crate) fn ty_is_obj_id_raw_ptr_eligible(
+    table: &TypeTable,
+    k_desc: &TypeDescriptor,
+) -> Option<TypeId> {
+    let TypeKind::RawPointer { pointee, .. } = k_desc.kind else {
+        return None;
+    };
+    if !matches!(
+        table.pointer_form(k_desc.id),
+        Some(PointerForm::Thin | PointerForm::Slot)
+    ) {
+        return None;
+    }
+    let p_peeled = table.peeled(pointee);
+    let p_desc = table.get(p_peeled)?;
+    if !p_desc.layout.is_sized() || p_desc.layout.is_zst() || !p_desc.js.is_indirect {
+        return None;
+    }
+    if matches!(
+        p_desc.candidate(),
+        RepresentationCandidate::Box
+            | RepresentationCandidate::Rc
+            | RepresentationCandidate::Arc
+            | RepresentationCandidate::String
+    ) {
+        return None;
+    }
+    match &p_desc.kind {
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } if !fields.is_empty() => Some(p_peeled),
+        // Only admit >=3-variant enums where EVERY variant carries at least one non-ZST field,
+        // ruling out NullNiche, SentinelNiche, ErrBox, TypeofUnion, and fieldless-const sharing.
+        TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } if variants.len() >= 3
+            && variants
+                .iter()
+                .all(|v| v.fields.iter().any(|f| !table.is_zst(f.ty))) =>
+        {
+            Some(p_peeled)
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` iff a leaf key `TypeId` (`NativeMapMeta::key_ty` or unwrapped `k_desc.id`) uses
+/// JS string keys eligible for [`MapStorage::AdaptiveStrMap`] on `StdHashMap` / `StdHashSet`.
+pub(crate) fn key_ty_is_adaptive_str(table: &TypeTable, key_ty: TypeId) -> bool {
+    let Some(k_desc) = table.get(table.peeled(key_ty)) else {
+        return false;
+    };
+    matches!(
+        classify_key(table, k_desc),
+        Some(
+            KeyKind::OwnedString
+                | KeyKind::StrRef
+                | KeyKind::JsString
+                | KeyKind::OwnedU16Vec
+                | KeyKind::U16SliceRef
+                | KeyKind::OwnedU8Vec
+                | KeyKind::U8SliceRef
+        )
+    )
+}
+
 pub(crate) fn classify_tier1_layout_with_proofs(
     table: &TypeTable,
     interns: &Interns,
@@ -1132,6 +1216,15 @@ pub(crate) fn classify_tier1_layout_with_proofs(
         return None;
     };
     let k_desc = resolve_key_desc_with_proofs(table, *args.first()?, proofs)?;
+    if proofs.obj_id_raw_ptr.is_some()
+        && matches!(
+            kind,
+            NativeCollectionKind::StdHashMap | NativeCollectionKind::StdHashSet
+        )
+        && ty_is_obj_id_raw_ptr_eligible(table, k_desc).is_some()
+    {
+        return None;
+    }
     let k_kind = classify_key_for(table, interns, kind, k_desc)?;
     let (key, key_is_bool) = match k_kind {
         KeyKind::Primitive => match k_desc.kind {
@@ -1272,6 +1365,9 @@ pub(crate) fn classify_entry_meta_with_proofs(
         KeyKind::U16SliceRef if cx.utf16_str_enabled => EntryKeyEncoding::Direct { is_bool: false },
         KeyKind::U16SliceRef => EntryKeyEncoding::U16SliceRef,
         KeyKind::U8SliceRef => EntryKeyEncoding::U8SliceRef,
+        KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::DirectObj) => {
+            EntryKeyEncoding::Direct { is_bool: false }
+        }
         _ => return None,
     };
     let val_layout = if v_desc.layout.is_zst() {
@@ -1292,6 +1388,7 @@ pub(crate) fn classify_entry_meta_with_proofs(
         preserve_key: cfg.preserve_key,
         key_encoding,
         tier1: storage.tier1_layout(),
+        adaptive_str: storage.is_adaptive_str(),
     })
 }
 
@@ -1391,24 +1488,36 @@ pub(super) fn validate_collection_desc_with_proofs<'a>(
     // `Reverse<u32>`) can have custom `Drop`, `Eq`, `Hash`, or `Ord` semantics. Only peel when
     // `plan::native_types::audit` attached a verified `NewtypeKeyLayout` proof for `k_ty`.
     let k_outer_desc = type_get(cx.table, k_ty)?;
-    let (k_desc, newtype, k_kind) =
-        if let Some(nt) = proofs.newtype_key.as_ref().filter(|nt| nt.outer_ty == k_ty) {
-            let verified_shape = classify_newtype_key_shape(cx.table, cx.interns, kind, k_ty)
-                .ok_or(SemanticDecline::WrongArgumentType(1))?;
-            if verified_shape != *nt {
-                return Err(SemanticDecline::WrongArgumentType(1));
-            }
-            let inner_desc = type_get(cx.table, nt.inner_ty)?;
-            let Some(inner_kind) = classify_key(cx.table, inner_desc) else {
-                return Err(SemanticDecline::WrongArgumentType(1));
-            };
-            (inner_desc, Some(nt.clone()), inner_kind)
-        } else {
-            let Some(k_kind) = classify_key_for(cx.table, cx.interns, kind, k_outer_desc) else {
-                return Err(SemanticDecline::WrongArgumentType(1));
-            };
-            (k_outer_desc, None, k_kind)
+    let (k_desc, newtype, k_kind) = if let Some(nt) =
+        proofs.newtype_key.as_ref().filter(|nt| nt.outer_ty == k_ty)
+    {
+        let verified_shape = classify_newtype_key_shape(cx.table, cx.interns, kind, k_ty)
+            .ok_or(SemanticDecline::WrongArgumentType(1))?;
+        if verified_shape != *nt {
+            return Err(SemanticDecline::WrongArgumentType(1));
+        }
+        let inner_desc = type_get(cx.table, nt.inner_ty)?;
+        let Some(inner_kind) = classify_key(cx.table, inner_desc) else {
+            return Err(SemanticDecline::WrongArgumentType(1));
         };
+        (inner_desc, Some(nt.clone()), inner_kind)
+    } else {
+        let Some(mut k_kind) = classify_key_for(cx.table, cx.interns, kind, k_outer_desc) else {
+            return Err(SemanticDecline::WrongArgumentType(1));
+        };
+        if let Some(mode) = proofs.obj_id_raw_ptr {
+            if matches!(k_kind, KeyKind::ThinRawPtr { .. })
+                && matches!(
+                    kind,
+                    NativeCollectionKind::StdHashMap | NativeCollectionKind::StdHashSet
+                )
+                && ty_is_obj_id_raw_ptr_eligible(cx.table, k_outer_desc).is_some()
+            {
+                k_kind = KeyKind::ObjIdRawPtr(mode);
+            }
+        }
+        (k_outer_desc, None, k_kind)
+    };
     if kind == NativeCollectionKind::StdHashSet {
         return Ok(ValidatedCollection {
             k_desc,
@@ -1446,9 +1555,11 @@ pub(super) fn collection_ty_from_sig(
     op: MapOp,
 ) -> Result<(TypeId, Option<bool>), SemanticDecline> {
     let raw = match op {
-        MapOp::New | MapOp::WithCapacity | MapOp::WithHasher | MapOp::WithCapacityAndHasher => {
-            cx.sig.result
-        }
+        MapOp::New
+        | MapOp::WithCapacity
+        | MapOp::WithHasher
+        | MapOp::WithCapacityAndHasher
+        | MapOp::FromIter => cx.sig.result,
         MapOp::Drop => {
             if let BodySemantic::DropGlue { ty: dropped, .. } = cx.semantic {
                 dropped

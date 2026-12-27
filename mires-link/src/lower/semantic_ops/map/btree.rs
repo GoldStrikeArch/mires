@@ -283,7 +283,7 @@ fn legality_clone(cx: &LowerCx<'_>, cfg: MapLowerConfig) -> Result<(), SemanticD
     {
         return Err(SemanticDecline::WrongArgumentType(0));
     }
-    if classify_clone_val(cx, kv.v_desc, cfg).is_none() {
+    if classify_clone_val(cx, kv.v_desc, cfg, &super::MapProofs::default()).is_none() {
         return Err(SemanticDecline::WrongArgumentType(0));
     }
     Ok(())
@@ -834,6 +834,7 @@ fn emit_btree_registry_op(
     }
     let (map_ty, _) = collection_ty_from_sig(cx, op)?;
     let validated = validate_collection_desc(cx, NativeCollectionKind::BTreeMap, map_ty)?;
+    let default_proofs = super::MapProofs::default();
     emit_collection_op(CollectionOpCall {
         cx,
         kind: NativeCollectionKind::BTreeMap,
@@ -844,6 +845,7 @@ fn emit_btree_registry_op(
         },
         cfg,
         validated: &validated,
+        proofs: &default_proofs,
         helpers,
         refs,
     })
@@ -1013,8 +1015,8 @@ fn emit_btree_map_clone(
     {
         return Err(SemanticDecline::WrongCarrier(SignatureSlot::Argument(0)));
     }
-    let val_kind =
-        classify_clone_val(cx, kv.v_desc, cfg).ok_or(SemanticDecline::WrongArgumentType(0))?;
+    let val_kind = classify_clone_val(cx, kv.v_desc, cfg, &super::MapProofs::default())
+        .ok_or(SemanticDecline::WrongArgumentType(0))?;
     let entry_clone = if cfg.preserve_key {
         let cloned_k = clone_native_str_expr(jsast::index(jsast::id("$nv"), jsast::num(1)));
         let cloned_v = match val_kind {
@@ -1023,6 +1025,7 @@ fn emit_btree_map_clone(
             CloneValKind::NativeString => {
                 clone_native_str_expr(jsast::index(jsast::id("$nv"), jsast::num(0)))
             }
+            CloneValKind::Plan(_) => return Err(SemanticDecline::WrongArgumentType(0)),
         };
         jsast::array(vec![cloned_v, cloned_k])
     } else {
@@ -1033,6 +1036,7 @@ fn emit_btree_map_clone(
                 jsast::array(vec![jsast::index(jsast::id("$nv"), jsast::num(0))])
             }
             CloneValKind::NativeString => clone_native_str_expr(jsast::id("$nv")),
+            CloneValKind::Plan(_) => return Err(SemanticDecline::WrongArgumentType(0)),
         }
     };
     let copy_fn = jsast::arrow_block(

@@ -124,21 +124,18 @@ impl<'a> FnRefineEnv<'a> {
                     return Some(width.truncate(*bits));
                 } else if let OpKind::Call {
                     callee: callee @ RCallee::Direct { link_name, .. },
-                    args,
                     semantic,
                     ..
                 } = kind
                 {
-                    if args.is_empty()
-                        && !is_intercepted_tier_a_call(
-                            semantic,
-                            callee,
-                            self.interns,
-                            cx.link_table,
-                            cx.policy,
-                        )
-                    {
-                        return eval_pure_const_0arg_callee(
+                    if !is_intercepted_tier_a_call(
+                        semantic,
+                        callee,
+                        self.interns,
+                        cx.link_table,
+                        cx.policy,
+                    ) {
+                        return eval_pure_const_callee(
                             cx,
                             self.interns.str(*link_name)?,
                             call_depth,
@@ -479,7 +476,15 @@ impl<'a> FnRefineEnv<'a> {
     }
 }
 
-fn eval_pure_const_0arg_callee<F: std::borrow::Borrow<Func>>(
+/// Evaluates a pure, non-diverging direct callee whose return value is provably a single
+/// compile-time integer/bool constant independent of its parameter values (e.g. `const fn` /
+/// `if const { return false; }` helpers such as `alloc::vec::in_place_collect::needs_realloc`
+/// when `size_of::<SRC>() % size_of::<DEST>() == 0`).
+///
+/// Follows only statically live arms of constant `Switch` terminators so unreachable panic or
+/// runtime-fallback arms never poison the constant result, and fails closed (`None`) on loops,
+/// non-constant branches, side-effecting ops, or parameter-dependent returns.
+fn eval_pure_const_callee<F: std::borrow::Borrow<Func>>(
     cx: &RefineCx<'_, F>,
     callee_name: &str,
     depth: u8,
@@ -493,52 +498,105 @@ fn eval_pure_const_0arg_callee<F: std::borrow::Borrow<Func>>(
     }
     let interns = item.jir.interns()?;
     let func: &Func = cx.funcs.get(callee_name)?.as_ref().ok()?.borrow();
-    let prov_info = cx.prov_info_map.get(callee_name)?;
-    if !func.params().is_empty() {
-        return None;
-    }
-    let mut returns: Vec<ValueId> = Vec::new();
-    for &b_id in &prov_info.rpo_blocks {
+    let _prov_info = cx.prov_info_map.get(callee_name)?;
+    let types = &interns.types;
+
+    // Forward walk from `bb0` along statically live branches only; fail closed on any cycle.
+    let mut consts: BTreeMap<ValueId, u128> = BTreeMap::new();
+    let mut visited: BTreeSet<RBlockId> = BTreeSet::new();
+    let mut work: VecDeque<RBlockId> = VecDeque::new();
+    let mut result: Option<u128> = None;
+    visited.insert(RBlockId(0));
+    work.push_back(RBlockId(0));
+
+    while let Some(b_id) = work.pop_front() {
         let block = func.blocks.get(b_id)?;
         for op in block.all_ops() {
             match &op.kind {
-                OpKind::Const(_) | OpKind::Copy(_) | OpKind::Move(_) => {}
+                OpKind::Const(ConstTree::Scalar { bits, width }) => {
+                    if let Some(res) = op.result {
+                        consts.insert(res, width.truncate(*bits));
+                    }
+                }
+                OpKind::Const(_) | OpKind::CellAlloc(_) => {}
+                OpKind::Copy(x)
+                | OpKind::Move(x)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: x,
+                    ..
+                } => {
+                    if let (Some(res), Some(&c)) = (op.result, consts.get(x)) {
+                        consts.insert(res, c);
+                    }
+                }
+                OpKind::Unary {
+                    op: UnaryOp::Not,
+                    v,
+                    ..
+                } => {
+                    if let (Some(res), Some(&c)) = (op.result, consts.get(v)) {
+                        if matches!(
+                            func.ty(*v)
+                                .and_then(|t| value::kind(types, types.peeled(t))),
+                            Some(TypeKind::Bool)
+                        ) {
+                            consts.insert(res, u128::from(c == 0));
+                        }
+                    }
+                }
+                OpKind::Binary {
+                    op: bop @ (BinaryOp::Eq | BinaryOp::Ne | BinaryOp::BitXor),
+                    l,
+                    r,
+                    ..
+                } => {
+                    if let (Some(res), Some(&lc), Some(&rc)) =
+                        (op.result, consts.get(l), consts.get(r))
+                    {
+                        let out = if matches!(bop, BinaryOp::Eq) {
+                            u128::from(lc == rc)
+                        } else if matches!(bop, BinaryOp::Ne) {
+                            u128::from(lc != rc)
+                        } else {
+                            lc ^ rc
+                        };
+                        consts.insert(res, out);
+                    }
+                }
                 OpKind::Drop { glue, .. } => {
                     if !matches!(glue, DropGlue::None) {
                         return None;
                     }
                 }
                 OpKind::Call {
-                    callee,
-                    args,
-                    semantic,
-                    ..
+                    callee, semantic, ..
                 } => {
                     let RCallee::Direct { link_name, .. } = callee else {
                         return None;
                     };
-                    if !args.is_empty()
-                        || is_intercepted_tier_a_call(
-                            semantic,
-                            callee,
-                            interns,
-                            cx.link_table,
-                            cx.policy,
-                        )
-                    {
+                    if is_intercepted_tier_a_call(
+                        semantic,
+                        callee,
+                        interns,
+                        cx.link_table,
+                        cx.policy,
+                    ) {
                         return None;
                     }
                     let nested = interns.str(*link_name)?;
-                    eval_pure_const_0arg_callee(cx, nested, depth + 1)?;
+                    let c = eval_pure_const_callee(cx, nested, depth + 1)?;
+                    if let Some(res) = op.result {
+                        consts.insert(res, c);
+                    }
                 }
-                // Any other op disqualifies pure-constant 0-arg callee evaluation.
+                // Any other op disqualifies pure-constant callee evaluation (fail closed).
                 OpKind::Aggregate { .. }
                 | OpKind::Repeat { .. }
                 | OpKind::Field { .. }
                 | OpKind::SetField { .. }
                 | OpKind::Discriminant(_)
                 | OpKind::SetDiscriminant { .. }
-                | OpKind::CellAlloc(_)
                 | OpKind::CellLoad(_)
                 | OpKind::CellStore { .. }
                 | OpKind::BorrowView { .. }
@@ -558,17 +616,78 @@ fn eval_pure_const_0arg_callee<F: std::borrow::Borrow<Func>>(
                 | OpKind::VtableEq { .. } => return None,
             }
         }
-        match &block.term {
-            RTerm::Goto(_) | RTerm::Unreachable => {}
-            RTerm::Return(Some(ret_v)) => returns.push(*ret_v),
-            RTerm::Return(None) | RTerm::Switch { .. } | RTerm::Throw(_) | RTerm::Invoke { .. } => {
-                return None
+        let chosen_target = match &block.term {
+            RTerm::Goto(target) => Some(target),
+            RTerm::Switch {
+                scrut,
+                cases,
+                default,
+                ..
+            } => {
+                let &c = consts.get(scrut)?;
+                Some(
+                    cases
+                        .iter()
+                        .find(|case| case.value == c)
+                        .map_or(default, |case| &case.target),
+                )
             }
+            RTerm::Return(Some(ret_v)) => {
+                let &c = consts.get(ret_v)?;
+                match result {
+                    None => result = Some(c),
+                    Some(prev) if prev == c => {}
+                    Some(_) => return None,
+                }
+                None
+            }
+            RTerm::Invoke { op, normal, .. } => {
+                // `op` was already verified by `block.all_ops()` above as a pure, non-panicking
+                // constant-returning call, so `unwind` is unreachable and execution continues to
+                // `normal`.
+                let OpKind::Call { .. } = &op.kind else {
+                    return None;
+                };
+                Some(normal)
+            }
+            RTerm::Return(None) | RTerm::Throw(_) | RTerm::Unreachable => {
+                return None;
+            }
+        };
+        if let Some(target) = chosen_target {
+            let tblock = func.blocks.get(target.block)?;
+            for (&param, &arg) in tblock.params.iter().zip(&target.args) {
+                if let Some(&c) = consts.get(&arg) {
+                    if let Some(&prev) = consts.get(&param) {
+                        if prev != c {
+                            consts.remove(&param);
+                        }
+                    } else {
+                        consts.insert(param, c);
+                    }
+                } else {
+                    consts.remove(&param);
+                }
+            }
+            if !visited.insert(target.block) {
+                // Fail closed on cycles/revisited merge blocks.
+                return None;
+            }
+            work.push_back(target.block);
         }
     }
-    if returns.is_empty() {
-        return None;
-    }
+    result
+}
+
+/// Computes the set of blocks in `func` reachable from `bb0` after folding `Switch` terminators
+/// whose scrutinee evaluates to a compile-time constant (including calls to pure constant-returning
+/// helpers via [`eval_pure_const_callee`]). Any block outside this set is statically dead.
+pub(super) fn const_folded_live_blocks<F: std::borrow::Borrow<Func>>(
+    cx: &RefineCx<'_, F>,
+    func: &Func,
+    interns: &Interns,
+    prov_info: &FnProvInfo,
+) -> BTreeSet<RBlockId> {
     let cfg = Cfg::of(func);
     let param_defs = build_param_defs(func);
     let env = FnRefineEnv {
@@ -578,16 +697,47 @@ fn eval_pure_const_0arg_callee<F: std::borrow::Borrow<Func>>(
         prov_info,
         param_defs: &param_defs,
     };
-    let mut result: Option<u128> = None;
-    for ret_v in returns {
-        let c = env.eval_const_u128(cx, ret_v, depth + 1)?;
-        match result {
-            None => result = Some(c),
-            Some(prev) if prev == c => {}
-            Some(_) => return None,
+    let mut live: BTreeSet<RBlockId> = BTreeSet::new();
+    let mut work: VecDeque<RBlockId> = VecDeque::new();
+    if func.blocks.get(RBlockId(0)).is_some() {
+        live.insert(RBlockId(0));
+        work.push_back(RBlockId(0));
+    }
+    while let Some(b_id) = work.pop_front() {
+        let Some(block) = func.blocks.get(b_id) else {
+            continue;
+        };
+        match &block.term {
+            RTerm::Switch {
+                scrut,
+                cases,
+                default,
+                ..
+            } => {
+                if let Some(c) = env.eval_const_u128(cx, *scrut, 0) {
+                    let chosen = cases
+                        .iter()
+                        .find(|case| case.value == c)
+                        .map_or(default.block, |case| case.target.block);
+                    if live.insert(chosen) {
+                        work.push_back(chosen);
+                    }
+                    continue;
+                }
+            }
+            RTerm::Goto(_)
+            | RTerm::Invoke { .. }
+            | RTerm::Return(_)
+            | RTerm::Throw(_)
+            | RTerm::Unreachable => {}
+        }
+        for (target, _) in block.term.edges() {
+            if live.insert(target) {
+                work.push_back(target);
+            }
         }
     }
-    result
+    live
 }
 
 fn flip_cmp_op(op: BinaryOp) -> Option<BinaryOp> {
@@ -1480,6 +1630,9 @@ pub(super) fn refine_dealloc_prov_at_block<F: std::borrow::Borrow<Func>>(
     val: ValueId,
     val_prov: &[PtrProv],
 ) -> PtrProv {
+    if !const_folded_live_blocks(cx, func, interns, prov_info).contains(&sink_blk) {
+        return PtrProv::bottom();
+    }
     let base = &val_prov[val.0 as usize];
     let needs_refine = matches!(base, PtrProv::Top)
         || matches!(base, PtrProv::Finite(known) if known.has_scaled_top());
@@ -1568,23 +1721,13 @@ fn op_is_non_mutating_for_pred<F: std::borrow::Borrow<Func>>(
             }
         }
         OpKind::Call {
-            callee,
-            args,
-            semantic,
-            ..
+            callee, semantic, ..
         } => {
             if let RCallee::Direct { link_name, .. } = callee {
-                args.is_empty()
-                    && !is_intercepted_tier_a_call(
-                        semantic,
-                        callee,
-                        interns,
-                        cx.link_table,
-                        cx.policy,
-                    )
+                !is_intercepted_tier_a_call(semantic, callee, interns, cx.link_table, cx.policy)
                     && interns
                         .str(*link_name)
-                        .and_then(|s| eval_pure_const_0arg_callee(cx, s, 0))
+                        .and_then(|s| eval_pure_const_callee(cx, s, 0))
                         .is_some()
             } else {
                 false

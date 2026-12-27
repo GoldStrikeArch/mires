@@ -315,8 +315,19 @@ impl Analysis {
         }
 
         // 3. Symbolic bitmask bound: `idx = x & mask`, where `mask == len - 1` (and `len >= 1`),
-        // or `mask == (1 << k) - 1` and `len` has exact `vec_one_shl_len == (k, _)`.
-        if let Some(bm) = self.prove_bitmask(func, table, idx, len, &active_facts, &active_ne) {
+        // `mask == (1 << k) - 1` with `len == 1 << k`, or `mask == sub_l - 1` with statically
+        // nonzero `sub_l <= len`.
+        if let Some(bm) = self.prove_bitmask(
+            ctx,
+            site,
+            idx,
+            len,
+            raw_len,
+            length_term,
+            len_rk,
+            &active_facts,
+            &active_ne,
+        ) {
             return Some((idx, len, bm));
         }
 
@@ -394,41 +405,135 @@ impl Analysis {
             } else if db.param != base && !(k_index == 0 && idx_peeled == db.param) {
                 continue;
             }
-            let same_canon_len = db.len_canon == length_term;
-            let matched_root = len_rk.filter(|&rk| self.vec_len_root.get(&db.len_val) == Some(&rk));
-            if !same_canon_len && matched_root.is_none() {
-                continue;
-            }
             if !self.doms.dominates(db.header, block) {
                 continue;
             }
-            let rhs_reread =
-                raw_len.is_none_or(|rl| !self.same_ssa_scalar(func, table, db.len_val, rl));
-            if rhs_reread {
-                if (!same_canon_len || matched_root.is_some_and(|rk| rk.field_count() >= 2))
-                    && !self.witness_same_vec_container_root(
-                        ctx,
-                        db.len_val,
-                        raw_len.unwrap_or(len),
-                    )
-                {
-                    continue;
+            let same_canon_len = db.len_canon == length_term;
+            let matched_root = len_rk.filter(|&rk| self.vec_len_root.get(&db.len_val) == Some(&rk));
+            // Optional 1-hop transitive upper bound `db.len_canon <= length_term` (or `<`) via an
+            // active dominating fact or dominating `min(_, length_term)`, enabling loop-carried
+            // `i < n` with `n <= arr.len()`.
+            let mut bridge_fact_site: Option<(Site, bool)> = None;
+            let mut bridge_min_ok = false;
+            if !same_canon_len && matched_root.is_none() {
+                for &fi in active.facts {
+                    let f = &self.facts[fi];
+                    if f.synthetic_interval_only {
+                        continue;
+                    }
+                    let (Bound::Value(fx), Bound::Value(fy)) = (f.x, f.y) else {
+                        continue;
+                    };
+                    if self.canon(fx) != db.len_canon {
+                        continue;
+                    }
+                    let f_same_len = self.canon(fy) == length_term;
+                    let f_matched_root =
+                        len_rk.filter(|&rk| self.vec_len_root.get(&fy) == Some(&rk));
+                    if !f_same_len && f_matched_root.is_none() {
+                        continue;
+                    }
+                    let f_rhs_reread =
+                        raw_len.is_none_or(|rl| !self.same_ssa_scalar(func, table, fy, rl));
+                    if f_rhs_reread {
+                        if (!f_same_len || f_matched_root.is_some_and(|rk| rk.field_count() >= 2))
+                            && !self.witness_same_vec_container_root(
+                                ctx,
+                                fy,
+                                raw_len.unwrap_or(len),
+                            )
+                        {
+                            continue;
+                        }
+                        if self.effect_between(
+                            ctx,
+                            f.site,
+                            block,
+                            index,
+                            f_matched_root.or(len_rk),
+                            true,
+                        ) {
+                            continue;
+                        }
+                    }
+                    bridge_fact_site = Some((f.site, f.rel == Rel::Lt));
+                    break;
                 }
-                let len_site = match self.defs[db.len_val] {
-                    Some(def_site) => Site::Assert {
-                        block: def_site.block,
-                        index: def_site.index,
-                        cond: db.len_val,
-                    },
-                    None => Site::Edge {
-                        target: self.def_blocks[db.len_val],
-                        cond: db.len_val,
-                    },
-                };
-                if self.effect_between(ctx, len_site, block, index, matched_root.or(len_rk), true) {
+                if bridge_fact_site.is_none() {
+                    let min_site = self
+                        .min_param_facts
+                        .iter()
+                        .find_map(|mp| {
+                            (self.canon(mp.param) == db.len_canon
+                                && self.canon(mp.rhs) == length_term
+                                && self.doms.dominates(mp.block, block)
+                                && !Self::is_site_deleted(mp.other_guard, deleted))
+                            .then_some((mp.rhs, mp.block))
+                        })
+                        .or_else(|| {
+                            self.min_intrinsic_facts.iter().find_map(|mf| {
+                                (self.canon(mf.res) == db.len_canon
+                                    && self.canon(mf.rhs) == length_term
+                                    && self.doms.dominates(mf.block, block))
+                                .then_some((mf.rhs, mf.block))
+                            })
+                        });
+                    if let Some((min_rhs, min_blk)) = min_site {
+                        let rhs_reread = raw_len
+                            .is_none_or(|rl| !self.same_ssa_scalar(func, table, min_rhs, rl));
+                        let ok = if rhs_reread {
+                            let ms = Site::Edge {
+                                target: min_blk,
+                                cond: min_rhs,
+                            };
+                            !self.effect_between(ctx, ms, block, index, len_rk, true)
+                        } else {
+                            true
+                        };
+                        bridge_min_ok = ok;
+                    }
+                }
+                if bridge_fact_site.is_none() && !bridge_min_ok {
                     continue;
                 }
             }
+            if same_canon_len || matched_root.is_some() {
+                let rhs_reread =
+                    raw_len.is_none_or(|rl| !self.same_ssa_scalar(func, table, db.len_val, rl));
+                if rhs_reread {
+                    if (!same_canon_len || matched_root.is_some_and(|rk| rk.field_count() >= 2))
+                        && !self.witness_same_vec_container_root(
+                            ctx,
+                            db.len_val,
+                            raw_len.unwrap_or(len),
+                        )
+                    {
+                        continue;
+                    }
+                    let len_site = match self.defs[db.len_val] {
+                        Some(def_site) => Site::Assert {
+                            block: def_site.block,
+                            index: def_site.index,
+                            cond: db.len_val,
+                        },
+                        None => Site::Edge {
+                            target: self.def_blocks[db.len_val],
+                            cond: db.len_val,
+                        },
+                    };
+                    if self.effect_between(
+                        ctx,
+                        len_site,
+                        block,
+                        index,
+                        matched_root.or(len_rk),
+                        true,
+                    ) {
+                        continue;
+                    }
+                }
+            }
+            let bridge_strict = bridge_fact_site.is_some_and(|(_, s)| s);
             if db.sub_k > 0 {
                 let DownwardOrigin::EntryFact { site, rel: Rel::Lt } = db.origin else {
                     continue;
@@ -458,7 +563,7 @@ impl Analysis {
             }
             let (strict, witness_guard) = match db.origin {
                 DownwardOrigin::EntryFact { site, rel } => {
-                    let strict = rel == Rel::Lt;
+                    let strict = rel == Rel::Lt || bridge_strict;
                     let implied = if strict { k_index <= 0 } else { k_index < 0 };
                     if !implied {
                         continue;
@@ -478,36 +583,41 @@ impl Analysis {
                     (strict, guard)
                 }
                 DownwardOrigin::EntryEqualsLen => {
-                    if k_index >= 0 {
-                        continue;
-                    }
-                    // For `k <= len` with `k_index < 0`, find a dominating guard proving `k >= 1`!
-                    let guard = active
-                        .facts
-                        .iter()
-                        .find_map(|&fi| {
-                            let f = &self.facts[fi];
-                            if f.synthetic_interval_only {
-                                return None;
-                            }
-                            let proves_pos = matches!(f.y, Bound::Value(y) if self.canon(y) == base)
-                                && match (f.x, f.rel) {
-                                    (Bound::Const(_), Rel::Lt) => true,
-                                    (Bound::Const(c), Rel::Le) => c >= 1,
-                                    (Bound::Value(x), Rel::Lt) => self.interval(x).is_some(),
-                                    (Bound::Value(x), Rel::Le) => {
-                                        self.interval(x).is_some_and(|iv| iv.lo() >= 1)
-                                    }
-                                };
-                            proves_pos.then_some(f.site.guard())
-                        })
-                        .or_else(|| {
-                            active.ne_facts.iter().find_map(|&ni| {
-                                let nf = &self.ne_facts[ni];
-                                (self.canon(nf.v) == base && nf.c == 0).then_some(nf.site.guard())
+                    if bridge_strict && k_index <= 0 {
+                        (true, bridge_fact_site.map(|(s, _)| s.guard()))
+                    } else {
+                        if k_index >= 0 {
+                            continue;
+                        }
+                        // For `k <= len` with `k_index < 0`, find a dominating guard proving `k >= 1`!
+                        let guard = active
+                            .facts
+                            .iter()
+                            .find_map(|&fi| {
+                                let f = &self.facts[fi];
+                                if f.synthetic_interval_only {
+                                    return None;
+                                }
+                                let proves_pos = matches!(f.y, Bound::Value(y) if self.canon(y) == base)
+                                    && match (f.x, f.rel) {
+                                        (Bound::Const(_), Rel::Lt) => true,
+                                        (Bound::Const(c), Rel::Le) => c >= 1,
+                                        (Bound::Value(x), Rel::Lt) => self.interval(x).is_some(),
+                                        (Bound::Value(x), Rel::Le) => {
+                                            self.interval(x).is_some_and(|iv| iv.lo() >= 1)
+                                        }
+                                    };
+                                proves_pos.then_some(f.site.guard())
                             })
-                        });
-                    (false, guard)
+                            .or_else(|| {
+                                active.ne_facts.iter().find_map(|&ni| {
+                                    let nf = &self.ne_facts[ni];
+                                    (self.canon(nf.v) == base && nf.c == 0)
+                                        .then_some(nf.site.guard())
+                                })
+                            });
+                        (false, guard)
+                    }
                 }
             };
             if let Some(guard) = witness_guard {
@@ -525,15 +635,24 @@ impl Analysis {
         None
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal bitmask bounds prover threading site, length term, and active facts"
+    )]
     fn prove_bitmask(
         &self,
-        func: &Func,
-        table: &TypeTable,
+        ctx: RangeInputs<'_>,
+        site: OpSite,
         idx: ValueId,
         len: ValueId,
+        raw_len: Option<ValueId>,
+        length_term: ValueId,
+        len_rk: Option<VecRootKey>,
         active_facts: &[usize],
         active_ne: &[usize],
     ) -> Option<BoundsFact> {
+        let func = ctx.func;
+        let table = ctx.table;
         let idx_c = self.canon(idx);
         let len_c = self.canon(len);
         let OpKind::Binary {
@@ -573,26 +692,85 @@ impl Analysis {
 
         for mask_side in [*l, *r] {
             let mc = self.canon(mask_side);
-            let Some(OpKind::Binary {
-                op: BinaryOp::Sub | BinaryOp::SubUnchecked,
-                l: sub_l,
-                r: sub_r,
-                ..
-            }) = self.def_kind(func, mc)
-            else {
-                continue;
+            let sub_l = match self.def_kind(func, mc) {
+                Some(OpKind::Binary {
+                    op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+                    l: sl,
+                    r: sr,
+                    ..
+                }) if matches!(
+                    self.def_kind(func, self.canon(*sr)),
+                    Some(OpKind::Const(ConstTree::Scalar { bits: 1, .. }))
+                ) =>
+                {
+                    *sl
+                }
+                _ => match self.extract_const_sub_peeled(func, table, ctx.interns, mask_side) {
+                    Some((base, 1, _)) => base,
+                    _ => continue,
+                },
             };
-            let is_one = matches!(
-                self.def_kind(func, self.canon(*sub_r)),
-                Some(OpKind::Const(ConstTree::Scalar { bits: 1, .. }))
-            );
-            if !is_one {
-                continue;
-            }
-            let sub_l_c = self.canon(*sub_l);
+            let sub_l_c = self.canon(sub_l);
             let matches_len = sub_l_c == len_c
                 || matches!((one_shl_shift(sub_l_c), len_shl), (Some(a), Some(b)) if a == b);
             if !matches_len {
+                // When `sub_l` is statically `>= 1` (e.g. `1 << k`, const `>= 1`, `NonZero*`) and
+                // a dominating guard proves `sub_l <= len` (or `<`), `x & (sub_l - 1) <= sub_l - 1
+                // < sub_l <= len`. Store that guard in `nonzero_guard` so `ProtectedBoundsInfo`
+                // protects it and witness replay checks its dominance.
+                if !self.interval(sub_l_c).is_some_and(|iv| iv.lo() >= 1) {
+                    continue;
+                }
+                let le_len_guard = active_facts.iter().find_map(|&fi| {
+                    let f = &self.facts[fi];
+                    if f.synthetic_interval_only {
+                        return None;
+                    }
+                    let (Bound::Value(fx), Bound::Value(fy)) = (f.x, f.y) else {
+                        return None;
+                    };
+                    if self.canon(fx) != sub_l_c {
+                        return None;
+                    }
+                    let f_same_len = self.canon(fy) == length_term;
+                    let f_matched_root =
+                        len_rk.filter(|&rk| self.vec_len_root.get(&fy) == Some(&rk));
+                    if !f_same_len && f_matched_root.is_none() {
+                        return None;
+                    }
+                    let rhs_reread =
+                        raw_len.is_none_or(|rl| !self.same_ssa_scalar(func, table, fy, rl));
+                    if rhs_reread {
+                        if (!f_same_len || f_matched_root.is_some_and(|rk| rk.field_count() >= 2))
+                            && !self.witness_same_vec_container_root(
+                                ctx,
+                                fy,
+                                raw_len.unwrap_or(len),
+                            )
+                        {
+                            return None;
+                        }
+                        if self.effect_between(
+                            ctx,
+                            f.site,
+                            site.block,
+                            site.index,
+                            f_matched_root.or(len_rk),
+                            true,
+                        ) {
+                            return None;
+                        }
+                    }
+                    Some(f.site.guard())
+                });
+                if let Some(guard) = le_len_guard {
+                    return Some(BoundsFact::Bitmask {
+                        and_val: idx_c,
+                        mask_val: mc,
+                        len_val: sub_l_c,
+                        nonzero_guard: Some(guard),
+                    });
+                }
                 continue;
             }
             // Verify `sub_l >= 1`!

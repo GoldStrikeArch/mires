@@ -23,7 +23,7 @@ use super::summary::{
     is_externally_pinned, item_has_virtual_call, valid_thin, CalleeRefInfo, GlobalDecisions,
     NO_SOLE_CALLER,
 };
-use super::{ImportThresholds, ThinLtoPartitionSlice, MAX_IMPORT_HOPS};
+use super::{ImportThresholds, ThinLtoPartitionSlice, BASE_IMPORT_HOPS, MAX_IMPORT_HOPS};
 
 // -------------------------------------------------------------------------------------------
 // Per-partition slice, cross-partition inline import selection, and narrow cache keying
@@ -79,6 +79,15 @@ pub(super) struct ImportEdgeQuery {
     pub(super) in_loop: bool,
     pub(super) has_const_arg: bool,
     pub(super) sole_root: u32,
+    pub(super) deep_hop: bool,
+}
+
+#[derive(Clone, Copy)]
+struct FrontierNode {
+    caller_idx: u32,
+    in_loop: bool,
+    sole_root: u32,
+    is_local: bool,
 }
 
 pub(super) struct SliceKeyParts<'a> {
@@ -105,6 +114,10 @@ pub(super) struct PartitionPreSlice<'a> {
     pub(super) has_virtual_calls: bool,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "BFS slice collector combining external imports, local in-loop bridges, and in-loop upgrade re-expansion"
+)]
 pub(super) fn collect_partition_pre_slice<'a>(
     ctx: &SliceBuildCtx<'a>,
     part_idx: u32,
@@ -114,6 +127,8 @@ pub(super) fn collect_partition_pre_slice<'a>(
     let mut ext_reach: Vec<u32> = Vec::new();
     let mut ext_non_reach: Vec<&'a JsName> = Vec::new();
     let mut hop0_candidates: Vec<ImportCandidateIdx> = Vec::new();
+    let mut local_in_loop_expanded: BTreeSet<u32> = BTreeSet::new();
+    let mut local_hop0_frontier: Vec<FrontierNode> = Vec::new();
 
     for &idx_u32 in part_items {
         let idx = idx_u32 as usize;
@@ -128,6 +143,8 @@ pub(super) fn collect_partition_pre_slice<'a>(
                             ctx,
                             thresholds,
                             dep_idx,
+                            false,
+                            false,
                             &mut hop0_candidates,
                         );
                     }
@@ -170,9 +187,20 @@ pub(super) fn collect_partition_pre_slice<'a>(
                             in_loop: edge.in_loop,
                             has_const_arg: edge.const_arg_mask != 0,
                             sole_root,
+                            deep_hop: false,
                         },
                         &mut hop0_candidates,
                     );
+                } else if edge.in_loop
+                    && is_local_in_loop_bridge(ctx, thresholds, callee_idx)
+                    && local_in_loop_expanded.insert(callee_idx)
+                {
+                    local_hop0_frontier.push(FrontierNode {
+                        caller_idx: callee_idx,
+                        in_loop: true,
+                        sole_root: callee_idx + 1,
+                        is_local: true,
+                    });
                 }
             } else if ctx.table.contains_key(&edge.callee) {
                 ext_non_reach.push(&edge.callee);
@@ -188,22 +216,43 @@ pub(super) fn collect_partition_pre_slice<'a>(
     }
 
     let mut accepted: BTreeMap<u32, ImportCandidateIdx> = BTreeMap::new();
-    let mut frontier: Vec<ImportCandidateIdx> =
-        cap_hop_candidates(hop0_candidates, thresholds.max_imports_per_partition);
-    for &cand in &frontier {
+    let hop0_accepted = cap_hop_candidates(hop0_candidates, thresholds.max_imports_per_partition);
+    let mut frontier: Vec<FrontierNode> =
+        Vec::with_capacity(hop0_accepted.len() + local_hop0_frontier.len());
+    for cand in hop0_accepted {
         accepted.insert(cand.callee_idx, cand);
+        frontier.push(FrontierNode {
+            caller_idx: cand.callee_idx,
+            in_loop: cand.in_loop,
+            sole_root: cand.sole_root,
+            is_local: false,
+        });
     }
+    local_hop0_frontier.sort_unstable_by_key(|n| n.caller_idx);
+    frontier.extend(local_hop0_frontier);
 
-    for _hop in 1..MAX_IMPORT_HOPS {
-        let remaining = thresholds
+    let mut deep_hop_added = 0usize;
+    for hop in 1..MAX_IMPORT_HOPS {
+        let deep_hop = hop >= BASE_IMPORT_HOPS;
+        let total_remaining = thresholds
             .max_imports_per_partition
             .saturating_sub(accepted.len());
+        let remaining = if deep_hop {
+            total_remaining.min(
+                thresholds
+                    .max_deep_hop_imports_per_partition
+                    .saturating_sub(deep_hop_added),
+            )
+        } else {
+            total_remaining
+        };
         if frontier.is_empty() || remaining == 0 {
             break;
         }
         let mut next_candidates: Vec<ImportCandidateIdx> = Vec::new();
+        let mut upgraded_frontier: Vec<FrontierNode> = Vec::new();
         for parent in &frontier {
-            let caller_idx = parent.callee_idx;
+            let caller_idx = parent.caller_idx;
             let (_, caller_item) = ctx.entries[caller_idx as usize];
             let Some(thin) = valid_thin(caller_item) else {
                 continue;
@@ -212,12 +261,46 @@ pub(super) fn collect_partition_pre_slice<'a>(
                 let Some(&callee_idx) = ctx.reach_index.get(edge.callee.as_str()) else {
                     continue;
                 };
-                if ctx.item_part[callee_idx as usize] == part_idx
-                    || accepted.contains_key(&callee_idx)
-                {
+                let edge_in_loop = parent.in_loop || edge.in_loop;
+                if ctx.item_part[callee_idx as usize] == part_idx {
+                    // Propagate `in_loop` transitively across compact local-partition closures /
+                    // helpers invoked from an imported adapter loop (e.g.
+                    // `find_matching_index -> Chain::find -> local closure -> ext is_match`).
+                    if edge_in_loop
+                        && is_local_in_loop_bridge(ctx, thresholds, callee_idx)
+                        && local_in_loop_expanded.insert(callee_idx)
+                    {
+                        upgraded_frontier.push(FrontierNode {
+                            caller_idx: callee_idx,
+                            in_loop: true,
+                            sole_root: callee_idx + 1,
+                            is_local: true,
+                        });
+                    }
                     continue;
                 }
-                let sole_root = if parent.sole_root != NO_SOLE_CALLER
+                if let Some(existing) = accepted.get_mut(&callee_idx) {
+                    // If an already-imported callee was first reached outside a loop and is later
+                    // reached inside a loop, upgrade it and re-expand its outgoing edges once with
+                    // `in_loop = true` (zero extra import slots consumed).
+                    if !existing.in_loop && edge_in_loop {
+                        existing.in_loop = true;
+                        upgraded_frontier.push(FrontierNode {
+                            caller_idx: callee_idx,
+                            in_loop: true,
+                            sole_root: existing.sole_root,
+                            is_local: false,
+                        });
+                    }
+                    continue;
+                }
+                let sole_root = if parent.is_local {
+                    if ctx.sole_caller_of[callee_idx as usize] == caller_idx + 1 {
+                        caller_idx + 1
+                    } else {
+                        NO_SOLE_CALLER
+                    }
+                } else if parent.sole_root != NO_SOLE_CALLER
                     && ctx.sole_caller_of[callee_idx as usize] == caller_idx + 1
                 {
                     parent.sole_root
@@ -229,33 +312,52 @@ pub(super) fn collect_partition_pre_slice<'a>(
                     thresholds,
                     ImportEdgeQuery {
                         callee_idx,
-                        in_loop: parent.in_loop || edge.in_loop,
+                        in_loop: edge_in_loop,
                         has_const_arg: edge.const_arg_mask != 0,
                         sole_root,
+                        deep_hop,
                     },
                     &mut next_candidates,
                 );
             }
-            for dep in &caller_item.refs {
-                let Some(&callee_idx) = ctx.reach_index.get(dep.as_str()) else {
-                    continue;
-                };
-                if ctx.item_part[callee_idx as usize] != part_idx
-                    && !accepted.contains_key(&callee_idx)
-                {
-                    consider_drop_glue_ref_import(
-                        ctx,
-                        thresholds,
-                        callee_idx,
-                        &mut next_candidates,
-                    );
+            if !parent.is_local {
+                for dep in &caller_item.refs {
+                    let Some(&callee_idx) = ctx.reach_index.get(dep.as_str()) else {
+                        continue;
+                    };
+                    if ctx.item_part[callee_idx as usize] != part_idx
+                        && !accepted.contains_key(&callee_idx)
+                    {
+                        consider_drop_glue_ref_import(
+                            ctx,
+                            thresholds,
+                            callee_idx,
+                            parent.in_loop,
+                            deep_hop,
+                            &mut next_candidates,
+                        );
+                    }
                 }
             }
         }
-        frontier = cap_hop_candidates(next_candidates, remaining);
-        for &cand in &frontier {
-            accepted.insert(cand.callee_idx, cand);
+        let next_accepted = cap_hop_candidates(next_candidates, remaining);
+        if deep_hop {
+            deep_hop_added = deep_hop_added.saturating_add(next_accepted.len());
         }
+        let mut next_frontier = Vec::with_capacity(next_accepted.len() + upgraded_frontier.len());
+        for cand in next_accepted {
+            accepted.insert(cand.callee_idx, cand);
+            next_frontier.push(FrontierNode {
+                caller_idx: cand.callee_idx,
+                in_loop: cand.in_loop,
+                sole_root: cand.sole_root,
+                is_local: false,
+            });
+        }
+        upgraded_frontier.sort_unstable_by_key(|n| n.caller_idx);
+        upgraded_frontier.dedup_by_key(|n| n.caller_idx);
+        next_frontier.extend(upgraded_frontier);
+        frontier = next_frontier;
     }
 
     let ssa_pic = matches!(ctx.opts.profile(), Some(Profile::ReleaseSpeed));
@@ -310,6 +412,7 @@ pub(super) fn collect_partition_pre_slice<'a>(
                                         in_loop: false,
                                         has_const_arg: false,
                                         sole_root: NO_SOLE_CALLER,
+                                        deep_hop: false,
                                     },
                                     &mut pic_candidates,
                                 );
@@ -329,6 +432,7 @@ pub(super) fn collect_partition_pre_slice<'a>(
                                         in_loop: false,
                                         has_const_arg: false,
                                         sole_root: NO_SOLE_CALLER,
+                                        deep_hop: false,
                                     },
                                     &mut pic_candidates,
                                 );
@@ -537,12 +641,57 @@ pub(super) fn finish_partition_slice(
     }
 }
 
+/// Whether a partition-local function is compact and inlinable enough to propagate `in_loop`
+/// transitively to its callees when invoked inside an enclosing loop (local or imported adapter).
+fn is_local_in_loop_bridge(
+    ctx: &SliceBuildCtx<'_>,
+    thresholds: ImportThresholds,
+    callee_idx: u32,
+) -> bool {
+    let callee_pos = callee_idx as usize;
+    if ctx.self_recursive[callee_pos] {
+        return false;
+    }
+    let callee_item = ctx.entries[callee_pos].1;
+    if callee_item.kind != ItemKind::Fn
+        || !is_offered_item(callee_item, ctx.opts)
+        || !callee_item.zombies.is_empty()
+    {
+        return false;
+    }
+    let Some(callee_thin) = valid_thin(callee_item) else {
+        return false;
+    };
+    if callee_thin.inline_hint().is_never()
+        || callee_item
+            .jir
+            .summary()
+            .and_then(ItemSummary::abi)
+            .is_some_and(|abi| abi.inline.is_never())
+    {
+        return false;
+    }
+    let flags = callee_thin.flags;
+    if flags.contains(ThinFlags::HAS_HOST_OR_ZOMBIE) || flags.contains(ThinFlags::IS_DIVERGING) {
+        return false;
+    }
+    let est_bytes = u64::from(callee_thin.est_bytes);
+    let cap = if flags.contains(ThinFlags::HAS_CLEANUP) {
+        thresholds.cleanup_in_loop_max_bytes
+    } else {
+        thresholds.in_loop_max_bytes
+    };
+    est_bytes <= cap
+}
+
 /// Considers a cross-partition `drop_glue` target referenced via `item.refs`
 /// (`ThinSummary::call_edges` omits `Terminator::Drop { glue: DropGlue::Direct }`).
 pub(super) fn consider_drop_glue_ref_import(
     ctx: &SliceBuildCtx<'_>,
     thresholds: ImportThresholds,
     callee_idx: u32,
+    in_loop: bool,
+    deep_hop: bool,
     candidates: &mut Vec<ImportCandidateIdx>,
 ) {
     if valid_thin(ctx.entries[callee_idx as usize].1).is_some_and(|t| t.drop_glue_ty().is_some()) {
@@ -551,9 +700,10 @@ pub(super) fn consider_drop_glue_ref_import(
             thresholds,
             ImportEdgeQuery {
                 callee_idx,
-                in_loop: false,
+                in_loop,
                 has_const_arg: false,
                 sole_root: NO_SOLE_CALLER,
+                deep_hop,
             },
             candidates,
         );
@@ -601,7 +751,25 @@ pub(super) fn consider_import_edge(
     let is_small_drop_glue =
         callee_thin.drop_glue_ty().is_some() && est_bytes <= thresholds.drop_glue_max_bytes;
     let qualifies = is_small_drop_glue
-        || if flags.contains(ThinFlags::HAS_CLEANUP) {
+        || if query.deep_hop {
+            if flags.contains(ThinFlags::HAS_CLEANUP) {
+                (query.in_loop && est_bytes <= thresholds.cleanup_in_loop_max_bytes)
+                    || (inline_always
+                        && est_bytes
+                            <= thresholds
+                                .cleanup_always_max_bytes
+                                .min(thresholds.deep_hop_small_max_bytes))
+                    || est_bytes <= thresholds.cleanup_general_max_bytes
+            } else {
+                (query.in_loop && est_bytes <= thresholds.in_loop_max_bytes)
+                    || (inline_always && est_bytes <= thresholds.inline_hint_max_bytes)
+                    || (inline_hint && est_bytes <= thresholds.deep_hop_small_max_bytes)
+                    || (flags.contains(ThinFlags::IS_PURE_LEAF)
+                        && est_bytes <= thresholds.deep_hop_small_max_bytes)
+                    || (is_sole_caller && est_bytes <= thresholds.in_loop_max_bytes)
+                    || est_bytes <= thresholds.general_max_bytes
+            }
+        } else if flags.contains(ThinFlags::HAS_CLEANUP) {
             (inline_always && est_bytes <= thresholds.cleanup_always_max_bytes)
                 || (query.in_loop && est_bytes <= thresholds.cleanup_in_loop_max_bytes)
                 || (is_sole_caller && est_bytes <= thresholds.cleanup_sole_caller_max_bytes)

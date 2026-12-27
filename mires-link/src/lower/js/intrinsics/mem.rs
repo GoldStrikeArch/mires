@@ -1774,12 +1774,9 @@ impl Intrinsic<'_, '_> {
         let ptr_val = self.args.first().copied();
         let is_direct = ptr_val.is_some_and(|v| self.cx.is_direct_ref_copy_cast(v));
         let ptr = self.arg(0)?;
+        let ptr_summary = self.cx.ptr_summary_of_val_or_expr(ptr_val, &ptr);
         if !is_direct
-            && self
-                .cx
-                .ptr_summary_of_val_or_expr(ptr_val, &ptr)
-                .world
-                .is_world2_linear()
+            && ptr_summary.world.is_world2_linear()
             && crate::analysis::ptr_world::w2_byte_array_shape(self.cx.table, pointee).is_some()
         {
             return Ok(self.cx.emit_world2_byte_array_read(ptr, pointee));
@@ -1789,16 +1786,320 @@ impl Intrinsic<'_, '_> {
                 return Ok(inlined);
             }
         }
+        let elide_clone = !is_direct
+            && self.cx.opts.is_optimized()
+            && self.cx.table.needs_clone(pointee)
+            && !ptr_summary.world.is_world2_linear()
+            && !ptr_summary.world.needs_w2_guard()
+            && !ptr_summary.byte_view.raw_byte_derefs()
+            && self.can_elide_overwritten_read_via_copy(pointee, ptr_val);
         let read = if is_direct {
             ptr
         } else {
             self.cx.deref_read_val(pointee, ptr, ptr_val)
         };
-        Ok(if self.cx.table.needs_clone(pointee) {
-            self.cx.clone_value(pointee, read)
+        Ok(if self.cx.table.needs_clone(pointee) && !elide_clone {
+            self.cx
+                .clone_value_for_heap(pointee, read, value::ClonePolicy::Speed)
         } else {
             read
         })
+    }
+
+    /// Returns `true` when `read_via_copy(p)` (e.g. inlined `mem::replace` / `Option::take`) is
+    /// immediately followed in the same basic block by a reference-replacing overwrite of the exact
+    /// same slot (`write_via_move`, `StoreThrough`, `SetField`, or `CellStore`) with zero
+    /// intervening reads, calls, or aliasing uses of the result, so transferring the JS object
+    /// reference directly without `clone_value` is 100% sound.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fail-closed same-block overwrite and replaceable-slot verifier for read_via_copy clone elision"
+    )]
+    fn can_elide_overwritten_read_via_copy(
+        &self,
+        pointee: TypeId,
+        ptr_val: Option<ValueId>,
+    ) -> bool {
+        use mires_object::jir::semantic::{BinaryOp, CallSemantic, DropGlue, StandardOperation};
+
+        let (Some(res), Some(p1)) = (self.result, ptr_val) else {
+            return false;
+        };
+        // Never elide if expression fusion inlined `res` past the read site.
+        if self.cx.is_inline(res) {
+            return false;
+        }
+        let table = self.cx.table;
+        if !value::is_slot_pointee(table, pointee)
+            || table.crosses_transparent_union(pointee)
+            || self.cx.soa_layout(pointee).is_some()
+            || self.cx.flat_array_shape(pointee).is_some()
+            || self.cx.pod_flat_layout(pointee).is_some()
+        {
+            return false;
+        }
+        // When `pointee` is indirect, overwriting through a bare thin pointer mutates the object
+        // in place (`overwrite_indirect`); elision is ONLY sound when `can_direct_plain_store`
+        // holds AND the pointer targets a genuine replaceable slot (`base[idx] = v` /
+        // `base.field = v` / cell variable rebind).
+        let needs_replaceable_slot = table.is_indirect(pointee);
+        if needs_replaceable_slot && !self.cx.can_direct_plain_store(pointee) {
+            return false;
+        }
+
+        // Trace `v` through pure pointer identity wrappers (`Copy`/`Move`/`PtrToPtr`/`Subtype`).
+        let peel_ptr = |mut v: ValueId| -> ValueId {
+            for _ in 0..8 {
+                let Some(def) = self.cx.def_of(v) else {
+                    break;
+                };
+                match def.kind {
+                    OpKind::Copy(inner)
+                    | OpKind::Move(inner)
+                    | OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                        v: inner,
+                        ..
+                    } => v = inner,
+                    _ => break,
+                }
+            }
+            v
+        };
+
+        // Resolve the canonical `(Root, &[Proj])` of a `BorrowView`/`RawView`, if any.
+        let view_place = |v: ValueId| -> Option<(Root, &[Proj])> {
+            let def = self.cx.def_of(peel_ptr(v))?;
+            match &def.kind {
+                OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+                    Some((*root, path.as_slice()))
+                }
+                _ => None,
+            }
+        };
+
+        let same_ptr = |a: ValueId, b: ValueId| -> bool {
+            let pa = peel_ptr(a);
+            let pb = peel_ptr(b);
+            if pa == pb {
+                return true;
+            }
+            matches!((view_place(pa), view_place(pb)), (Some((ra, path_a)), Some((rb, path_b))) if ra == rb && path_a == path_b)
+        };
+
+        // Proves that `write_via_move(p)` / `StoreThrough(p)` emits a reference-replacing slot
+        // assignment (`base[idx] = v` or `base.field = v`) rather than in-place `overwrite_indirect`.
+        let is_replaceable_indirect_slot = |p: ValueId| -> bool {
+            let root_p = peel_ptr(p);
+            let Some(def) = self.cx.def_of(root_p) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+                    let Some(last) = path.last() else {
+                        return false;
+                    };
+                    let mut cur_ty = match *root {
+                        Root::Value(v) => self.cx.func.values[v].ty,
+                        Root::Cell(c) => self.cx.func.cells[c].ty,
+                    };
+                    for step in &path[..path.len() - 1] {
+                        cur_ty = match step {
+                            Proj::Deref => {
+                                let Some(pt) = value::pointee_of(table, table.peeled(cur_ty))
+                                else {
+                                    return false;
+                                };
+                                pt
+                            }
+                            Proj::Field { ty, .. } => *ty,
+                            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                                match value::kind(table, table.peeled(cur_ty)) {
+                                    Some(
+                                        TypeKind::Array { element, .. } | TypeKind::Slice(element),
+                                    ) => *element,
+                                    _ => return false,
+                                }
+                            }
+                            Proj::Downcast { .. } | Proj::Subslice { .. } => cur_ty,
+                        };
+                    }
+                    let parent_peeled = table.peeled(cur_ty);
+                    if table.transparent_field(cur_ty).is_some()
+                        || table.crosses_transparent_union(cur_ty)
+                        || self.cx.soa_layout(parent_peeled).is_some()
+                        || self.cx.pod_flat_layout(parent_peeled).is_some()
+                        || self.cx.flat_i64_array_info(parent_peeled).is_some()
+                        || self
+                            .cx
+                            .flat_fields_plan()
+                            .is_some_and(|fp| fp.get(table, parent_peeled).is_some())
+                    {
+                        return false;
+                    }
+                    match last {
+                        Proj::Index(_) | Proj::ConstantIndex { .. } => matches!(
+                            value::kind(table, parent_peeled),
+                            Some(TypeKind::Array { .. } | TypeKind::Slice(_))
+                        ),
+                        Proj::Field { .. } => match value::kind(table, parent_peeled) {
+                            Some(
+                                TypeKind::Tuple(_)
+                                | TypeKind::Adt {
+                                    kind: AdtKind::Struct { .. },
+                                    ..
+                                },
+                            ) => true,
+                            Some(TypeKind::Adt {
+                                kind: AdtKind::Enum { .. },
+                                ..
+                            }) => matches!(
+                                table.enum_repr(parent_peeled),
+                                Some(
+                                    EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag {
+                                        fieldless: false,
+                                    }) | EnumRepr::Specialized(
+                                        mires_object::jir::types::SpecializedEnumRepr::IntTag {
+                                            fieldless: false,
+                                        }
+                                    )
+                                )
+                            ),
+                            _ => false,
+                        },
+                        _ => false,
+                    }
+                }
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    ..
+                } => true,
+                OpKind::Intrinsic { name, .. } => matches!(
+                    self.cx.interns.str(*name),
+                    Some("offset" | "arith_offset" | "slice_get_unchecked")
+                ),
+                OpKind::Call {
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutPtr),
+                    ..
+                } => true,
+                _ => false,
+            }
+        };
+
+        // Locate `(block_id, op_idx)` of this `read_via_copy` op.
+        let mut loc: Option<(RBlockId, usize)> = None;
+        'find: for (bb, block) in self.cx.func.blocks.iter_enumerated() {
+            for (oi, op) in block.plain_ops.iter().enumerate() {
+                if op.result == Some(res) {
+                    loc = Some((bb, oi));
+                    break 'find;
+                }
+            }
+        }
+        let Some((bb, op_idx)) = loc else {
+            return false;
+        };
+        let pointee_peeled = table.peeled(pointee);
+        let ops = &self.cx.func.blocks[bb].plain_ops;
+        for later in &ops[op_idx + 1..] {
+            // Check if `later` is a matching reference-replacing overwrite of `p1`.
+            let mut uses_res = false;
+            later.kind.for_each_use(|u| {
+                if u == res {
+                    uses_res = true;
+                }
+            });
+            if uses_res {
+                return false;
+            }
+            match &later.kind {
+                OpKind::Intrinsic {
+                    name, types, args, ..
+                } if matches!(
+                    self.cx.interns.str(*name),
+                    Some(
+                        "write_via_move"
+                            | "volatile_store"
+                            | "unaligned_volatile_store"
+                            | "nontemporal_store"
+                    )
+                ) =>
+                {
+                    let same_ty = types
+                        .first()
+                        .is_some_and(|&t| table.peeled(t) == pointee_peeled);
+                    let same_dst = args.first().is_some_and(|&p2| same_ptr(p1, p2));
+                    if same_ty && same_dst {
+                        return !needs_replaceable_slot || is_replaceable_indirect_slot(p1);
+                    }
+                    return false;
+                }
+                OpKind::StoreThrough { ptr: p2, .. } => {
+                    let same_ty =
+                        value::pointee_of(table, table.peeled(self.cx.func.values[*p2].ty))
+                            .is_some_and(|t| table.peeled(t) == pointee_peeled);
+                    if same_ty && same_ptr(p1, *p2) {
+                        return !needs_replaceable_slot || is_replaceable_indirect_slot(p1);
+                    }
+                    return false;
+                }
+                OpKind::CellStore { cell, .. } => {
+                    if let Some((Root::Cell(c), [])) = view_place(p1) {
+                        if c == *cell && table.peeled(self.cx.func.cells[c].ty) == pointee_peeled {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                OpKind::SetField {
+                    base,
+                    variant,
+                    field,
+                    ..
+                } => {
+                    if let Some((Root::Value(b), path)) = view_place(p1) {
+                        let path_matches = match (variant, path) {
+                            (None, [Proj::Field { field: pf, ty }]) => {
+                                *pf == *field && table.peeled(*ty) == pointee_peeled
+                            }
+                            (
+                                Some(v),
+                                [Proj::Downcast { variant: dv, .. }, Proj::Field { field: pf, ty }],
+                            ) => *dv == *v && *pf == *field && table.peeled(*ty) == pointee_peeled,
+                            _ => false,
+                        };
+                        if b == *base && path_matches {
+                            return !needs_replaceable_slot || is_replaceable_indirect_slot(p1);
+                        }
+                    }
+                    return false;
+                }
+                // Pure, non-throwing, non-memory-reading ops (e.g. building the replacement
+                // value or casting `p` before the immediate write) may sit between `read_via_copy`
+                // and the overwrite.
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Field { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::VtableEq { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                } => {}
+                OpKind::Binary { op: bin, .. } if !matches!(bin, BinaryOp::Div | BinaryOp::Rem) => {
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// `typed_swap_nonoverlapping(x, y)`: exchange the two pointees.

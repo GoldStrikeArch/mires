@@ -1200,7 +1200,7 @@ pub(super) fn audit_const_tree<'a>(
 }
 
 fn unwrap_maybe_uninit(types: &TypeTable, mut ty: TypeId) -> TypeId {
-    for _ in 0..4 {
+    for _ in 0..8 {
         ty = types.peeled(ty);
         match types.get(ty).map(|d| &d.kind) {
             Some(TypeKind::Adt {
@@ -1220,6 +1220,54 @@ fn unwrap_maybe_uninit(types: &TypeTable, mut ty: TypeId) -> TypeId {
         }
     }
     types.peeled(ty)
+}
+
+/// True when `a` and `b` are structurally identical by-value types up to `MaybeUninit<T>` /
+/// `ManuallyDrop<T>` wrappers, including element-wise across fixed-length arrays
+/// (`[T; N] <-> [MaybeUninit<T>; N]`, `MaybeUninit<[T; N]> <-> [MaybeUninit<T>; N]`, nested arrays).
+/// Fails closed if either side is an active cell guard or lengths/types differ.
+fn same_value_up_to_maybe_uninit(
+    types: &TypeTable,
+    a: TypeId,
+    b: TypeId,
+    active_cell: &BTreeSet<TypeId>,
+    discovery: &Discovery,
+    depth: u8,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    if classify_guard_ty(types, a, active_cell, discovery) != GuardValClass::None
+        || classify_guard_ty(types, b, active_cell, discovery) != GuardValClass::None
+    {
+        return false;
+    }
+    let ua = unwrap_maybe_uninit(types, a);
+    let ub = unwrap_maybe_uninit(types, b);
+    if ua == ub {
+        return true;
+    }
+    if types.is_zst(ua) && types.is_zst(ub) {
+        return true;
+    }
+    match (
+        types.get(ua).map(|d| &d.kind),
+        types.get(ub).map(|d| &d.kind),
+    ) {
+        (
+            Some(TypeKind::Array {
+                element: ea,
+                length: la,
+            }),
+            Some(TypeKind::Array {
+                element: eb,
+                length: lb,
+            }),
+        ) if la == lb => {
+            same_value_up_to_maybe_uninit(types, *ea, *eb, active_cell, discovery, depth + 1)
+        }
+        _ => false,
+    }
 }
 
 fn unwrap_seq_and_maybe_uninit(types: &TypeTable, mut ty: TypeId) -> TypeId {
@@ -1677,9 +1725,11 @@ fn is_harmless_rc_cell_cast(
     {
         return true;
     }
-    // 5. By-value `MaybeUninit<T> <-> T` / `ManuallyDrop<T> <-> T` transmute (`assume_init`).
+    // 5. By-value `MaybeUninit<T> <-> T` / `ManuallyDrop<T> <-> T` transmute (`assume_init`),
+    //    including element-wise across fixed-length arrays (`[T; N] <-> [MaybeUninit<T>; N]` in
+    //    `core::array::IntoIter::new`).
     if *kind == CastKind::Transmute
-        && unwrap_maybe_uninit(types, from) == unwrap_maybe_uninit(types, to)
+        && same_value_up_to_maybe_uninit(types, from, to, active_cell, discovery, 0)
     {
         return true;
     }

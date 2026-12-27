@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, Proj, RCallee, RTerm, Root, ValueId};
+use mires_object::jir::hash::Hasher128;
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
     BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, StandardOperation,
@@ -33,6 +34,103 @@ use crate::item::LinkItem;
 use crate::lower::js::value;
 use crate::plan::pod_flat::PodFlatPlan;
 use crate::ptr_key::TypeTableKey;
+
+/// Synthetic `DefinitionId::crate_id` reserved for non-empty indirect `TypeKind::Tuple` pointees
+/// of unboxed `Box<Tuple, Global>` candidates (carried through existing `UnboxedBoxMeta.pointee_def`
+/// and `raw_field_projected_defs` so Monolithic and ThinLTO `partition_facts` stay in lockstep).
+pub(super) const TUPLE_BOX_DEF_CRATE_ID: u64 = u64::MAX;
+
+/// Sentinel `DefinitionId` recorded in `FinalizedBoxes::raw_field_projected_defs` whenever
+/// `boxed_non_adt_keys` is `TrackedSet::All`, disqualifying all `Box<Tuple, Global>` candidates.
+pub(super) const ALL_NON_ADT_BOXED_SENTINEL_DEF: DefinitionId = DefinitionId {
+    crate_id: TUPLE_BOX_DEF_CRATE_ID,
+    local_hash: 0,
+};
+
+/// Deterministically maps a `NonAdtBoxKey` (for a non-empty indirect tuple) to its synthetic
+/// `DefinitionId` (`crate_id == TUPLE_BOX_DEF_CRATE_ID`, `local_hash != 0`).
+pub(super) fn tuple_box_pointee_def(key: &super::NonAdtBoxKey) -> DefinitionId {
+    fn hash_def(h: &mut Hasher128, def: &DefinitionId) {
+        h.write(&def.crate_id.to_le_bytes());
+        h.write(&def.local_hash.to_le_bytes());
+    }
+    fn hash_elem(h: &mut Hasher128, elem: &super::NonAdtElemKey) {
+        use super::NonAdtElemKey as E;
+        match elem {
+            E::Bool => h.write(&[1]),
+            E::Char => h.write(&[2]),
+            E::Int(signed, w) => {
+                h.write(&[3, u8::from(*signed), w.bytes()]);
+            }
+            E::Float(w) => {
+                h.write(&[4, *w as u8]);
+            }
+            E::Adt(def) => {
+                h.write(&[5]);
+                hash_def(h, def);
+            }
+            E::Str => h.write(&[6]),
+            E::Ref => h.write(&[7]),
+            E::Raw => h.write(&[8]),
+            E::Array(len) => {
+                h.write(&[9]);
+                h.write(&len.to_le_bytes());
+            }
+            E::Slice => h.write(&[10]),
+            E::Tuple(arity) => {
+                h.write(&[11]);
+                h.write(&(*arity as u64).to_le_bytes());
+            }
+            E::Closure(def) => {
+                h.write(&[12]);
+                hash_def(h, def);
+            }
+            E::Coroutine(def) => {
+                h.write(&[13]);
+                hash_def(h, def);
+            }
+            E::CoroutineClosure(def) => {
+                h.write(&[14]);
+                hash_def(h, def);
+            }
+            E::Other => h.write(&[15]),
+        }
+    }
+    let mut h = Hasher128::new();
+    h.write(b"mires.unboxed_box.tuple_def.v1\0");
+    match key {
+        super::NonAdtBoxKey::Tuple(elems) => {
+            h.write(&[1]);
+            h.write(&(elems.len() as u64).to_le_bytes());
+            for e in elems {
+                hash_elem(&mut h, e);
+            }
+        }
+        super::NonAdtBoxKey::Closure(def) => {
+            h.write(&[2]);
+            hash_def(&mut h, def);
+        }
+        super::NonAdtBoxKey::Coroutine(def) => {
+            h.write(&[3]);
+            hash_def(&mut h, def);
+        }
+        super::NonAdtBoxKey::CoroutineClosure(def) => {
+            h.write(&[4]);
+            hash_def(&mut h, def);
+        }
+        super::NonAdtBoxKey::Other => {
+            h.write(&[5]);
+        }
+    }
+    let bytes = h.finish().to_bytes();
+    let raw = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    DefinitionId {
+        crate_id: TUPLE_BOX_DEF_CRATE_ID,
+        local_hash: if raw == 0 { 1 } else { raw },
+    }
+}
 
 /// Per-candidate static metadata extracted while scanning a `TypeTable`, enabling exact
 /// monolithic / ThinLTO `partition_facts` finalization without decoding `TypeTable`s during
@@ -55,6 +153,17 @@ pub(super) struct EmbeddedGlobalBoxCache<'a> {
     boxes_by_pointee_def: HashMap<TypeTableKey<'a>, HashMap<DefinitionId, Vec<TypeId>>>,
 }
 
+fn box_pointee_disqualify_def(table: &TypeTable, ty: TypeId) -> Option<DefinitionId> {
+    let peeled = table.peeled(ty);
+    match table.get(peeled).map(|d| &d.kind)? {
+        TypeKind::Adt { def, .. } => Some(*def),
+        TypeKind::Tuple(elems) if !elems.is_empty() => {
+            super::non_adt_box_key(table, peeled).map(|key| tuple_box_pointee_def(&key))
+        }
+        _ => None,
+    }
+}
+
 fn disqualify_global_boxes_for_pointee_def<'a>(
     table: &'a TypeTable,
     def: DefinitionId,
@@ -70,10 +179,8 @@ fn disqualify_global_boxes_for_pointee_def<'a>(
             }
             if let TypeKind::Adt { args, .. } = &desc.kind {
                 if let Some(&pt) = args.first() {
-                    if let Some(TypeKind::Adt { def: pdef, .. }) =
-                        table.get(table.peeled(pt)).map(|d| &d.kind)
-                    {
-                        by_def.entry(*pdef).or_default().push(desc.id);
+                    if let Some(pdef) = box_pointee_disqualify_def(table, pt) {
+                        by_def.entry(pdef).or_default().push(desc.id);
                     }
                 }
             }
@@ -85,16 +192,190 @@ fn disqualify_global_boxes_for_pointee_def<'a>(
     }
 }
 
-/// Returns `true` iff `raw_ptr` (the result of an `OpKind::RawView` projecting a non-transparent
-/// scalar/direct field out of a `Box<T>` pointee, e.g. `Cell<f64>` / `UnsafeCell<f64>`) is
-/// consumed exclusively by non-escaping direct `OpKind::Deref` / `OpKind::StoreThrough` accesses
-/// within `func` — with zero pointer arithmetic (`offset`/`add`), zero `PtrToInt` / `addr_of`,
-/// zero calls, and zero escaping uses.
-fn raw_field_ptr_is_direct_scalar_access_only(
+/// Peels transparent single-field wrappers (e.g. `NonNull<T>`, `Unique<T>`, `ManuallyDrop<*mut T>`)
+/// down to a raw pointer or reference pointee without EVER crossing `Box<T, Global>`.
+fn peel_non_box_ptr_pointee(table: &TypeTable, mut ty: TypeId) -> Option<TypeId> {
+    for _ in 0..16 {
+        if is_global_box_ty(table, ty) {
+            return None;
+        }
+        match table.get(ty).map(|d| &d.kind)? {
+            TypeKind::RawPointer { pointee, .. } | TypeKind::Reference { pointee, .. } => {
+                return Some(*pointee);
+            }
+            _ => {
+                let tf = table.transparent_field(ty)?;
+                if tf.ty == ty {
+                    return None;
+                }
+                ty = tf.ty;
+            }
+        }
+    }
+    None
+}
+
+/// Peels single-non-ZST-field transparent wrappers (`ManuallyDrop`, `UnsafeCell`, `Cell`) and
+/// single-payload unions (`MaybeUninit<T>`) without EVER crossing `Box<T, Global>`.
+fn peel_non_box_layout_wrapper(table: &TypeTable, mut ty: TypeId) -> TypeId {
+    for _ in 0..16 {
+        if is_global_box_ty(table, ty) {
+            return ty;
+        }
+        if let Some(tf) = table.transparent_field(ty) {
+            if tf.ty != ty && !is_global_box_ty(table, tf.ty) {
+                ty = tf.ty;
+                continue;
+            }
+            return ty;
+        }
+        let Some(desc) = table.get(ty) else {
+            return ty;
+        };
+        if let TypeKind::Adt {
+            kind: AdtKind::Union { fields, .. },
+            ..
+        } = &desc.kind
+        {
+            let mut non_zst = fields.iter().filter(|f| !table.is_zst(f.ty));
+            if let Some(only) = non_zst.next() {
+                if non_zst.next().is_none()
+                    && only.offset == 0
+                    && only.ty != ty
+                    && !is_global_box_ty(table, only.ty)
+                    && value::size_of(table, only.ty) == value::size_of(table, ty)
+                {
+                    ty = only.ty;
+                    continue;
+                }
+            }
+        }
+        return ty;
+    }
+    ty
+}
+
+/// Returns `true` iff `a` and `b` have identical JS/Rust representation without crossing any
+/// `Box<T, Global>` wrapper boundary (including `[T; N] <-> [MaybeUninit<T>; N]` and
+/// `[T] <-> [MaybeUninit<T>]`).
+fn same_non_box_layout(table: &TypeTable, a: TypeId, b: TypeId) -> bool {
+    same_non_box_layout_depth(table, a, b, 0)
+}
+
+fn same_non_box_layout_depth(table: &TypeTable, a: TypeId, b: TypeId, depth: u8) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    if is_global_box_ty(table, a) || is_global_box_ty(table, b) {
+        return false;
+    }
+    let ap = peel_non_box_layout_wrapper(table, a);
+    let bp = peel_non_box_layout_wrapper(table, b);
+    if ap == bp {
+        return true;
+    }
+    if is_global_box_ty(table, ap) || is_global_box_ty(table, bp) {
+        return false;
+    }
+    match (
+        table.get(ap).map(|d| &d.kind),
+        table.get(bp).map(|d| &d.kind),
+    ) {
+        (
+            Some(TypeKind::Array {
+                element: e1,
+                length: l1,
+            }),
+            Some(TypeKind::Array {
+                element: e2,
+                length: l2,
+            }),
+        ) => l1 == l2 && same_non_box_layout_depth(table, *e1, *e2, depth + 1),
+        (Some(TypeKind::Slice(e1)), Some(TypeKind::Slice(e2))) => {
+            same_non_box_layout_depth(table, *e1, *e2, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` iff transmuting `from -> to` never reinterprets the memory layout of any
+/// `Box<U, Global>` or any type containing a `Box<U, Global>`:
+/// - Same-pointee raw-pointer / reference / `NonNull` / `Unique` transmutes (`*mut T <-> NonNull<T>`,
+///   `*const T <-> *mut T`, `&mut T <-> NonNull<T>`, etc. where `T` has identical non-box layout);
+/// - Layout-identical wrapper transmutes (`T <-> MaybeUninit<T>`, `[T; N] <-> [MaybeUninit<T>; N]`);
+/// - 1-element array wrap/unwrap (`T <-> [E; 1]` with identical non-box layout).
+///
+/// Fails closed whenever `from` or `to` is itself a `Box<T, Global>`, crosses `Box<T, Global>`,
+/// transmutes `Option<Box<T>> <-> *mut T`, or changes pointee layout (`*mut Node <-> *mut u8`).
+fn is_safe_non_punning_box_transmute(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
+    if is_global_box_ty(table, from) || is_global_box_ty(table, to) {
+        return false;
+    }
+    if same_non_box_layout(table, from, to) {
+        return true;
+    }
+    if let (Some(fp), Some(tp)) = (
+        peel_non_box_ptr_pointee(table, from),
+        peel_non_box_ptr_pointee(table, to),
+    ) {
+        if same_non_box_layout(table, fp, tp) {
+            return true;
+        }
+    }
+    // 1-element array wrap/unwrap (`T <-> [MaybeUninit<T>; 1]`).
+    let fp = peel_non_box_layout_wrapper(table, from);
+    let tp = peel_non_box_layout_wrapper(table, to);
+    if !is_global_box_ty(table, fp) && !is_global_box_ty(table, tp) {
+        if let Some(TypeKind::Array { element, length: 1 }) = table.get(tp).map(|d| &d.kind) {
+            if same_non_box_layout(table, fp, *element) {
+                return true;
+            }
+        }
+        if let Some(TypeKind::Array { element, length: 1 }) = table.get(fp).map(|d| &d.kind) {
+            if same_non_box_layout(table, *element, tp) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_const_zero_or_one(func: &Func, mut v: ValueId) -> bool {
+    for _ in 0..4 {
+        let mut found = None;
+        'search: for block in &func.blocks {
+            for op in block.all_ops() {
+                if op.result == Some(v) {
+                    found = Some(&op.kind);
+                    break 'search;
+                }
+            }
+        }
+        match found {
+            Some(OpKind::Const(ConstTree::Scalar { bits: 0 | 1, .. })) => return true,
+            Some(OpKind::Copy(src) | OpKind::Move(src)) => v = *src,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `seed` (the result of an `OpKind::RawView` projecting a non-transparent
+/// field out of an indirect struct/enum/tuple, e.g. `Cell<f64>` or `mem::replace(&mut node.kind,
+/// ...)`) is consumed exclusively by non-escaping single-element accesses (`Deref`,
+/// `StoreThrough`, `read_via_copy`, `write_via_move`, count-`<= 1` `copy_nonoverlapping`,
+/// `typed_swap_nonoverlapping`, or immutable count-`<= 1` `SliceView`) of the exact same
+/// pointee type — with zero pointer arithmetic, zero `PtrToInt` / `addr_of`, zero pointee-punning
+/// casts, zero calls, and zero escaping uses.
+fn raw_field_ptr_is_safe_in_place_access_only(
     func: &Func,
     table: &TypeTable,
+    interns: &Interns,
     seed: ValueId,
-    expected_peeled_pointee: TypeId,
+    expected_pointee: TypeId,
 ) -> bool {
     let mut seen = BTreeSet::from([seed]);
     let mut work = vec![seed];
@@ -190,19 +471,19 @@ fn raw_field_ptr_is_direct_scalar_access_only(
                         }
                     }
                     OpKind::Cast {
-                        kind: CastKind::PtrToPtr,
+                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
                         v: src,
                         from,
                         to,
                     } if *src == v => {
-                        let Some(fp) = value::pointee_of(table, *from) else {
+                        let Some(fp) = peel_non_box_ptr_pointee(table, *from) else {
                             return false;
                         };
-                        let Some(tp) = value::pointee_of(table, *to) else {
+                        let Some(tp) = peel_non_box_ptr_pointee(table, *to) else {
                             return false;
                         };
-                        if table.peeled(fp) != expected_peeled_pointee
-                            || table.peeled(tp) != expected_peeled_pointee
+                        if !same_non_box_layout(table, fp, expected_pointee)
+                            || !same_non_box_layout(table, tp, expected_pointee)
                             || table.crosses_transparent_union(tp)
                         {
                             return false;
@@ -225,6 +506,74 @@ fn raw_field_ptr_is_direct_scalar_access_only(
                     OpKind::StoreThrough { ptr, v: val } if *ptr == v && *val != v => {
                         saw_access = true;
                     }
+                    OpKind::Intrinsic { name, args, .. } => match interns.str(*name) {
+                        Some("read_via_copy" | "read" | "volatile_load")
+                            if args.len() == 1 && args[0] == v =>
+                        {
+                            saw_access = true;
+                        }
+                        Some("write_via_move" | "write" | "volatile_store")
+                            if args.len() == 2 && args[0] == v && args[1] != v =>
+                        {
+                            saw_access = true;
+                        }
+                        Some("copy_nonoverlapping" | "copy")
+                            if args.len() >= 3
+                                && (args[0] == v || args[1] == v)
+                                && !args[2..].contains(&v)
+                                && is_const_zero_or_one(func, args[2])
+                                && args[..2].iter().all(|&p| {
+                                    func.ty(p)
+                                        .and_then(|t| peel_non_box_ptr_pointee(table, t))
+                                        .is_some_and(|pt| {
+                                            same_non_box_layout(table, pt, expected_pointee)
+                                        })
+                                }) =>
+                        {
+                            saw_access = true;
+                        }
+                        Some("typed_swap_nonoverlapping")
+                            if args.len() >= 2
+                                && (args[0] == v || args[1] == v)
+                                && !args[2..].contains(&v)
+                                && args[..2].iter().all(|&p| {
+                                    func.ty(p)
+                                        .and_then(|t| peel_non_box_ptr_pointee(table, t))
+                                        .is_some_and(|pt| {
+                                            same_non_box_layout(table, pt, expected_pointee)
+                                        })
+                                }) =>
+                        {
+                            saw_access = true;
+                        }
+                        _ => return false,
+                    },
+                    OpKind::SliceView { ptr, len }
+                        if *ptr == v
+                            && *len != v
+                            && !is_global_box_ty(table, expected_pointee)
+                            && is_const_zero_or_one(func, *len)
+                            && op.result.and_then(|r| func.ty(r)).is_some_and(|rt| {
+                                matches!(
+                                    value::kind(table, table.peeled(rt)),
+                                    Some(
+                                        TypeKind::Reference {
+                                            pointee,
+                                            mutable: false,
+                                        } | TypeKind::RawPointer {
+                                            pointee,
+                                            mutable: false,
+                                        }
+                                    ) if matches!(
+                                        value::kind(table, table.peeled(*pointee)),
+                                        Some(TypeKind::Slice(el))
+                                            if same_non_box_layout(table, *el, expected_pointee)
+                                    )
+                                )
+                            }) =>
+                    {
+                        saw_access = true;
+                    }
                     _ => return false,
                 }
             }
@@ -233,17 +582,19 @@ fn raw_field_ptr_is_direct_scalar_access_only(
     saw_access
 }
 
-/// Checks whether an `OpKind::RawView { root, path, .. }` projecting past a `Proj::Deref` at
-/// `deref_idx` (e.g. `*box_val` or `*ref_val`) is strictly a direct non-escaping field projection
-/// to a direct scalar/slot pointee (`Cell<f64>` / `UnsafeCell<f64>`), consumed ONLY by `Deref` /
-/// `StoreThrough` with zero pointer arithmetic, zero `PtrToInt`, and zero escapes.
-fn is_safe_direct_scalar_field_raw_view(
+/// Checks whether an `OpKind::RawView { root, path, .. }` projecting `path[tail_start..]` from
+/// `start_ty` is strictly a non-escaping field projection to a non-ZST slot-pointee field (direct
+/// or indirect, e.g. `Cell<f64>` or `mem::replace(&mut node.kind, ...)`), consumed ONLY by safe
+/// single-element accesses of the exact same type with zero pointer arithmetic, zero `PtrToInt`,
+/// zero pointee-changing casts, and zero escapes.
+fn is_safe_field_raw_view(
     func: &Func,
     table: &TypeTable,
+    interns: &Interns,
     op: &Op,
     path: &[Proj],
-    deref_idx: usize,
-    pointee_after_deref: TypeId,
+    tail_start: usize,
+    start_ty: TypeId,
 ) -> bool {
     let Some(res) = op.result else {
         return false;
@@ -251,24 +602,34 @@ fn is_safe_direct_scalar_field_raw_view(
     let Some(res_ty) = func.ty(res) else {
         return false;
     };
-    let Some(res_pt) = value::pointee_of(table, res_ty) else {
+    let Some(res_pt) = peel_non_box_ptr_pointee(table, res_ty) else {
         return false;
     };
     if table.is_zst(res_pt)
-        || table.is_indirect(res_pt)
         || !value::is_slot_pointee(table, res_pt)
         || table.crosses_transparent_union(res_pt)
     {
         return false;
     }
-    let tail = &path[deref_idx + 1..];
+    let tail = &path[tail_start..];
     if tail.is_empty() {
         return false;
     }
-    let mut cur_ty = pointee_after_deref;
+    let mut cur_ty = start_ty;
     let mut variant: Option<u32> = None;
     let mut saw_non_transparent_field = false;
     for proj in tail {
+        if table.crosses_transparent_union(cur_ty)
+            || matches!(
+                value::kind(table, table.peeled(cur_ty)),
+                Some(TypeKind::Adt {
+                    kind: AdtKind::Union { .. },
+                    ..
+                })
+            )
+        {
+            return false;
+        }
         match proj {
             Proj::Downcast { variant: v } => {
                 variant = Some(*v);
@@ -301,7 +662,7 @@ fn is_safe_direct_scalar_field_raw_view(
     if !saw_non_transparent_field {
         return false;
     }
-    raw_field_ptr_is_direct_scalar_access_only(func, table, res, table.peeled(res_pt))
+    raw_field_ptr_is_safe_in_place_access_only(func, table, interns, res, res_pt)
 }
 
 /// Returns `true` iff unpeeled `ty` is `alloc::boxed::Box<_, Global>`.
@@ -383,6 +744,12 @@ pub(crate) fn eligible_unboxed_box_ty(
         ) =>
         {
             *def
+        }
+        // Non-empty indirect Rust tuples lower to a fresh JS Array (`typeof === "object"`,
+        // `!== null`), preserving `Option<Box<Tuple>>` `NullNiche` and bare-object semantics.
+        TypeKind::Tuple(elems) if !elems.is_empty() => {
+            let key = super::non_adt_box_key(table, peeled_pt)?;
+            tuple_box_pointee_def(&key)
         }
         _ => return None,
     };
@@ -1069,7 +1436,9 @@ fn is_value_preserving_box_intrinsic(name: &str) -> bool {
             | "type_name"
             | "forget"
             | "read"
+            | "read_via_copy"
             | "write"
+            | "write_via_move"
             | "copy"
             | "copy_nonoverlapping"
             | "typed_swap_nonoverlapping"
@@ -1221,6 +1590,9 @@ fn scan_cast_for_unboxed_boxes<'t>(
     out: &mut UnboxedBoxScanOut<'_, 't>,
 ) {
     if matches!(kind, CastKind::Transmute) {
+        if is_safe_non_punning_box_transmute(table, from, to) {
+            return;
+        }
         collect_embedded_global_boxes_cached(table, from, out.cache, out.disqualified);
         collect_embedded_global_boxes_cached(table, to, out.cache, out.disqualified);
         return;
@@ -1266,12 +1638,17 @@ fn scan_cast_for_unboxed_boxes<'t>(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal RawView unboxed-box scanner forwarding function/type/cache context"
+)]
 fn scan_raw_view_for_unboxed_boxes<'t>(
     op: &mires_jir_ssa::repr::Op,
     root: mires_jir_ssa::repr::Root,
     path: &[Proj],
     func: &Func,
     table: &'t TypeTable,
+    interns: &Interns,
     self_box: Option<TypeId>,
     out: &mut UnboxedBoxScanOut<'_, 't>,
 ) {
@@ -1284,7 +1661,13 @@ fn scan_raw_view_for_unboxed_boxes<'t>(
         return;
     };
     let mut variant: Option<u32> = None;
-    let mut safe_tail_after_deref: Option<usize> = None;
+    let mut safe_from: Option<usize> = if !is_global_box_ty(table, cur_ty)
+        && is_safe_field_raw_view(func, table, interns, op, path, 0, cur_ty)
+    {
+        Some(0)
+    } else {
+        None
+    };
     for (proj_idx, proj) in path.iter().enumerate() {
         match proj {
             Proj::Deref => {
@@ -1292,8 +1675,8 @@ fn scan_raw_view_for_unboxed_boxes<'t>(
                     disq_if_box(cur_ty, out.disqualified);
                     break;
                 };
-                if is_safe_direct_scalar_field_raw_view(func, table, op, path, proj_idx, pt) {
-                    safe_tail_after_deref = Some(proj_idx);
+                if is_safe_field_raw_view(func, table, interns, op, path, proj_idx + 1, pt) {
+                    safe_from = Some(proj_idx + 1);
                 } else {
                     disq_if_box(cur_ty, out.disqualified);
                 }
@@ -1302,18 +1685,16 @@ fn scan_raw_view_for_unboxed_boxes<'t>(
             }
             Proj::Field { field, ty } => {
                 disq_if_box(cur_ty, out.disqualified);
-                let in_safe_tail = safe_tail_after_deref.is_some_and(|di| proj_idx > di);
+                let in_safe_tail = safe_from.is_some_and(|start| proj_idx >= start);
                 if !in_safe_tail {
                     let non_transparent = table
                         .field(cur_ty, variant.map(VariantIdx), FieldIdx(*field))
                         .is_none_or(|fd| !matches!(fd.key, FieldKey::Transparent));
                     if non_transparent && table.is_indirect(cur_ty) {
-                        if let Some(TypeKind::Adt { def, .. }) =
-                            table.get(table.peeled(cur_ty)).map(|d| &d.kind)
-                        {
+                        if let Some(pdef) = box_pointee_disqualify_def(table, cur_ty) {
                             disqualify_global_boxes_for_pointee_def(
                                 table,
-                                *def,
+                                pdef,
                                 out.cache,
                                 out.disqualified,
                             );
@@ -1448,7 +1829,7 @@ fn scan_op_for_unboxed_boxes<'t>(
             scan_cast_for_unboxed_boxes(table, *kind, *from, *to, out);
         }
         OpKind::RawView { root, path, .. } => {
-            scan_raw_view_for_unboxed_boxes(op, *root, path, func, table, self_box, out);
+            scan_raw_view_for_unboxed_boxes(op, *root, path, func, table, interns, self_box, out);
         }
         OpKind::BorrowView { root, path, .. } => {
             if let Some(mut cur_ty) = func.root_ty(*root) {
@@ -1503,11 +1884,49 @@ fn scan_op_for_unboxed_boxes<'t>(
             name, args, types, ..
         } => {
             let iname = interns.str(*name);
-            if iname.is_some_and(is_value_preserving_box_intrinsic) {
+            if matches!(iname, Some("transmute" | "transmute_unchecked")) {
+                let pair = match types.as_slice() {
+                    [from, to] => Some((*from, *to)),
+                    _ => args
+                        .first()
+                        .and_then(|&a| func.ty(a))
+                        .zip(op.result.and_then(|r| func.ty(r))),
+                };
+                if let Some((from, to)) = pair {
+                    disq_if_box(from, out.disqualified);
+                    disq_if_box(to, out.disqualified);
+                    if !is_safe_non_punning_box_transmute(table, from, to) {
+                        collect_embedded_global_boxes_cached(
+                            table,
+                            from,
+                            out.cache,
+                            out.disqualified,
+                        );
+                        collect_embedded_global_boxes_cached(
+                            table,
+                            to,
+                            out.cache,
+                            out.disqualified,
+                        );
+                    }
+                } else {
+                    disq_args_and_res(args, op.result, out);
+                    for &targ in types {
+                        collect_embedded_global_boxes_cached(
+                            table,
+                            targ,
+                            out.cache,
+                            out.disqualified,
+                        );
+                    }
+                }
+            } else if iname.is_some_and(is_value_preserving_box_intrinsic) {
                 let ptr_arg_count = match iname {
                     Some(
                         "read"
+                        | "read_via_copy"
                         | "write"
+                        | "write_via_move"
                         | "volatile_load"
                         | "volatile_store"
                         | "offset"
@@ -1618,16 +2037,22 @@ pub(super) fn solve_unboxed_box_types(
     candidates: &BTreeMap<TypeId, UnboxedBoxMeta>,
     disqualified: &super::TrackedSet<TypeId>,
     boxed_defs: &super::TrackedSet<DefinitionId>,
-    _raw_field_projected_defs: &BTreeSet<DefinitionId>,
+    raw_field_projected_defs: &BTreeSet<DefinitionId>,
 ) -> BTreeSet<TypeId> {
     if disqualified.is_all() || boxed_defs.is_all() {
         return BTreeSet::new();
     }
+    let all_non_adt_boxed = raw_field_projected_defs.contains(&ALL_NON_ADT_BOXED_SENTINEL_DEF);
     candidates
         .iter()
         .filter_map(|(&box_ty, meta)| {
+            let pointee_boxed = if meta.pointee_def.crate_id == TUPLE_BOX_DEF_CRATE_ID {
+                all_non_adt_boxed || raw_field_projected_defs.contains(&meta.pointee_def)
+            } else {
+                boxed_defs.contains(&meta.pointee_def)
+            };
             if disqualified.contains(&box_ty)
-                || boxed_defs.contains(&meta.pointee_def)
+                || pointee_boxed
                 || meta.inner_boxes.iter().any(|ib| disqualified.contains(ib))
             {
                 None
@@ -2158,6 +2583,768 @@ mod tests {
         assert!(
             !run_case(Mode::WholeBoxRawView),
             "RawView([Deref]) on Box<Quad> must disqualify unboxing"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-case soundness test covering same-pointee transmutes, tuple boxes, and indirect RawViews"
+    )]
+    fn unboxed_box_same_pointee_transmute_tuple_and_indirect_raw_view_soundness() {
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, Proj, RCallee, RTerm, Root};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, BinaryOp, CallSemantic, CastKind, ConstTree, DefinitionId, ItemId,
+            Signature, StandardOperation,
+        };
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, HeapAllocator, IntFacts, IntWidth, JsFacts,
+            JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructCandidate,
+            StructMeta, TransparentField, TypeDescriptor, TypeId, TypeKind,
+        };
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::new();
+        let s_child = interns.intern_str("Child");
+        let s_node = interns.intern_str("Node");
+        let s_box = interns.intern_str("Box");
+        let s_nn = interns.intern_str("NonNull");
+        let s_val = interns.intern_str("val");
+        let s_kind = interns.intern_str("kind");
+        let s_ptr = interns.intern_str("pointer");
+        let s_box_new = interns.intern_str("box_new");
+        let s_read_copy = interns.intern_str("read_via_copy");
+        let s_write_move = interns.intern_str("write_via_move");
+        let s_transmute = interns.intern_str("transmute");
+        let s_ext = interns.intern_str("ext_sink");
+
+        let t_usize = TypeId(1);
+        let t_u8 = TypeId(2);
+        let t_child = TypeId(3);
+        let t_box_child = TypeId(4);
+        let t_raw_child = TypeId(5);
+        let t_node = TypeId(6);
+        let t_raw_node = TypeId(7);
+        let t_nn_node = TypeId(8);
+        let t_raw_u8 = TypeId(9);
+        let t_box_node = TypeId(10);
+        let t_tuple = TypeId(11);
+        let t_raw_tuple = TypeId(12);
+        let t_box_tuple = TypeId(13);
+        let t_ref_mut_node = TypeId(14);
+        let t_raw_box_child = TypeId(15);
+        let t_isize = TypeId(16);
+
+        let child_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 501,
+        };
+        let node_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 502,
+        };
+        let box_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 2,
+        };
+        let nn_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 3,
+        };
+
+        let ptr_layout = LayoutFacts::sized(4, NonZeroU64::new(4).expect("align"));
+        let ptr_js = |id, form| JsFacts {
+            shape: JsShape::Pointer(form),
+            ..JsFacts::plain(id)
+        };
+
+        interns.intern_type(TypeDescriptor {
+            id: t_usize,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("align")),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(t_usize)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_isize,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("align")),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: true,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(t_isize)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_u8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, NonZeroU64::new(1).expect("align")),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W8,
+                }),
+                ..JsFacts::plain(t_u8)
+            },
+        });
+
+        let mut child_fields = IndexVec::new();
+        child_fields.push(FieldDescriptor {
+            key: FieldKey::Name(s_val),
+            ty: t_usize,
+            offset: 0,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_child,
+            name: Some(s_child),
+            kind: TypeKind::Adt {
+                def: child_def,
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_child,
+                    fields: child_fields,
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).expect("align")),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(t_child)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_raw_child,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_child,
+                mutable: true,
+            },
+            layout: ptr_layout,
+            js: ptr_js(t_raw_child, PointerForm::Slot),
+        });
+        let mut box_child_fields = IndexVec::new();
+        box_child_fields.push(FieldDescriptor {
+            key: FieldKey::Transparent,
+            ty: t_raw_child,
+            offset: 0,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_box_child,
+            name: Some(s_box),
+            kind: TypeKind::Adt {
+                def: box_def,
+                args: vec![t_child],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_box,
+                    fields: box_child_fields,
+                    meta: StructMeta {
+                        candidate: StructCandidate::Box(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: ptr_layout,
+            js: JsFacts {
+                peeled: t_raw_child,
+                transparent: Some(TransparentField {
+                    field: mires_object::jir::types::FieldIdx(0),
+                    ty: t_raw_child,
+                }),
+                ..JsFacts::plain(t_box_child)
+            },
+        });
+
+        let mut node_fields = IndexVec::new();
+        node_fields.push(FieldDescriptor {
+            key: FieldKey::Name(s_kind),
+            ty: t_box_child,
+            offset: 0,
+        });
+        node_fields.push(FieldDescriptor {
+            key: FieldKey::Name(s_val),
+            ty: t_usize,
+            offset: 4,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_node,
+            name: Some(s_node),
+            kind: TypeKind::Adt {
+                def: node_def,
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_node,
+                    fields: node_fields,
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).expect("align")),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(t_node)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_raw_node,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_node,
+                mutable: true,
+            },
+            layout: ptr_layout,
+            js: ptr_js(t_raw_node, PointerForm::Slot),
+        });
+        let mut nn_fields = IndexVec::new();
+        nn_fields.push(FieldDescriptor {
+            key: FieldKey::Name(s_ptr),
+            ty: t_raw_node,
+            offset: 0,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_nn_node,
+            name: Some(s_nn),
+            kind: TypeKind::Adt {
+                def: nn_def,
+                args: vec![t_node],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_nn,
+                    fields: nn_fields,
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: ptr_layout,
+            js: JsFacts {
+                peeled: t_raw_node,
+                transparent: Some(TransparentField {
+                    field: mires_object::jir::types::FieldIdx(0),
+                    ty: t_raw_node,
+                }),
+                ..JsFacts::plain(t_nn_node)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_raw_u8,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_u8,
+                mutable: true,
+            },
+            layout: ptr_layout,
+            js: ptr_js(t_raw_u8, PointerForm::Slot),
+        });
+        let mut box_node_fields = IndexVec::new();
+        box_node_fields.push(FieldDescriptor {
+            key: FieldKey::Transparent,
+            ty: t_raw_node,
+            offset: 0,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_box_node,
+            name: Some(s_box),
+            kind: TypeKind::Adt {
+                def: box_def,
+                args: vec![t_node],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_box,
+                    fields: box_node_fields,
+                    meta: StructMeta {
+                        candidate: StructCandidate::Box(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: ptr_layout,
+            js: JsFacts {
+                peeled: t_raw_node,
+                transparent: Some(TransparentField {
+                    field: mires_object::jir::types::FieldIdx(0),
+                    ty: t_raw_node,
+                }),
+                ..JsFacts::plain(t_box_node)
+            },
+        });
+
+        let mut tup_fields = IndexVec::new();
+        tup_fields.push(FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: t_usize,
+            offset: 0,
+        });
+        tup_fields.push(FieldDescriptor {
+            key: FieldKey::Index(1),
+            ty: t_usize,
+            offset: 4,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_tuple,
+            name: None,
+            kind: TypeKind::Tuple(vec![t_usize, t_usize]),
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).expect("align")),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                shape: JsShape::PositionalFields(tup_fields),
+                ..JsFacts::plain(t_tuple)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_raw_tuple,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_tuple,
+                mutable: true,
+            },
+            layout: ptr_layout,
+            js: ptr_js(t_raw_tuple, PointerForm::Slot),
+        });
+        let mut box_tup_fields = IndexVec::new();
+        box_tup_fields.push(FieldDescriptor {
+            key: FieldKey::Transparent,
+            ty: t_raw_tuple,
+            offset: 0,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_box_tuple,
+            name: Some(s_box),
+            kind: TypeKind::Adt {
+                def: box_def,
+                args: vec![t_tuple],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_box,
+                    fields: box_tup_fields,
+                    meta: StructMeta {
+                        candidate: StructCandidate::Box(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: ptr_layout,
+            js: JsFacts {
+                peeled: t_raw_tuple,
+                transparent: Some(TransparentField {
+                    field: mires_object::jir::types::FieldIdx(0),
+                    ty: t_raw_tuple,
+                }),
+                ..JsFacts::plain(t_box_tuple)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_ref_mut_node,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_node,
+                mutable: true,
+            },
+            layout: ptr_layout,
+            js: ptr_js(t_ref_mut_node, PointerForm::Thin),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_raw_box_child,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_box_child,
+                mutable: true,
+            },
+            layout: ptr_layout,
+            js: ptr_js(t_raw_box_child, PointerForm::Slot),
+        });
+
+        #[derive(Clone, Copy)]
+        enum Case {
+            SamePointeeNonNullTransmute,
+            TypePunningRawTransmute,
+            DirectBoxTransmute,
+            MemReplaceIndirectFieldRawView,
+            MemReplaceEscapingFieldRawView,
+            MemReplaceOffsetFieldRawView,
+        }
+
+        let run_case = |case: Case,
+                        boxed_defs: &super::super::TrackedSet<DefinitionId>,
+                        raw_field_projected_defs: &BTreeSet<DefinitionId>| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 601,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_raw_node, t_box_child, t_ref_mut_node, t_isize],
+                    result: t_usize,
+                    abi: AbiSignature {
+                        parameters: 4,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let p_raw_node = b.param(t_raw_node, OriginId(0));
+            let p_box_child = b.param(t_box_child, OriginId(0));
+            let p_ref_node = b.param(t_ref_mut_node, OriginId(0));
+            let p_delta = b.param(t_isize, OriginId(0));
+            let e = FuncBuilder::ENTRY;
+            for (h, ty) in [(30, t_box_child), (31, t_box_node), (32, t_box_tuple)] {
+                let _ = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 2,
+                                    local_hash: h,
+                                },
+                                instantiation: 0,
+                            },
+                            link_name: s_box_new,
+                        },
+                        args: vec![],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+                    },
+                    ty,
+                    OriginId(0),
+                );
+            }
+            match case {
+                Case::SamePointeeNonNullTransmute => {
+                    let _nn = b.op(
+                        e,
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: p_raw_node,
+                            from: t_raw_node,
+                            to: t_nn_node,
+                        },
+                        t_nn_node,
+                        OriginId(0),
+                    );
+                    let _intr = b.op(
+                        e,
+                        OpKind::Intrinsic {
+                            name: s_transmute,
+                            args: vec![p_raw_node],
+                            types: vec![t_raw_node, t_nn_node],
+                            fallback: None,
+                            track_caller: CallerLocation::None,
+                        },
+                        t_nn_node,
+                        OriginId(0),
+                    );
+                }
+                Case::TypePunningRawTransmute => {
+                    let _ = b.op(
+                        e,
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: p_raw_node,
+                            from: t_raw_node,
+                            to: t_raw_u8,
+                        },
+                        t_raw_u8,
+                        OriginId(0),
+                    );
+                }
+                Case::DirectBoxTransmute => {
+                    let _ = b.op(
+                        e,
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: p_box_child,
+                            from: t_box_child,
+                            to: t_raw_child,
+                        },
+                        t_raw_child,
+                        OriginId(0),
+                    );
+                }
+                Case::MemReplaceIndirectFieldRawView => {
+                    let raw_f = b.op(
+                        e,
+                        OpKind::RawView {
+                            root: Root::Value(p_ref_node),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 0,
+                                    ty: t_box_child,
+                                },
+                            ],
+                            mutable: true,
+                        },
+                        t_raw_box_child,
+                        OriginId(0),
+                    );
+                    let _old = b.op(
+                        e,
+                        OpKind::Intrinsic {
+                            name: s_read_copy,
+                            args: vec![raw_f],
+                            types: vec![t_box_child],
+                            fallback: None,
+                            track_caller: CallerLocation::None,
+                        },
+                        t_box_child,
+                        OriginId(0),
+                    );
+                    b.effect(
+                        e,
+                        OpKind::Intrinsic {
+                            name: s_write_move,
+                            args: vec![raw_f, p_box_child],
+                            types: vec![t_box_child],
+                            fallback: None,
+                            track_caller: CallerLocation::None,
+                        },
+                        OriginId(0),
+                    );
+                }
+                Case::MemReplaceEscapingFieldRawView => {
+                    let raw_f = b.op(
+                        e,
+                        OpKind::RawView {
+                            root: Root::Value(p_ref_node),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 0,
+                                    ty: t_box_child,
+                                },
+                            ],
+                            mutable: true,
+                        },
+                        t_raw_box_child,
+                        OriginId(0),
+                    );
+                    b.effect(
+                        e,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 1,
+                                        local_hash: 699,
+                                    },
+                                    instantiation: 0,
+                                },
+                                link_name: s_ext,
+                            },
+                            args: vec![raw_f],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        OriginId(0),
+                    );
+                }
+                Case::MemReplaceOffsetFieldRawView => {
+                    let raw_f = b.op(
+                        e,
+                        OpKind::RawView {
+                            root: Root::Value(p_ref_node),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 0,
+                                    ty: t_box_child,
+                                },
+                            ],
+                            mutable: true,
+                        },
+                        t_raw_box_child,
+                        OriginId(0),
+                    );
+                    let _ = b.op(
+                        e,
+                        OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l: raw_f,
+                            r: p_delta,
+                            ty: t_raw_box_child,
+                        },
+                        t_raw_box_child,
+                        OriginId(0),
+                    );
+                }
+            }
+            let z = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                t_usize,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(z)));
+            let func = b.finish();
+            let dummy_item = LinkItem {
+                name: mires_object::item::JsName::new("test_fn".to_owned()),
+                kind: mires_object::item::ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: mires_object::object::Linkage::fixed(mires_object::item::JsName::new(
+                    "test_fn".to_owned(),
+                )),
+                debug_path: String::new(),
+                crate_name: "app".to_owned(),
+                synthesized: None,
+                map: Default::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: crate::item::LinkJir::Synthesized,
+            };
+            let mut candidates = BTreeMap::new();
+            let mut disqualified = BTreeSet::new();
+            let mut cache = EmbeddedGlobalBoxCache::default();
+            let mut out = UnboxedBoxScanOut {
+                candidates: &mut candidates,
+                disqualified: &mut disqualified,
+                cache: &mut cache,
+            };
+            scan_func_for_unboxed_boxes_cached(
+                &dummy_item,
+                &func,
+                &interns.types,
+                &interns,
+                None,
+                &mut out,
+            );
+            solve_unboxed_box_types(
+                &candidates,
+                &super::super::TrackedSet::from_parts(false, disqualified),
+                boxed_defs,
+                raw_field_projected_defs,
+            )
+        };
+
+        let empty_boxed = super::super::TrackedSet::empty();
+        let default_raw_proj = BTreeSet::from([child_def, node_def]);
+
+        // 1. Same-pointee `*mut Node -> NonNull<Node>` Transmute preserves `Box<Child>` AND
+        //    `Box<(usize, usize)>` is admitted!
+        let solved_nn = run_case(
+            Case::SamePointeeNonNullTransmute,
+            &empty_boxed,
+            &default_raw_proj,
+        );
+        assert!(
+            solved_nn.contains(&t_box_child),
+            "same-pointee *mut Node -> NonNull<Node> transmute must NOT disqualify embedded Box<Child>"
+        );
+        assert!(
+            solved_nn.contains(&t_box_tuple),
+            "non-empty indirect Box<(usize, usize)> must be admitted to unboxed_box_types"
+        );
+
+        // 2. Type-punning `*mut Node -> *mut u8` MUST still disqualify embedded `Box<Child>`.
+        let solved_pun = run_case(
+            Case::TypePunningRawTransmute,
+            &empty_boxed,
+            &default_raw_proj,
+        );
+        assert!(
+            !solved_pun.contains(&t_box_child),
+            "type-punning *mut Node -> *mut u8 transmute MUST disqualify embedded Box<Child>"
+        );
+
+        // 3. Direct `Box<Child> -> *mut Child` transmute MUST disqualify `Box<Child>`.
+        let solved_direct = run_case(Case::DirectBoxTransmute, &empty_boxed, &default_raw_proj);
+        assert!(
+            !solved_direct.contains(&t_box_child),
+            "direct Box<Child> -> *mut Child transmute MUST disqualify Box<Child>"
+        );
+
+        // 4. `Box<(usize, usize)>` MUST fail closed when its synthetic tuple def or sentinel is boxed.
+        let tup_key = super::super::non_adt_box_key(&interns.types, t_tuple).expect("tuple key");
+        let tup_def = tuple_box_pointee_def(&tup_key);
+        let mut raw_proj_tup = default_raw_proj.clone();
+        raw_proj_tup.insert(tup_def);
+        assert!(
+            !run_case(
+                Case::SamePointeeNonNullTransmute,
+                &empty_boxed,
+                &raw_proj_tup,
+            )
+            .contains(&t_box_tuple),
+            "boxed tuple NonAdtBoxKey mirrored into raw_field_projected_defs MUST disqualify Box<Tuple>"
+        );
+        let mut raw_proj_all_non_adt = default_raw_proj.clone();
+        raw_proj_all_non_adt.insert(ALL_NON_ADT_BOXED_SENTINEL_DEF);
+        assert!(
+            !run_case(
+                Case::SamePointeeNonNullTransmute,
+                &empty_boxed,
+                &raw_proj_all_non_adt,
+            )
+            .contains(&t_box_tuple),
+            "ALL_NON_ADT_BOXED_SENTINEL_DEF MUST disqualify Box<Tuple>"
+        );
+
+        // 5. `mem::replace(&mut node.kind, ...)` via RawView + read_via_copy + write_via_move
+        //    preserves `Box<Node>` AND `Box<Child>`, while escaping/offset RawViews fail closed!
+        let solved_replace = run_case(
+            Case::MemReplaceIndirectFieldRawView,
+            &empty_boxed,
+            &default_raw_proj,
+        );
+        assert!(
+            solved_replace.contains(&t_box_node) && solved_replace.contains(&t_box_child),
+            "mem::replace indirect field RawView -> read_via_copy/write_via_move must keep Box<Node> and Box<Child> unboxed"
+        );
+        let solved_esc = run_case(
+            Case::MemReplaceEscapingFieldRawView,
+            &empty_boxed,
+            &default_raw_proj,
+        );
+        assert!(
+            !solved_esc.contains(&t_box_node),
+            "escaping field RawView MUST disqualify Box<Node>"
+        );
+        let solved_off = run_case(
+            Case::MemReplaceOffsetFieldRawView,
+            &empty_boxed,
+            &default_raw_proj,
+        );
+        assert!(
+            !solved_off.contains(&t_box_node),
+            "pointer-arithmetic Offset on field RawView MUST disqualify Box<Node>"
         );
     }
 }

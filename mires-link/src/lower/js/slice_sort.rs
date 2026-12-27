@@ -236,8 +236,8 @@ fn resolve_slice_sort_cmp(
                             access: ScalarRefAccess::Shared,
                         }
                         | FlatParamKind::DirectRef { mutable: false },
-                })] if *a_ty == elem_ty
-                    && *b_ty == elem_ty
+                })] if input.table.peeled(*a_ty) == input.table.peeled(elem_ty)
+                    && input.table.peeled(*b_ty) == input.table.peeled(elem_ty)
                     && !input.table.is_indirect(elem_ty)
                     && !elem_contains_unsafe_cell(input.table, input.interns, elem_ty) =>
                 {
@@ -253,8 +253,12 @@ fn resolve_slice_sort_cmp(
         cmp_args.len() == capture_count + 2
             && slice_sort_capture_args_match_params(func, input.table, &cmp_args[..capture_count])
             && (elem_arg_mode == SliceSortElemArgMode::Canonical
-                || (func.ty(cmp_args[capture_count]) == Some(elem_ty)
-                    && func.ty(cmp_args[capture_count + 1]) == Some(elem_ty)))
+                || (func
+                    .ty(cmp_args[capture_count])
+                    .is_some_and(|t| input.table.peeled(t) == input.table.peeled(elem_ty))
+                    && func
+                        .ty(cmp_args[capture_count + 1])
+                        .is_some_and(|t| input.table.peeled(t) == input.table.peeled(elem_ty))))
     };
     if !cmp_args_ok {
         return None;
@@ -289,32 +293,94 @@ fn resolve_slice_sort_cmp(
 }
 
 /// Returns `true` when elements of `elem_ty` can legally hold JS `undefined` at runtime (unions,
-/// `MaybeUninit`, host/JS/opaque values). ECMAScript `Array.prototype.sort` never passes
-/// `undefined` to its comparator and moves all `undefined` slots to the end, so Tier-1 native
-/// `Array.prototype.sort` must fail closed on any such element type.
+/// `MaybeUninit`, host/JS/opaque values, or `NullNiche` `Option` wrapping a value that may be
+/// `undefined`). ECMAScript `Array.prototype.sort` never passes `undefined` to its comparator and
+/// moves all `undefined` slots to the end, so Tier-1 native `Array.prototype.sort` must fail closed
+/// on any such element type.
 fn elem_may_be_js_undefined(
     table: &mires_object::jir::types::TypeTable,
     elem_ty: mires_object::jir::types::TypeId,
     elem_desc: &mires_object::jir::types::TypeDescriptor,
 ) -> bool {
-    use mires_object::jir::types::{AdtKind, BoundaryKind, PinnedBoundary, TypeKind};
+    elem_may_be_js_undefined_at(table, elem_ty, elem_desc, 0)
+}
 
-    if elem_desc.js.crosses_transparent_union
+fn elem_may_be_js_undefined_at(
+    table: &mires_object::jir::types::TypeTable,
+    elem_ty: mires_object::jir::types::TypeId,
+    elem_desc: &mires_object::jir::types::TypeDescriptor,
+    depth: u8,
+) -> bool {
+    use mires_object::jir::types::{
+        AdtKind, BoundaryKind, EnumRepr, PinnedBoundary, SpecializedEnumRepr, TypeKind,
+    };
+
+    if depth >= 8
+        || elem_desc.js.crosses_transparent_union
         || elem_desc.boundary() != PinnedBoundary::None
-        || elem_desc.boundary_kind() != BoundaryKind::None
     {
         return true;
     }
+    let peeled = table.peeled(elem_ty);
+    let Some(peeled_desc) = table.get(peeled) else {
+        return true;
+    };
+    if peeled_desc.js.crosses_transparent_union || peeled_desc.boundary() != PinnedBoundary::None {
+        return true;
+    }
+    for bk in [elem_desc.boundary_kind(), peeled_desc.boundary_kind()] {
+        match bk {
+            BoundaryKind::None
+            | BoundaryKind::String
+            | BoundaryKind::Vec
+            | BoundaryKind::Result
+            | BoundaryKind::Box
+            | BoundaryKind::StdHashMap
+            | BoundaryKind::HostHashMap
+            | BoundaryKind::BTreeMap
+            | BoundaryKind::StdHashSet
+            | BoundaryKind::HostHashSet
+            | BoundaryKind::BTreeSet => {}
+            BoundaryKind::Option => {
+                if let Some(EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
+                    some_variant,
+                    ..
+                })) = table.enum_repr(peeled)
+                {
+                    let TypeKind::Adt {
+                        kind: AdtKind::Enum { variants, .. },
+                        ..
+                    } = &peeled_desc.kind
+                    else {
+                        return true;
+                    };
+                    let Some(var) = variants.get(some_variant) else {
+                        return true;
+                    };
+                    for field in &var.fields {
+                        if table.is_zst(field.ty) {
+                            continue;
+                        }
+                        let Some(payload_desc) = table.get(field.ty) else {
+                            return true;
+                        };
+                        if elem_may_be_js_undefined_at(table, field.ty, payload_desc, depth + 1) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => return true,
+        }
+    }
     matches!(
-        table.get(table.peeled(elem_ty)).map(|d| &d.kind),
-        Some(
-            TypeKind::Adt {
-                kind: AdtKind::Union { .. } | AdtKind::Opaque,
-                ..
-            } | TypeKind::Opaque
-                | TypeKind::Foreign(_)
-                | TypeKind::Dynamic { .. }
-        ) | None
+        &peeled_desc.kind,
+        TypeKind::Adt {
+            kind: AdtKind::Union { .. } | AdtKind::Opaque,
+            ..
+        } | TypeKind::Opaque
+            | TypeKind::Foreign(_)
+            | TypeKind::Dynamic { .. }
     )
 }
 
@@ -361,17 +427,26 @@ fn elem_needs_sort_box_tracking(
 ) -> bool {
     use mires_object::jir::types::TypeKind;
 
+    if !input.table.is_indirect(elem_ty) || !input.plans.heap.any_boxed() {
+        return false;
+    }
     if input.plans.heap.needs_box_tracking(input.table, elem_ty) {
         return true;
     }
-    input.plans.heap.any_boxed()
-        && matches!(
-            input
-                .table
-                .get(input.table.peeled(elem_ty))
-                .map(|d| &d.kind),
-            Some(TypeKind::Array { .. })
-        )
+    if matches!(
+        input
+            .table
+            .get(input.table.peeled(elem_ty))
+            .map(|d| &d.kind),
+        Some(TypeKind::Array { .. })
+    ) {
+        return input
+            .plans
+            .heap
+            .ext()
+            .is_none_or(|_| input.plans.heap.ty_needs_box_tracking(input.table, elem_ty));
+    }
+    false
 }
 
 /// Returns `true` when both `&T` element arguments of `cmp` are proven `NoAddrNoRet` by
@@ -659,6 +734,7 @@ pub(super) fn try_lower_slice_sort_verified(
             sig.elem_ty,
         )
         .is_some();
+    let needs_sync_boxes = elem_needs_sort_box_tracking(input, sig.elem_ty);
     // Tier-1 native `Array.prototype.sort(cmp3way)` soundness preconditions:
     // 1. ES2020+ target (`EcmaTarget::Es2020 | Latest` guarantees ES2019+ spec-stable sort;
     //    `Es2018` fails closed to Tier-2 stable merge/insertion sort).
@@ -678,7 +754,7 @@ pub(super) fn try_lower_slice_sort_verified(
                 mires_object::opts::EcmaTarget::Es2020 | mires_object::opts::EcmaTarget::Latest
             ) && !input.plans.track_panic_unwind
                 && !may_alias_chunks
-                && !elem_needs_sort_box_tracking(input, sig.elem_ty)
+                && !needs_sync_boxes
                 && !elem_may_be_js_undefined(input.table, sig.elem_ty, sig.elem_desc)
                 && (pass_direct_elem
                     || (!elem_contains_unsafe_cell(input.table, input.interns, sig.elem_ty)
@@ -723,6 +799,7 @@ pub(super) fn try_lower_slice_sort_verified(
             &sig.capture_params,
             cmp.kind,
             native_3way_ord,
+            needs_sync_boxes,
         )
     } else {
         build_runtime_helper_sort_body(
@@ -987,16 +1064,16 @@ impl<'a> SortEmit<'a> {
                     ]
                 }
             } else {
-                // Frame-local 1-element scratch arrays initialized from `target[0]` preserve V8's
-                // elements kind (SMI / DOUBLE / PACKED) and remain reentrant across nested sorts.
+                // Frame-local 2-element scratch array initialized from `target[0]` preserves V8's
+                // elements kind (SMI / DOUBLE / PACKED), halves scratch array allocations, and
+                // remains reentrant across nested sorts.
                 vec![
                     jsast::let_(
                         "_sba",
-                        jsast::array(vec![jsast::index(id(target_name), jsast::num(0.0))]),
-                    ),
-                    jsast::let_(
-                        "_sbb",
-                        jsast::array(vec![jsast::index(id(target_name), jsast::num(0.0))]),
+                        jsast::array(vec![
+                            jsast::index(id(target_name), jsast::num(0.0)),
+                            jsast::index(id(target_name), jsast::num(0.0)),
+                        ]),
                     ),
                     jsast::let_(
                         "_sra",
@@ -1004,14 +1081,14 @@ impl<'a> SortEmit<'a> {
                     ),
                     jsast::let_(
                         "_srb",
-                        jsast::object_of(vec![(BUF, id("_sbb")), (OFF, jsast::num(0.0))]),
+                        jsast::object_of(vec![(BUF, id("_sba")), (OFF, jsast::num(1.0))]),
                     ),
                     jsast::function(
                         helper_name,
                         vec!["_sx".to_owned(), "_sy".to_owned()],
                         vec![
                             set_idx("_sba", jsast::num(0.0), id("_sx")),
-                            set_idx("_sbb", jsast::num(0.0), id("_sy")),
+                            set_idx("_sba", jsast::num(1.0), id("_sy")),
                             jsast::ret(self.cmp_3way_expr(id("_sra"), id("_srb"), ord)),
                         ],
                     ),
@@ -1925,6 +2002,7 @@ pub(crate) fn build_monomorphized_indirect_slice_sort(
         capture_params,
         SliceSortCmpKind::Bool,
         None,
+        true,
     )
 }
 
@@ -1963,6 +2041,7 @@ fn build_monomorphized_indirect_slice_sort_with(
     capture_params: &[String],
     cmp_kind: SliceSortCmpKind,
     native_3way_ord: Option<OrderingCmpRepr>,
+    needs_sync_boxes: bool,
 ) -> Vec<Stmt> {
     let emit = SortEmit {
         cmp_name,
@@ -1976,12 +2055,15 @@ fn build_monomorphized_indirect_slice_sort_with(
     if let Some(ord) = native_3way_ord {
         stmts.push(emit.tier1_native_3way_if(true, ord));
     }
-    stmts.extend([emit.indirect_len2_if(true), emit.indirect_small_if(true)]);
+    stmts.extend([
+        emit.indirect_len2_if(needs_sync_boxes),
+        emit.indirect_small_if(needs_sync_boxes),
+    ]);
     stmts.extend(emit.indirect_sorted_precheck());
     stmts.extend(emit.indirect_init_elems());
     stmts.extend(emit.indirect_run_sort());
     stmts.extend(emit.indirect_merge_sort());
-    stmts.extend(emit.indirect_writeback(true));
+    stmts.extend(emit.indirect_writeback(needs_sync_boxes));
     if emit.emit_dw {
         stmts.push(emit.post_invariant_check());
     }
@@ -5247,5 +5329,249 @@ mod tests {
             build_direct_rc_case(true).is_none(),
             "SOUNDNESS: mutable DirectRef comparator must fail closed"
         );
+    }
+
+    #[test]
+    fn non_boxed_indirect_sort_elides_sync_boxes_and_direct_scratch_uses_single_array() {
+        use crate::analysis::heap::addr_free::AddrFreeRefParams;
+        use crate::analysis::heap::HeapPlan;
+        use mires_object::opts::{EcmaTarget, Profile};
+
+        let opts_speed = Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed))
+            .with_ecma_target(EcmaTarget::Es2020);
+        let opts_es2018 = Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed))
+            .with_ecma_target(EcmaTarget::Es2018);
+        let clean_heap = HeapPlan::default().with_no_boxes();
+
+        // 1. Non-boxed indirect slice (even on Tier-2 Es2018 or Tier-1+Tier-2 Speed) must NEVER
+        //    emit `__rt.sync_boxes`.
+        let ind_speed = jsast::stmt_to_string(
+            &build_3way_sort_case(
+                "sort_ind_clean_speed",
+                "cmp_3way",
+                true,
+                false,
+                1,
+                OrdTestRepr::NumberSigned,
+                opts_speed.clone(),
+                false,
+                &clean_heap,
+            )
+            .expect("ok")
+            .expect("lowered")
+            .decl,
+        );
+        assert!(
+            ind_speed.contains("_sb.sort(") && !ind_speed.contains("__rt.sync_boxes("),
+            "non-boxed indirect 3-way sort must use Tier-1 .sort() and emit ZERO sync_boxes:\n{ind_speed}"
+        );
+        let ind_es2018 = jsast::stmt_to_string(
+            &build_3way_sort_case(
+                "sort_ind_clean_es2018",
+                "cmp_3way",
+                true,
+                false,
+                1,
+                OrdTestRepr::NumberSigned,
+                opts_es2018,
+                false,
+                &clean_heap,
+            )
+            .expect("ok")
+            .expect("lowered")
+            .decl,
+        );
+        assert!(
+            !ind_es2018.contains(".sort(") && !ind_es2018.contains("__rt.sync_boxes("),
+            "non-boxed indirect Tier-2 sort must omit __rt.sync_boxes:\n{ind_es2018}"
+        );
+
+        // 2. Direct canonical Tier-1 sort uses ONE 2-element scratch array `_sba` (no `_sbb`).
+        let mut dir_af = AddrFreeRefParams::default();
+        dir_af.no_addr_no_ret.insert(
+            JsName::new("cmp_dir_single_arr".to_owned()),
+            (1u64 << 1) | (1u64 << 2),
+        );
+        let dir_af_heap = HeapPlan::default()
+            .with_no_boxes()
+            .with_addr_free_ref_params(dir_af.into());
+        let dir_js = jsast::stmt_to_string(
+            &build_3way_sort_case(
+                "sort_dir_single_arr",
+                "cmp_dir_single_arr",
+                false,
+                false,
+                1,
+                OrdTestRepr::NumberSigned,
+                opts_speed,
+                false,
+                &dir_af_heap,
+            )
+            .expect("ok")
+            .expect("lowered")
+            .decl,
+        );
+        assert!(
+            dir_js.contains("_sba") && !dir_js.contains("_sbb"),
+            "direct canonical Tier-1 sort must share one 2-element _sba scratch array:\n{dir_js}"
+        );
+
+        // 3. `elem_may_be_js_undefined` allows Rust-owned String/Vec/NullNiche Option<i32> while
+        //    failing closed on PinnedBoundary::Host and NullNiche Option<Host>.
+        let mut interns = Interns::new();
+        let s_str = interns.intern_str("String");
+        let s_host = interns.intern_str("Host");
+        let s_opt = interns.intern_str("Option");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let t_i32 = TypeId(1);
+        let t_str = TypeId(2);
+        let t_host = TypeId(3);
+        let t_opt_i32 = TypeId(4);
+        let t_opt_host = TypeId(5);
+        interns.intern_type(TypeDescriptor {
+            id: t_i32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(t_i32),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_str,
+            name: Some(s_str),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: s_str,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: mires_object::jir::types::StructBoundaryKind::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_str)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_host,
+            name: Some(s_host),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::Host,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: s_host,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(t_host),
+        });
+        let mk_nn_opt = |id: TypeId, hash: u64, payload: TypeId| TypeDescriptor {
+            id,
+            name: Some(s_opt),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: vec![payload],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        mires_object::jir::types::VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        mires_object::jir::types::VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: payload,
+                                offset: 4,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: mires_object::jir::types::EnumTagLayout::Direct(
+                        mires_object::jir::types::IntWidth::W8,
+                    ),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: mires_object::jir::types::EnumMeta {
+                        boundary_kind: mires_object::jir::types::EnumBoundaryKind::Option,
+                        ..mires_object::jir::types::EnumMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag {
+                    fieldless: false,
+                }),
+                ..JsFacts::plain(id)
+            },
+        };
+        interns.intern_type(mk_nn_opt(t_opt_i32, 3, t_i32));
+        interns.intern_type(mk_nn_opt(t_opt_host, 4, t_host));
+        let mut tbl = interns.types;
+        tbl.set_specialized_enum_repr(
+            t_opt_i32,
+            mires_object::jir::types::SpecializedEnumRepr::NullNiche {
+                none_variant: mires_object::jir::types::VariantIdx(0),
+                some_variant: mires_object::jir::types::VariantIdx(1),
+            },
+        );
+        tbl.set_specialized_enum_repr(
+            t_opt_host,
+            mires_object::jir::types::SpecializedEnumRepr::NullNiche {
+                none_variant: mires_object::jir::types::VariantIdx(0),
+                some_variant: mires_object::jir::types::VariantIdx(1),
+            },
+        );
+        assert!(!elem_may_be_js_undefined(
+            &tbl,
+            t_str,
+            tbl.get(t_str).unwrap()
+        ));
+        assert!(!elem_may_be_js_undefined(
+            &tbl,
+            t_opt_i32,
+            tbl.get(t_opt_i32).unwrap()
+        ));
+        assert!(elem_may_be_js_undefined(
+            &tbl,
+            t_host,
+            tbl.get(t_host).unwrap()
+        ));
+        assert!(elem_may_be_js_undefined(
+            &tbl,
+            t_opt_host,
+            tbl.get(t_opt_host).unwrap()
+        ));
     }
 }

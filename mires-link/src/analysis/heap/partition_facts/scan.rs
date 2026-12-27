@@ -676,6 +676,25 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             }
             if let Some((_, target)) = classify_native_rc_hook_item(Some(item)) {
                 let part_target = to_part_rc_hook_target(&interns.types, target);
+                let is_dyn_pointee = match target {
+                    NativeRcHookTarget::Handle(h) => {
+                        crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
+                            &interns.types,
+                            h,
+                            self.std_crate_ids,
+                        )
+                        .is_some_and(|(pt, _)| {
+                            matches!(
+                                interns.types.get(interns.types.peeled(pt)).map(|d| &d.kind),
+                                Some(TypeKind::Dynamic { .. })
+                            )
+                        })
+                    }
+                    NativeRcHookTarget::Pointee(pt) => matches!(
+                        interns.types.get(interns.types.peeled(pt)).map(|d| &d.kind),
+                        Some(TypeKind::Dynamic { .. })
+                    ),
+                };
                 let drop_tys =
                     collect_rc_drop_tys(&interns.types, native_rc_drop_item_elem_tys(item));
                 self.item_rc_hooks.insert(
@@ -683,6 +702,7 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
                     PartRcHookItem {
                         target: part_target,
                         drop_tys,
+                        is_dyn_pointee,
                     },
                 );
             }

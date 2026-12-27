@@ -62,7 +62,7 @@ use super::universe::{apply_newtype_erasures_in, TypeLookup, TypeLookupMut, Type
 use super::EnumReprPlan;
 
 /// Wire schema version embedded in [`PartitionReprFacts::to_wire_bytes`].
-pub const PARTITION_REPR_FACTS_SCHEMA: u32 = 7;
+pub const PARTITION_REPR_FACTS_SCHEMA: u32 = 8;
 
 /// One step of a `ConstTree::StaticField` / `StaticSlice` path with crate-local `StrId`s resolved
 /// to plain field names.
@@ -1360,6 +1360,10 @@ where
             Body::Function(_) => {}
         }
 
+        if super::scan::is_compiler_codec_only_item(item, body, item_is_offered) {
+            self.seed_signature_closure(body, TypeEscapeFlags::EXPORTED, interns);
+            return;
+        }
         if is_js_boundary_item(item) {
             self.seed_signature_closure(
                 body,
@@ -4750,6 +4754,14 @@ impl TypeUniverse for DenseTypeUniverse<'_, '_> {
     #[inline]
     fn is_enum_pinned(&self, key: u32) -> bool {
         self.audit.intersects_idx(key, BITS_ENUM_PINNED)
+    }
+
+    #[inline]
+    fn is_codec_only_exported_enum(&self, key: u32) -> bool {
+        self.audit.has_idx(key, BIT_EXPORTED)
+            && !self
+                .audit
+                .intersects_idx(key, BIT_HOST_BOUNDARY | BIT_REPR_C | BIT_UNLOWERED_REF)
     }
 
     #[inline]

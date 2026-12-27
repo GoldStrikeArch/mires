@@ -121,9 +121,10 @@ use isolation::{
 };
 use native_rc::{
     build_drop_glue_map, classify_native_rc_call_target, classify_native_rc_hook_item,
-    close_disqualified_rcs, hook_target_is_native_rc, native_rc_drop_elem_tys,
-    native_rc_drop_item_elem_tys, native_rc_env_enabled, pointee_is_native_rc_eligible,
-    scan_const_tree_for_native_rc, scan_func_for_native_rc_disqualifiers, NativeRcAuditAcc,
+    close_disqualified_rcs, close_native_rc_plan, hook_target_is_native_rc,
+    native_rc_drop_elem_tys, native_rc_drop_item_elem_tys, native_rc_env_enabled,
+    pointee_is_native_rc_eligible, record_addr_taken_rc_hooks, scan_const_tree_for_native_rc,
+    scan_func_for_native_rc_disqualifiers, NativeRcAuditAcc, NativeRcPlan,
 };
 use unboxed_box::{
     collect_embedded_global_boxes, is_global_box_ty, scan_func_for_unboxed_boxes_cached,
@@ -828,6 +829,7 @@ pub(crate) struct HeapPlanExt {
     pub(crate) boxed_array_elems: TrackedSet<NonAdtElemKey>,
     pub(crate) isolated_raw_alloc_needs_byte_slice_ref: bool,
     pub(crate) ptr_world: Option<PtrWorldPlan>,
+    pub(crate) native_rc: NativeRcPlan,
 }
 
 /// Whole-program inter-procedural summary of reference/pointer parameters (`0..64`) proven never
@@ -1025,6 +1027,7 @@ impl HeapPlan {
                 },
                 isolated_raw_alloc_needs_byte_slice_ref: false,
                 ptr_world: None,
+                native_rc: NativeRcPlan::conservative(),
             })
         });
         let flags = HeapPlanFlags::from_bits(HeapPlanFlags::STRING_CAPACITY_OBSERVED)
@@ -1531,6 +1534,16 @@ impl HeapPlan {
                         if let Some(&extra_ty) = args.get(1) {
                             stack.push(extra_ty);
                         }
+                        continue;
+                    }
+                    // When `RefCell<T>` itself is neither boxed nor raw-field-projected, its
+                    // private `BorrowFlagCell` borrow counter never consults `_boxes` or exposes
+                    // field addresses; only its payload `T` can contain tracked sub-objects.
+                    if cand == RepresentationCandidate::RefCell {
+                        let Some(&payload_ty) = args.first() else {
+                            return true;
+                        };
+                        stack.push(payload_ty);
                         continue;
                     }
                 }
@@ -2819,6 +2832,7 @@ struct HeapReachState<'a, F> {
     unowned_vec_consumers: BTreeSet<TypeId>,
     native_rc_acc: NativeRcAuditAcc,
     native_rc_disqualified: TrackedSet<TypeId>,
+    native_rc_plan: NativeRcPlan,
     rc_retyped: TrackedSet<TypeId>,
     reachable_all: BTreeSet<JsName>,
     reachable_jir: BTreeSet<JsName>,
@@ -2848,6 +2862,7 @@ pub(super) struct ReachOutcome {
     vec_internally_accessed: TrackedSet<TypeId>,
     unowned_vec_consumers: BTreeSet<TypeId>,
     native_rc_disqualified: TrackedSet<TypeId>,
+    native_rc_plan: NativeRcPlan,
     rc_retyped: TrackedSet<TypeId>,
     reachable_all: BTreeSet<JsName>,
     pub(super) reachable_jir: BTreeSet<JsName>,
@@ -3057,6 +3072,11 @@ impl ReachOutcome {
             boxed_array_elems: boxes.boxed_array_elems,
             isolated_raw_alloc_needs_byte_slice_ref,
             ptr_world: None,
+            native_rc: if native_rc_enabled {
+                self.native_rc_plan
+            } else {
+                NativeRcPlan::conservative()
+            },
         });
         HeapAnalysis {
             plan,
@@ -3708,6 +3728,15 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
                 false,
                 &self.std_crate_ids,
             );
+            record_addr_taken_rc_hooks(&mut self.native_rc_acc, &self.addr_taken_items, self.table);
+            self.native_rc_plan = close_native_rc_plan(
+                &self.native_rc_acc,
+                &unique_tables,
+                self.op_policy.fat_str(),
+                false,
+                &self.std_crate_ids,
+                self.flags.has(HeapReachFlags::HAS_FALLBACK_FN),
+            );
         }
     }
 
@@ -3774,6 +3803,7 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
             vec_internally_accessed: self.vec_internally_accessed,
             unowned_vec_consumers: self.unowned_vec_consumers,
             native_rc_disqualified: self.native_rc_disqualified,
+            native_rc_plan: self.native_rc_plan,
             rc_retyped: self.rc_retyped,
             reachable_all: self.reachable_all,
             reachable_jir: self.reachable_jir,
@@ -4018,6 +4048,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(inputs: ReachInputs<'_, F>) ->
         unowned_vec_consumers: BTreeSet::new(),
         native_rc_acc: NativeRcAuditAcc::default(),
         native_rc_disqualified: TrackedSet::empty(),
+        native_rc_plan: NativeRcPlan::conservative(),
         rc_retyped: TrackedSet::empty(),
         reachable_all: BTreeSet::new(),
         reachable_jir: BTreeSet::new(),

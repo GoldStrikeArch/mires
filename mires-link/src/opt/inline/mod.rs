@@ -79,15 +79,28 @@ pub(super) const SIZE_CALLER_CAP: u64 = 20_480;
 pub(super) const SPEED_CALLER_CAP: u64 = 16_384;
 /// Modest extra ceiling reserved for hot-loop leaves and tiny leaves before hitting the hard wall.
 pub(super) const SPEED_HOT_LOOP_CALLER_CAP: u64 = 18_432;
+/// Maximum JS byte footprint for a tiny `#[inline]` acyclic non-recursive leaf taking
+/// reference/slot arguments (e.g. `RangeBounds::contains(&RangeInclusive<u8>, &u8)`) allowed to
+/// inline at loop sites past `SPEED_CALLER_CAP` / `SPEED_HOT_LOOP_CALLER_CAP` to eliminate
+/// per-iteration `{ $b, $o }` slot allocations.
+pub(super) const SPEED_IN_LOOP_TINY_REF_LEAF_FOOTPRINT: u64 = 160;
+/// Hard caller size ceiling for [`SPEED_IN_LOOP_TINY_REF_LEAF_FOOTPRINT`] in-loop inlines past
+/// `SPEED_CALLER_CAP`, keeping megafunctions bounded.
+pub(super) const SPEED_TINY_REF_LEAF_CALLER_CAP: u64 = 24_576;
 /// Hard caller size ceiling under `ReleaseSpeed` for recursive callers (self-recursive or
 /// mutual-recursion SCC members) when inlining non-tiny callees outside loops, keeping recursive
 /// dispatchers lean for V8 TurboFan register allocation and stack-frame pressure.
 pub(super) const SPEED_RECURSIVE_CALLER_CAP: u64 = 4_096;
 /// Caller size ceiling under `ReleaseSpeed` for loop-nested small acyclic callees
-/// (`<= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT`) inside a recursive or mutual-recursion SCC caller,
-/// so hot iterative loops in SCC members avoid per-iteration call overhead without bloating giant
-/// recursive dispatchers.
+/// (`<= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT`) or compact single-loop leaves
+/// (`<= SPEED_RECURSIVE_COMPACT_LOOP_LEAF_FOOTPRINT`) inside a recursive or mutual-recursion SCC
+/// caller, so hot iterative loops in SCC members avoid per-iteration call overhead without
+/// bloating giant recursive dispatchers.
 pub(super) const SPEED_RECURSIVE_LOOP_CALLER_CAP: u64 = 8_192;
+/// Maximum JS byte footprint for a non-recursive compact single-loop inline leaf (e.g.
+/// `slice::iter::find`) eligible for [`SPEED_RECURSIVE_LOOP_CALLER_CAP`] at loop sites inside a
+/// recursive / mutual-SCC caller.
+pub(super) const SPEED_RECURSIVE_COMPACT_LOOP_LEAF_FOOTPRINT: u64 = 512;
 /// Maximum JIR op count for a tiny acyclic helper/wrapper exempt from `SPEED_RECURSIVE_CALLER_CAP`
 /// and `SPEED_RECURSIVE_CALLEE_CAP`.
 pub(super) const SPEED_RECURSIVE_TINY_OPS: usize = 25;

@@ -152,6 +152,28 @@ pub struct Utf16FuncChains {
     pub as_mut_slice_len_roots: BTreeMap<ValueId, ValueId>,
     /// Chain-internal raw/mut-slice intermediate `ValueId`s whose definitions emit `undefined`.
     pub skipped_values: BTreeSet<ValueId>,
+    /// Local, non-escaping, loop-pushed numeric `Vec<u16, Global>` cells classified to stay on
+    /// `Uint16Array` (`{ buf: Uint16Array, len }`) instead of `Utf16Str` ConsStrings.
+    pub typed_array_u16_cells: BTreeSet<CellId>,
+    /// `Vec<u16, Global>` and `&[mut] Vec<u16, Global>` values belonging to `typed_array_u16_cells`
+    /// equivalence classes.
+    pub typed_array_u16_values: BTreeSet<ValueId>,
+    /// `NativeVecAsSlice` / `VecAsSlice` results on `typed_array_u16` vecs that are consumed
+    /// solely by `StrFromUtf16` / `StrFromUtf16Lossy` and therefore elided to `undefined`.
+    pub typed_array_as_slice_elided: BTreeSet<ValueId>,
+    /// Final `&[u16]` argument passed to `StrFromUtf16` / `StrFromUtf16Lossy` -> `&Vec<u16>`
+    /// receiver of its elided `typed_array_u16` `NativeVecAsSlice` / `VecAsSlice`.
+    pub typed_array_as_slice_vec_refs: BTreeMap<ValueId, ValueId>,
+    /// Dominating `NativeVecPush(&mut cell, c)` op locations on `Utf16Str` `Vec<u16>` cells whose
+    /// pre-push `buf` and pushed `c` are saved into `$u16pb{id}` / `$u16pc{id}` for direct O(1)
+    /// restoration at matching `NativeVecPop` / `VecTruncate` sites (avoiding `.slice(0, len-1)`).
+    pub push_saves: BTreeMap<(RBlockId, u32), u32>,
+    /// `NativeVecPop(&mut cell)` op locations strictly dominated by a matching `push_saves` op
+    /// with zero intervening mutation on `cell` -> shared `pair_id`.
+    pub pop_restores: BTreeMap<(RBlockId, u32), u32>,
+    /// `VecTruncate(&mut cell, n)` op locations strictly dominated by a matching `push_saves` op
+    /// with zero intervening mutation on `cell` -> shared `pair_id`.
+    pub trunc_restores: BTreeMap<(RBlockId, u32), u32>,
     /// First legality violation found in this function, if any.
     pub illegal_reason: Option<&'static str>,
     /// Optional diagnostic detail populated only when `MIRES_UTF16_STR_DEBUG=1`.
@@ -4819,7 +4841,1086 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
         {
             return self.out;
         }
+        self.collect_typed_array_u16_vecs();
+        self.collect_push_pop_identities();
         self.out
+    }
+
+    fn cyclic_blocks(&self) -> Vec<bool> {
+        let block_count = self.func.blocks.len();
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); block_count];
+        for (bi, block) in self.func.blocks.iter().enumerate() {
+            block.term.for_each_target(|t| {
+                let dst = t.block.0 as usize;
+                if dst < block_count && !succs[bi].contains(&dst) {
+                    succs[bi].push(dst);
+                }
+            });
+        }
+        crate::analysis::graph::cyclic_nodes(block_count, |bi| succs[bi].iter().copied())
+    }
+
+    /// Classifies local, non-escaping, loop-pushed numeric `Vec<u16, Global>` equivalence classes
+    /// to lower as `NativeVecStorage::TypedArray(TypedArrayKind::U16)` (`{ buf: Uint16Array, len }`)
+    /// instead of `Utf16Str` (`{ buf: string, len }`), eliminating O(N) ConsString chains on
+    /// numeric push loops while preserving `Utf16Str` for all string/map/cloned/escaped vectors.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fail-closed union-find + full def/use/cell equivalence-class audit in one pass"
+    )]
+    fn collect_typed_array_u16_vecs(&mut self) {
+        let num_cells = self.func.cells.len();
+        let num_vals = self.func.values.len();
+        let total = num_cells + num_vals;
+        if total == 0 {
+            return;
+        }
+        let cell_idx = |c: CellId| -> usize { c.0 as usize };
+        let val_idx = |v: ValueId| -> usize { num_cells + v.0 as usize };
+
+        let mut is_vec_node = vec![false; total];
+        let mut any_u16_vec = false;
+        for (ci, cell) in self.func.cells.iter().enumerate() {
+            if is_u16_vec_ty(self.table, cell.ty) {
+                is_vec_node[ci] = true;
+                any_u16_vec = true;
+            }
+        }
+        for (vi, val) in self.func.values.iter().enumerate() {
+            if is_u16_vec_ty(self.table, val.ty) || is_u16_vec_ref_ty(self.table, val.ty) {
+                is_vec_node[num_cells + vi] = true;
+                any_u16_vec = true;
+            }
+        }
+        if !any_u16_vec {
+            return;
+        }
+
+        let mut parent: Vec<usize> = (0..total).collect();
+        let find = |parent: &mut [usize], mut x: usize| -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        };
+        let union = |parent: &mut [usize], a: usize, b: usize| {
+            let ra = find(parent, a);
+            let rb = find(parent, b);
+            if ra != rb {
+                if ra < rb {
+                    parent[rb] = ra;
+                } else {
+                    parent[ra] = rb;
+                }
+            }
+        };
+
+        let mut disqualified = vec![false; total];
+        let mut has_loop_push = vec![false; total];
+        let cyclic = self.cyclic_blocks();
+
+        // Phase 1: Union equivalence-class edges across values, cells, borrows, and block params.
+        for block in &self.func.blocks {
+            for op in block.all_ops() {
+                let res_node = op.result.map(val_idx).filter(|&i| is_vec_node[i]);
+                match &op.kind {
+                    OpKind::Copy(src) | OpKind::Move(src) => {
+                        let s = val_idx(*src);
+                        if let Some(r) = res_node {
+                            if is_vec_node[s] {
+                                union(&mut parent, r, s);
+                            } else {
+                                disqualified[r] = true;
+                            }
+                        } else if is_vec_node[s] {
+                            disqualified[s] = true;
+                        }
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: src,
+                        ..
+                    } => {
+                        let s = val_idx(*src);
+                        if let Some(r) = res_node {
+                            if is_vec_node[s] {
+                                union(&mut parent, r, s);
+                            } else {
+                                disqualified[r] = true;
+                            }
+                        } else if is_vec_node[s] {
+                            disqualified[s] = true;
+                        }
+                    }
+                    OpKind::CellLoad(c) => {
+                        let cn = cell_idx(*c);
+                        if let Some(r) = res_node {
+                            if is_vec_node[cn] {
+                                union(&mut parent, r, cn);
+                            } else {
+                                disqualified[r] = true;
+                            }
+                        } else if is_vec_node[cn] {
+                            disqualified[cn] = true;
+                        }
+                    }
+                    OpKind::CellStore { cell, v } => {
+                        let cn = cell_idx(*cell);
+                        let vn = val_idx(*v);
+                        if is_vec_node[cn] && is_vec_node[vn] {
+                            union(&mut parent, cn, vn);
+                        } else {
+                            if is_vec_node[cn] {
+                                disqualified[cn] = true;
+                            }
+                            if is_vec_node[vn] {
+                                disqualified[vn] = true;
+                            }
+                        }
+                    }
+                    OpKind::BorrowView { root, path, .. } => {
+                        let root_node = match *root {
+                            Root::Cell(c) => cell_idx(c),
+                            Root::Value(v) => val_idx(v),
+                        };
+                        if is_vec_node[root_node] {
+                            if path.is_empty()
+                                || (matches!(*root, Root::Value(_))
+                                    && matches!(path.as_slice(), [Proj::Deref]))
+                            {
+                                if let Some(r) = res_node {
+                                    union(&mut parent, r, root_node);
+                                } else {
+                                    disqualified[root_node] = true;
+                                }
+                            } else {
+                                let root_ty = match *root {
+                                    Root::Cell(c) => self.func.cells[c].ty,
+                                    Root::Value(v) => self.func.values[v].ty,
+                                };
+                                let len_field_ok = match path.as_slice() {
+                                    [Proj::Field { field: f, .. }] => {
+                                        crate::analysis::heap::is_vec_len_field(
+                                            self.table,
+                                            self.interns,
+                                            root_ty,
+                                            *f,
+                                        )
+                                    }
+                                    [Proj::Deref, Proj::Field { field: f, .. }] => {
+                                        self.table.pointee(root_ty).is_some_and(|pt| {
+                                            crate::analysis::heap::is_vec_len_field(
+                                                self.table,
+                                                self.interns,
+                                                pt,
+                                                *f,
+                                            )
+                                        })
+                                    }
+                                    _ => false,
+                                };
+                                if !len_field_ok {
+                                    disqualified[root_node] = true;
+                                }
+                            }
+                        } else if let Some(r) = res_node {
+                            disqualified[r] = true;
+                        }
+                    }
+                    OpKind::Const(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => {}
+                }
+            }
+            block.term.for_each_target(|t| {
+                let dst_params = &self.func.blocks[t.block].params;
+                for (&arg, &param) in t.args.iter().zip(dst_params.iter()) {
+                    let an = val_idx(arg);
+                    let pn = val_idx(param);
+                    if is_vec_node[an] && is_vec_node[pn] {
+                        union(&mut parent, an, pn);
+                    } else {
+                        if is_vec_node[an] {
+                            disqualified[an] = true;
+                        }
+                        if is_vec_node[pn] {
+                            disqualified[pn] = true;
+                        }
+                    }
+                }
+            });
+            match &block.term {
+                RTerm::Return(Some(v)) => {
+                    let vn = val_idx(*v);
+                    if is_vec_node[vn] {
+                        disqualified[vn] = true;
+                    }
+                }
+                RTerm::Throw(Some(v)) => {
+                    let vn = val_idx(*v);
+                    if is_vec_node[vn] {
+                        disqualified[vn] = true;
+                    }
+                }
+                RTerm::Switch { scrut, .. } => {
+                    let vn = val_idx(*scrut);
+                    if is_vec_node[vn] {
+                        disqualified[vn] = true;
+                    }
+                }
+                RTerm::Goto(_)
+                | RTerm::Return(None)
+                | RTerm::Throw(None)
+                | RTerm::Unreachable
+                | RTerm::Invoke { .. } => {}
+            }
+        }
+
+        // Phase 2: Audit every cell and value def/use in every vec equivalence class.
+        let mut incoming_param_seen = vec![false; num_vals];
+        for block in &self.func.blocks {
+            block.term.for_each_target(|t| {
+                for &p in self.func.blocks[t.block].params.iter().take(t.args.len()) {
+                    incoming_param_seen[p.0 as usize] = true;
+                }
+            });
+        }
+
+        // Entry params always use whole-program `Utf16Str` ABI.
+        for &p in &self.func.blocks[RBlockId(0)].params {
+            let pn = val_idx(p);
+            if is_vec_node[pn] {
+                disqualified[pn] = true;
+            }
+        }
+
+        // Audit cell uses.
+        for ci in 0..num_cells {
+            if !is_vec_node[ci] {
+                continue;
+            }
+            for &(blk, oi) in &self.cell_uses[ci] {
+                let Some(op) = self.op_at(blk, oi) else {
+                    disqualified[ci] = true;
+                    break;
+                };
+                match &op.kind {
+                    OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::Drop { .. } => {}
+                    OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => {
+                        disqualified[ci] = true;
+                    }
+                }
+            }
+        }
+
+        // Collect direct `StrFromUtf16`/`StrFromUtf16Lossy` elision candidates per root.
+        let mut slice_elisions_by_node: Vec<Vec<(ValueId, ValueId, ValueId)>> =
+            vec![Vec::new(); total];
+
+        // Audit value defs and uses.
+        for vi in 0..num_vals {
+            let vn = num_cells + vi;
+            if !is_vec_node[vn] {
+                continue;
+            }
+            let v = ValueId(vi as u32);
+            // 2a. Check defining op.
+            match self.def_site[vi] {
+                None => {
+                    if !incoming_param_seen[vi] {
+                        disqualified[vn] = true;
+                    }
+                }
+                Some((blk, oi)) => {
+                    let Some(op) = self.op_at(blk, oi) else {
+                        disqualified[vn] = true;
+                        continue;
+                    };
+                    let def_ok = match &op.kind {
+                        OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::BorrowView { .. }
+                        | OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            ..
+                        } => true,
+                        OpKind::Call {
+                            semantic: CallSemantic::Standard(std_op),
+                            ..
+                        } => matches!(
+                            *std_op,
+                            StandardOperation::NativeVecNew
+                                | StandardOperation::NativeVecWithCapacity
+                                | StandardOperation::NativeVecFromElemZeroed
+                                | StandardOperation::NativeVecFromArray
+                                | StandardOperation::VecFromElem
+                                | StandardOperation::VecFromEncodeUtf16
+                        ),
+                        OpKind::Const(_)
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Cast { .. }
+                        | OpKind::Call { .. }
+                        | OpKind::Intrinsic { .. }
+                        | OpKind::Host { .. }
+                        | OpKind::Drop { .. }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_)
+                        | OpKind::VtableEq { .. } => false,
+                    };
+                    if !def_ok {
+                        disqualified[vn] = true;
+                    }
+                }
+            }
+
+            // 2b. Check every op use of `v`.
+            for &(blk, oi) in &self.uses[vi] {
+                let Some(op) = self.op_at(blk, oi) else {
+                    disqualified[vn] = true;
+                    break;
+                };
+                match &op.kind {
+                    OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        ..
+                    } => {}
+                    OpKind::Field { base, field, .. }
+                        if *base == v
+                            && crate::analysis::heap::is_vec_len_field(
+                                self.table,
+                                self.interns,
+                                self.func.values[v].ty,
+                                *field,
+                            ) => {}
+                    OpKind::Call {
+                        semantic: CallSemantic::Standard(std_op),
+                        args,
+                        ..
+                    } if args.first() == Some(&v) && !args[1..].contains(&v) => {
+                        const TA_U16_ALLOWED_NOOP_OR_MUT: &[StandardOperation] = &[
+                            StandardOperation::NativeVecPop,
+                            StandardOperation::NativeVecReserve,
+                            StandardOperation::NativeVecReserveExact,
+                            StandardOperation::NativeVecTryReserve,
+                            StandardOperation::NativeVecTryReserveExact,
+                            StandardOperation::NativeVecShrinkTo,
+                            StandardOperation::NativeVecTryShrinkTo,
+                            StandardOperation::NativeVecGrowOne,
+                            StandardOperation::NativeVecCapacity,
+                            StandardOperation::VecCapacity,
+                            StandardOperation::VecLen,
+                            StandardOperation::VecIsEmpty,
+                            StandardOperation::VecShrinkToFit,
+                            StandardOperation::VecTruncate,
+                            StandardOperation::VecClear,
+                            StandardOperation::VecResize,
+                            StandardOperation::VecExtendFromSlice,
+                            StandardOperation::VecExtendEncodeUtf16,
+                        ];
+                        if *std_op == StandardOperation::NativeVecPush {
+                            if cyclic[blk.0 as usize] {
+                                has_loop_push[vn] = true;
+                            }
+                        } else if TA_U16_ALLOWED_NOOP_OR_MUT.contains(std_op) {
+                            // Supported directly on `NativeVecStorage::TypedArray(U16)`.
+                        } else if *std_op == StandardOperation::NativeVecAsPtr
+                            || *std_op == StandardOperation::NativeVecAsMutPtr
+                        {
+                            if !op
+                                .result
+                                .is_none_or(|res| self.is_direct_ta_u16_ptr_only(res))
+                            {
+                                disqualified[vn] = true;
+                            }
+                        } else if *std_op == StandardOperation::NativeVecAsSlice
+                            || *std_op == StandardOperation::VecAsSlice
+                        {
+                            if let Some(raw_slice_v) = op.result {
+                                if let Some(final_arg_v) =
+                                    self.direct_from_utf16_slice_target(raw_slice_v, blk, oi)
+                                {
+                                    slice_elisions_by_node[vn].push((raw_slice_v, final_arg_v, v));
+                                } else if cyclic[blk.0 as usize] {
+                                    // Avoid O(N^2) `Uint16Array` -> JS string materialization inside a loop.
+                                    disqualified[vn] = true;
+                                }
+                            }
+                        } else {
+                            disqualified[vn] = true;
+                        }
+                    }
+                    OpKind::Const(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => {
+                        disqualified[vn] = true;
+                    }
+                }
+            }
+        }
+
+        // Phase 3: Aggregate per-component flags and commit qualifying components.
+        let mut comp_disqualified = vec![false; total];
+        let mut comp_has_loop_push = vec![false; total];
+        for i in 0..total {
+            if !is_vec_node[i] {
+                continue;
+            }
+            let r = find(&mut parent, i);
+            if disqualified[i] {
+                comp_disqualified[r] = true;
+            }
+            if has_loop_push[i] {
+                comp_has_loop_push[r] = true;
+            }
+        }
+
+        for (ci, &is_vec) in is_vec_node.iter().take(num_cells).enumerate() {
+            if !is_vec {
+                continue;
+            }
+            let r = find(&mut parent, ci);
+            if !comp_disqualified[r] && comp_has_loop_push[r] {
+                self.out.typed_array_u16_cells.insert(CellId(ci as u32));
+            }
+        }
+        for vi in 0..num_vals {
+            let vn = num_cells + vi;
+            if !is_vec_node[vn] {
+                continue;
+            }
+            let r = find(&mut parent, vn);
+            if !comp_disqualified[r] && comp_has_loop_push[r] {
+                self.out.typed_array_u16_values.insert(ValueId(vi as u32));
+                for &(raw_slice_v, final_arg_v, vec_ref_v) in &slice_elisions_by_node[vn] {
+                    self.out.typed_array_as_slice_elided.insert(raw_slice_v);
+                    self.out
+                        .typed_array_as_slice_vec_refs
+                        .insert(final_arg_v, vec_ref_v);
+                }
+            }
+        }
+    }
+
+    /// True if `ptr_v` (from `NativeVecAsPtr` / `NativeVecAsMutPtr` on a candidate `typed_array_u16`
+    /// vec) is used strictly for direct scalar `u16` offset/deref/comparison operations (never
+    /// flowing into `SliceView`, array-pointer casts, cells, aggregates, or calls).
+    fn is_direct_ta_u16_ptr_only(&self, root: ValueId) -> bool {
+        let mut visited = BTreeSet::new();
+        let mut worklist = vec![root];
+        while let Some(v) = worklist.pop() {
+            if !visited.insert(v) {
+                continue;
+            }
+            if self.term_used.contains(&v) && !self.collect_term_param_flow(v, &mut worklist) {
+                return false;
+            }
+            for &(blk, oi) in &self.uses[v.0 as usize] {
+                let Some(op) = self.op_at(blk, oi) else {
+                    return false;
+                };
+                match &op.kind {
+                    OpKind::Copy(_) | OpKind::Move(_) => {
+                        if let Some(res) = op.result {
+                            worklist.push(res);
+                        }
+                    }
+                    OpKind::Cast { kind, from, to, .. } => {
+                        if matches!(
+                            kind,
+                            CastKind::PtrToPtr | CastKind::Transmute | CastKind::Subtype
+                        ) && is_u16_raw_elem_ptr_ty(self.table, *from)
+                            && is_u16_raw_elem_ptr_ty(self.table, *to)
+                        {
+                            if let Some(res) = op.result {
+                                worklist.push(res);
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
+                    OpKind::Binary { op: bop, .. } => match bop {
+                        BinaryOp::Offset => {
+                            if let Some(res) = op.result {
+                                worklist.push(res);
+                            }
+                        }
+                        BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge => {}
+                        BinaryOp::Add
+                        | BinaryOp::AddUnchecked
+                        | BinaryOp::AddWithOverflow
+                        | BinaryOp::Sub
+                        | BinaryOp::SubUnchecked
+                        | BinaryOp::SubWithOverflow
+                        | BinaryOp::Mul
+                        | BinaryOp::MulUnchecked
+                        | BinaryOp::MulWithOverflow
+                        | BinaryOp::Div
+                        | BinaryOp::Rem
+                        | BinaryOp::BitXor
+                        | BinaryOp::BitAnd
+                        | BinaryOp::BitOr
+                        | BinaryOp::Shl
+                        | BinaryOp::ShlUnchecked
+                        | BinaryOp::Shr
+                        | BinaryOp::ShrUnchecked
+                        | BinaryOp::Cmp => return false,
+                    },
+                    OpKind::Intrinsic { name, args, .. } => {
+                        if args.len() == 2
+                            && args[0] == v
+                            && matches!(self.interns.str(*name), Some("offset" | "arith_offset"))
+                        {
+                            if let Some(res) = op.result {
+                                worklist.push(res);
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
+                    OpKind::Deref(p) if *p == v => {}
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    OpKind::Const(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => return false,
+                }
+            }
+        }
+        true
+    }
+
+    /// If `raw_slice_v` (produced by `NativeVecAsSlice` / `VecAsSlice` at `(blk, def_oi)`) is
+    /// consumed solely by a single `StrFromUtf16` or `StrFromUtf16Lossy` in the same basic block
+    /// (with no intervening side-effecting call/store), returns the final `&[u16]` argument
+    /// `ValueId` passed to `StrFromUtf16` / `StrFromUtf16Lossy`.
+    fn direct_from_utf16_slice_target(
+        &self,
+        raw_slice_v: ValueId,
+        blk: RBlockId,
+        def_oi: usize,
+    ) -> Option<ValueId> {
+        let mut cur = raw_slice_v;
+        let mut last_oi = def_oi;
+        for _ in 0..8 {
+            if self.term_used.contains(&cur) {
+                return None;
+            }
+            let cur_uses = &self.uses[cur.0 as usize];
+            if cur_uses.len() != 1 {
+                return None;
+            }
+            let (ublk, uoi) = cur_uses[0];
+            if ublk != blk || uoi <= last_oi {
+                return None;
+            }
+            for mid in (last_oi + 1)..uoi {
+                let mop = self.op_at(blk, mid)?;
+                match &mop.kind {
+                    OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Cast { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::Unary { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => return None,
+                }
+            }
+            let uop = self.op_at(ublk, uoi)?;
+            match &uop.kind {
+                OpKind::Copy(src) | OpKind::Move(src) if *src == cur => {
+                    cur = uop.result?;
+                    last_oi = uoi;
+                }
+                OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    ..
+                } if *src == cur => {
+                    cur = uop.result?;
+                    last_oi = uoi;
+                }
+                OpKind::Call {
+                    semantic:
+                        CallSemantic::Standard(
+                            StandardOperation::StrFromUtf16 | StandardOperation::StrFromUtf16Lossy,
+                        ),
+                    args,
+                    ..
+                } if args.as_slice() == [cur] => {
+                    return Some(cur);
+                }
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => return None,
+            }
+        }
+        None
+    }
+
+    /// Recognizes `NativeVecPush(&mut cell, c)` strictly dominating `NativeVecPop(&mut cell)` or
+    /// `VecTruncate(&mut cell, n)` on a non-escaping `Utf16Str` `Vec<u16, Global>` cell with zero
+    /// intervening mutation along any path, so pop/truncate(len-1) can restore the pre-push string
+    /// reference directly without `v.buf.slice(0, len - 1)`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "audits mutable borrows of each Vec<u16> cell and runs reverse-CFG dominance for push-pop/truncate restoration"
+    )]
+    fn collect_push_pop_identities(&mut self) {
+        let block_count = self.func.blocks.len();
+        if block_count == 0 {
+            return;
+        }
+        let mut preds: Vec<Vec<RBlockId>> = vec![Vec::new(); block_count];
+        for (bi, block) in self.func.blocks.iter().enumerate() {
+            let src = RBlockId(bi as u32);
+            block.term.for_each_target(|t| {
+                let dst = t.block.0 as usize;
+                if dst < block_count && !preds[dst].contains(&src) {
+                    preds[dst].push(src);
+                }
+            });
+        }
+
+        let mut next_pair_id: u32 = 0;
+
+        for (ci, cell) in self.func.cells.iter().enumerate() {
+            let cell_id = CellId(ci as u32);
+            if !is_u16_vec_ty(self.table, cell.ty)
+                || self.out.typed_array_u16_cells.contains(&cell_id)
+            {
+                continue;
+            }
+            // Audit every use of `cell_id` and its mutable borrows; collect all possible mutators,
+            // plus candidate `NativeVecPush`, `NativeVecPop`, and `VecTruncate` sites.
+            let mut mut_locs: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+            let mut push_locs: Vec<(RBlockId, usize)> = Vec::new();
+            let mut pop_locs: Vec<(RBlockId, usize)> = Vec::new();
+            let mut trunc_locs: Vec<(RBlockId, usize)> = Vec::new();
+            let mut mut_ref_worklist: Vec<ValueId> = Vec::new();
+            let mut cell_safe = true;
+
+            for &(blk, oi) in &self.cell_uses[ci] {
+                let Some(op) = self.op_at(blk, oi) else {
+                    cell_safe = false;
+                    break;
+                };
+                match &op.kind {
+                    OpKind::CellAlloc(_) | OpKind::CellStore { .. } | OpKind::CellLoad(_) => {
+                        mut_locs.insert((blk, oi));
+                    }
+                    OpKind::Drop { .. } => {
+                        mut_locs.insert((blk, oi));
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Cell(_),
+                        path,
+                        mutable,
+                    } => {
+                        if *mutable {
+                            if !path.is_empty() {
+                                cell_safe = false;
+                                break;
+                            }
+                            if let Some(res) = op.result {
+                                mut_ref_worklist.push(res);
+                            }
+                        }
+                    }
+                    OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => {
+                        cell_safe = false;
+                        break;
+                    }
+                }
+            }
+            if !cell_safe {
+                continue;
+            }
+
+            let mut visited_refs: BTreeSet<ValueId> = BTreeSet::new();
+            while let Some(rv) = mut_ref_worklist.pop() {
+                if !visited_refs.insert(rv) {
+                    continue;
+                }
+                if self.term_used.contains(&rv) {
+                    cell_safe = false;
+                    break;
+                }
+                for &(blk, oi) in &self.uses[rv.0 as usize] {
+                    let Some(op) = self.op_at(blk, oi) else {
+                        cell_safe = false;
+                        break;
+                    };
+                    match &op.kind {
+                        OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            ..
+                        } => {
+                            if let Some(res) = op.result {
+                                mut_ref_worklist.push(res);
+                            }
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(_),
+                            path,
+                            mutable,
+                        } if path.is_empty() || matches!(path.as_slice(), [Proj::Deref]) => {
+                            if *mutable {
+                                if let Some(res) = op.result {
+                                    mut_ref_worklist.push(res);
+                                }
+                            }
+                        }
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        } => {}
+                        OpKind::Call {
+                            semantic: CallSemantic::Standard(std_op),
+                            args,
+                            ..
+                        } if args.first() == Some(&rv) && !args[1..].contains(&rv) => {
+                            const NON_MUTATING_U16_VEC_OPS: &[StandardOperation] = &[
+                                StandardOperation::VecLen,
+                                StandardOperation::VecIsEmpty,
+                                StandardOperation::VecCapacity,
+                                StandardOperation::NativeVecCapacity,
+                                StandardOperation::NativeVecAsSlice,
+                                StandardOperation::VecAsSlice,
+                                StandardOperation::VecClone,
+                                StandardOperation::VecShrinkToFit,
+                                StandardOperation::NativeVecReserve,
+                                StandardOperation::NativeVecReserveExact,
+                                StandardOperation::NativeVecTryReserve,
+                                StandardOperation::NativeVecTryReserveExact,
+                                StandardOperation::NativeVecShrinkTo,
+                                StandardOperation::NativeVecTryShrinkTo,
+                                StandardOperation::NativeVecGrowOne,
+                            ];
+                            let is_invoke = self.func.blocks[blk].is_invoke_op(oi);
+                            if *std_op == StandardOperation::NativeVecPush {
+                                mut_locs.insert((blk, oi));
+                                if !is_invoke {
+                                    push_locs.push((blk, oi));
+                                }
+                            } else if *std_op == StandardOperation::NativeVecPop {
+                                mut_locs.insert((blk, oi));
+                                if !is_invoke && op.result.is_some() {
+                                    pop_locs.push((blk, oi));
+                                }
+                            } else if *std_op == StandardOperation::VecTruncate {
+                                mut_locs.insert((blk, oi));
+                                if !is_invoke {
+                                    trunc_locs.push((blk, oi));
+                                }
+                            } else if !NON_MUTATING_U16_VEC_OPS.contains(std_op) {
+                                mut_locs.insert((blk, oi));
+                            }
+                        }
+                        OpKind::Const(_)
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::BorrowView { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Cast { .. }
+                        | OpKind::Call { .. }
+                        | OpKind::Intrinsic { .. }
+                        | OpKind::Host { .. }
+                        | OpKind::Drop { .. }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_)
+                        | OpKind::VtableEq { .. } => {
+                            cell_safe = false;
+                            break;
+                        }
+                    }
+                }
+                if !cell_safe {
+                    break;
+                }
+            }
+            if !cell_safe || push_locs.is_empty() || (pop_locs.is_empty() && trunc_locs.is_empty())
+            {
+                continue;
+            }
+
+            let push_set: BTreeSet<(RBlockId, usize)> = push_locs.iter().copied().collect();
+            let find_dominating_push = |target: (RBlockId, usize)| -> Option<(RBlockId, usize)> {
+                let mut found_push: Option<(RBlockId, usize)> = None;
+                let mut visited_pred_end: BTreeSet<RBlockId> = BTreeSet::new();
+                let mut worklist: Vec<(RBlockId, usize)> = vec![target];
+                while let Some((blk, end_oi)) = worklist.pop() {
+                    let mut hit_push = false;
+                    for oi in (0..end_oi).rev() {
+                        let loc = (blk, oi);
+                        if push_set.contains(&loc) {
+                            if let Some(prev) = found_push {
+                                if prev != loc {
+                                    return None;
+                                }
+                            } else {
+                                found_push = Some(loc);
+                            }
+                            hit_push = true;
+                            break;
+                        }
+                        if mut_locs.contains(&loc) {
+                            return None;
+                        }
+                    }
+                    if hit_push {
+                        continue;
+                    }
+                    if blk == RBlockId(0) {
+                        return None;
+                    }
+                    for &p in &preds[blk.0 as usize] {
+                        if visited_pred_end.insert(p) {
+                            let op_count = self.func.blocks[p].all_ops().count();
+                            worklist.push((p, op_count));
+                        }
+                    }
+                }
+                found_push
+            };
+
+            for pop_loc in pop_locs {
+                if let Some((pblk, poi)) = find_dominating_push(pop_loc) {
+                    let push_key = (pblk, poi as u32);
+                    let pair_id = *self.out.push_saves.entry(push_key).or_insert_with(|| {
+                        let id = next_pair_id;
+                        next_pair_id += 1;
+                        id
+                    });
+                    self.out
+                        .pop_restores
+                        .insert((pop_loc.0, pop_loc.1 as u32), pair_id);
+                }
+            }
+            for trunc_loc in trunc_locs {
+                if let Some((pblk, poi)) = find_dominating_push(trunc_loc) {
+                    let push_key = (pblk, poi as u32);
+                    let pair_id = *self.out.push_saves.entry(push_key).or_insert_with(|| {
+                        let id = next_pair_id;
+                        next_pair_id += 1;
+                        id
+                    });
+                    self.out
+                        .trunc_restores
+                        .insert((trunc_loc.0, trunc_loc.1 as u32), pair_id);
+                }
+            }
+        }
     }
 }
 
@@ -12559,6 +13660,419 @@ mod tests {
         assert!(
             !run_plan(&root_mut_slice).enabled,
             "IntoIter::as_mut_slice returning &mut [u16] MUST decline Utf16StrPlan"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds two synthetic SSA functions covering typed_array_u16 classification and push-pop/truncate identities"
+    )]
+    fn selective_typed_array_u16_and_push_pop_identities_are_fail_closed() {
+        let mut interns = Interns::default();
+        let t_u16 = TypeId(10);
+        let t_usize = TypeId(11);
+        let t_bool = TypeId(12);
+        let t_unit = TypeId(13);
+        let t_slice_u16 = TypeId(14);
+        let t_ref_slice_u16 = TypeId(15);
+        let t_vec_u16 = TypeId(16);
+        let t_ref_vec_u16 = TypeId(17);
+        let t_mut_vec_u16 = TypeId(18);
+        let t_opt_u16 = TypeId(19);
+        let t_res_str = TypeId(20);
+
+        let sized =
+            |sz: u64, al: u64| LayoutFacts::sized(sz, std::num::NonZeroU64::new(al).unwrap());
+        interns.intern_type(TypeDescriptor {
+            id: t_u16,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16,
+            },
+            layout: sized(2, 2),
+            js: JsFacts::plain(t_u16),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_usize,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: sized(4, 4),
+            js: JsFacts::plain(t_usize),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_bool,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: sized(1, 1),
+            js: JsFacts::plain(t_bool),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_slice_u16,
+            name: None,
+            kind: TypeKind::Slice(t_u16),
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(2).unwrap()),
+            js: JsFacts::plain(t_slice_u16),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_ref_slice_u16,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_slice_u16,
+            },
+            layout: sized(16, 8),
+            js: JsFacts::plain(t_ref_slice_u16),
+        });
+        let sym_vec = interns.intern_str("alloc::vec::Vec");
+        interns.intern_type(TypeDescriptor {
+            id: t_vec_u16,
+            name: Some(sym_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 16,
+                },
+                args: vec![t_u16],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_vec,
+                    fields: IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta {
+                        candidate: mires_object::jir::types::StructCandidate::Vec(
+                            mires_object::jir::types::HeapAllocator::Global,
+                        ),
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(24, 8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_vec_u16)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_ref_vec_u16,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_vec_u16,
+            },
+            layout: sized(8, 8),
+            js: JsFacts::plain(t_ref_vec_u16),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_mut_vec_u16,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: true,
+                pointee: t_vec_u16,
+            },
+            layout: sized(8, 8),
+            js: JsFacts::plain(t_mut_vec_u16),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_opt_u16,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: sized(4, 4),
+            js: JsFacts::plain(t_opt_u16),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_res_str,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: sized(4, 4),
+            js: JsFacts::plain(t_res_str),
+        });
+
+        let sym_new = interns.intern_str("vec_new");
+        let sym_push = interns.intern_str("vec_push");
+        let sym_pop = interns.intern_str("vec_pop");
+        let sym_trunc = interns.intern_str("vec_trunc");
+        let sym_clone = interns.intern_str("vec_clone");
+        let sym_as_slice = interns.intern_str("vec_as_slice");
+        let sym_from_utf16 = interns.intern_str("str_from_utf16");
+
+        let mk_std =
+            |sym: mires_object::jir::StrId, std_op: StandardOperation, args: Vec<ValueId>| {
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: u64::from(sym.0),
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: sym,
+                    },
+                    args,
+                    semantic: CallSemantic::Standard(std_op),
+                    track_caller: mires_object::jir::origin::CallerLocation::None,
+                }
+            };
+
+        // Case 1: Loop-pushed numeric `Vec<u16>` + `StrFromUtf16(&v)` classifies as
+        // `typed_array_u16` and elides `NativeVecAsSlice` directly into `StrFromUtf16`.
+        let mut fb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_bool, t_u16],
+                result: t_res_str,
+                abi: AbiSignature::default(),
+            },
+        );
+        let b0 = FuncBuilder::ENTRY;
+        let b_loop = fb.block();
+        let b_exit = fb.block();
+        let p_cond = fb.param(t_bool, OriginId(0));
+        let p_ch = fb.param(t_u16, OriginId(0));
+        let c_num = fb.cell(t_vec_u16, false, OriginId(0));
+        fb.effect(b0, OpKind::CellAlloc(c_num), OriginId(0));
+        let v_init = fb.op(
+            b0,
+            mk_std(sym_new, StandardOperation::NativeVecNew, Vec::new()),
+            t_vec_u16,
+            OriginId(0),
+        );
+        fb.effect(
+            b0,
+            OpKind::CellStore {
+                cell: c_num,
+                v: v_init,
+            },
+            OriginId(0),
+        );
+        fb.terminate(b0, RTerm::Goto(BlockTarget::new(b_loop, Vec::new())));
+
+        let r_mut = fb.op(
+            b_loop,
+            OpKind::BorrowView {
+                root: Root::Cell(c_num),
+                path: Vec::new(),
+                mutable: true,
+            },
+            t_mut_vec_u16,
+            OriginId(0),
+        );
+        fb.effect(
+            b_loop,
+            mk_std(
+                sym_push,
+                StandardOperation::NativeVecPush,
+                vec![r_mut, p_ch],
+            ),
+            OriginId(0),
+        );
+        fb.terminate(
+            b_loop,
+            RTerm::Switch {
+                scrut: p_cond,
+                scrut_ty: t_bool,
+                cases: vec![mires_jir_ssa::repr::SwitchCase::bare(1, b_loop)],
+                default: BlockTarget::bare(b_exit),
+            },
+        );
+
+        let r_ref = fb.op(
+            b_exit,
+            OpKind::BorrowView {
+                root: Root::Cell(c_num),
+                path: Vec::new(),
+                mutable: false,
+            },
+            t_ref_vec_u16,
+            OriginId(0),
+        );
+        let sl = fb.op(
+            b_exit,
+            mk_std(
+                sym_as_slice,
+                StandardOperation::NativeVecAsSlice,
+                vec![r_ref],
+            ),
+            t_ref_slice_u16,
+            OriginId(0),
+        );
+        let res = fb.op(
+            b_exit,
+            mk_std(sym_from_utf16, StandardOperation::StrFromUtf16, vec![sl]),
+            t_res_str,
+            OriginId(0),
+        );
+        fb.terminate(b_exit, RTerm::Return(Some(res)));
+        let chains = analyze_func_utf16_chains(&fb.finish(), &interns.types, &interns);
+        assert!(
+            chains.illegal_reason.is_none(),
+            "{:?}",
+            chains.illegal_reason
+        );
+        assert!(
+            chains.typed_array_u16_cells.contains(&c_num),
+            "loop-pushed numeric Vec<u16> must classify as typed_array_u16"
+        );
+        assert!(
+            chains.typed_array_as_slice_elided.contains(&sl)
+                && chains.typed_array_as_slice_vec_refs.get(&sl) == Some(&r_ref),
+            "StrFromUtf16(&v) must elide NativeVecAsSlice directly to &v"
+        );
+
+        // Case 2: Cloned `Vec<u16>` with dominating `NativeVecPush` -> `NativeVecPop` & `VecTruncate`
+        // stays `Utf16Str` (NOT `typed_array_u16`) and records push-pop/push-truncate identity pairs.
+        let mut fb2 = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 2,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_bool, t_u16, t_usize],
+                result: t_vec_u16,
+                abi: AbiSignature::default(),
+            },
+        );
+        let e0 = FuncBuilder::ENTRY;
+        let e_pop = fb2.block();
+        let e_trunc = fb2.block();
+        let e_ret = fb2.block();
+        let q_cond = fb2.param(t_bool, OriginId(0));
+        let q_ch = fb2.param(t_u16, OriginId(0));
+        let q_n = fb2.param(t_usize, OriginId(0));
+        let c_str = fb2.cell(t_vec_u16, false, OriginId(0));
+        fb2.effect(e0, OpKind::CellAlloc(c_str), OriginId(0));
+        let w0 = fb2.op(
+            e0,
+            mk_std(sym_new, StandardOperation::NativeVecNew, Vec::new()),
+            t_vec_u16,
+            OriginId(0),
+        );
+        fb2.effect(e0, OpKind::CellStore { cell: c_str, v: w0 }, OriginId(0));
+        let rm0 = fb2.op(
+            e0,
+            OpKind::BorrowView {
+                root: Root::Cell(c_str),
+                path: Vec::new(),
+                mutable: true,
+            },
+            t_mut_vec_u16,
+            OriginId(0),
+        );
+        fb2.effect(
+            e0,
+            mk_std(sym_push, StandardOperation::NativeVecPush, vec![rm0, q_ch]),
+            OriginId(0),
+        );
+        let rr0 = fb2.op(
+            e0,
+            OpKind::BorrowView {
+                root: Root::Cell(c_str),
+                path: Vec::new(),
+                mutable: false,
+            },
+            t_ref_vec_u16,
+            OriginId(0),
+        );
+        let _cloned = fb2.op(
+            e0,
+            mk_std(sym_clone, StandardOperation::VecClone, vec![rr0]),
+            t_vec_u16,
+            OriginId(0),
+        );
+        fb2.terminate(
+            e0,
+            RTerm::Switch {
+                scrut: q_cond,
+                scrut_ty: t_bool,
+                cases: vec![mires_jir_ssa::repr::SwitchCase::bare(1, e_pop)],
+                default: BlockTarget::bare(e_trunc),
+            },
+        );
+        let rm1 = fb2.op(
+            e_pop,
+            OpKind::BorrowView {
+                root: Root::Cell(c_str),
+                path: Vec::new(),
+                mutable: true,
+            },
+            t_mut_vec_u16,
+            OriginId(0),
+        );
+        let _popped = fb2.op(
+            e_pop,
+            mk_std(sym_pop, StandardOperation::NativeVecPop, vec![rm1]),
+            t_opt_u16,
+            OriginId(0),
+        );
+        fb2.terminate(e_pop, RTerm::Goto(BlockTarget::bare(e_ret)));
+
+        let rm2 = fb2.op(
+            e_trunc,
+            OpKind::BorrowView {
+                root: Root::Cell(c_str),
+                path: Vec::new(),
+                mutable: true,
+            },
+            t_mut_vec_u16,
+            OriginId(0),
+        );
+        fb2.effect(
+            e_trunc,
+            mk_std(sym_trunc, StandardOperation::VecTruncate, vec![rm2, q_n]),
+            OriginId(0),
+        );
+        fb2.terminate(e_trunc, RTerm::Goto(BlockTarget::bare(e_ret)));
+
+        let final_v = fb2.op(e_ret, OpKind::CellLoad(c_str), t_vec_u16, OriginId(0));
+        fb2.terminate(e_ret, RTerm::Return(Some(final_v)));
+
+        let chains2 = analyze_func_utf16_chains(&fb2.finish(), &interns.types, &interns);
+        assert!(
+            chains2.illegal_reason.is_none(),
+            "{:?}",
+            chains2.illegal_reason
+        );
+        assert!(
+            !chains2.typed_array_u16_cells.contains(&c_str),
+            "cloned/returned Vec<u16> must stay Utf16Str"
+        );
+        assert_eq!(chains2.push_saves.len(), 1, "push site must be saved once");
+        assert_eq!(
+            chains2.pop_restores.len(),
+            1,
+            "dominated pop must restore pre-push buf"
+        );
+        assert_eq!(
+            chains2.trunc_restores.len(),
+            1,
+            "dominated truncate must restore pre-push buf"
         );
     }
 }

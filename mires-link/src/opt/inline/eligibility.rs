@@ -831,6 +831,18 @@ pub(super) fn is_small_flat_struct_mutator(callee: &Func, table: &TypeTable) -> 
     })
 }
 
+/// Whether `callee_func` takes at least one reference or raw-pointer parameter to a non-ZST
+/// pointee (whose inlining can elide per-call `{ $b, $o }` slot allocation / indirection).
+pub(super) fn callee_has_ref_or_slot_param(callee_func: &Func, table: &TypeTable) -> bool {
+    callee_func.sig.arguments.iter().any(|&arg_ty| {
+        matches!(
+            table.get(table.peeled(arg_ty)).map(|d| &d.kind),
+            Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. })
+                if !table.is_zst(*pointee)
+        )
+    })
+}
+
 /// Whether `callee_func` is a leaf body: no non-noop `Invoke` terminators, and any non-inline-std
 /// calls sit strictly inside cold diverging paths (multi-block panic/abort paths) or a single
 /// non-looping off-fast-path cold slow branch (e.g. `if count == 0 { drop_slow() }` where a
@@ -1766,8 +1778,9 @@ pub(super) fn has_origin_sensitive_slice_align_cast(
 }
 
 /// Whether `standard` identifies a `core` slice/pointer operation directly lowered by
-/// `lower/js/call/slice_ops.rs` (`SliceReverse`, `SliceRevSwap`, `PtrSwapNonOverlapping`, or
-/// non-`u8` primitive `SliceCmp`/`SliceCmpU16`) that must stay intact as a call boundary.
+/// `lower/js/call/slice_ops.rs` (`SliceReverse`, `SliceRevSwap`, `SliceSwap`,
+/// `PtrSwapNonOverlapping`, or non-`u8` primitive `SliceCmp`/`SliceCmpU16`) that must stay intact
+/// as a call boundary.
 pub(super) fn is_protected_core_slice_standard_op(
     callee_func: &Func,
     table: &TypeTable,
@@ -1778,7 +1791,9 @@ pub(super) fn is_protected_core_slice_standard_op(
         return false;
     }
     match standard {
-        Some(Std::SliceReverse | Std::SliceRevSwap | Std::PtrSwapNonOverlapping) => true,
+        Some(
+            Std::SliceReverse | Std::SliceRevSwap | Std::SliceSwap | Std::PtrSwapNonOverlapping,
+        ) => true,
         Some(Std::SliceCmp | Std::SliceCmpU16) => {
             is_protected_primitive_slice_cmp(callee_func, table)
         }

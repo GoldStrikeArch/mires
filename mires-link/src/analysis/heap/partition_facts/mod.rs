@@ -143,7 +143,7 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 17;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 18;
 
 // Bitflags packed into `ItemHeapFact::flags`.
 const FLAG_IS_ROOT: u64 = 1 << 0;
@@ -610,6 +610,7 @@ enum PartRcHookTarget {
 struct PartRcHookItem {
     target: PartRcHookTarget,
     drop_tys: Vec<TypeId>,
+    is_dyn_pointee: bool,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -627,6 +628,14 @@ struct PartNativeRcAudit {
     equiv_edges: Vec<(TypeId, TypeId)>,
     from_vec_deps: Vec<(Option<TypeId>, TypeId)>,
     from_string_deps: Vec<TypeId>,
+    raw_map_all: bool,
+    raw_map_handles: Vec<TypeId>,
+    raw_map_pointees: Vec<TypeId>,
+    raw_ptr_cast_edges: Vec<(TypeId, TypeId)>,
+    raw_int_to_ptr_pointees: Vec<TypeId>,
+    count_obs_all: bool,
+    count_obs_handles: Vec<TypeId>,
+    count_obs_pointees: Vec<TypeId>,
 }
 
 impl PartNativeRcAudit {
@@ -638,6 +647,14 @@ impl PartNativeRcAudit {
             TrackedSet::All => (true, Vec::new()),
             TrackedSet::Exact(s) => (false, s.into_iter().collect()),
         };
+        let (raw_map_all, raw_map_handles) = match acc.raw_map_handles {
+            TrackedSet::All => (true, Vec::new()),
+            TrackedSet::Exact(s) => (false, s.into_iter().collect()),
+        };
+        let (count_obs_all, count_obs_handles) = match acc.count_observed_handles {
+            TrackedSet::All => (true, Vec::new()),
+            TrackedSet::Exact(s) => (false, s.into_iter().collect()),
+        };
         Some(Self {
             all,
             handles,
@@ -645,6 +662,14 @@ impl PartNativeRcAudit {
             equiv_edges: acc.equiv_edges.into_iter().collect(),
             from_vec_deps: acc.from_vec_deps.into_iter().collect(),
             from_string_deps: acc.from_string_deps.into_iter().collect(),
+            raw_map_all,
+            raw_map_handles,
+            raw_map_pointees: acc.raw_map_pointees.into_iter().collect(),
+            raw_ptr_cast_edges: acc.raw_ptr_cast_edges.into_iter().collect(),
+            raw_int_to_ptr_pointees: acc.raw_int_to_ptr_pointees.into_iter().collect(),
+            count_obs_all,
+            count_obs_handles,
+            count_obs_pointees: acc.count_observed_pointees.into_iter().collect(),
         })
     }
 }

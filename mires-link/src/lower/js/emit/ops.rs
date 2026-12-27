@@ -15,6 +15,21 @@ use super::super::value;
 use super::super::{decline, shim_call, JsCx, Res, CALLER_LOCATION_PARAM};
 use super::spill_name_of;
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TypeofUnionDiscrSrc {
+    Value(ValueId),
+    RefDeref(ValueId),
+}
+
+impl TypeofUnionDiscrSrc {
+    #[inline]
+    const fn val(self) -> ValueId {
+        match self {
+            Self::Value(v) | Self::RefDeref(v) => v,
+        }
+    }
+}
+
 impl<'a> JsCx<'a> {
     /// The statements one op becomes: nothing for an inlined value (its expression is cached), an
     /// assignment for a named one, the effect's statements otherwise.
@@ -533,6 +548,27 @@ impl<'a> JsCx<'a> {
                             self.cast_with_norm_val(*kind, *from, *to, operand, Some(*v), norm)
                         }
                     }
+                } else if matches!(
+                    kind,
+                    mires_object::jir::semantic::CastKind::PtrToPtr
+                        | mires_object::jir::semantic::CastKind::FnPtrToPtr
+                ) && !crate::lower::bstr::is_str_pointer(table, *from)
+                    && !crate::lower::bstr::is_str_pointer(table, *to)
+                    && value::pointee_of(table, *from)
+                        .zip(value::pointee_of(table, *to))
+                        .is_some_and(|(fp, tp)| {
+                            self.can_elide_pod_init_slot_cast(result, *v, *from, *to, fp, tp)
+                        })
+                {
+                    let operand = self.expr_of(*v)?;
+                    let from_pointee = value::pointee_of(table, *from).expect("checked above");
+                    Ok(
+                        if !value::is_raw(table, *from) && value::is_raw(table, *to) {
+                            self.ref_to_raw(from_pointee, operand)
+                        } else {
+                            operand
+                        },
+                    )
                 } else {
                     let operand = self.expr_of(*v)?;
                     let norm = self.u32_norm(result);
@@ -583,17 +619,468 @@ impl<'a> JsCx<'a> {
                 Ok(value)
             }
             _ => Ok(if self.table.needs_clone(ty) {
-                let policy =
-                    if self.opts.profile() == Some(mires_object::opts::Profile::ReleaseSize) {
-                        value::ClonePolicy::Size
-                    } else {
-                        value::ClonePolicy::Speed
-                    };
-                self.clone_value_with_policy(ty, value, policy)
+                if self.opts.is_optimized() && self.can_elide_dead_source_copy(v, result) {
+                    value
+                } else {
+                    let policy =
+                        if self.opts.profile() == Some(mires_object::opts::Profile::ReleaseSize) {
+                            value::ClonePolicy::Size
+                        } else {
+                            value::ClonePolicy::Speed
+                        };
+                    self.clone_value_for_heap(ty, value, policy)
+                }
             } else {
                 value
             }),
         }
+    }
+
+    /// Heap-aware structural clone that consults `HeapPlan::is_bare_arr_vec` for direct and
+    /// struct-embedded global `Vec<T, Global>` values so non-bare `Vec`s never emit conservative
+    /// `Array.isArray(d) ? d : { buf: d.buf, len: d.len }` IIFE checks.
+    pub(in super::super) fn clone_value_for_heap(
+        &self,
+        ty: TypeId,
+        val: Expr,
+        policy: value::ClonePolicy,
+    ) -> Expr {
+        if self.nested_clone.native_vec {
+            if let Some(cloned) = self.try_clone_vec_aware(ty, &val, policy, 0) {
+                return cloned;
+            }
+        }
+        self.clone_value_with_policy(ty, val, policy)
+    }
+
+    fn try_clone_vec_aware(
+        &self,
+        ty: TypeId,
+        val: &Expr,
+        policy: value::ClonePolicy,
+        depth: u8,
+    ) -> Option<Expr> {
+        use mires_object::jir::types::{AllocatorIdentity, RepresentationCandidate};
+
+        if depth >= 4 || !self.table.needs_clone(ty) {
+            return None;
+        }
+        let peeled = self.table.peeled(ty);
+        if peeled != ty {
+            return None;
+        }
+        if self.pod_flat_layout(peeled).is_some()
+            || self.flat_i64_array_info(peeled).is_some()
+            || self.soa_array_layout(peeled).is_some()
+            || self.struct_has_split_i64_fields(peeled)
+            || self
+                .flat_fields_plan()
+                .is_some_and(|p| p.get(self.table, peeled).is_some())
+        {
+            return None;
+        }
+        let desc = self.table.get(peeled)?;
+        if desc.candidate() == RepresentationCandidate::Vec
+            && desc.allocator() == AllocatorIdentity::Global
+        {
+            if matches!(val, Expr::Array(_)) {
+                return Some(val.clone());
+            }
+            if !self.heap().is_native_vec_ty(self.table, peeled) {
+                return None;
+            }
+            if self.heap().is_bare_arr_vec(self.table, peeled) {
+                return Some(val.clone());
+            }
+            return Some(if matches!(val, Expr::Ident(_)) {
+                jsast::object_of(vec![
+                    ("buf", jsast::member(val.clone(), "buf")),
+                    ("len", jsast::member(val.clone(), "len")),
+                ])
+            } else {
+                jsast::call(
+                    jsast::arrow(
+                        vec!["$cv".to_owned()],
+                        jsast::object_of(vec![
+                            ("buf", jsast::member(jsast::id("$cv"), "buf")),
+                            ("len", jsast::member(jsast::id("$cv"), "len")),
+                        ]),
+                    ),
+                    vec![val.clone()],
+                )
+            });
+        }
+        if policy == value::ClonePolicy::Size
+            || desc.candidate() != RepresentationCandidate::None
+            || matches!(
+                desc.boundary_kind(),
+                mires_object::jir::types::BoundaryKind::StdHashMap
+                    | mires_object::jir::types::BoundaryKind::StdHashSet
+                    | mires_object::jir::types::BoundaryKind::HostHashMap
+            )
+            || self
+                .plans
+                .repr
+                .native_map_iters
+                .is_some_and(|iters| iters.contains(&peeled))
+        {
+            return None;
+        }
+        let TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } = &desc.kind
+        else {
+            return None;
+        };
+        let has_native_vec_field = fields.iter().any(|f| {
+            let fp = self.table.peeled(f.ty);
+            fp == f.ty
+                && self.table.get(fp).is_some_and(|fd| {
+                    fd.candidate() == RepresentationCandidate::Vec
+                        && fd.allocator() == AllocatorIdentity::Global
+                })
+                && self.heap().is_native_vec_ty(self.table, fp)
+        });
+        if !has_native_vec_field {
+            return None;
+        }
+        let omit_zst = value::can_omit_zst_struct_fields(self.table, self.interns, peeled);
+        let build = |src: Expr| -> Option<Expr> {
+            let mut entries = Vec::with_capacity(fields.len());
+            for field in fields {
+                if omit_zst && self.table.is_zst(field.ty) {
+                    continue;
+                }
+                let key = value::key_name(self.interns, field.key)?;
+                if key == jsast::PROTO_KEY {
+                    return None;
+                }
+                let read = jsast::member(src.clone(), key.clone());
+                let cloned = if !self.table.needs_clone(field.ty) {
+                    read
+                } else {
+                    let fp = self.table.peeled(field.ty);
+                    let is_direct_nvec = fp == field.ty
+                        && self.table.get(fp).is_some_and(|fd| {
+                            fd.candidate() == RepresentationCandidate::Vec
+                                && fd.allocator() == AllocatorIdentity::Global
+                        })
+                        && self.heap().is_native_vec_ty(self.table, fp);
+                    if is_direct_nvec {
+                        if self.heap().is_bare_arr_vec(self.table, fp) {
+                            read
+                        } else {
+                            jsast::object_of(vec![
+                                ("buf", jsast::member(read.clone(), "buf")),
+                                ("len", jsast::member(read, "len")),
+                            ])
+                        }
+                    } else if let Some(inner) =
+                        self.try_clone_vec_aware(field.ty, &read, policy, depth + 1)
+                    {
+                        inner
+                    } else {
+                        self.clone_value_with_policy(field.ty, read, policy)
+                    }
+                };
+                entries.push((key, cloned));
+            }
+            Some(jsast::object(entries))
+        };
+        if matches!(val, Expr::Ident(_)) {
+            build(val.clone())
+        } else {
+            let body = build(jsast::id("$cs"))?;
+            Some(jsast::call(
+                jsast::arrow(vec!["$cs".to_owned()], body),
+                vec![val.clone()],
+            ))
+        }
+    }
+
+    /// Returns `true` when `result = OpKind::Copy(v)` is provably a dead/last-use ownership
+    /// transfer of a uniquely owned parameter or local (`Payload`, `Issue`, `Vec`, aggregates)
+    /// with zero live borrows, zero subsequent reads on any reachable path, and at most one
+    /// execution per definition of `v`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fail-closed CFG reachability and aliasing verifier for dead-source Copy elision"
+    )]
+    fn can_elide_dead_source_copy(&self, v: ValueId, result: ValueId) -> bool {
+        use mires_jir_ssa::repr::{Carrier, RBlockId, RTerm};
+        use mires_object::jir::semantic::{CallSemantic, DropGlue};
+        use mires_object::jir::types::PinnedBoundary;
+
+        let v_def = self.func.values[v];
+        let res_def = self.func.values[result];
+        if v_def.carrier != Carrier::Baseline
+            || res_def.carrier != Carrier::Baseline
+            || v_def.ty != res_def.ty
+            || self.state.special_value(v).is_some()
+            || self.state.special_value(result).is_some()
+        {
+            return false;
+        }
+        let ty = v_def.ty;
+        let Some(desc) = self.table.get(ty) else {
+            return false;
+        };
+        if !desc.layout.is_sized()
+            || desc.js.crosses_transparent_union
+            || desc.boundary() != PinnedBoundary::None
+            || crate::opt::copy_elide::is_ptr_or_ref(self.table, ty)
+        {
+            return false;
+        }
+
+        // Locate `(copy_bb, copy_idx)` of `result = OpKind::Copy(v)` and `origin_bb` of `v`.
+        let mut copy_loc: Option<(RBlockId, usize)> = None;
+        let mut origin_bb: Option<RBlockId> = None;
+        let mut is_entry_param = false;
+        if self.func.blocks[RBlockId(0)].params.contains(&v) {
+            origin_bb = Some(RBlockId(0));
+            is_entry_param = true;
+        }
+        let mut fresh_cache = crate::opt::copy_elide::FreshOwnedTypeCache::default();
+        for (bb, block) in self.func.blocks.iter_enumerated() {
+            if origin_bb.is_none() {
+                for op in &block.plain_ops {
+                    if op.result == Some(v) {
+                        let owned = match &op.kind {
+                            OpKind::Copy(_) => true,
+                            OpKind::Aggregate {
+                                active_field: None,
+                                fields,
+                                ..
+                            } => {
+                                crate::opt::copy_elide::is_disjoint_field_aggregate_ty(
+                                    self.table, ty,
+                                ) && fields.iter().all(|f| {
+                                    let fty = self.func.values[*f].ty;
+                                    !self.table.needs_clone(fty) || self.table.is_zst(fty)
+                                })
+                            }
+                            OpKind::Repeat { v: elem, .. } => {
+                                let ety = self.func.values[*elem].ty;
+                                !self.table.needs_clone(ety) || self.table.is_zst(ety)
+                            }
+                            OpKind::Call {
+                                callee:
+                                    mires_jir_ssa::repr::RCallee::Direct { .. }
+                                    | mires_jir_ssa::repr::RCallee::Indirect { .. }
+                                    | mires_jir_ssa::repr::RCallee::Virtual { .. },
+                                semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
+                                ..
+                            } => fresh_cache.is_fresh_owned_or_container_ty(self.table, ty),
+                            _ => false,
+                        };
+                        if !owned {
+                            return false;
+                        }
+                        origin_bb = Some(bb);
+                        break;
+                    }
+                }
+                if origin_bb.is_none() {
+                    if let RTerm::Invoke { op, normal, unwind } = &block.term {
+                        if op.result == Some(v)
+                            && normal.block != bb
+                            && normal.block != unwind.block
+                            && matches!(
+                                &op.kind,
+                                OpKind::Call {
+                                    callee: mires_jir_ssa::repr::RCallee::Direct { .. }
+                                        | mires_jir_ssa::repr::RCallee::Indirect { .. }
+                                        | mires_jir_ssa::repr::RCallee::Virtual { .. },
+                                    semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
+                                    ..
+                                }
+                            )
+                            && fresh_cache.is_fresh_owned_or_container_ty(self.table, ty)
+                        {
+                            origin_bb = Some(normal.block);
+                        }
+                    }
+                }
+            }
+            if copy_loc.is_none() {
+                for (oi, op) in block.plain_ops.iter().enumerate() {
+                    if op.result == Some(result) && matches!(op.kind, OpKind::Copy(s) if s == v) {
+                        copy_loc = Some((bb, oi));
+                        break;
+                    }
+                }
+            }
+        }
+        let (Some(origin_bb), Some((copy_bb, copy_idx))) = (origin_bb, copy_loc) else {
+            return false;
+        };
+
+        // For an entry parameter, strictly require a move-only (`needs_drop`) uniquely owned type
+        // (matching `opt::copy_elide`) and no incoming CFG back-edge to `ENTRY`. `Copy`
+        // (`!needs_drop`) parameters may be passed without caller-side cloning or cloned
+        // explicitly by a `Copy(param)` body and must fail closed.
+        if is_entry_param {
+            if !desc.layout.needs_drop()
+                || !fresh_cache.is_fresh_owned_or_container_ty(self.table, ty)
+            {
+                return false;
+            }
+            let entry_has_pred = self
+                .func
+                .blocks
+                .iter()
+                .any(|b| b.term.successors().contains(&RBlockId(0)));
+            if entry_has_pred {
+                return false;
+            }
+        }
+
+        // Compute blocks reachable AFTER `copy_bb` (without passing through `origin_bb`) and
+        // blocks that can reach `copy_bb` (without passing through `origin_bb`).
+        let n_blocks = self.func.blocks.len();
+        let mut preds: Vec<Vec<RBlockId>> = vec![Vec::new(); n_blocks];
+        for (bb, block) in self.func.blocks.iter_enumerated() {
+            for succ in block.term.successors() {
+                if (succ.0 as usize) < n_blocks {
+                    preds[succ.0 as usize].push(bb);
+                }
+            }
+        }
+        let mut reachable_after = vec![false; n_blocks];
+        let mut work: Vec<RBlockId> = Vec::new();
+        for succ in self.func.blocks[copy_bb].term.successors() {
+            if succ != origin_bb
+                && (succ.0 as usize) < n_blocks
+                && !reachable_after[succ.0 as usize]
+            {
+                reachable_after[succ.0 as usize] = true;
+                work.push(succ);
+            }
+        }
+        while let Some(cur) = work.pop() {
+            for succ in self.func.blocks[cur].term.successors() {
+                if succ != origin_bb
+                    && (succ.0 as usize) < n_blocks
+                    && !reachable_after[succ.0 as usize]
+                {
+                    reachable_after[succ.0 as usize] = true;
+                    work.push(succ);
+                }
+            }
+        }
+        // `copy_bb` must execute at most once per definition of `v` at `origin_bb`.
+        if reachable_after[copy_bb.0 as usize] {
+            return false;
+        }
+
+        let mut can_reach_copy = vec![false; n_blocks];
+        if copy_bb != origin_bb {
+            let mut back_work: Vec<RBlockId> = Vec::new();
+            for &pred in &preds[copy_bb.0 as usize] {
+                if !can_reach_copy[pred.0 as usize] {
+                    can_reach_copy[pred.0 as usize] = true;
+                    if pred != origin_bb {
+                        back_work.push(pred);
+                    }
+                }
+            }
+            while let Some(cur) = back_work.pop() {
+                for &pred in &preds[cur.0 as usize] {
+                    if !can_reach_copy[pred.0 as usize] {
+                        can_reach_copy[pred.0 as usize] = true;
+                        if pred != origin_bb {
+                            back_work.push(pred);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Helper: whether an op reading `v` strictly before `copy_idx` is a pure non-aliasing
+        // scalar/tag observation (cannot create a live alias to any mutable JS sub-object of `v`).
+        let is_pure_scalar_obs = |op: &Op| -> bool {
+            match &op.kind {
+                OpKind::Discriminant(base) => *base == v,
+                OpKind::Field { base, .. } => {
+                    *base == v
+                        && op
+                            .result
+                            .is_some_and(|r| !self.table.needs_clone(self.func.values[r].ty))
+                }
+                OpKind::Drop {
+                    root: Root::Value(r),
+                    path,
+                    glue: DropGlue::None,
+                } => *r == v && path.is_empty(),
+                _ => false,
+            }
+        };
+
+        // Audit every use of `v` across the entire function.
+        for (bb, block) in self.func.blocks.iter_enumerated() {
+            let b_idx = bb.0 as usize;
+            let in_copy_bb = bb == copy_bb;
+            let after_copy = reachable_after[b_idx];
+            let before_copy = can_reach_copy[b_idx];
+            // Mutually exclusive CFG branches (`!in_copy_bb && !after_copy && !before_copy`) can
+            // never execute on the same dynamic path from `origin_bb` as `copy_bb`.
+            if !in_copy_bb && !after_copy && !before_copy {
+                continue;
+            }
+            for (oi, op) in block.plain_ops.iter().enumerate() {
+                if in_copy_bb && oi == copy_idx {
+                    continue;
+                }
+                let mut uses_v = false;
+                op.kind.for_each_use(|u| {
+                    if u == v {
+                        uses_v = true;
+                    }
+                });
+                if !uses_v {
+                    continue;
+                }
+                if matches!(
+                    &op.kind,
+                    OpKind::Drop {
+                        root: Root::Value(r),
+                        path,
+                        glue: DropGlue::None,
+                    } if *r == v && path.is_empty()
+                ) {
+                    continue;
+                }
+                if after_copy || (in_copy_bb && oi > copy_idx) {
+                    return false;
+                }
+                if !is_pure_scalar_obs(op) {
+                    return false;
+                }
+            }
+            if let Some(inv_op) = block.invoke_op() {
+                let mut uses_v = false;
+                inv_op.kind.for_each_use(|u| {
+                    if u == v {
+                        uses_v = true;
+                    }
+                });
+                if uses_v {
+                    return false;
+                }
+            }
+            let mut term_uses_v = false;
+            block.term.for_each_use(|u| {
+                if u == v {
+                    term_uses_v = true;
+                }
+            });
+            if term_uses_v {
+                return false;
+            }
+        }
+        true
     }
 
     fn emit_aggregate_op(
@@ -1059,11 +1546,12 @@ impl<'a> JsCx<'a> {
                 }
             }
         }
-        if self.opts.is_optimized()
-            && matches!(bin, BinaryOp::Eq | BinaryOp::Ne)
-            && value::is_pointer(self.table, ty)
-        {
-            if let Some(expr) = self.try_emit_fast_thin_ptr_eq(bin, l, r, ty)? {
+        if self.opts.is_optimized() && matches!(bin, BinaryOp::Eq | BinaryOp::Ne) {
+            if value::is_pointer(self.table, ty) {
+                if let Some(expr) = self.try_emit_fast_thin_ptr_eq(bin, l, r, ty)? {
+                    return Ok(expr);
+                }
+            } else if let Some(expr) = self.try_emit_fast_typeof_union_eq(bin, l, r, result)? {
                 return Ok(expr);
             }
         }
@@ -1194,6 +1682,508 @@ impl<'a> JsCx<'a> {
         }
 
         Ok(None)
+    }
+
+    /// Lowers `Discriminant(a) == Discriminant(b)` (and `!=`) on a `TypeofUnion` enum:
+    /// 1. When all variants are pairwise-disjoint non-float JS primitives (`u32`/`i32`/`char`/
+    ///    `bool`/`&str`/`null`) AND `result` solely guards a pure `PartialEq` diamond comparing
+    ///    those same operands' payloads via `===`, emits `a === b` / `a !== b` directly (zero
+    ///    `typeof` calls on the common mismatch path).
+    /// 2. Otherwise, when every variant has a unique JS `typeof` tag (no `StringOrObject`, and
+    ///    not both `Null` and `Object`), emits `typeof a === typeof b` / `typeof a !== typeof b`
+    ///    instead of `(typeof a === ... ? 0 : 1) === (typeof b === ... ? 0 : 1)`.
+    fn try_emit_fast_typeof_union_eq(
+        &mut self,
+        bin: BinaryOp,
+        l: ValueId,
+        r: ValueId,
+        result: ValueId,
+    ) -> Res<Option<Expr>> {
+        use mires_jir_ssa::repr::Carrier;
+
+        let Some((src_a, ty_a)) = self.typeof_union_discr_source(l) else {
+            return Ok(None);
+        };
+        let Some((src_b, ty_b)) = self.typeof_union_discr_source(r) else {
+            return Ok(None);
+        };
+        let enum_ty = self.table.peeled(ty_a);
+        if enum_ty != self.table.peeled(ty_b) {
+            return Ok(None);
+        }
+        let Some(tu) = self
+            .table
+            .enum_repr(enum_ty)
+            .and_then(|repr| repr.typeof_union())
+        else {
+            return Ok(None);
+        };
+        if self.func.values[src_a.val()].carrier != Carrier::Baseline
+            || self.func.values[src_b.val()].carrier != Carrier::Baseline
+            || self.state.special_value(src_a.val()).is_some()
+            || self.state.special_value(src_b.val()).is_some()
+        {
+            return Ok(None);
+        }
+
+        let js_op = if bin == BinaryOp::Eq {
+            BinOp::StrictEq
+        } else {
+            BinOp::StrictNe
+        };
+
+        if super::super::rvalue::typeof_union_is_disjoint_non_float_primitives(
+            self.table,
+            enum_ty,
+            tu,
+            self.bstr_enabled(),
+        ) && self.typeof_union_discr_cmp_guards_pure_eq(result, bin, src_a, src_b, enum_ty, tu)
+        {
+            let lhs = self.emit_typeof_union_src(src_a, enum_ty)?;
+            let rhs = self.emit_typeof_union_src(src_b, enum_ty)?;
+            return Ok(Some(jsast::binary(js_op, lhs, rhs)));
+        }
+
+        if super::super::rvalue::typeof_union_has_unique_typeof_tags(tu) {
+            let lhs = self.emit_typeof_union_src(src_a, enum_ty)?;
+            let rhs = self.emit_typeof_union_src(src_b, enum_ty)?;
+            return Ok(Some(jsast::binary(
+                js_op,
+                jsast::unary(mires_jsast::jsast::UnOp::TypeOf, lhs),
+                jsast::unary(mires_jsast::jsast::UnOp::TypeOf, rhs),
+            )));
+        }
+
+        Ok(None)
+    }
+
+    fn typeof_union_discr_source(&self, mut v: ValueId) -> Option<(TypeofUnionDiscrSrc, TypeId)> {
+        for _ in 0..4 {
+            let def = self.def_of(v)?;
+            match &def.kind {
+                OpKind::Copy(inner) | OpKind::Move(inner) => {
+                    if !self.is_inline(v) && self.is_inline(*inner) {
+                        return None;
+                    }
+                    v = *inner;
+                }
+                OpKind::Discriminant(base) => {
+                    if !self.is_inline(v) && self.is_inline(*base) {
+                        return None;
+                    }
+                    return Some((
+                        TypeofUnionDiscrSrc::Value(*base),
+                        self.func.values[*base].ty,
+                    ));
+                }
+                OpKind::Intrinsic {
+                    name, types, args, ..
+                } if self.interns.str(*name) == Some("discriminant_value") && self.is_inline(v) => {
+                    let &enum_ty = types.first()?;
+                    let &ptr_v = args.first()?;
+                    // If `ptr_v` is a direct `BorrowView(Value(val), [])`, read `val` directly;
+                    // otherwise dereference `ptr_v` only when `ptr_v` is already materialized.
+                    if let Some(pdef) = self.def_of(ptr_v) {
+                        if let OpKind::BorrowView {
+                            root: Root::Value(val),
+                            path,
+                            ..
+                        } = &pdef.kind
+                        {
+                            if path.is_empty() && (!self.is_inline(ptr_v) || !self.is_inline(*val))
+                            {
+                                return Some((TypeofUnionDiscrSrc::Value(*val), enum_ty));
+                            }
+                        }
+                    }
+                    if !self.is_inline(ptr_v) {
+                        return Some((TypeofUnionDiscrSrc::RefDeref(ptr_v), enum_ty));
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn emit_typeof_union_src(&mut self, src: TypeofUnionDiscrSrc, enum_ty: TypeId) -> Res<Expr> {
+        match src {
+            TypeofUnionDiscrSrc::Value(v) => self.expr_of(v),
+            TypeofUnionDiscrSrc::RefDeref(ptr_v) => {
+                let ptr = self.expr_of(ptr_v)?;
+                Ok(self.deref_read_val(enum_ty, ptr, Some(ptr_v)))
+            }
+        }
+    }
+
+    /// Returns `true` when `cmp_val` (`Discriminant(a) == Discriminant(b)` or `!=`) is ONLY used
+    /// as the scrutinee of a `Switch` whose mismatch arm immediately produces `false` (for `==`)
+    /// or `true` (for `!=`), and whose matching arm purely compares `a` and `b`'s payloads via
+    /// `==`/`!=`/`StrEq`/`StrNe` (or `true`/`false` for a `Null` unit variant) on every variant.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fail-closed structural verifier proving TypeofUnion discriminant check solely guards a pure PartialEq diamond"
+    )]
+    fn typeof_union_discr_cmp_guards_pure_eq(
+        &self,
+        cmp_val: ValueId,
+        bin: BinaryOp,
+        src_a: TypeofUnionDiscrSrc,
+        src_b: TypeofUnionDiscrSrc,
+        enum_ty: TypeId,
+        tu: mires_object::jir::types::TypeofUnionRepr,
+    ) -> bool {
+        use mires_jir_ssa::repr::{RBlockId, RTerm};
+        use mires_object::jir::semantic::{CallSemantic, ConstTree, DropGlue, StandardOperation};
+        use mires_object::jir::types::TypeofTag;
+
+        // Verify `cmp_val` has exactly ONE use in the entire function: the `Switch` scrutinee
+        // of its own block.
+        let mut switch_bb: Option<RBlockId> = None;
+        let mut total_uses = 0usize;
+        for (bb, block) in self.func.blocks.iter_enumerated() {
+            for op in block.all_ops() {
+                op.kind.for_each_use(|u| {
+                    if u == cmp_val {
+                        total_uses += 1;
+                    }
+                });
+            }
+            block.term.for_each_use(|u| {
+                if u == cmp_val {
+                    total_uses += 1;
+                }
+            });
+            if matches!(block.term, RTerm::Switch { scrut, .. } if scrut == cmp_val) {
+                switch_bb = Some(bb);
+            }
+        }
+        if total_uses != 1 {
+            return false;
+        }
+        let Some(bb0) = switch_bb else {
+            return false;
+        };
+        let RTerm::Switch { cases, default, .. } = &self.func.blocks[bb0].term else {
+            return false;
+        };
+        if cases.len() != 1 {
+            return false;
+        }
+        let c0 = &cases[0];
+        let (mismatch_target, match_target) = match (bin, c0.value) {
+            (BinaryOp::Eq, 0) => (&c0.target, default),
+            (BinaryOp::Eq, 1) => (default, &c0.target),
+            (BinaryOp::Ne, 0) => (default, &c0.target),
+            (BinaryOp::Ne, 1) => (&c0.target, default),
+            _ => return false,
+        };
+        if !match_target.args.is_empty() {
+            return false;
+        }
+        let mismatch_bool = bin == BinaryOp::Ne;
+        let expected_bin = if bin == BinaryOp::Eq {
+            BinaryOp::Eq
+        } else {
+            BinaryOp::Ne
+        };
+
+        let const_bool_of = |v: ValueId| -> Option<bool> {
+            match self.def_of(v)?.kind {
+                OpKind::Const(ConstTree::Scalar { bits, .. }) => Some(bits != 0),
+                _ => None,
+            }
+        };
+
+        // Resolve where the mismatch arm exits (`Return(const)` or `Goto(join, [const])`).
+        #[derive(Clone, Copy, Eq, PartialEq)]
+        enum ExitKind {
+            Return,
+            GotoJoin(RBlockId),
+        }
+        let mismatch_exit = if !mismatch_target.args.is_empty() {
+            if mismatch_target.args.len() != 1
+                || const_bool_of(mismatch_target.args[0]) != Some(mismatch_bool)
+            {
+                return false;
+            }
+            ExitKind::GotoJoin(mismatch_target.block)
+        } else {
+            let mb = &self.func.blocks[mismatch_target.block];
+            if !mb.plain_ops.iter().all(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Const(_)
+                        | OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        }
+                )
+            }) {
+                return false;
+            }
+            match &mb.term {
+                RTerm::Return(Some(v)) if const_bool_of(*v) == Some(mismatch_bool) => {
+                    ExitKind::Return
+                }
+                RTerm::Goto(t)
+                    if t.args.len() == 1 && const_bool_of(t.args[0]) == Some(mismatch_bool) =>
+                {
+                    ExitKind::GotoJoin(t.block)
+                }
+                _ => return false,
+            }
+        };
+
+        // Helper: trace a value to `src_a` or `src_b` (through `Copy`/`Move`/`Deref`/`Field`).
+        let matches_src = |mut v: ValueId,
+                           src: TypeofUnionDiscrSrc,
+                           variant: Option<u32>|
+         -> bool {
+            let mut saw_field = false;
+            for _ in 0..8 {
+                match src {
+                    TypeofUnionDiscrSrc::Value(target) if v == target => {
+                        return variant.is_none() || saw_field;
+                    }
+                    _ => {}
+                }
+                let Some(def) = self.def_of(v) else {
+                    return false;
+                };
+                match &def.kind {
+                    OpKind::Copy(inner) | OpKind::Move(inner) => v = *inner,
+                    OpKind::Field {
+                        base,
+                        variant: fv,
+                        field,
+                    } => {
+                        if let Some(want_v) = variant {
+                            if *fv != Some(want_v) {
+                                return false;
+                            }
+                            let want_fi = tu
+                                .variant(mires_object::jir::types::VariantIdx(want_v))
+                                .and_then(|tv| tv.field_idx())
+                                .map(|fi| fi.as_u32());
+                            if want_fi != Some(*field) {
+                                return false;
+                            }
+                            saw_field = true;
+                        }
+                        v = *base;
+                    }
+                    OpKind::Deref(ptr) => {
+                        if let TypeofUnionDiscrSrc::RefDeref(target_ptr) = src {
+                            if *ptr == target_ptr {
+                                return variant.is_none() || saw_field;
+                            }
+                        }
+                        if let Some(pdef) = self.def_of(*ptr) {
+                            match &pdef.kind {
+                                OpKind::BorrowView {
+                                    root: Root::Value(base),
+                                    path,
+                                    mutable: false,
+                                } => {
+                                    if path.is_empty() {
+                                        v = *base;
+                                        continue;
+                                    }
+                                    if let (
+                                        Some(want_v),
+                                        [mires_jir_ssa::repr::Proj::Downcast { variant: dv, .. }, mires_jir_ssa::repr::Proj::Field { field: pf, .. }],
+                                    ) = (variant, path.as_slice())
+                                    {
+                                        let want_fi = tu
+                                            .variant(mires_object::jir::types::VariantIdx(want_v))
+                                            .and_then(|tv| tv.field_idx())
+                                            .map(|fi| fi.as_u32());
+                                        if *dv == want_v && want_fi == Some(*pf) {
+                                            saw_field = true;
+                                            v = *base;
+                                            continue;
+                                        }
+                                    }
+                                    if let (
+                                        Some(want_v),
+                                        [mires_jir_ssa::repr::Proj::Deref, mires_jir_ssa::repr::Proj::Downcast { variant: dv, .. }, mires_jir_ssa::repr::Proj::Field { field: pf, .. }],
+                                    ) = (variant, path.as_slice())
+                                    {
+                                        if let TypeofUnionDiscrSrc::RefDeref(target_ptr) = src {
+                                            let want_fi = tu
+                                                .variant(mires_object::jir::types::VariantIdx(
+                                                    want_v,
+                                                ))
+                                                .and_then(|tv| tv.field_idx())
+                                                .map(|fi| fi.as_u32());
+                                            if *base == target_ptr
+                                                && *dv == want_v
+                                                && want_fi == Some(*pf)
+                                            {
+                                                return true;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => return false,
+                            }
+                        }
+                        return false;
+                    }
+                    _ => return false,
+                }
+            }
+            false
+        };
+
+        let is_pure_arm_eq = |arm_bb: RBlockId, variant: Option<u32>| -> bool {
+            let blk = &self.func.blocks[arm_bb];
+            let yielded = match (&blk.term, mismatch_exit) {
+                (RTerm::Return(Some(v)), ExitKind::Return) => *v,
+                (RTerm::Goto(t), ExitKind::GotoJoin(join))
+                    if t.block == join && t.args.len() == 1 =>
+                {
+                    t.args[0]
+                }
+                _ => return false,
+            };
+            // Every op in the arm must be pure (no writes, throws, or arbitrary calls).
+            for op in &blk.plain_ops {
+                match &op.kind {
+                    OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Field { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::BorrowView { mutable: false, .. }
+                    | OpKind::Binary {
+                        op: BinaryOp::Eq | BinaryOp::Ne,
+                        ..
+                    }
+                    | OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    OpKind::Call {
+                        semantic:
+                            CallSemantic::Standard(StandardOperation::StrEq | StandardOperation::BstrEq),
+                        ..
+                    } => {}
+                    _ => return false,
+                }
+            }
+            if let Some(v_idx) = variant {
+                if tu
+                    .variant(mires_object::jir::types::VariantIdx(v_idx))
+                    .is_some_and(|tv| tv.tag == TypeofTag::Null)
+                {
+                    return const_bool_of(yielded) == Some(!mismatch_bool);
+                }
+            }
+            let Some(ydef) = self.def_of(yielded) else {
+                return false;
+            };
+            match &ydef.kind {
+                OpKind::Binary {
+                    op: b,
+                    l: al,
+                    r: ar,
+                    ..
+                } if *b == expected_bin => {
+                    (matches_src(*al, src_a, variant) && matches_src(*ar, src_b, variant))
+                        || (matches_src(*al, src_b, variant) && matches_src(*ar, src_a, variant))
+                }
+                OpKind::Call {
+                    args,
+                    semantic: CallSemantic::Standard(std_op),
+                    ..
+                } if args.len() == 2
+                    && matches!(std_op, StandardOperation::StrEq | StandardOperation::BstrEq)
+                    && expected_bin == BinaryOp::Eq =>
+                {
+                    (matches_src(args[0], src_a, variant) && matches_src(args[1], src_b, variant))
+                        || (matches_src(args[0], src_b, variant)
+                            && matches_src(args[1], src_a, variant))
+                }
+                _ => false,
+            }
+        };
+
+        // Case A: `match_target.block` directly computes `a == b` (already collapsed).
+        if is_pure_arm_eq(match_target.block, None) {
+            return true;
+        }
+
+        // Case B: `match_target.block` switches on `Discriminant(a)` (or `Discriminant(b)`) and
+        // every variant arm purely computes `a_payload == b_payload` (or `true` for `Null`).
+        let mb = &self.func.blocks[match_target.block];
+        if !mb.plain_ops.iter().all(|op| {
+            matches!(
+                op.kind,
+                OpKind::Discriminant(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Deref(_)
+                    | OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+            )
+        }) {
+            return false;
+        }
+        let RTerm::Switch {
+            scrut,
+            cases: m_cases,
+            default: m_def,
+            ..
+        } = &mb.term
+        else {
+            return false;
+        };
+        let Some((sw_src, sw_ty)) = self.typeof_union_discr_source(*scrut) else {
+            return false;
+        };
+        if self.table.peeled(sw_ty) != enum_ty || (sw_src != src_a && sw_src != src_b) {
+            return false;
+        }
+        let mut covered = 0u8;
+        for c in m_cases {
+            if !c.target.args.is_empty() {
+                return false;
+            }
+            let Some(v_idx) = self.typeof_union_variant_for_discr(enum_ty, c.value) else {
+                return false;
+            };
+            if !is_pure_arm_eq(c.target.block, Some(v_idx)) {
+                return false;
+            }
+            covered |= 1u8 << v_idx;
+        }
+        let all_mask = (1u8 << tu.len()) - 1;
+        let remaining = all_mask & !covered;
+        if remaining == 0 {
+            return matches!(self.func.blocks[m_def.block].term, RTerm::Unreachable);
+        }
+        if remaining.count_ones() == 1 && m_def.args.is_empty() {
+            let v_idx = remaining.trailing_zeros();
+            return is_pure_arm_eq(m_def.block, Some(v_idx));
+        }
+        false
+    }
+
+    fn typeof_union_variant_for_discr(&self, enum_ty: TypeId, raw_case: u128) -> Option<u32> {
+        let variants = self.table.variants(enum_ty);
+        for (idx, v) in variants.iter().enumerate() {
+            if v.logical_discr as u128 == raw_case {
+                return Some(idx as u32);
+            }
+        }
+        None
     }
 
     fn plain_indirect_struct_ref_to_raw(&self, mut v: ValueId) -> Option<(ValueId, TypeId)> {
@@ -2874,5 +3864,867 @@ mod tests {
             js.contains("offsetHeight"),
             "SOUNDNESS: dead Host getter read must still be emitted:\n{js}"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs JIR fixtures covering read_via_copy, pod_init_slot, and TypeofUnion equality fast paths and fail-closed controls"
+    )]
+    fn wave2a_batch4_copy_read_via_copy_typeof_union_eq_and_pod_init_slot_elision() {
+        use crate::analysis::heap::HeapPlan;
+        use crate::opts::{Opts, Profile};
+        use mires_jir_ssa::repr::{
+            BlockTarget, CellId, FuncBuilder, OpKind, RTerm, Root, SwitchCase,
+        };
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::{ItemSummary, JsName};
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, BinaryOp, Body, BodySemantic, CastKind, ConstTree, DefinitionId, FnBody,
+            ItemId, Signature, TypeId,
+        };
+        use mires_object::jir::types::{
+            AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, FloatWidth, IntFacts,
+            IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm,
+            SpecializedEnumRepr, StructMeta, TransparentField, TypeDescriptor, TypeKind, TypeofTag,
+            TypeofUnionRepr, TypeofVariant, VariantDescriptor, VariantIdx, WireEnumRepr,
+        };
+        use std::num::NonZeroU64;
+
+        let origin = OriginId(0);
+        let opts = Opts::for_profile(Profile::ReleaseSpeed);
+        let lower_func = |name: &str,
+                          interns: &Interns,
+                          func: mires_jir_ssa::repr::Func,
+                          heap: &HeapPlan|
+         -> String {
+            let items = host::ItemIndex::new();
+            let vtables = unsize::VtableIndex::new();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+                heap,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let fn_name = JsName::new(name.to_owned());
+            let summary = ItemSummary::synthetic_available(fn_name.clone(), Some(func.item))
+                .with_abi(Some(func.sig.abi));
+            let body = Body::Function(FnBody {
+                item: func.item,
+                signature: func.sig.clone(),
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let input = LowerInput {
+                name: &fn_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                origin_object: None,
+                interns,
+                table: &interns.types,
+                opts: &opts,
+                plans: &plans,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("func verifies");
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        // 1. Task 3 + Task 8b: `read_via_copy` + `write_via_move` clone elision (and fail-closed on
+        //    thin indirect overwrite), PLUS dead `pod_init_slot` elision before `copy_nonoverlapping`.
+        {
+            let mut interns = Interns::new();
+            let s_circle = interns.intern_str("Circle");
+            let s_mu = interns.intern_str("MaybeUninit");
+            let s_x = interns.intern_str("x");
+            let s_r = interns.intern_str("r");
+            let s_read = interns.intern_str("read_via_copy");
+            let s_write = interns.intern_str("write_via_move");
+            let s_copy = interns.intern_str("copy_nonoverlapping");
+            let s_none = interns.intern_str("None");
+            let s_some = interns.intern_str("Some");
+            let s_opt = interns.intern_str("Option");
+
+            let t_unit = TypeId(1);
+            let t_usize = TypeId(2);
+            let t_f64 = TypeId(3);
+            let t_circle = TypeId(4);
+            let t_opt_circle = TypeId(5);
+            let t_ptr_opt = TypeId(6);
+            let t_ptr_circle = TypeId(7);
+            let t_mu_circle = TypeId(8);
+            let t_ptr_mu = TypeId(9);
+            let t_cptr_circle = TypeId(10);
+
+            interns.types.insert(TypeDescriptor {
+                id: t_unit,
+                name: None,
+                kind: TypeKind::Tuple(Vec::new()),
+                layout: LayoutFacts::zst(),
+                js: JsFacts::plain(t_unit),
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_usize,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    shape: JsShape::Int(IntFacts {
+                        signed: false,
+                        width: IntWidth::W32,
+                    }),
+                    ..JsFacts::plain(t_usize)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_f64,
+                name: None,
+                kind: TypeKind::Float(FloatWidth::F64),
+                layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+                js: JsFacts::plain(t_f64),
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_circle,
+                name: Some(s_circle),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 1,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_circle,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_x),
+                                ty: t_f64,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_r),
+                                ty: t_f64,
+                                offset: 8,
+                            },
+                        ]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(16, NonZeroU64::new(8).unwrap()),
+                js: JsFacts {
+                    is_indirect: true,
+                    needs_clone: true,
+                    ..JsFacts::plain(t_circle)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_opt_circle,
+                name: Some(s_opt),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 2,
+                    },
+                    args: vec![t_circle],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: s_none,
+                                logical_discr: 0,
+                                fields: IndexVec::new(),
+                            },
+                            VariantDescriptor {
+                                name: s_some,
+                                logical_discr: 1,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: t_circle,
+                                    offset: 0,
+                                }]),
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(16, NonZeroU64::new(8).unwrap()),
+                js: JsFacts {
+                    is_indirect: false,
+                    needs_clone: true,
+                    shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                    ..JsFacts::plain(t_opt_circle)
+                },
+            });
+            interns.types.set_specialized_enum_repr(
+                t_opt_circle,
+                SpecializedEnumRepr::NullNiche {
+                    none_variant: VariantIdx(0),
+                    some_variant: VariantIdx(1),
+                },
+            );
+            interns.types.insert(TypeDescriptor {
+                id: t_ptr_opt,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: t_opt_circle,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Slot),
+                    ..JsFacts::plain(t_ptr_opt)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_ptr_circle,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: t_circle,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Slot),
+                    ..JsFacts::plain(t_ptr_circle)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_cptr_circle,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: t_circle,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Slot),
+                    ..JsFacts::plain(t_cptr_circle)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_mu_circle,
+                name: Some(s_mu),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 3,
+                    },
+                    args: vec![t_circle],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Union {
+                        name: s_mu,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: t_circle,
+                            offset: 0,
+                        }]),
+                        opaque: false,
+                    },
+                },
+                layout: LayoutFacts::sized(16, NonZeroU64::new(8).unwrap()),
+                js: JsFacts {
+                    is_indirect: false,
+                    needs_clone: true,
+                    transparent: Some(TransparentField {
+                        field: mires_object::jir::types::FieldIdx(0),
+                        ty: t_circle,
+                    }),
+                    peeled: t_circle,
+                    crosses_transparent_union: true,
+                    ..JsFacts::plain(t_mu_circle)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_ptr_mu,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: t_mu_circle,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Slot),
+                    ..JsFacts::plain(t_ptr_mu)
+                },
+            });
+
+            let clean = HeapPlan::default().with_no_boxes();
+
+            // 1a. `read_via_copy(p: *mut Option<Circle>)` followed immediately by
+            //     `write_via_move(p, None)` elides the Circle clone!
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 20,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_ptr_opt],
+                    result: t_opt_circle,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(t_ptr_opt, origin);
+            let old = b.op(
+                e,
+                OpKind::Intrinsic {
+                    name: s_read,
+                    types: vec![t_opt_circle],
+                    fallback: None,
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                },
+                t_opt_circle,
+                origin,
+            );
+            let none_val = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: t_opt_circle,
+                    variant: 0,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                t_opt_circle,
+                origin,
+            );
+            b.effect(
+                e,
+                OpKind::Intrinsic {
+                    name: s_write,
+                    types: vec![t_opt_circle],
+                    fallback: None,
+                    args: vec![p, none_val],
+                    track_caller: CallerLocation::None,
+                },
+                origin,
+            );
+            b.terminate(e, RTerm::Return(Some(old)));
+            let js_take = lower_func("opt_take_circle", &interns, b.finish(), &clean);
+            assert!(
+                !js_take.contains("{ x:") && !js_take.contains("r:"),
+                "overwritten read_via_copy on NullNiche Option<Circle> must transfer without cloning:\n{js_take}"
+            );
+
+            // 1b. Dead `pod_init_slot` cast elision: `Cell<MaybeUninit<Circle>>` -> cast to
+            //     `*mut Circle` -> `copy_nonoverlapping(src, dst, 1)` -> second cast to
+            //     `*const Circle` -> `copy_nonoverlapping(tmp, dst2, 1)` elides ALL `pod_init_slot`!
+            let mut b2 = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 21,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_cptr_circle, t_ptr_circle],
+                    result: t_unit,
+                },
+            );
+            let e2 = FuncBuilder::ENTRY;
+            let src_p = b2.param(t_cptr_circle, origin);
+            let dst_p = b2.param(t_ptr_circle, origin);
+            let tmp_cell: CellId = b2.cell(t_mu_circle, true, origin);
+            b2.effect(e2, OpKind::CellAlloc(tmp_cell), origin);
+            let raw_mu = b2.op(
+                e2,
+                OpKind::RawView {
+                    root: Root::Cell(tmp_cell),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                t_ptr_mu,
+                origin,
+            );
+            let cast1 = b2.op(
+                e2,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: raw_mu,
+                    from: t_ptr_mu,
+                    to: t_ptr_circle,
+                },
+                t_ptr_circle,
+                origin,
+            );
+            let one = b2.op(
+                e2,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                t_usize,
+                origin,
+            );
+            b2.effect(
+                e2,
+                OpKind::Intrinsic {
+                    name: s_copy,
+                    types: vec![t_circle],
+                    fallback: None,
+                    args: vec![src_p, cast1, one],
+                    track_caller: CallerLocation::None,
+                },
+                origin,
+            );
+            let raw_mu2 = b2.op(
+                e2,
+                OpKind::RawView {
+                    root: Root::Cell(tmp_cell),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                t_ptr_mu,
+                origin,
+            );
+            let cast2 = b2.op(
+                e2,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: raw_mu2,
+                    from: t_ptr_mu,
+                    to: t_cptr_circle,
+                },
+                t_cptr_circle,
+                origin,
+            );
+            b2.effect(
+                e2,
+                OpKind::Intrinsic {
+                    name: s_copy,
+                    types: vec![t_circle],
+                    fallback: None,
+                    args: vec![cast2, dst_p, one],
+                    track_caller: CallerLocation::None,
+                },
+                origin,
+            );
+            b2.terminate(e2, RTerm::Return(None));
+            let js_no_pod = lower_func("mu_copy_no_pod_init", &interns, b2.finish(), &clean);
+            assert!(
+                !js_no_pod.contains("pod_init_slot"),
+                "overwritten MaybeUninit<Circle> cast + post-init cast must elide __rt.pod_init_slot:\n{js_no_pod}"
+            );
+
+            // 1c. Negative: `MaybeUninit<Circle>` cast passed to unknown read (`Deref`) MUST KEEP
+            //     `__rt.pod_init_slot`.
+            let mut b3 = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 22,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 0,
+                        ..AbiSignature::default()
+                    },
+                    arguments: Vec::new(),
+                    result: t_f64,
+                },
+            );
+            let e3 = FuncBuilder::ENTRY;
+            let tmp_cell3 = b3.cell(t_mu_circle, true, origin);
+            b3.effect(e3, OpKind::CellAlloc(tmp_cell3), origin);
+            let raw_mu3 = b3.op(
+                e3,
+                OpKind::RawView {
+                    root: Root::Cell(tmp_cell3),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                t_ptr_mu,
+                origin,
+            );
+            let cast3 = b3.op(
+                e3,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: raw_mu3,
+                    from: t_ptr_mu,
+                    to: t_ptr_circle,
+                },
+                t_ptr_circle,
+                origin,
+            );
+            let read_c = b3.op(e3, OpKind::Deref(cast3), t_circle, origin);
+            let x_val = b3.op(
+                e3,
+                OpKind::Field {
+                    base: read_c,
+                    variant: None,
+                    field: 0,
+                },
+                t_f64,
+                origin,
+            );
+            b3.terminate(e3, RTerm::Return(Some(x_val)));
+            let js_keep_pod = lower_func("mu_read_keeps_pod_init", &interns, b3.finish(), &clean);
+            assert!(
+                js_keep_pod.contains("pod_init_slot"),
+                "SOUNDNESS: uninitialized MaybeUninit<Circle> cast read before overwrite must keep pod_init_slot:\n{js_keep_pod}"
+            );
+        }
+
+        // 2. Task 5: `TypeofUnion(u32, bool)` PartialEq diamond emits `a === b` directly,
+        //    standalone discriminant eq emits `typeof a === typeof b`, and `f64` fails closed!
+        {
+            let mut interns = Interns::new();
+            let s_num = interns.intern_str("Num");
+            let s_flag = interns.intern_str("Flag");
+            let s_key = interns.intern_str("Key");
+
+            let t_bool = TypeId(1);
+            let t_u32 = TypeId(2);
+            let t_f64 = TypeId(3);
+            let t_key = TypeId(4);
+            let t_key_f64 = TypeId(5);
+            let t_discr = TypeId(6);
+
+            interns.types.insert(TypeDescriptor {
+                id: t_bool,
+                name: None,
+                kind: TypeKind::Bool,
+                layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+                js: JsFacts::plain(t_bool),
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_u32,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    shape: JsShape::Int(IntFacts {
+                        signed: false,
+                        width: IntWidth::W32,
+                    }),
+                    ..JsFacts::plain(t_u32)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_discr,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W8,
+                },
+                layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+                js: JsFacts {
+                    shape: JsShape::Int(IntFacts {
+                        signed: false,
+                        width: IntWidth::W8,
+                    }),
+                    ..JsFacts::plain(t_discr)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_f64,
+                name: None,
+                kind: TypeKind::Float(FloatWidth::F64),
+                layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+                js: JsFacts::plain(t_f64),
+            });
+            let mk_tu = |id: TypeId, hash: u64, num_ty: TypeId| TypeDescriptor {
+                id,
+                name: Some(s_key),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: s_num,
+                                logical_discr: 0,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: num_ty,
+                                    offset: 0,
+                                }]),
+                            },
+                            VariantDescriptor {
+                                name: s_flag,
+                                logical_discr: 1,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: t_bool,
+                                    offset: 0,
+                                }]),
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    is_indirect: false,
+                    needs_clone: false,
+                    shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                    ..JsFacts::plain(id)
+                },
+            };
+            interns.types.insert(mk_tu(t_key, 30, t_u32));
+            interns.types.insert(mk_tu(t_key_f64, 31, t_f64));
+            let tu_repr = TypeofUnionRepr::try_new(&[
+                TypeofVariant::payload(TypeofTag::Number, mires_object::jir::types::FieldIdx(0))
+                    .expect("number variant"),
+                TypeofVariant::payload(TypeofTag::Boolean, mires_object::jir::types::FieldIdx(0))
+                    .expect("bool variant"),
+            ])
+            .expect("valid typeof union");
+            interns
+                .types
+                .set_specialized_enum_repr(t_key, SpecializedEnumRepr::TypeofUnion(tu_repr));
+            interns
+                .types
+                .set_specialized_enum_repr(t_key_f64, SpecializedEnumRepr::TypeofUnion(tu_repr));
+
+            assert!(
+                crate::lower::js::rvalue::typeof_union_is_disjoint_non_float_primitives(
+                    &interns.types,
+                    t_key,
+                    tu_repr,
+                    false,
+                )
+            );
+            assert!(
+                !crate::lower::js::rvalue::typeof_union_is_disjoint_non_float_primitives(
+                    &interns.types,
+                    t_key_f64,
+                    tu_repr,
+                    false,
+                )
+            );
+
+            // Standalone discriminant equality on `TypeofUnion(u32, bool)` emits `typeof a === typeof b`
+            // instead of `(typeof a === "number" ? 0 : 1) === (typeof b === "number" ? 0 : 1)`!
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 32,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_key, t_key],
+                    result: t_bool,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let a = b.param(t_key, origin);
+            let bv = b.param(t_key, origin);
+            let da = b.op(e, OpKind::Discriminant(a), t_discr, origin);
+            let db = b.op(e, OpKind::Discriminant(bv), t_discr, origin);
+            let eq = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: da,
+                    r: db,
+                    ty: t_discr,
+                },
+                t_bool,
+                origin,
+            );
+            b.terminate(e, RTerm::Return(Some(eq)));
+            let clean = HeapPlan::default().with_no_boxes();
+            let js_discr = lower_func("tu_discr_eq", &interns, b.finish(), &clean);
+            assert!(
+                js_discr.contains("typeof") && !js_discr.contains("? 0 : 1"),
+                "TypeofUnion discriminant eq must fold to `typeof a === typeof b`:\n{js_discr}"
+            );
+
+            // Full PartialEq diamond on `TypeofUnion(u32, bool)` emits direct `a === b`!
+            let mut bp = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 33,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![t_key, t_key],
+                    result: t_bool,
+                },
+            );
+            let ep = FuncBuilder::ENTRY;
+            let bb_match = bp.block();
+            let bb_num = bp.block();
+            let bb_flag = bp.block();
+            let bb_false = bp.block();
+            let bb_join = bp.block();
+            let pa = bp.param(t_key, origin);
+            let pb = bp.param(t_key, origin);
+            let pda = bp.op(ep, OpKind::Discriminant(pa), t_discr, origin);
+            let pdb = bp.op(ep, OpKind::Discriminant(pb), t_discr, origin);
+            let peq = bp.op(
+                ep,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: pda,
+                    r: pdb,
+                    ty: t_discr,
+                },
+                t_bool,
+                origin,
+            );
+            bp.terminate(
+                ep,
+                RTerm::Switch {
+                    scrut: peq,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::bare(0, bb_false)],
+                    default: BlockTarget::bare(bb_match),
+                },
+            );
+            bp.terminate(
+                bb_match,
+                RTerm::Switch {
+                    scrut: pda,
+                    scrut_ty: t_discr,
+                    cases: vec![SwitchCase::bare(0, bb_num)],
+                    default: BlockTarget::bare(bb_flag),
+                },
+            );
+            let na = bp.op(
+                bb_num,
+                OpKind::Field {
+                    base: pa,
+                    variant: Some(0),
+                    field: 0,
+                },
+                t_u32,
+                origin,
+            );
+            let nb = bp.op(
+                bb_num,
+                OpKind::Field {
+                    base: pb,
+                    variant: Some(0),
+                    field: 0,
+                },
+                t_u32,
+                origin,
+            );
+            let neq = bp.op(
+                bb_num,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: na,
+                    r: nb,
+                    ty: t_u32,
+                },
+                t_bool,
+                origin,
+            );
+            bp.terminate(bb_num, RTerm::Goto(BlockTarget::new(bb_join, vec![neq])));
+            let fa = bp.op(
+                bb_flag,
+                OpKind::Field {
+                    base: pa,
+                    variant: Some(1),
+                    field: 0,
+                },
+                t_bool,
+                origin,
+            );
+            let fb = bp.op(
+                bb_flag,
+                OpKind::Field {
+                    base: pb,
+                    variant: Some(1),
+                    field: 0,
+                },
+                t_bool,
+                origin,
+            );
+            let feq = bp.op(
+                bb_flag,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: fa,
+                    r: fb,
+                    ty: t_bool,
+                },
+                t_bool,
+                origin,
+            );
+            bp.terminate(bb_flag, RTerm::Goto(BlockTarget::new(bb_join, vec![feq])));
+            let c_false = bp.op(
+                bb_false,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W8,
+                }),
+                t_bool,
+                origin,
+            );
+            bp.terminate(
+                bb_false,
+                RTerm::Goto(BlockTarget::new(bb_join, vec![c_false])),
+            );
+            let joined = bp.block_param(bb_join, t_bool, origin);
+            bp.terminate(bb_join, RTerm::Return(Some(joined)));
+            let js_peq = lower_func("tu_partial_eq", &interns, bp.finish(), &clean);
+            assert!(
+                js_peq.contains("$v0 === $v1")
+                    && !js_peq.contains("if (")
+                    && !js_peq.contains("switch ("),
+                "disjoint non-float TypeofUnion PartialEq must collapse directly to `$v0 === $v1`:\n{js_peq}"
+            );
+        }
     }
 }

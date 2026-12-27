@@ -561,11 +561,24 @@ impl BoxScanAcc {
             );
         }
         let (boxed_defs, boxed_non_adt_keys, boxed_array_elems) = self.boxed.into_tracked();
+        let mut raw_field_projected_defs = self.raw_field_projected.boxed_defs;
+        // Mirror boxed `NonAdtBoxKey::Tuple` keys into `raw_field_projected_defs` under the
+        // reserved synthetic `TUPLE_BOX_DEF_CRATE_ID` namespace so `solve_unboxed_box_types`
+        // stays fail-closed for `Box<Tuple, Global>` identically in Monolithic and ThinLTO.
+        if boxed_non_adt_keys.is_all() {
+            raw_field_projected_defs.insert(super::unboxed_box::ALL_NON_ADT_BOXED_SENTINEL_DEF);
+        } else if let Some(keys) = boxed_non_adt_keys.exact() {
+            for key in keys {
+                if matches!(key, NonAdtBoxKey::Tuple(_)) {
+                    raw_field_projected_defs.insert(super::unboxed_box::tuple_box_pointee_def(key));
+                }
+            }
+        }
         FinalizedBoxes {
             boxed_defs,
             boxed_non_adt_keys,
             boxed_array_elems,
-            raw_field_projected_defs: self.raw_field_projected.boxed_defs,
+            raw_field_projected_defs,
             raw_field_projected_non_adt_keys: self.raw_field_projected.boxed_non_adt_keys,
             observed_zst_fields,
             plain_box_only,

@@ -22,7 +22,7 @@ use super::classify::{
     validate_kv, BaselineStringLayout, CloneValKind, IterFamily, IterReceiver, KeyKind,
     KeyLowering, PackedTupleSpec, StrPairElem, ValidatedCollection,
 };
-use super::{emit_rt_call, MapLowerConfig};
+use super::{emit_rt_call, MapLowerConfig, MapProofs, ObjIdRawPtrMode, ValueClonePlan};
 
 pub(super) struct BTreeMapKv<'a> {
     pub(super) owner_desc: &'a TypeDescriptor,
@@ -178,6 +178,7 @@ pub(super) fn check_ordered_config(
         | KeyKind::RcStr
         | KeyKind::CowStr
         | KeyKind::ThinRawPtr { .. }
+        | KeyKind::ObjIdRawPtr(_)
         | KeyKind::U16SliceRef
         | KeyKind::OwnedU16Vec
         | KeyKind::U8SliceRef
@@ -195,6 +196,7 @@ pub(super) fn classify_clone_val(
     cx: &LowerCx<'_>,
     v_desc: &TypeDescriptor,
     cfg: MapLowerConfig,
+    proofs: &MapProofs,
 ) -> Option<CloneValKind> {
     if v_desc.layout.is_zst() {
         return Some(CloneValKind::Zst);
@@ -214,7 +216,164 @@ pub(super) fn classify_clone_val(
     {
         return Some(CloneValKind::NativeString);
     }
-    None
+    proofs.value_clone.clone().map(CloneValKind::Plan)
+}
+
+/// Emits statements + cloned value expression for a single value `raw_val` (already extracted from
+/// `[v, orig_k]` when `preserve_key`, or the map entry itself otherwise).
+///
+/// When `boxed_slot` is `true`, `raw_val` is a 1-element `[v]` slot array (for direct values) and
+/// the returned expression is likewise wrapped as `[cloned]`.
+pub(super) fn emit_clone_val_expr(
+    val_kind: &CloneValKind,
+    raw_val: Expr,
+    boxed_slot: bool,
+    refs: &mut BTreeSet<crate::item::JsName>,
+) -> (Vec<Stmt>, Expr) {
+    match val_kind {
+        CloneValKind::Zst => (Vec::new(), jsast::num(0)),
+        CloneValKind::DirectCopy => {
+            if boxed_slot {
+                (
+                    Vec::new(),
+                    jsast::array(vec![jsast::index(raw_val, jsast::num(0))]),
+                )
+            } else {
+                (Vec::new(), raw_val)
+            }
+        }
+        CloneValKind::NativeString => {
+            let s = jsast::member(raw_val, "s");
+            let stmts = vec![jsast::const_("$ncs", s)];
+            let s_id = jsast::id("$ncs");
+            (
+                stmts,
+                jsast::object_of(vec![
+                    ("s", s_id.clone()),
+                    ("cap", jsast::member(s_id, "length")),
+                ]),
+            )
+        }
+        CloneValKind::Plan(plan) => match plan {
+            ValueClonePlan::CallFn {
+                fn_name,
+                val_is_indirect,
+            } => {
+                refs.insert(fn_name.clone());
+                let arg = if *val_is_indirect {
+                    raw_val
+                } else if boxed_slot {
+                    ptr::slot(raw_val, jsast::num(0))
+                } else {
+                    ptr::slot(jsast::array(vec![raw_val]), jsast::num(0))
+                };
+                let call = jsast::call(jsast::id(fn_name.as_str()), vec![arg]);
+                if !*val_is_indirect && boxed_slot {
+                    (Vec::new(), jsast::array(vec![call]))
+                } else {
+                    (Vec::new(), call)
+                }
+            }
+            ValueClonePlan::NativeRc {
+                val_is_indirect,
+                ptr_field,
+                is_fat,
+            } => {
+                let carrier = if *val_is_indirect {
+                    jsast::member(raw_val, ptr_field.clone())
+                } else if boxed_slot {
+                    jsast::index(raw_val, jsast::num(0))
+                } else {
+                    raw_val
+                };
+                let r_id = jsast::id("$ncr");
+                let cell = if *is_fat {
+                    jsast::member(r_id.clone(), ptr::PTR)
+                } else {
+                    r_id.clone()
+                };
+                let inc = jsast::compound_assign(
+                    jsast::CompoundOp::Add,
+                    jsast::AssignTarget::member(cell, "$rc"),
+                    jsast::num(1),
+                );
+                let out = if *val_is_indirect {
+                    jsast::object_of(vec![(ptr_field.as_str(), r_id)])
+                } else if boxed_slot {
+                    jsast::array(vec![r_id])
+                } else {
+                    r_id
+                };
+                (
+                    vec![jsast::const_("$ncr", carrier), jsast::expr_stmt(inc)],
+                    out,
+                )
+            }
+            ValueClonePlan::RcFree { rc_direct } => {
+                if *rc_direct {
+                    if boxed_slot {
+                        (
+                            Vec::new(),
+                            jsast::array(vec![jsast::index(raw_val, jsast::num(0))]),
+                        )
+                    } else {
+                        (Vec::new(), raw_val)
+                    }
+                } else {
+                    (
+                        Vec::new(),
+                        jsast::object_of(vec![("ptr", jsast::member(raw_val, "ptr"))]),
+                    )
+                }
+            }
+            ValueClonePlan::RcCounted { rc_direct } => {
+                let cell_expr = if *rc_direct {
+                    if boxed_slot {
+                        jsast::index(raw_val, jsast::num(0))
+                    } else {
+                        raw_val
+                    }
+                } else {
+                    jsast::member(raw_val, "ptr")
+                };
+                let c_id = jsast::id("$ncc");
+                let inc = crate::plan::rc_cell::rc_counted_inc_expr(c_id.clone());
+                let wrapped = crate::plan::rc_cell::wrap_rc_target(*rc_direct, c_id);
+                let out = if *rc_direct && boxed_slot {
+                    jsast::array(vec![wrapped])
+                } else {
+                    wrapped
+                };
+                (
+                    vec![jsast::const_("$ncc", cell_expr), jsast::expr_stmt(inc)],
+                    out,
+                )
+            }
+        },
+    }
+}
+
+/// Unwraps a `{ $b, $o }` slot wrapper (from `std::ptr::from_ref`) to its canonical indirect JS
+/// object while returning bare JS objects (from `NativeRc::as_ptr`) unchanged, immune to
+/// `Object.prototype.$b` pollution via short-circuited own-property check.
+pub(super) fn emit_unwrap_slot_to_obj(p: Expr) -> Expr {
+    let has_own_b = jsast::binary(
+        BinOp::And,
+        jsast::binary(
+            BinOp::StrictNe,
+            jsast::member(p.clone(), "$b"),
+            jsast::undefined(),
+        ),
+        jsast::method_call(
+            jsast::member(
+                jsast::member(jsast::id("Object"), "prototype"),
+                "hasOwnProperty",
+            ),
+            "call",
+            vec![p.clone(), jsast::string("$b")],
+        ),
+    );
+    jsast::cond(has_own_b, ptr::slot_element(p.clone()), p)
 }
 
 pub(super) fn owned_key_lowering(
@@ -295,6 +454,7 @@ fn inner_key_lowering_from_value(
             Ok(KeyLowering::CowStr(layout))
         }
         KeyKind::ThinRawPtr { pointee_size } => Ok(KeyLowering::ThinRawPtr { pointee_size }),
+        KeyKind::ObjIdRawPtr(mode) => Ok(KeyLowering::ObjIdRawPtr(mode)),
         KeyKind::U16SliceRef => {
             if cx.utf16_str_enabled {
                 Ok(KeyLowering::Direct)
@@ -459,6 +619,12 @@ pub(super) fn lookup_key_lowering_for(
                 return Err(SemanticDecline::WrongArgumentType(1));
             }
             Ok(KeyLowering::ThinRawPtrSlotDeref { pointee_size })
+        }
+        KeyKind::ObjIdRawPtr(mode) => {
+            if q_ty != k_desc.id {
+                return Err(SemanticDecline::WrongArgumentType(1));
+            }
+            Ok(KeyLowering::ObjIdRawPtrSlotDeref(mode))
         }
         KeyKind::StrRef => {
             if q_desc.kind == TypeKind::Str {
@@ -668,6 +834,18 @@ pub(super) fn emit_key_for_expr(
                 ],
             ),
         ),
+        KeyLowering::ObjIdRawPtr(ObjIdRawPtrMode::DirectObj) => (None, arg),
+        KeyLowering::ObjIdRawPtrSlotDeref(ObjIdRawPtrMode::DirectObj) => {
+            (None, ptr::slot_element(arg))
+        }
+        KeyLowering::ObjIdRawPtr(ObjIdRawPtrMode::UnwrapSlotToObj) => {
+            let setup = jsast::const_("$nmp", arg);
+            (Some(setup), emit_unwrap_slot_to_obj(jsast::id("$nmp")))
+        }
+        KeyLowering::ObjIdRawPtrSlotDeref(ObjIdRawPtrMode::UnwrapSlotToObj) => {
+            let setup = jsast::const_("$nmp", ptr::slot_element(arg));
+            (Some(setup), emit_unwrap_slot_to_obj(jsast::id("$nmp")))
+        }
         KeyLowering::FatStrRef => (
             None,
             emit_rt_call(
@@ -1039,6 +1217,7 @@ pub(super) fn emit_decode_owned_key(
         KeyKind::PackedIntTuple(spec) => Some(emit_unpack_tuple(key_expr, spec)),
         KeyKind::JsString => Some(key_expr),
         KeyKind::StrRef if !cx.str_repr.is_fat() => Some(key_expr),
+        KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::DirectObj) => Some(key_expr),
         _ => None,
     }
 }
@@ -1356,6 +1535,61 @@ pub(super) fn check_usize_ty(table: &TypeTable, ty: TypeId) -> Result<(), Semant
         return Err(SemanticDecline::UnsupportedPointerWidth(bits));
     }
     Ok(())
+}
+
+pub(super) enum FromIterSource {
+    Array { len: u64 },
+    NativeVec,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FromIterElem {
+    Direct,
+    NativeString,
+}
+
+/// Validates that `HashSet::from_iter` / `HashSet::from` takes a `[T; N]` array or native
+/// `Vec<T, Global>` whose element type matches `k_desc` and can be copied directly into a native
+/// `Set` / `AdaptiveStrMap` / `Tier1Set`.
+pub(super) fn classify_from_iter_source(
+    cx: &LowerCx<'_>,
+    k_desc: &TypeDescriptor,
+    k_kind: KeyKind,
+) -> Result<(FromIterSource, FromIterElem), SemanticDecline> {
+    let elem = match k_kind {
+        KeyKind::StrRef if !cx.str_repr.is_fat() => FromIterElem::Direct,
+        KeyKind::JsString => FromIterElem::Direct,
+        KeyKind::OwnedString if cx.native_string_enabled => FromIterElem::NativeString,
+        KeyKind::Primitive => match k_desc.kind {
+            TypeKind::Char
+            | TypeKind::Integer {
+                width:
+                    crate::jir::types::IntWidth::W8
+                    | crate::jir::types::IntWidth::W16
+                    | crate::jir::types::IntWidth::W32,
+                ..
+            } => FromIterElem::Direct,
+            _ => return Err(SemanticDecline::WrongArgumentType(0)),
+        },
+        _ => return Err(SemanticDecline::WrongArgumentType(0)),
+    };
+    let arg0_ty = cx
+        .table
+        .peeled(slot_type(cx.sig, SignatureSlot::Argument(0))?);
+    let arg0_desc = type_get(cx.table, arg0_ty)?;
+    if let TypeKind::Array { element, length } = arg0_desc.kind {
+        if cx.table.peeled(element) == k_desc.id {
+            return Ok((FromIterSource::Array { len: length }, elem));
+        }
+    }
+    if cx.native_vec_enabled
+        && crate::analysis::heap::is_global_vec_ty(cx.table, arg0_ty)
+        && crate::analysis::heap::global_vec_elem_ty(cx.table, arg0_ty).map(|e| cx.table.peeled(e))
+            == Some(k_desc.id)
+    {
+        return Ok((FromIterSource::NativeVec, elem));
+    }
+    Err(SemanticDecline::WrongArgumentType(0))
 }
 
 pub(super) fn bind_receiver(recv: Expr, recv_is_ident: bool, stmts: &mut Vec<Stmt>) -> Expr {

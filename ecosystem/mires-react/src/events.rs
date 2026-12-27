@@ -1,15 +1,11 @@
 //! Typed React 19 synthetic events, reusable [`Callback`] handles, and [`IntoEventHandler`].
 
-#[cfg(mires)]
-use alloc::boxed::Box;
 #[cfg(not(mires))]
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use core::fmt;
 use core::marker::PhantomData;
 
-#[cfg(mires)]
-use mires::HostBox;
 use mires::{js_bindings, js_opaque, HostHandle, HostValue, JsCallback, JsFn, JsValue};
 
 /// Base React synthetic event handle (`React.SyntheticEvent`).
@@ -351,13 +347,21 @@ impl<T> fmt::Debug for Callback<T> {
 
 impl<T: 'static> Callback<T> {
     /// Creates a new [`Callback`] wrapping a `'static` closure.
+    ///
+    /// On the `mires` JS target (`cfg(mires)`), wraps the concrete closure `F` directly via
+    /// [`mires::callback`] instead of erasing into `HostBox<Box<dyn Fn(T)>>`, so closures without
+    /// observable `Drop` emit a bare JS arrow with zero `FinalizationRegistry` registration while
+    /// droppable closures retain automatic `FinalizationRegistry` cleanup.
     #[inline(always)]
     #[must_use]
     pub fn new(f: impl Fn(T) + 'static) -> Self {
         #[cfg(mires)]
         {
-            let boxed: HostBox<Box<dyn Fn(T)>> = HostBox::new(Box::new(f));
-            Self(HostHandle::from_value(boxed.as_value()), PhantomData)
+            let fn_val = mires::callback(move |raw: JsValue| {
+                let value: T = core::mem::ManuallyDrop::into_inner(mires::opaque_from_js::<T>(raw));
+                f(value);
+            });
+            Self(HostHandle::from_value(fn_val), PhantomData)
         }
         #[cfg(not(mires))]
         {
@@ -371,8 +375,8 @@ impl<T: 'static> Callback<T> {
     pub fn emit(&self, value: T) {
         #[cfg(mires)]
         {
-            HostBox::<Box<dyn Fn(T)>>::from_value_unchecked(self.0.as_value())
-                .with_ref(|f| f(value));
+            let raw = mires::opaque_into_js(value);
+            let _ = mires::invoke(self.0.as_value(), JsValue::undefined(), &[raw]);
         }
         #[cfg(not(mires))]
         {

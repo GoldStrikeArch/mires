@@ -19,13 +19,13 @@ use super::direct_copy::{
     mark_weakmap_adt, DirectRefZstErasure,
 };
 use super::field_refs::{
-    classify_raw_field_ptr_uses, extract_field_ref_deps, field_ref_stays_safe,
-    field_slot_containers_of, field_slot_key_of, insert_field_slot_containers,
-    is_align_mask_or_null_check, is_direct_slot_pointee, is_known_buffer_elem_ptr,
-    mark_raw_view_containers, path_may_yield_field_slot, raw_dyn_cast_only_global_dealloc,
-    raw_field_ptr_only_in_place_access, raw_view_may_box, record_field_slot_containers,
-    ref_val_may_be_field_slot, zst_field_boxed_container, FieldRefUse, FnRefUses,
-    PendingFieldSlotBorrow, RawFieldPtrUseKind, SafeFieldRefParams,
+    classify_raw_field_ptr_uses, classify_same_block_raw_to_ref_view, extract_field_ref_deps,
+    field_ref_stays_safe, field_slot_containers_of, field_slot_key_of,
+    insert_field_slot_containers, is_align_mask_or_null_check, is_direct_slot_pointee,
+    is_known_buffer_elem_ptr, mark_raw_view_containers, path_may_yield_field_slot,
+    raw_dyn_cast_only_global_dealloc, raw_field_ptr_only_in_place_access, raw_view_may_box,
+    record_field_slot_containers, ref_val_may_be_field_slot, zst_field_boxed_container,
+    FieldRefUse, FnRefUses, PendingFieldSlotBorrow, RawFieldPtrUseKind, SafeFieldRefParams,
 };
 use super::{peel_unsize_pointee, target_is_dynamic, zst_key_of, BoxScanAcc, BoxedSet};
 use crate::analysis::heap::ZstKey;
@@ -266,6 +266,179 @@ impl<'a> BoxFuncScanner<'a> {
             | CastKind::Subtype
             | CastKind::DynUpcast { .. } => {}
         }
+    }
+
+    fn val_only_flows_to_fmt_placeholder(&mut self, start: ValueId) -> bool {
+        let table = self.env.table;
+        let func = self.env.func;
+        let interns = self.env.interns;
+        let uses = self.ref_uses.get_or_insert_with(|| FnRefUses::build(func));
+        let mut stack = vec![start];
+        let mut seen = BTreeSet::new();
+        let mut saw_placeholder = false;
+        while let Some(v) = stack.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            let Some(v_uses) = uses.val_uses.get(v.0 as usize) else {
+                return false;
+            };
+            for &site in v_uses {
+                match site {
+                    FieldRefUse::EdgeArg(param) => stack.push(param),
+                    FieldRefUse::Return | FieldRefUse::Escape => return false,
+                    FieldRefUse::Op(uop) => match &uop.kind {
+                        OpKind::Copy(u) | OpKind::Move(u) if *u == v => {
+                            let Some(r) = uop.result else { return false };
+                            stack.push(r);
+                        }
+                        OpKind::Drop {
+                            glue: mires_object::jir::semantic::DropGlue::None,
+                            ..
+                        } => {}
+                        OpKind::Cast {
+                            kind:
+                                CastKind::PtrToPtr
+                                | CastKind::PointerCoercion
+                                | CastKind::Subtype
+                                | CastKind::Transmute,
+                            v: u,
+                            to,
+                            ..
+                        } if *u == v
+                            && !target_is_dynamic(table, *to)
+                            && matches!(
+                                value::kind(table, table.peeled(*to)),
+                                Some(TypeKind::RawPointer { .. })
+                            ) =>
+                        {
+                            let Some(r) = uop.result else { return false };
+                            stack.push(r);
+                        }
+                        OpKind::Field { base, .. }
+                            if *base == v
+                                && func.ty(v).is_some_and(|t| {
+                                    matches!(
+                                        value::kind(table, table.peeled(t)),
+                                        Some(TypeKind::RawPointer { .. })
+                                    )
+                                })
+                                && uop.result.and_then(|r| func.ty(r)).is_some_and(|t| {
+                                    matches!(
+                                        value::kind(table, table.peeled(t)),
+                                        Some(TypeKind::RawPointer { .. })
+                                    )
+                                }) =>
+                        {
+                            let Some(r) = uop.result else { return false };
+                            stack.push(r);
+                        }
+                        OpKind::Aggregate { ty, .. }
+                            if matches!(
+                                value::kind(table, table.peeled(*ty)),
+                                Some(TypeKind::RawPointer { .. })
+                            ) =>
+                        {
+                            let Some(r) = uop.result else { return false };
+                            stack.push(r);
+                        }
+                        OpKind::Aggregate {
+                            ty,
+                            variant,
+                            fields,
+                            ..
+                        } => {
+                            let Some((value_idx, formatter_idx)) =
+                                is_named_core_fmt_placeholder(table, interns, *ty, *variant)
+                            else {
+                                return false;
+                            };
+                            if fields.get(value_idx) != Some(&v)
+                                || fields.get(formatter_idx) == Some(&v)
+                                || fields
+                                    .iter()
+                                    .enumerate()
+                                    .any(|(i, &f)| i != value_idx && f == v)
+                            {
+                                return false;
+                            }
+                            if !has_concrete_formatter_fn(
+                                func,
+                                table,
+                                interns,
+                                &self.val_defs,
+                                fields[formatter_idx],
+                            ) {
+                                return false;
+                            }
+                            saw_placeholder = true;
+                        }
+                        OpKind::Const(_)
+                        | OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::BorrowView { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Cast { .. }
+                        | OpKind::Call { .. }
+                        | OpKind::Intrinsic { .. }
+                        | OpKind::Host { .. }
+                        | OpKind::Drop { .. }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_)
+                        | OpKind::VtableEq { .. } => return false,
+                    },
+                }
+            }
+        }
+        saw_placeholder
+    }
+
+    /// Returns `true` iff `op` is a reference-to-ZST-pointer erasure (`&T -> NonNull<()>` or the
+    /// 2-step `NonNull::from_ref(x).cast::<()>()`) whose erased pointer flows **exclusively** into
+    /// `core::fmt::rt::ArgumentType::Placeholder { value, formatter }` with a concrete formatter
+    /// function (`FnDef` or `ConstTree::Global(Function)`).
+    ///
+    /// At runtime `lower/js/ptr/cast/emit.rs` unwraps `&T -> NonNull<()>` directly to bare `x`
+    /// without calling `__rt.box`, and `Argument::fmt` invokes `formatter(x, f)` passing `x`
+    /// straight through as `&T`. Any formatter that itself casts `&T -> *const T` (e.g.
+    /// `Pointer::fmt`) marks `T` directly when that formatter is scanned. Isolating verified
+    /// `Placeholder` erasures prevents unrelated `*const ()` observations (`ZstKey::Unit`) from
+    /// poisoning every formatted type into `boxed_defs`.
+    fn is_fmt_placeholder_only_zst_erasure(&mut self, op: &Op, cast: CastPtrOperands) -> bool {
+        let Some(res) = op.result else {
+            return false;
+        };
+        let table = self.env.table;
+        if table.is_zst(cast.from_pt)
+            || table.unsized_tail(cast.from_pt).is_some()
+            || !value::is_slot_pointee(table, cast.from_pt)
+        {
+            return false;
+        }
+        let is_zst_erasure_cast =
+            (cast.from_is_ref && !cast.to_is_ref && cast.to_pt.is_some_and(|tp| table.is_zst(tp)))
+                || self.zst_erasure.ref_casts.contains_key(&res)
+                || (self.zst_erasure.erased_inputs.contains(&cast.v)
+                    && cast.to_pt.is_some_and(|tp| table.is_zst(tp)));
+        if !is_zst_erasure_cast {
+            return false;
+        }
+        self.val_only_flows_to_fmt_placeholder(res)
     }
 
     fn zst_erasure_target_key(&self, op: &Op, cast: CastPtrOperands) -> Option<ZstKey> {
@@ -550,6 +723,9 @@ impl<'a> BoxFuncScanner<'a> {
             to_pt,
             to_is_ref,
         };
+        if self.is_fmt_placeholder_only_zst_erasure(op, cast) {
+            return;
+        }
         if let Some(zkey) = self.zst_erasure_target_key(op, cast) {
             self.acc.zst_erased_refs.entry(zkey).or_default().record(
                 table,
@@ -651,6 +827,9 @@ impl<'a> BoxFuncScanner<'a> {
             to_is_ref,
         };
         if *kind != CastKind::PointerExposeProvenance {
+            if self.is_fmt_placeholder_only_zst_erasure(op, cast) {
+                return;
+            }
             if let Some(zkey) = self.zst_erasure_target_key(op, cast) {
                 self.acc.zst_erased_refs.entry(zkey).or_default().record(
                     table,
@@ -913,11 +1092,9 @@ impl<'a> BoxFuncScanner<'a> {
         let func = self.env.func;
         let pod_flat = self.env.pod_flat;
         let raw_view_use_kind = op.result.map_or(RawFieldPtrUseKind::Escapes, |r| {
-            if func
-                .ty(r)
-                .and_then(|t| value::pointee_of(table, t))
-                .is_some_and(|pt| is_direct_slot_pointee(table, pt))
-            {
+            let pt_opt = func.ty(r).and_then(|t| value::pointee_of(table, t));
+            let is_direct = pt_opt.is_some_and(|pt| is_direct_slot_pointee(table, pt));
+            let direct_kind = if is_direct {
                 classify_raw_field_ptr_uses(
                     self.ref_uses.get_or_insert_with(|| FnRefUses::build(func)),
                     table,
@@ -927,9 +1104,32 @@ impl<'a> BoxFuncScanner<'a> {
                 )
             } else {
                 RawFieldPtrUseKind::Escapes
+            };
+            if direct_kind != RawFieldPtrUseKind::Escapes {
+                direct_kind
+            } else if pt_opt.is_some_and(|pt| {
+                !table.is_zst(pt)
+                    && value::is_slot_pointee(table, pt)
+                    && !table.crosses_transparent_union(pt)
+                    && table.unsized_tail(pt).is_none()
+            }) {
+                let uses = self.ref_uses.get_or_insert_with(|| FnRefUses::build(func));
+                match classify_same_block_raw_to_ref_view(
+                    uses,
+                    table,
+                    self.env.interns,
+                    r,
+                    block,
+                    op_idx,
+                ) {
+                    Some(reborrows) => RawFieldPtrUseKind::SameBlockSafeReborrow(reborrows),
+                    None => RawFieldPtrUseKind::Escapes,
+                }
+            } else {
+                RawFieldPtrUseKind::Escapes
             }
         });
-        let raw_view_in_place_only = raw_view_use_kind != RawFieldPtrUseKind::Escapes;
+        let raw_view_in_place_only = !matches!(raw_view_use_kind, RawFieldPtrUseKind::Escapes);
         if !self.env.is_drop_glue {
             if let Some((zkey, parent_ty)) = zst_field_boxed_container(func, table, root, path) {
                 self.acc
@@ -968,7 +1168,10 @@ impl<'a> BoxFuncScanner<'a> {
             self.acc.any_dyn_unref = true;
         }
         if !self.env.is_drop_glue {
-            if raw_view_use_kind != RawFieldPtrUseKind::SameBlockInPlace {
+            if !matches!(
+                raw_view_use_kind,
+                RawFieldPtrUseKind::SameBlockInPlace | RawFieldPtrUseKind::SameBlockSafeReborrow(_)
+            ) {
                 mark_raw_view_containers(
                     func,
                     table,
@@ -978,17 +1181,88 @@ impl<'a> BoxFuncScanner<'a> {
                     &mut self.acc.raw_field_projected,
                 );
             }
-            if !raw_view_in_place_only {
-                if let Some(fkey) = record_field_slot_containers(
-                    func,
-                    table,
-                    pod_flat,
-                    root,
-                    path,
-                    &mut self.acc.field_slot_containers,
-                ) {
-                    self.acc.ref_to_raw_slot_ptrs.insert(fkey);
+            match &raw_view_use_kind {
+                RawFieldPtrUseKind::Escapes => {
+                    if let Some(fkey) = record_field_slot_containers(
+                        func,
+                        table,
+                        pod_flat,
+                        root,
+                        path,
+                        &mut self.acc.field_slot_containers,
+                    ) {
+                        self.acc.ref_to_raw_slot_ptrs.insert(fkey);
+                    }
                 }
+                RawFieldPtrUseKind::SameBlockSafeReborrow(reborrows) => {
+                    // For a direct field-slot reborrow (e.g. `&*UnsafeCell::raw_get(&raw const
+                    // self.value)` on `RefCell<i32>`), mirror `scan_borrow_view`: do NOT mark
+                    // `ref_to_raw_slot_ptrs` or `raw_field_projected`, while still recording
+                    // `field_slot_containers` whenever any safe reborrow is not proven safe.
+                    if let Some((fkey, containers)) =
+                        field_slot_containers_of(func, table, root, path)
+                    {
+                        let uses = self.ref_uses.get_or_insert_with(|| FnRefUses::build(func));
+                        for &reborrow in reborrows {
+                            match &mut self.field_ref_mode {
+                                FieldRefSafetyMode::Resolved(safe_field_ref_params) => {
+                                    if !field_ref_stays_safe(
+                                        uses,
+                                        table,
+                                        self.env.interns,
+                                        reborrow,
+                                        *safe_field_ref_params,
+                                        false,
+                                    ) {
+                                        insert_field_slot_containers(
+                                            table,
+                                            pod_flat,
+                                            fkey,
+                                            containers,
+                                            &mut self.acc.field_slot_containers,
+                                        );
+                                        break;
+                                    }
+                                }
+                                FieldRefSafetyMode::CollectPending(pending) => {
+                                    match extract_field_ref_deps(
+                                        uses,
+                                        table,
+                                        self.env.interns,
+                                        reborrow,
+                                        false,
+                                    ) {
+                                        None => {
+                                            insert_field_slot_containers(
+                                                table,
+                                                pod_flat,
+                                                fkey,
+                                                containers,
+                                                &mut self.acc.field_slot_containers,
+                                            );
+                                            break;
+                                        }
+                                        Some(deps) if deps.is_empty() => {}
+                                        Some(deps) => {
+                                            let mut boxed_containers = BoxedSet::default();
+                                            for &c in &containers {
+                                                boxed_containers.record(table, pod_flat, c);
+                                            }
+                                            if !boxed_containers.is_empty() {
+                                                pending.push(PendingFieldSlotBorrow {
+                                                    key: fkey,
+                                                    containers: boxed_containers,
+                                                    deps,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                RawFieldPtrUseKind::InPlaceOnly | RawFieldPtrUseKind::SameBlockInPlace => {}
             }
         }
         if let Some(res) = op.result {
@@ -998,11 +1272,15 @@ impl<'a> BoxFuncScanner<'a> {
                         self.acc.any_dyn_unref = true;
                     }
                     if let Some(&zkey) = self.zst_erasure.ref_casts.get(&res) {
-                        self.acc
-                            .zst_erased_refs
-                            .entry(zkey)
-                            .or_default()
-                            .record(table, pod_flat, pt);
+                        if table.unsized_tail(pt).is_some()
+                            || !self.val_only_flows_to_fmt_placeholder(res)
+                        {
+                            self.acc
+                                .zst_erased_refs
+                                .entry(zkey)
+                                .or_default()
+                                .record(table, pod_flat, pt);
+                        }
                     } else if self.direct_copy_casts.contains(&res) {
                         self.acc.copy_one_boxed.record(table, pod_flat, pt);
                     } else if matches!(op.kind, OpKind::RawView { mutable: false, .. })
@@ -1312,6 +1590,233 @@ impl<'a> BoxFuncScanner<'a> {
             }
         }
     }
+}
+
+/// Recognizes `core::fmt::rt::ArgumentType::Placeholder { value, formatter, .. }` purely from
+/// `TypeTable` + `Interns` without relying on optional `TypeDescriptor::name`:
+/// - `variants` is `[Placeholder, Count]`,
+/// - `formatter` is a `FnPtr { sig }` whose return type `sig.output` is `core::result::Result`
+///   (`EnumBoundaryKind::Result`, set exclusively from rustc's `sym::Result` diagnostic item),
+/// - `ArgumentType.def.crate_id == result_def.crate_id`, proving `ArgumentType` lives in `core`
+///   identically across Monolithic and ThinLTO scans and failing closed on fake user-crate enums.
+fn is_named_core_fmt_placeholder(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    variant: u32,
+) -> Option<(usize, usize)> {
+    if variant != 0 {
+        return None;
+    }
+    let peeled = table.peeled(ty);
+    let desc = table.get(peeled)?;
+    let TypeKind::Adt {
+        def,
+        kind: mires_object::jir::types::AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if variants.len() != 2 {
+        return None;
+    }
+    let v0 = &variants[mires_object::jir::types::VariantIdx(0)];
+    let v1 = &variants[mires_object::jir::types::VariantIdx(1)];
+    if interns.str(v0.name) != Some("Placeholder") || interns.str(v1.name) != Some("Count") {
+        return None;
+    }
+    let mut value_idx = None;
+    let mut formatter_idx = None;
+    let mut formatter_sig = None;
+    for (idx, field) in v0.fields.iter().enumerate() {
+        match field.key {
+            mires_object::jir::types::FieldKey::Name(name)
+                if interns.str(name) == Some("value") =>
+            {
+                if !matches!(
+                    value::kind(table, table.peeled(field.ty)),
+                    Some(TypeKind::RawPointer { .. })
+                ) {
+                    return None;
+                }
+                value_idx = Some(idx);
+            }
+            mires_object::jir::types::FieldKey::Name(name)
+                if interns.str(name) == Some("formatter") =>
+            {
+                let Some(TypeKind::FnPtr { sig }) = value::kind(table, table.peeled(field.ty))
+                else {
+                    return None;
+                };
+                formatter_idx = Some(idx);
+                formatter_sig = Some(*sig);
+            }
+            mires_object::jir::types::FieldKey::Name(_)
+            | mires_object::jir::types::FieldKey::Index(_)
+            | mires_object::jir::types::FieldKey::Transparent => {
+                if !table.is_zst(field.ty) {
+                    return None;
+                }
+            }
+        }
+    }
+    let sig_desc = interns.sig(formatter_sig?)?;
+    let TypeKind::Adt {
+        def: out_def,
+        kind: mires_object::jir::types::AdtKind::Enum { meta: out_meta, .. },
+        ..
+    } = value::kind(table, table.peeled(sig_desc.output))?
+    else {
+        return None;
+    };
+    if out_meta.boundary_kind != mires_object::jir::types::EnumBoundaryKind::Result
+        || out_def.crate_id != def.crate_id
+    {
+        return None;
+    }
+    Some((value_idx?, formatter_idx?))
+}
+
+fn has_concrete_formatter_fn(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    val_defs: &[Option<&OpKind>],
+    mut v: ValueId,
+) -> bool {
+    for _ in 0..16 {
+        if let Some(ty) = func.ty(v) {
+            if matches!(
+                value::kind(table, table.peeled(ty)),
+                Some(TypeKind::FnDef {
+                    instance: Some(_),
+                    ..
+                })
+            ) {
+                return true;
+            }
+        }
+        let Some(def) = val_defs.get(v.0 as usize).copied().flatten() else {
+            return false;
+        };
+        match def {
+            OpKind::Copy(src) | OpKind::Move(src) => v = *src,
+            OpKind::CellLoad(cell) => {
+                let mut stored: Option<ValueId> = None;
+                let mut count = 0u32;
+                let mut has_view = false;
+                for blk in &func.blocks {
+                    for op in blk.all_ops() {
+                        match &op.kind {
+                            OpKind::CellStore { cell: c, v: val } if *c == *cell => {
+                                count = count.saturating_add(1);
+                                if stored.is_none() {
+                                    stored = Some(*val);
+                                }
+                            }
+                            OpKind::BorrowView {
+                                root: Root::Cell(c),
+                                ..
+                            }
+                            | OpKind::RawView {
+                                root: Root::Cell(c),
+                                ..
+                            } if *c == *cell => {
+                                has_view = true;
+                            }
+                            OpKind::Const(_)
+                            | OpKind::Copy(_)
+                            | OpKind::Move(_)
+                            | OpKind::Aggregate { .. }
+                            | OpKind::Repeat { .. }
+                            | OpKind::Field { .. }
+                            | OpKind::SetField { .. }
+                            | OpKind::Discriminant(_)
+                            | OpKind::SetDiscriminant { .. }
+                            | OpKind::CellAlloc(_)
+                            | OpKind::CellLoad(_)
+                            | OpKind::CellStore { .. }
+                            | OpKind::BorrowView { .. }
+                            | OpKind::RawView { .. }
+                            | OpKind::SliceView { .. }
+                            | OpKind::Deref(_)
+                            | OpKind::StoreThrough { .. }
+                            | OpKind::Binary { .. }
+                            | OpKind::Unary { .. }
+                            | OpKind::Cast { .. }
+                            | OpKind::Call { .. }
+                            | OpKind::Intrinsic { .. }
+                            | OpKind::Host { .. }
+                            | OpKind::Drop { .. }
+                            | OpKind::Assert { .. }
+                            | OpKind::SpillRead(_)
+                            | OpKind::SpillWrite { .. }
+                            | OpKind::NativeMap(_)
+                            | OpKind::VtableEq { .. } => {}
+                        }
+                    }
+                }
+                if count != 1 || has_view {
+                    return false;
+                }
+                let Some(src) = stored else {
+                    return false;
+                };
+                v = src;
+            }
+            OpKind::Cast {
+                kind:
+                    CastKind::Transmute
+                    | CastKind::PointerCoercion
+                    | CastKind::FnPtrToPtr
+                    | CastKind::PtrToPtr
+                    | CastKind::Subtype,
+                v: src,
+                ..
+            } => v = *src,
+            OpKind::Intrinsic { name, args, .. }
+                if args.len() == 1
+                    && matches!(
+                        interns.str(*name),
+                        Some("transmute" | "transmute_unchecked")
+                    ) =>
+            {
+                v = args[0];
+            }
+            OpKind::Const(ConstTree::Global {
+                target: GlobalReference::Function(_),
+                offset: 0,
+            }) => return true,
+            OpKind::Const(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Call { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => return false,
+        }
+    }
+    false
 }
 
 /// Raw slice/array-to-element decay (`*const [T] -> *const T`, `*const [T; N] -> *const T`)

@@ -501,6 +501,27 @@ impl<'a> ThinLtoMissRunner<'a> {
         if !run_native {
             return ReprOutcome::default();
         }
+        // Mirror `monolithic.rs`: promote pure `js_once` initializers and devirtualize immutable /
+        // `const LocalKey` `fn`-pointer indirect calls BEFORE `plan::native_types::plan_and_commit`
+        // (`rc_cell::plan_and_commit`), so `RefCell` guards spanning `thread_local!` reads see
+        // direct callees instead of opaque `RCallee::Indirect` calls.
+        let pre_sym_touched =
+            if self.opts.is_optimized() && strategy.runs_whole_program(B1Step::DeadStaticOnce) {
+                crate::profile::time("thin_lto.b1_pre_repr_promote_symbol_once", || {
+                    crate::opt::dead_static_once::promote_pure_symbol_once(
+                        self.table,
+                        &mut work.built_funcs,
+                        &self.live,
+                        self.opts,
+                        &work.item_index,
+                    )
+                })
+            } else {
+                BTreeSet::new()
+            };
+        if !pre_sym_touched.is_empty() {
+            self.stats.dce_items.extend(pre_sym_touched.iter().cloned());
+        }
         let repr_live = crate::analysis::heap::filter_live_for_repr(
             self.table,
             &work.built_funcs,
@@ -513,7 +534,7 @@ impl<'a> ThinLtoMissRunner<'a> {
             drop_glue: &work.drop_glue_index,
             heap: &work.eff_heap.snapshot.heap,
         };
-        let outcome = crate::profile::time("thin_lto.b1_native_types", || {
+        let mut outcome = crate::profile::time("thin_lto.b1_native_types", || {
             crate::plan::native_types::plan_and_commit(
                 self.table,
                 &work.built_funcs,
@@ -521,6 +542,9 @@ impl<'a> ThinLtoMissRunner<'a> {
                 &repr_cx,
             )
         });
+        if !pre_sym_touched.is_empty() {
+            outcome.touched.extend(pre_sym_touched);
+        }
         for (name, ssa_func) in &outcome.ssa_bodies {
             work.built_funcs.insert(name.clone(), Ok(ssa_func.clone()));
         }

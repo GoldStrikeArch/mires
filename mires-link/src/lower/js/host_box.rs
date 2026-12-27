@@ -559,9 +559,89 @@ fn box_drop_callback(cx: &JsCx<'_>, val_ty: TypeId) -> Res<Option<Expr>> {
     )))
 }
 
-/// Lowers `mires.host.boxref(cell, closure)` and `mires.host.boxmut(cell, closure)` to
-/// `__rt.box_ref(cell, ($c) => body(env, ref_of_c))` / `__rt.box_mut(...)`.
-fn lower_box_borrow(cx: &mut JsCx<'_>, kind: BoxBorrowKind, args: &[ValueId]) -> Res<Expr> {
+struct BorrowClosureDrop {
+    glue: String,
+    /// `true` when the closure body takes `env` by value (`FnOnce`), so calling the body itself
+    /// drops `env` (meaning `glue` runs ONLY when borrow validation throws before invoking).
+    /// `false` when the closure body takes `&env`/`&mut env` (`Fn`/`FnMut`), so `glue` must run
+    /// on both validation failure and after the body completes or unwinds.
+    drops_self_on_call: bool,
+}
+
+fn borrow_closure_drop(cx: &JsCx<'_>, closure: ValueId) -> Res<Option<BorrowClosureDrop>> {
+    let closure_ty = cx.ty_of(closure)?;
+    if !super::host::needs_observable_drop(cx, closure_ty) {
+        return Ok(None);
+    }
+    let peeled = cx.table.peeled(closure_ty);
+    let Some(glue) = cx
+        .plans
+        .drop_glue
+        .get(&closure_ty)
+        .or_else(|| cx.plans.drop_glue.get(&peeled))
+    else {
+        return Err(decline(
+            OpClass::Host,
+            "`mires.host.boxref`/`boxmut` closure needs dropping, and this program has no drop \
+             glue item for its type",
+        ));
+    };
+    if super::host::is_known_noop_drop_glue(cx, glue) {
+        return Ok(None);
+    }
+    let drops_self_on_call = match value::kind(cx.table, peeled) {
+        Some(TypeKind::Closure { def, .. }) => {
+            let item = ItemId {
+                definition: *def,
+                instantiation: peeled.0,
+            };
+            cx.plans
+                .items
+                .get(&item)
+                .and_then(|entry| entry.arguments.first().copied())
+                .is_some_and(|env_param_ty| {
+                    !matches!(
+                        value::kind(cx.table, cx.table.peeled(env_param_ty)),
+                        Some(TypeKind::Reference { .. })
+                    )
+                })
+        }
+        _ => false,
+    };
+    Ok(Some(BorrowClosureDrop {
+        glue: glue.clone(),
+        drops_self_on_call,
+    }))
+}
+
+fn build_borrow_drop_call(cx: &JsCx<'_>, closure_ty: TypeId, glue: &str, env_expr: Expr) -> Expr {
+    if cx.table.is_zst(closure_ty) {
+        return jsast::call(jsast::id(glue), vec![jsast::undefined()]);
+    }
+    let arg = if cx.table.is_indirect(closure_ty) {
+        env_expr
+    } else {
+        ptr::slot(jsast::array(vec![env_expr]), jsast::num(0))
+    };
+    jsast::call(jsast::id(glue), vec![arg])
+}
+
+struct PreparedBoxBorrow {
+    inner_ty: TypeId,
+    closure_ty: TypeId,
+    cell_expr: Expr,
+    setup: Option<Expr>,
+    callee: Box<Expr>,
+    call_args: Vec<jsast::ArgOrElem>,
+    env_expr: Option<Expr>,
+    drop_info: Option<BorrowClosureDrop>,
+}
+
+fn prepare_box_borrow(
+    cx: &mut JsCx<'_>,
+    kind: BoxBorrowKind,
+    args: &[ValueId],
+) -> Res<PreparedBoxBorrow> {
     let [cell, closure] = args else {
         return Err(decline(
             OpClass::Host,
@@ -570,14 +650,15 @@ fn lower_box_borrow(cx: &mut JsCx<'_>, kind: BoxBorrowKind, args: &[ValueId]) ->
     };
     let inner_ty = box_inner_ty(cx, kind, *cell, *closure)?;
     let cell_expr = cx.expr_of(*cell)?;
-    let closure_peeled = cx.table.peeled(cx.ty_of(*closure)?);
+    let closure_ty = cx.ty_of(*closure)?;
+    let closure_peeled = cx.table.peeled(closure_ty);
     let is_closure = matches!(
         value::kind(cx.table, closure_peeled),
         Some(TypeKind::Closure { .. })
     );
     // Internal Rust `&T` / `&mut T` borrow: never apply JS boundary string conversions.
     let (setup, _arrow, call) = super::host::closure_thunk_with(cx, *closure, false, false)?;
-    let Expr::Call(callee, mut call_args) = call else {
+    let Expr::Call(callee, call_args) = call else {
         return Err(decline(
             OpClass::Host,
             format!("`{kind}` closure thunk did not produce a direct call"),
@@ -591,16 +672,234 @@ fn lower_box_borrow(cx: &mut JsCx<'_>, kind: BoxBorrowKind, args: &[ValueId]) ->
             format!("`{kind}` closure must take exactly one reference argument"),
         ));
     }
-    // Fast path for non-reentrant shared borrows (`HostIntrinsic::BoxRef`): when the direct
-    // closure/fn callee is proven read-only (`cx.plans.readonly_callees`), it makes no heap
-    // writes, no host/HostBox calls, and cannot re-enter `box_mut`/`box_take`/`box_drop` or
-    // observe `cell.$b`. Inline the exact validity check (`c && typeof c.$b === "number" &&
-    // c.$b >= 0`) and call `callee(env?, ref_of_cell)` directly — zero arrow allocation, zero
-    // `try/finally`, zero `__rt.box_ref` overhead, while delegating invalid/taken/mut-borrowed
-    // handles to `__rt.box_val(c)` for bit-identical error types and messages.
+    let env_expr = if is_closure {
+        call_args
+            .first()
+            .and_then(jsast::ArgOrElem::as_value)
+            .cloned()
+    } else {
+        None
+    };
+    let drop_info = borrow_closure_drop(cx, *closure)?;
+    Ok(PreparedBoxBorrow {
+        inner_ty,
+        closure_ty,
+        cell_expr,
+        setup,
+        callee,
+        call_args,
+        env_expr,
+        drop_info,
+    })
+}
+
+fn ref_of_box_cell(cx: &JsCx<'_>, inner_ty: TypeId, cell: Expr) -> Expr {
+    if cx.table.is_zst(inner_ty) {
+        jsast::undefined()
+    } else if cx.table.is_indirect(inner_ty) {
+        ptr::prop(cell, PtrProp::BoxVal)
+    } else {
+        ptr::slot(cell, jsast::string(PtrProp::BoxVal.as_str()))
+    }
+}
+
+fn lower_readonly_shared_borrow(cx: &mut JsCx<'_>, mut prep: PreparedBoxBorrow) -> Expr {
+    let mut seq_steps: Vec<Expr> = Vec::new();
+    if let Some(setup_expr) = prep.setup {
+        seq_steps.push(setup_expr);
+    }
+    let c_expr = match prep.cell_expr {
+        Expr::Ident(_) => prep.cell_expr,
+        other => {
+            let c_tmp = cx.alloc_temp();
+            seq_steps.push(jsast::assign(jsast::AssignTarget::ident(&c_tmp), other));
+            jsast::id(c_tmp)
+        }
+    };
+    let borrow_prop = ptr::prop(c_expr.clone(), PtrProp::Buf);
+    let valid_cell = jsast::binary(
+        BinOp::And,
+        c_expr.clone(),
+        jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(jsast::UnOp::TypeOf, borrow_prop.clone()),
+                jsast::string("number"),
+            ),
+            jsast::binary(BinOp::Ge, borrow_prop, jsast::num(0.0)),
+        ),
+    );
+    let err_call = jsast::rt_call(ShimHelper::BoxVal.name(), vec![c_expr.clone()]);
+    let validated_ref = if cx.table.is_zst(prep.inner_ty) {
+        jsast::cond(
+            valid_cell,
+            jsast::undefined(),
+            jsast::seq(vec![err_call, jsast::undefined()]),
+        )
+    } else if cx.table.is_indirect(prep.inner_ty) {
+        jsast::cond(valid_cell, ptr::prop(c_expr, PtrProp::BoxVal), err_call)
+    } else {
+        jsast::cond(
+            valid_cell,
+            ptr::slot(c_expr, jsast::string(PtrProp::BoxVal.as_str())),
+            err_call,
+        )
+    };
+    if let Some(last) = prep.call_args.last_mut() {
+        *last = jsast::ArgOrElem::Value(validated_ref);
+    }
+    super::ptr::sequenced_vec(seq_steps, Expr::Call(prep.callee, prep.call_args))
+}
+
+fn emit_inline_borrow_stmts(
+    cx: &mut JsCx<'_>,
+    kind: BoxBorrowKind,
+    mut prep: PreparedBoxBorrow,
+    want_result: bool,
+) -> (Vec<jsast::Stmt>, Option<Expr>) {
+    let mut stmts: Vec<jsast::Stmt> = Vec::new();
+    if let Some(setup_expr) = prep.setup {
+        stmts.push(jsast::expr_stmt(setup_expr));
+    }
+    let c_expr = match prep.cell_expr {
+        Expr::Ident(_) => prep.cell_expr,
+        other => {
+            let c_tmp = cx.alloc_temp();
+            stmts.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident(&c_tmp),
+                other,
+            ));
+            jsast::id(c_tmp)
+        }
+    };
+    let borrow_prop = ptr::prop(c_expr.clone(), PtrProp::Buf);
+    let state_bad = match kind {
+        BoxBorrowKind::Shared => jsast::binary(BinOp::Lt, borrow_prop.clone(), jsast::num(0.0)),
+        BoxBorrowKind::Mutable => {
+            jsast::binary(BinOp::StrictNe, borrow_prop.clone(), jsast::num(0.0))
+        }
+    };
+    let invalid_cell = jsast::binary(
+        BinOp::Or,
+        jsast::not(c_expr.clone()),
+        jsast::binary(
+            BinOp::Or,
+            jsast::binary(
+                BinOp::StrictNe,
+                jsast::unary(jsast::UnOp::TypeOf, borrow_prop),
+                jsast::string("number"),
+            ),
+            state_bad,
+        ),
+    );
+    let mut err_body = Vec::new();
+    if let Some(ref drop_info) = prep.drop_info {
+        let env = prep.env_expr.clone().unwrap_or_else(jsast::undefined);
+        err_body.push(jsast::expr_stmt(build_borrow_drop_call(
+            cx,
+            prep.closure_ty,
+            &drop_info.glue,
+            env,
+        )));
+    }
+    // Delegate error construction to the runtime shim so invalid/taken/borrow-conflict
+    // exceptions keep bit-identical Error/TypeError types and messages without duplicating
+    // error strings at every call site.
+    let err_call = match kind {
+        BoxBorrowKind::Shared => jsast::rt_call(ShimHelper::BoxVal.name(), vec![c_expr.clone()]),
+        BoxBorrowKind::Mutable => jsast::rt_call(
+            ShimHelper::BoxMut.name(),
+            vec![c_expr.clone(), jsast::undefined()],
+        ),
+    };
+    err_body.push(jsast::expr_stmt(err_call));
+    stmts.push(jsast::if_(invalid_cell, err_body));
+
+    let acquire_stmt = match kind {
+        BoxBorrowKind::Shared => jsast::expr_stmt(jsast::compound_assign(
+            jsast::CompoundOp::Add,
+            jsast::AssignTarget::member(c_expr.clone(), PtrProp::Buf.as_str()),
+            jsast::num(1.0),
+        )),
+        BoxBorrowKind::Mutable => jsast::assign_stmt(
+            jsast::AssignTarget::member(c_expr.clone(), PtrProp::Buf.as_str()),
+            jsast::num(-1.0),
+        ),
+    };
+    let release_stmt = match kind {
+        BoxBorrowKind::Shared => jsast::expr_stmt(jsast::compound_assign(
+            jsast::CompoundOp::Sub,
+            jsast::AssignTarget::member(c_expr.clone(), PtrProp::Buf.as_str()),
+            jsast::num(1.0),
+        )),
+        BoxBorrowKind::Mutable => jsast::assign_stmt(
+            jsast::AssignTarget::member(c_expr.clone(), PtrProp::Buf.as_str()),
+            jsast::num(0.0),
+        ),
+    };
+    stmts.push(acquire_stmt);
+
+    let ref_of_cell = ref_of_box_cell(cx, prep.inner_ty, c_expr);
+    if let Some(last) = prep.call_args.last_mut() {
+        *last = jsast::ArgOrElem::Value(ref_of_cell);
+    }
+    let call_expr = Expr::Call(prep.callee, prep.call_args);
+
+    let post_drop_stmt = prep
+        .drop_info
+        .as_ref()
+        .filter(|info| !info.drops_self_on_call)
+        .map(|info| {
+            let env = prep.env_expr.clone().unwrap_or_else(jsast::undefined);
+            jsast::expr_stmt(build_borrow_drop_call(cx, prep.closure_ty, &info.glue, env))
+        });
+
+    let catch_binding = "$be".to_owned();
+    let mut catch_handler = vec![release_stmt.clone()];
+    if let Some(ref drop_stmt) = post_drop_stmt {
+        catch_handler.push(drop_stmt.clone());
+    }
+    catch_handler.push(jsast::throw(jsast::id(catch_binding.clone())));
+
+    let (try_body, result_expr) = if want_result {
+        let res_tmp = cx.alloc_temp();
+        (
+            vec![jsast::assign_stmt(
+                jsast::AssignTarget::ident(&res_tmp),
+                call_expr,
+            )],
+            Some(jsast::id(res_tmp)),
+        )
+    } else {
+        (vec![jsast::expr_stmt(call_expr)], None)
+    };
+    stmts.push(jsast::Stmt::TryCatch {
+        body: try_body,
+        binding: catch_binding,
+        handler: catch_handler,
+    });
+    stmts.push(release_stmt);
+    if let Some(drop_stmt) = post_drop_stmt {
+        stmts.push(drop_stmt);
+    }
+    (stmts, result_expr)
+}
+
+/// Lowers `mires.host.boxref` / `mires.host.boxmut` in statement position without allocating a
+/// throwaway JS arrow closure: readonly shared borrows inline the validity check directly;
+/// general shared and mutable borrows emit an inline `try { ... } catch { restore; throw; }`.
+pub(super) fn lower_borrow_stmt(
+    cx: &mut JsCx<'_>,
+    op: &Op,
+    kind: BoxBorrowKind,
+    args: &[ValueId],
+) -> Res<super::call::Lowered> {
+    let prep = prepare_box_borrow(cx, kind, args)?;
     let is_readonly_shared = kind == BoxBorrowKind::Shared
+        && prep.drop_info.is_none()
         && matches!(
-            callee.as_ref(),
+            prep.callee.as_ref(),
             Expr::Ident(name)
                 if cx
                     .plans
@@ -608,82 +907,70 @@ fn lower_box_borrow(cx: &mut JsCx<'_>, kind: BoxBorrowKind, args: &[ValueId]) ->
                     .is_some_and(|ro| ro.contains(name.as_str()))
         );
     if is_readonly_shared {
-        let mut seq_steps: Vec<Expr> = Vec::new();
-        if let Some(setup_expr) = setup {
-            seq_steps.push(setup_expr);
-        }
-        let c_expr = match cell_expr {
-            Expr::Ident(_) => cell_expr,
-            other => {
-                let c_tmp = cx.alloc_temp();
-                seq_steps.push(jsast::assign(jsast::AssignTarget::ident(&c_tmp), other));
-                jsast::id(c_tmp)
-            }
-        };
-        let borrow_prop = ptr::prop(c_expr.clone(), PtrProp::Buf);
-        let valid_cell = jsast::binary(
-            BinOp::And,
-            c_expr.clone(),
-            jsast::binary(
-                BinOp::And,
-                jsast::binary(
-                    BinOp::StrictEq,
-                    jsast::unary(jsast::UnOp::TypeOf, borrow_prop.clone()),
-                    jsast::string("number"),
-                ),
-                jsast::binary(BinOp::Ge, borrow_prop, jsast::num(0.0)),
-            ),
+        return Ok(super::call::Lowered::value(lower_readonly_shared_borrow(
+            cx, prep,
+        )));
+    }
+    let want_result = op.result.is_some();
+    let (stmts, res) = emit_inline_borrow_stmts(cx, kind, prep, want_result);
+    Ok(match res {
+        Some(expr) => super::call::Lowered::Value(stmts, expr),
+        None => super::call::Lowered::Done(stmts),
+    })
+}
+
+/// Lowers `mires.host.boxref(cell, closure)` and `mires.host.boxmut(cell, closure)` in
+/// expression position.
+fn lower_box_borrow(cx: &mut JsCx<'_>, kind: BoxBorrowKind, args: &[ValueId]) -> Res<Expr> {
+    let mut prep = prepare_box_borrow(cx, kind, args)?;
+    // Fast path for non-reentrant shared borrows (`HostIntrinsic::BoxRef`): when the direct
+    // closure/fn callee is proven read-only (`cx.plans.readonly_callees`) and needs no drop, it
+    // makes no heap writes, no host/HostBox calls, and cannot re-enter `box_mut`/`box_take`/
+    // `box_drop` or observe `cell.$b`. Inline the exact validity check (`c && typeof c.$b ===
+    // "number" && c.$b >= 0`) and call `callee(env?, ref_of_cell)` directly — zero arrow
+    // allocation, zero `try/catch`, zero `__rt.box_ref` overhead, while delegating invalid/taken/
+    // mut-borrowed handles to `__rt.box_val(c)` for bit-identical error types and messages.
+    let is_readonly_shared = kind == BoxBorrowKind::Shared
+        && prep.drop_info.is_none()
+        && matches!(
+            prep.callee.as_ref(),
+            Expr::Ident(name)
+                if cx
+                    .plans
+                    .readonly_callees
+                    .is_some_and(|ro| ro.contains(name.as_str()))
         );
-        let err_call = jsast::rt_call(ShimHelper::BoxVal.name(), vec![c_expr.clone()]);
-        let validated_ref = if cx.table.is_zst(inner_ty) {
-            jsast::cond(
-                valid_cell,
-                jsast::undefined(),
-                jsast::seq(vec![err_call, jsast::undefined()]),
-            )
-        } else if cx.table.is_indirect(inner_ty) {
-            jsast::cond(valid_cell, ptr::prop(c_expr, PtrProp::BoxVal), err_call)
-        } else {
-            jsast::cond(
-                valid_cell,
-                ptr::slot(c_expr, jsast::string(PtrProp::BoxVal.as_str())),
-                err_call,
-            )
-        };
-        if let Some(last) = call_args.last_mut() {
-            *last = jsast::ArgOrElem::Value(validated_ref);
-        }
-        return Ok(super::ptr::sequenced_vec(
-            seq_steps,
-            Expr::Call(callee, call_args),
+    if is_readonly_shared {
+        return Ok(lower_readonly_shared_borrow(cx, prep));
+    }
+    if prep.drop_info.is_some() {
+        let (mut stmts, res) = emit_inline_borrow_stmts(cx, kind, prep, true);
+        stmts.push(jsast::ret(res.unwrap_or_else(jsast::undefined)));
+        return Ok(jsast::call(
+            jsast::arrow_block(Vec::new(), stmts),
+            Vec::new(),
         ));
     }
 
     let cell_param = if matches!(
-        call_args.first(),
+        prep.call_args.first(),
         Some(jsast::ArgOrElem::Value(Expr::Ident(name))) if name == "$c"
     ) {
         "$bc"
     } else {
         "$c"
     };
-    let ref_of_cell = if cx.table.is_zst(inner_ty) {
-        jsast::undefined()
-    } else if cx.table.is_indirect(inner_ty) {
-        ptr::prop(jsast::id(cell_param), PtrProp::BoxVal)
-    } else {
-        ptr::slot(
-            jsast::id(cell_param),
-            jsast::string(PtrProp::BoxVal.as_str()),
-        )
-    };
-    if let Some(last) = call_args.last_mut() {
+    let ref_of_cell = ref_of_box_cell(cx, prep.inner_ty, jsast::id(cell_param));
+    if let Some(last) = prep.call_args.last_mut() {
         *last = jsast::ArgOrElem::Value(ref_of_cell);
     }
-    let callback = jsast::arrow(vec![cell_param.to_owned()], Expr::Call(callee, call_args));
+    let callback = jsast::arrow(
+        vec![cell_param.to_owned()],
+        Expr::Call(prep.callee, prep.call_args),
+    );
     Ok(super::ptr::sequenced(
-        setup,
-        jsast::rt_call(kind.shim_helper().name(), vec![cell_expr, callback]),
+        prep.setup,
+        jsast::rt_call(kind.shim_helper().name(), vec![prep.cell_expr, callback]),
     ))
 }
 
@@ -3909,6 +4196,245 @@ console.log("RAW_TO_FROM_JS_OK");
                 &plain_plans,
             )
             .0
+        );
+    }
+
+    #[test]
+    fn inline_borrow_stmt_eliminates_arrow_and_preserves_fnonce_vs_fn_drops_in_node() {
+        let mut interns = build_interns();
+        // Register a droppable `FnOnce` closure (takes env by value) and a droppable `Fn` closure
+        // (takes `&env` by reference), both with observable drop glue.
+        const DROP_ONCE_CL: TypeId = TypeId(170);
+        const DROP_FN_CL: TypeId = TypeId(171);
+        const REF_DROP_FN_CL: TypeId = TypeId(172);
+        interns.intern_type(base_desc(
+            DROP_ONCE_CL,
+            TypeKind::Closure {
+                def: def(500),
+                upvars: vec![INDIRECT_DROP],
+                fn_pointer_shim: None,
+            },
+            true,
+            true,
+            false,
+        ));
+        interns.intern_type(base_desc(
+            DROP_FN_CL,
+            TypeKind::Closure {
+                def: def(501),
+                upvars: vec![INDIRECT_DROP],
+                fn_pointer_shim: None,
+            },
+            true,
+            true,
+            false,
+        ));
+        interns.intern_type(base_desc(
+            REF_DROP_FN_CL,
+            TypeKind::Reference {
+                pointee: DROP_FN_CL,
+                mutable: false,
+            },
+            false,
+            false,
+            false,
+        ));
+
+        let mut items = ItemIndex::new();
+        // `FnOnce`: `arguments[0] == DROP_ONCE_CL` (owned env -> callee drops env on call).
+        items.insert(
+            ItemId {
+                definition: def(500),
+                instantiation: DROP_ONCE_CL.0,
+            },
+            ItemEntry {
+                name: "cl_once".to_owned(),
+                params: Some(2),
+                result: Some(I32),
+                arguments: vec![DROP_ONCE_CL, TUPLE_REF_I32],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        // `Fn`: `arguments[0] == &DROP_FN_CL` (borrowed env -> caller drops env after call/catch).
+        items.insert(
+            ItemId {
+                definition: def(501),
+                instantiation: DROP_FN_CL.0,
+            },
+            ItemEntry {
+                name: "cl_fn".to_owned(),
+                params: Some(2),
+                result: Some(I32),
+                arguments: vec![REF_DROP_FN_CL, TUPLE_REF_I32],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let mut glue = DropGlueIndex::new();
+        glue.insert(DROP_ONCE_CL, "drop_once_env".to_owned());
+        glue.insert(DROP_FN_CL, "drop_fn_env".to_owned());
+
+        let lower_stmt =
+            |interns: &mut Interns, marker: &str, box_ty: TypeId, cl_ty: TypeId| -> String {
+                let section = interns.intern_str(&format!("mires.host.{marker}"));
+                let sym = interns.intern_str(&format!("host_{marker}"));
+                let mut b = FuncBuilder::new(
+                    item(950),
+                    Signature {
+                        arguments: vec![box_ty, cl_ty],
+                        result: I32,
+                        abi: AbiSignature {
+                            parameters: 2,
+                            spread: None,
+                            caller_location: false,
+                            inline: InlineHint::None,
+                        },
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let p_cell = b.param(box_ty, NO_ORIGIN);
+                let p_cl = b.param(cl_ty, NO_ORIGIN);
+                let call_res = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: mires_jir_ssa::repr::RCallee::Direct {
+                            item: item(951),
+                            link_name: sym,
+                        },
+                        args: vec![p_cell, p_cl],
+                        semantic: CallSemantic::Host(HostPayload::Marker {
+                            section,
+                            def: def(951),
+                            helpers: Vec::new(),
+                        }),
+                        track_caller: CallerLocation::None,
+                    },
+                    I32,
+                    NO_ORIGIN,
+                );
+                b.terminate(e, RTerm::Return(Some(call_res)));
+                let func = b.finish();
+                let mut plan = Plan::default();
+                plan.names.insert(p_cell, "cell".to_owned());
+                plan.names.insert(p_cl, "env".to_owned());
+                plan.names.insert(call_res, "res".to_owned());
+                let opts = Opts::default().with_optimized();
+                let summary = empty_summary();
+                let plans = WholeProgramPlans {
+                    items: &items,
+                    drop_glue: &glue,
+                    ..WholeProgramPlans::default()
+                };
+                let mut cx = JsCx::for_test(
+                    &func,
+                    &plan,
+                    &interns.types,
+                    interns,
+                    &opts,
+                    &summary,
+                    TestLowerConfig {
+                        plans: &plans,
+                        ..TestLowerConfig::default()
+                    },
+                );
+                let op = &func.blocks[e].plain_ops[0];
+                let lowered = crate::lower::js::host::lower_call_lowered(&mut cx, op)
+                    .expect("lower_call_lowered must succeed");
+                match lowered {
+                    crate::lower::js::call::Lowered::Value(mut stmts, expr) => {
+                        stmts.push(jsast::ret(expr));
+                        jsast::stmt_to_string(&jsast::function(
+                            "run",
+                            vec!["cell".to_owned(), "env".to_owned()],
+                            stmts,
+                        ))
+                    }
+                    _ => panic!("expected Lowered::Value for boxref/boxmut"),
+                }
+            };
+
+        let js_ref_once = lower_stmt(&mut interns, "boxref", BOX_I32, DROP_ONCE_CL);
+        let js_mut_fn = lower_stmt(&mut interns, "boxmut", BOX_I32, DROP_FN_CL);
+
+        for (label, js) in [("boxref_once", &js_ref_once), ("boxmut_fn", &js_mut_fn)] {
+            assert!(
+                !js.contains("=>"),
+                "{label} must lower inline without allocating a JS arrow closure:\n{js}"
+            );
+            assert!(
+                js.contains("try {") && js.contains("catch ("),
+                "{label} must emit inline try/catch borrow guard:\n{js}"
+            );
+        }
+        assert!(
+            js_ref_once.contains("drop_once_env") && js_mut_fn.contains("drop_fn_env"),
+            "droppable closures must emit drop glue on error/exit:\nref:\n{js_ref_once}\nmut:\n{js_mut_fn}"
+        );
+
+        let program = format!(
+            "{RUNTIME}\n\
+             let drops = [];\n\
+             function drop_once_env(e) {{ drops.push('once:' + e.tag); }}\n\
+             function drop_fn_env(e) {{ drops.push('fn:' + e.tag); }}\n\
+             function cl_once(env, r) {{\n\
+               try {{\n\
+                 if (env.throwNow) throw new Error('once_boom');\n\
+                 return r.$b[r.$o] + env.delta;\n\
+               }} finally {{\n\
+                 drop_once_env(env);\n\
+               }}\n\
+             }}\n\
+             function cl_fn(env, r) {{\n\
+               if (env.throwNow) throw new Error('fn_boom');\n\
+               r.$b[r.$o] += env.delta;\n\
+               return r.$b[r.$o];\n\
+             }}\n\
+             const run_ref_once = ({js_ref_once_fn});\n\
+             const run_mut_fn = ({js_mut_fn_fn});\n\
+             const box = __rt.box_new(10);\n\
+             // 1. Valid FnOnce shared borrow: callee drops env exactly once, $b restored to 0.\n\
+             if (run_ref_once(box, {{ tag: 'ok1', delta: 5 }}) !== 15) throw new Error('bad ref result');\n\
+             if (box.$b !== 0) throw new Error('box.$b not restored');\n\
+             // 2. Unwind inside FnOnce shared borrow: callee drops env once, $b restored to 0.\n\
+             let caught = false;\n\
+             try {{ run_ref_once(box, {{ tag: 'err1', throwNow: true }}); }} catch (e) {{ caught = e.message === 'once_boom'; }}\n\
+             if (!caught || box.$b !== 0) throw new Error('unwind ref failed');\n\
+             // 3. Valid Fn mut borrow: mutates box to 20, caller drops env once, $b restored to 0.\n\
+             if (run_mut_fn(box, {{ tag: 'ok2', delta: 10 }}) !== 20) throw new Error('bad mut result');\n\
+             if (box.$b !== 0 || box.$v !== 20) throw new Error('box mut failed');\n\
+             // 4. Unwind inside Fn mut borrow: caller drops env once, $b restored to 0.\n\
+             caught = false;\n\
+             try {{ run_mut_fn(box, {{ tag: 'err2', throwNow: true }}); }} catch (e) {{ caught = e.message === 'fn_boom'; }}\n\
+             if (!caught || box.$b !== 0) throw new Error('unwind mut failed');\n\
+             // 5. Validation failure (already mutably borrowed): drops FnOnce env before throwing.\n\
+             box.$b = -1;\n\
+             caught = false;\n\
+             try {{ run_ref_once(box, {{ tag: 'fail_once' }}); }} catch (e) {{ caught = true; }}\n\
+             if (!caught || box.$b !== -1) throw new Error('reentrant ref did not fail cleanly');\n\
+             caught = false;\n\
+             try {{ run_mut_fn(box, {{ tag: 'fail_fn' }}); }} catch (e) {{ caught = true; }}\n\
+             if (!caught || box.$b !== -1) throw new Error('reentrant mut did not fail cleanly');\n\
+             console.log(drops.join(','));\n",
+            js_ref_once_fn = js_ref_once.replacen("function run(", "function(", 1),
+            js_mut_fn_fn = js_mut_fn.replacen("function run(", "function(", 1),
+        );
+        let out = test_node::run(Node::Stdin(&program)).expect("node execution must succeed");
+        assert!(
+            out.status.success(),
+            "node failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "once:ok1,once:err1,fn:ok2,fn:err2,once:fail_once,fn:fail_fn"
         );
     }
 }

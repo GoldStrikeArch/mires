@@ -10152,3 +10152,217 @@ fn fieldless_enum_classified_as_int_tag_in_pass_a_prevents_mismatched_typeof_uni
         plan.decisions.get(&t_res)
     );
 }
+
+#[test]
+fn codec_only_option_f64_selects_null_niche_while_exported_and_host_fail_closed() {
+    use mires_object::jir::semantic::{Local, LocalRole};
+    use std::num::NonZeroU64;
+
+    let mut interns = Interns::new();
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_opt = interns.intern_str("Option");
+    let s_host = interns.intern_str("HtmlElement");
+
+    let t_unit = TypeId(1);
+    let t_f64 = TypeId(2);
+    let t_host = TypeId(3);
+    let t_opt_f64 = TypeId(4);
+    let t_opt_host = TypeId(5);
+    let t_opt_exp = TypeId(6);
+
+    interns.intern_type(unit_desc(t_unit));
+    interns.intern_type(TypeDescriptor {
+        id: t_f64,
+        name: None,
+        kind: TypeKind::Float(mires_object::jir::types::FloatWidth::F64),
+        layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+        js: JsFacts::plain(t_f64),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_host,
+        name: Some(s_host),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 1,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::Host,
+            kind: AdtKind::Struct {
+                name: s_host,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: mires_object::jir::types::StructBoundaryKind::HostAny,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(t_host),
+    });
+
+    let mk_opt = |id: TypeId, def_hash: u64, payload: TypeId| TypeDescriptor {
+        id,
+        name: Some(s_opt),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: def_hash,
+            },
+            args: vec![payload],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        logical_discr: 0,
+                        fields: IndexVec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        logical_discr: 1,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: payload,
+                            offset: 8,
+                        }]),
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta {
+                    boundary_kind: mires_object::jir::types::EnumBoundaryKind::Option,
+                    ..EnumMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(16, NonZeroU64::new(8).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+            ..JsFacts::plain(id)
+        },
+    };
+    interns.intern_type(mk_opt(t_opt_f64, 100, t_f64));
+    interns.intern_type(mk_opt(t_opt_host, 101, t_host));
+    interns.intern_type(mk_opt(t_opt_exp, 102, t_f64));
+
+    let shared = Arc::new(interns);
+    let mk_item =
+        |name: &str, hash: u64, arg_ty: TypeId, semantic: BodySemantic, linkage: Linkage| {
+            let jname = JsName::new(name.to_owned());
+            let id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            };
+            let body = Body::Function(FnBody {
+                item: id,
+                locals: IndexVec::from(vec![
+                    Local {
+                        role: LocalRole::Return,
+                        ty: t_unit,
+                    },
+                    Local {
+                        role: LocalRole::Argument,
+                        ty: arg_ty,
+                    },
+                ]),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                }]),
+                semantic,
+                signature: Signature {
+                    arguments: vec![arg_ty],
+                    result: t_unit,
+                    abi: AbiSignature::default(),
+                },
+            });
+            let item = LinkItem {
+                name: jname.clone(),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage,
+                debug_path: name.to_owned(),
+                crate_name: "test".to_owned(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: LinkJir::from_decoded(
+                    mires_object::jir::summary::ItemSummary::synthetic_available(
+                        jname.clone(),
+                        Some(id),
+                    ),
+                    body,
+                    mires_object::jir::origin::OriginTable::empty(StrId(0)),
+                    Arc::clone(&shared),
+                ),
+            };
+            (jname, item)
+        };
+
+    let (n1, i1) = mk_item(
+        "to_js_opt_f64",
+        910,
+        t_opt_f64,
+        BodySemantic::JsCodecToJs,
+        Linkage::internal(),
+    );
+    let (n2, i2) = mk_item(
+        "to_js_opt_host",
+        911,
+        t_opt_host,
+        BodySemantic::JsCodecToJs,
+        Linkage::internal(),
+    );
+    let (n3, i3) = mk_item(
+        "raw_export_opt_f64",
+        912,
+        t_opt_exp,
+        BodySemantic::Ordinary,
+        Linkage::exported("raw_export_opt_f64".into()),
+    );
+
+    let mut table = BTreeMap::new();
+    table.insert(n1.clone(), i1);
+    table.insert(n2.clone(), i2);
+    table.insert(n3.clone(), i3);
+    let reachable = vec![n1, n2, n3];
+    let opts = Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
+
+    let plan = specialize_table(&mut table, &reachable, &reachable, &BTreeSet::new(), &opts);
+    assert_eq!(
+        plan.decisions.get(&t_opt_f64),
+        Some(&SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        }),
+        "codec-only Option<f64> must select NullNiche: got {:?}",
+        plan.decisions.get(&t_opt_f64)
+    );
+    assert!(
+        !plan.decisions.contains_key(&t_opt_host),
+        "SOUNDNESS: Option<HostHandle> (may inhabit null) must stay Tag: got {:?}",
+        plan.decisions.get(&t_opt_host)
+    );
+    assert!(
+        !plan.decisions.contains_key(&t_opt_exp),
+        "SOUNDNESS: raw Linkage::exported Option<f64> must stay Tag: got {:?}",
+        plan.decisions.get(&t_opt_exp)
+    );
+}

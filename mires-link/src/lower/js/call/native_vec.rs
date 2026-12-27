@@ -245,6 +245,31 @@ impl NativeVecInfo {
         })
     }
 
+    fn from_vec_ty_for_op(
+        cx: &JsCx<'_>,
+        vec_ty: TypeId,
+        op: &Op,
+        args: &[ValueId],
+    ) -> Option<Self> {
+        let mut info = Self::from_vec_ty(cx, vec_ty)?;
+        if matches!(info.storage, NativeVecStorage::Utf16Str)
+            && cx.is_typed_array_u16_vec_op(Some(op), args)
+        {
+            info.storage = NativeVecStorage::TypedArray(TypedArrayKind::U16);
+        }
+        Some(info)
+    }
+
+    fn from_vec_ty_for_args(cx: &JsCx<'_>, vec_ty: TypeId, args: &[ValueId]) -> Option<Self> {
+        let mut info = Self::from_vec_ty(cx, vec_ty)?;
+        if matches!(info.storage, NativeVecStorage::Utf16Str)
+            && cx.is_typed_array_u16_vec_op(None, args)
+        {
+            info.storage = NativeVecStorage::TypedArray(TypedArrayKind::U16);
+        }
+        Some(info)
+    }
+
     #[inline]
     const fn is_bare(&self) -> bool {
         matches!(self.storage, NativeVecStorage::JsArray { bare: true, .. })
@@ -311,7 +336,7 @@ impl JsCx<'_> {
         if self.soa_vec_layout(vec_ty).is_some() {
             return Ok(None);
         }
-        let Some(info) = NativeVecInfo::from_vec_ty(self, vec_ty) else {
+        let Some(info) = NativeVecInfo::from_vec_ty_for_args(self, vec_ty, args) else {
             return Ok(None);
         };
         let Some(elem_desc) = table.get(info.elem_ty) else {
@@ -1023,7 +1048,7 @@ impl JsCx<'_> {
                 pt
             }
         };
-        let Some(info) = NativeVecInfo::from_vec_ty(self, vec_ty) else {
+        let Some(info) = NativeVecInfo::from_vec_ty_for_op(self, vec_ty, op, args) else {
             return Ok(None);
         };
         if matches!(
@@ -3017,14 +3042,7 @@ impl JsCx<'_> {
         let [v_v, at_v] = args else {
             return Ok(None);
         };
-        let Some(empty_vec) = value::empty_native_vec_expr_for_heap(
-            self.table,
-            self.interns,
-            info.vec_ty,
-            self.heap(),
-        ) else {
-            return Ok(None);
-        };
+        let empty_vec = self.empty_native_vec_expr_for_info(info);
         let mut setup = Vec::new();
         let v_expr = self.expr_of(*v_v)?;
         let v = self.bind_temp_if_needed(v_expr, &mut setup);
@@ -3952,14 +3970,7 @@ impl JsCx<'_> {
         let Some(elem_kind) = self.classify_fast_vec_clone_elem(info) else {
             return Ok(None);
         };
-        let Some(empty_vec) = value::empty_native_vec_expr_for_heap(
-            self.table,
-            self.interns,
-            info.vec_ty,
-            self.heap(),
-        ) else {
-            return Ok(None);
-        };
+        let empty_vec = self.empty_native_vec_expr_for_info(info);
         let mut setup = Vec::new();
         let v_expr = self.expr_of(*v_v)?;
         if info.is_bare() && matches!(elem_kind, FastVecCloneElem::SliceOnly) {
@@ -4400,14 +4411,7 @@ impl JsCx<'_> {
                 if self.table.peeled(*s_elem) == self.table.peeled(info.elem_ty) => {}
             _ => return Ok(None),
         }
-        let Some(empty_vec) = value::empty_native_vec_expr_for_heap(
-            self.table,
-            self.interns,
-            info.vec_ty,
-            self.heap(),
-        ) else {
-            return Ok(None);
-        };
+        let empty_vec = self.empty_native_vec_expr_for_info(info);
         let mut setup = Vec::new();
         let Some((sb_raw, so_raw, sl_raw, is_bstr_view)) =
             self.unpack_vec_slice_arg(*slice_v, info.elem_ty, &mut setup)?
@@ -4590,6 +4594,93 @@ impl JsCx<'_> {
         Ok(Some(Lowered::Value(setup, res_id)))
     }
 
+    fn is_typed_array_u16_vec_op(&self, op: Option<&Op>, args: &[ValueId]) -> bool {
+        if self.utf16_chains.typed_array_u16_values.is_empty() {
+            return false;
+        }
+        op.and_then(|o| o.result)
+            .is_some_and(|r| self.utf16_chains.typed_array_u16_values.contains(&r))
+            || args
+                .first()
+                .is_some_and(|a| self.utf16_chains.typed_array_u16_values.contains(a))
+    }
+
+    fn ensure_temp_declared(&mut self, name: &str) {
+        if !self.state.temps.iter().any(|t| t == name) {
+            self.state.temps.push(name.to_owned());
+        }
+    }
+
+    fn is_copy_of_array_val(&self, mut v: ValueId) -> bool {
+        for _ in 0..8 {
+            let Some(def) = self.def_of(v) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::Copy(_) => return true,
+                OpKind::Move(src) => v = *src,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Returns the shared frozen empty-array sentinel `__rt._nv_ea(align)`, hoisting it to a
+    /// module-level `const $nv_ea_{align}` binding in linked optimized builds.
+    fn nv_ea_expr(&mut self, align: u64) -> Expr {
+        let expr = call_rt(ShimHelper::NvEa, vec![jsast::num(align as f64)]);
+        if !self.plans.items.is_empty() && self.opts.is_optimized() {
+            let name = format!("$nv_ea_{align}");
+            self.state
+                .hoisted_consts
+                .entry(crate::item::JsName::from(name.as_str()))
+                .or_insert(expr);
+            jsast::id(name)
+        } else {
+            expr
+        }
+    }
+
+    /// Empty native `Vec<T, Global>` literal honoring `info.storage` (including per-vec
+    /// `TypedArray(U16)` overrides under `Utf16StrPlan` and hoisted `$nv_ea_{align}` sentinels).
+    fn empty_native_vec_expr_for_info(&mut self, info: &NativeVecInfo) -> Expr {
+        match info.storage {
+            NativeVecStorage::Zst => {
+                jsast::object_of(vec![("buf", jsast::undefined()), ("len", jsast::num(0))])
+            }
+            NativeVecStorage::Utf16Str => {
+                jsast::object_of(vec![("buf", jsast::string("")), ("len", jsast::num(0))])
+            }
+            NativeVecStorage::TypedArray(kind) => jsast::object_of(vec![
+                (
+                    "buf",
+                    call_rt(
+                        ShimHelper::NvEt,
+                        vec![jsast::num(f64::from(kind.raw_tag()))],
+                    ),
+                ),
+                ("len", jsast::num(0)),
+            ]),
+            NativeVecStorage::JsArray {
+                packed: true,
+                bare: true,
+                ..
+            } => jsast::array(Vec::new()),
+            NativeVecStorage::JsArray {
+                packed: true,
+                bare: false,
+                ..
+            } => jsast::object_of(vec![
+                ("buf", jsast::array(Vec::new())),
+                ("len", jsast::num(0)),
+            ]),
+            NativeVecStorage::JsArray { packed: false, .. } => {
+                let buf = self.nv_ea_expr(info.align);
+                jsast::object_of(vec![("buf", buf), ("len", jsast::num(0))])
+            }
+        }
+    }
+
     /// Lowers universal flat `Vec<T, Global>` hooks (`StandardOperation::is_native_vec`) directly
     /// at call sites when `self.heap().native_vec_enabled` holds.
     pub(in super::super) fn lower_native_vec_call(
@@ -4601,7 +4692,7 @@ impl JsCx<'_> {
         let Some(vec_ty) = resolve_vec_call_target(self, op, operation, args)? else {
             return Ok(None);
         };
-        let Some(info) = NativeVecInfo::from_vec_ty(self, vec_ty) else {
+        let Some(info) = NativeVecInfo::from_vec_ty_for_op(self, vec_ty, op, args) else {
             return Ok(None);
         };
         match operation {
@@ -4617,7 +4708,7 @@ impl JsCx<'_> {
             | StandardOperation::NativeVecAsMutPtr
             | StandardOperation::NativeVecAsSlice
             | StandardOperation::NativeVecAsMutSlice => {
-                self.lower_native_vec_slice_access(&info, operation, args)
+                self.lower_native_vec_slice_access(op, &info, operation, args)
             }
             StandardOperation::NativeVecReserve
             | StandardOperation::NativeVecReserveExact
@@ -4647,14 +4738,7 @@ impl JsCx<'_> {
     ) -> Res<Option<Lowered>> {
         match operation {
             StandardOperation::NativeVecNew => {
-                let Some(empty) = value::empty_native_vec_expr_for_heap(
-                    self.table,
-                    self.interns,
-                    info.vec_ty,
-                    self.heap(),
-                ) else {
-                    return Ok(None);
-                };
+                let empty = self.empty_native_vec_expr_for_info(info);
                 Ok(Some(Lowered::value(empty)))
             }
             StandardOperation::NativeVecWithCapacity => {
@@ -4692,14 +4776,7 @@ impl JsCx<'_> {
         }
         if let Some(c) = self.const_scalar_u128(*cap_v) {
             if c == 0 {
-                let Some(empty) = value::empty_native_vec_expr_for_heap(
-                    self.table,
-                    self.interns,
-                    info.vec_ty,
-                    self.heap(),
-                ) else {
-                    return Ok(None);
-                };
+                let empty = self.empty_native_vec_expr_for_info(info);
                 return Ok(Some(Lowered::value(empty)));
             }
             if c <= u128::from(info.max_elems) {
@@ -5001,14 +5078,7 @@ impl JsCx<'_> {
                 if is_const_pos_zero {
                     if let Some(c) = self.const_scalar_u128_peeled(n_v) {
                         if c == 0 {
-                            let Some(empty) = value::empty_native_vec_expr_for_heap(
-                                self.table,
-                                self.interns,
-                                info.vec_ty,
-                                self.heap(),
-                            ) else {
-                                return Ok(None);
-                            };
+                            let empty = self.empty_native_vec_expr_for_info(info);
                             return Ok(Some(Lowered::value(empty)));
                         }
                         if c <= u128::from(info.max_elems) {
@@ -5026,14 +5096,7 @@ impl JsCx<'_> {
                 }
                 if let Some(c) = self.const_scalar_u128_peeled(n_v) {
                     if c == 0 {
-                        let Some(empty) = value::empty_native_vec_expr_for_heap(
-                            self.table,
-                            self.interns,
-                            info.vec_ty,
-                            self.heap(),
-                        ) else {
-                            return Ok(None);
-                        };
+                        let empty = self.empty_native_vec_expr_for_info(info);
                         let setup = if jsast::is_droppable(&elem_expr) {
                             Vec::new()
                         } else {
@@ -5106,14 +5169,8 @@ impl JsCx<'_> {
                     && self.const_scalar_u128_peeled(n_v) == Some(0)
                     && jsast::is_droppable(&elem_expr)
                 {
-                    if let Some(empty) = value::empty_native_vec_expr_for_heap(
-                        self.table,
-                        self.interns,
-                        info.vec_ty,
-                        self.heap(),
-                    ) {
-                        return Ok(Some(Lowered::value(empty)));
-                    }
+                    let empty = self.empty_native_vec_expr_for_info(info);
+                    return Ok(Some(Lowered::value(empty)));
                 }
                 let elem_val = if jsast::is_droppable(&elem_expr) {
                     elem_expr
@@ -5259,14 +5316,7 @@ impl JsCx<'_> {
                 ) {
                     if let Some(c) = self.const_scalar_u128(*n_v) {
                         if c == 0 {
-                            let Some(empty) = value::empty_native_vec_expr_for_heap(
-                                self.table,
-                                self.interns,
-                                info.vec_ty,
-                                self.heap(),
-                            ) else {
-                                return Ok(None);
-                            };
+                            let empty = self.empty_native_vec_expr_for_info(info);
                             return Ok(Some(Lowered::value(empty)));
                         }
                         if c <= u128::from(info.max_elems) {
@@ -5289,14 +5339,7 @@ impl JsCx<'_> {
                 };
                 if let Some(c) = self.const_scalar_u128(*n_v) {
                     if c == 0 {
-                        let Some(empty) = value::empty_native_vec_expr_for_heap(
-                            self.table,
-                            self.interns,
-                            info.vec_ty,
-                            self.heap(),
-                        ) else {
-                            return Ok(None);
-                        };
+                        let empty = self.empty_native_vec_expr_for_info(info);
                         return Ok(Some(Lowered::value(empty)));
                     }
                     if c <= u128::from(info.max_elems) {
@@ -5508,6 +5551,10 @@ impl JsCx<'_> {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles Zst, Utf16Str (literal + len<=8 + fallback), TypedArray, and packed/unpacked JsArray Vec::from([T; N])"
+    )]
     fn lower_native_vec_from_array(
         &mut self,
         info: &NativeVecInfo,
@@ -5543,19 +5590,25 @@ impl JsCx<'_> {
             if !jsast::is_droppable(&arr_e) {
                 setup.push(jsast::expr_stmt(arr_e));
             }
-            let Some(empty) = value::empty_native_vec_expr_for_heap(
-                table,
-                self.interns,
-                info.vec_ty,
-                self.heap(),
-            ) else {
-                return Ok(None);
-            };
+            let empty = self.empty_native_vec_expr_for_info(info);
             return Ok(Some(Lowered::Value(setup, empty)));
         }
         let mut pre_setup = Vec::new();
         let raw_arr = self.expr_of(*arr_v)?;
         let arr_expr = self.unpack_flat_standalone_array_arg(arr_ty, raw_arr, &mut pre_setup);
+        let strip_copy_slice = |expr: Expr, is_copy: bool| -> Expr {
+            if !is_copy {
+                return expr;
+            }
+            match expr {
+                Expr::Call(callee, args) if args.is_empty() => match *callee {
+                    Expr::Member(inner, prop) if prop == "slice" => *inner,
+                    other => Expr::Call(Box::new(other), args),
+                },
+                other => other,
+            }
+        };
+        let is_copy_arr = self.is_copy_of_array_val(*arr_v);
         let finish_val = |mut setup: Vec<Stmt>, expr: Expr| -> Lowered {
             if pre_setup.is_empty() {
                 if setup.is_empty() {
@@ -5572,54 +5625,101 @@ impl JsCx<'_> {
         match info.storage {
             NativeVecStorage::Zst => unreachable!("handled above"),
             NativeVecStorage::Utf16Str => {
-                if let Expr::Array(elems) = arr_expr {
-                    if elems.len() <= 32
-                        && elems
-                            .iter()
-                            .all(|e| matches!(e, jsast::ArgOrElem::Value(_)))
+                let arr_expr = strip_copy_slice(arr_expr, is_copy_arr);
+                let unwrapped_elems = match arr_expr {
+                    Expr::Array(elems) => Ok(elems),
+                    Expr::New(ctor, mut new_args)
+                        if matches!(
+                            ctor.as_ref(),
+                            Expr::Ident(n) if n == "Uint16Array" || n == "Array"
+                        ) && new_args.len() == 1
+                            && matches!(
+                                new_args.first(),
+                                Some(jsast::ArgOrElem::Value(Expr::Array(_)))
+                            ) =>
                     {
-                        let args: Vec<Expr> = elems
-                            .into_iter()
-                            .map(|e| match e {
-                                jsast::ArgOrElem::Value(v) => v,
-                                _ => unreachable!("checked above"),
-                            })
-                            .collect();
-                        let s = jsast::method_call(jsast::id("String"), "fromCharCode", args);
-                        return Ok(Some(finish_val(
-                            Vec::new(),
-                            jsast::object_of(vec![("buf", s), ("len", jsast::num(len as f64))]),
-                        )));
+                        match new_args.remove(0) {
+                            jsast::ArgOrElem::Value(Expr::Array(elems)) => Ok(elems),
+                            _ => unreachable!("checked above"),
+                        }
                     }
-                    return Ok(Some(finish_val(
+                    other => Err(other),
+                };
+                match unwrapped_elems {
+                    Ok(elems) => {
+                        if elems.len() <= 32
+                            && elems
+                                .iter()
+                                .all(|e| matches!(e, jsast::ArgOrElem::Value(_)))
+                        {
+                            let args: Vec<Expr> = elems
+                                .into_iter()
+                                .map(|e| match e {
+                                    jsast::ArgOrElem::Value(v) => v,
+                                    _ => unreachable!("checked above"),
+                                })
+                                .collect();
+                            let s = jsast::method_call(jsast::id("String"), "fromCharCode", args);
+                            return Ok(Some(finish_val(
+                                Vec::new(),
+                                jsast::object_of(vec![("buf", s), ("len", jsast::num(len as f64))]),
+                            )));
+                        }
+                        Ok(Some(finish_val(
+                            Vec::new(),
+                            jsast::object_of(vec![
+                                (
+                                    "buf",
+                                    call_rt(
+                                        ShimHelper::U16Key,
+                                        vec![
+                                            Expr::Array(elems),
+                                            jsast::num(0),
+                                            jsast::num(len as f64),
+                                        ],
+                                    ),
+                                ),
+                                ("len", jsast::num(len as f64)),
+                            ]),
+                        )))
+                    }
+                    Err(arr_expr) if len <= 8 => {
+                        let mut setup = Vec::new();
+                        let s = if len == 1 {
+                            jsast::method_call(
+                                jsast::id("String"),
+                                "fromCharCode",
+                                vec![jsast::index(arr_expr, jsast::num(0))],
+                            )
+                        } else {
+                            let a = self.bind_atom(&mut setup, arr_expr).into_expr();
+                            let args = (0..len)
+                                .map(|i| jsast::index(a.clone(), jsast::num(i as f64)))
+                                .collect();
+                            jsast::method_call(jsast::id("String"), "fromCharCode", args)
+                        };
+                        Ok(Some(finish_val(
+                            setup,
+                            jsast::object_of(vec![("buf", s), ("len", jsast::num(len as f64))]),
+                        )))
+                    }
+                    Err(arr_expr) => Ok(Some(finish_val(
                         Vec::new(),
                         jsast::object_of(vec![
                             (
                                 "buf",
                                 call_rt(
                                     ShimHelper::U16Key,
-                                    vec![Expr::Array(elems), jsast::num(0), jsast::num(len as f64)],
+                                    vec![arr_expr, jsast::num(0), jsast::num(len as f64)],
                                 ),
                             ),
                             ("len", jsast::num(len as f64)),
                         ]),
-                    )));
+                    ))),
                 }
-                Ok(Some(finish_val(
-                    Vec::new(),
-                    jsast::object_of(vec![
-                        (
-                            "buf",
-                            call_rt(
-                                ShimHelper::U16Key,
-                                vec![arr_expr, jsast::num(0), jsast::num(len as f64)],
-                            ),
-                        ),
-                        ("len", jsast::num(len as f64)),
-                    ]),
-                )))
             }
             NativeVecStorage::TypedArray(kind) => {
+                let arr_expr = strip_copy_slice(arr_expr, is_copy_arr);
                 if let Expr::Array(elems) = arr_expr {
                     if elems.len() <= 8
                         && elems
@@ -5781,6 +5881,7 @@ impl JsCx<'_> {
 
     fn lower_native_vec_slice_access(
         &mut self,
+        op: &Op,
         info: &NativeVecInfo,
         operation: StandardOperation,
         args: &[ValueId],
@@ -5847,6 +5948,31 @@ impl JsCx<'_> {
                 ))))
             }
             StandardOperation::NativeVecAsSlice | StandardOperation::NativeVecAsMutSlice => {
+                if operation == StandardOperation::NativeVecAsSlice
+                    && self.utf16_str_enabled()
+                    && crate::analysis::utf16_str::is_u16_ty(self.table, info.elem_ty)
+                {
+                    if op
+                        .result
+                        .is_some_and(|r| self.utf16_chains.typed_array_as_slice_elided.contains(&r))
+                    {
+                        return Ok(Some(Lowered::value(jsast::undefined())));
+                    }
+                    let mut setup = Vec::new();
+                    let v_expr = self.expr_of(*v_v)?;
+                    let v = self.bind_temp_if_needed(v_expr, &mut setup);
+                    return Ok(Some(Lowered::Value(
+                        setup,
+                        call_rt(
+                            ShimHelper::U16Key,
+                            vec![
+                                jsast::member(v.clone(), "buf"),
+                                jsast::num(0),
+                                jsast::member(v, "len"),
+                            ],
+                        ),
+                    )));
+                }
                 let mut setup = Vec::new();
                 let v_expr = self.expr_of(*v_v)?;
                 let v = self.bind_temp_if_needed(v_expr, &mut setup);
@@ -6145,6 +6271,10 @@ impl JsCx<'_> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches NativeVecPush/PushMut across Zst, Utf16Str (with push-pop save), TypedArray, and packed/unpacked JsArray"
+    )]
     fn lower_native_vec_push(
         &mut self,
         op: &Op,
@@ -6208,6 +6338,46 @@ impl JsCx<'_> {
                         crate::jir::decline::OpClass::Call,
                         "Vec::push_mut on Utf16Str Vec<u16>",
                     ));
+                }
+                if let Some(pair_id) = self
+                    .state
+                    .cur_op_loc
+                    .and_then(|loc| self.utf16_chains.push_saves.get(&loc).copied())
+                {
+                    let pb_name = format!("$u16pb{pair_id}");
+                    let pc_name = format!("$u16pc{pair_id}");
+                    self.ensure_temp_declared(&pb_name);
+                    self.ensure_temp_declared(&pc_name);
+                    setup.push(jsast::assign_stmt(
+                        jsast::AssignTarget::ident(pb_name),
+                        jsast::member(v.clone(), "buf"),
+                    ));
+                    setup.push(jsast::assign_stmt(
+                        jsast::AssignTarget::ident(pc_name.clone()),
+                        val_expr,
+                    ));
+                    setup.push(jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Add,
+                        jsast::AssignTarget::member(v.clone(), "buf"),
+                        jsast::method_call(
+                            jsast::id("String"),
+                            "fromCharCode",
+                            vec![jsast::id(pc_name)],
+                        ),
+                    )));
+                    setup.push(jsast::assign_stmt(
+                        jsast::AssignTarget::member(v.clone(), "len"),
+                        jsast::binary(
+                            jsast::BinOp::BitOr,
+                            jsast::binary(
+                                jsast::BinOp::Add,
+                                jsast::member(v, "len"),
+                                jsast::num(1),
+                            ),
+                            jsast::num(0),
+                        ),
+                    ));
+                    return Ok(Some(Lowered::Done(setup)));
                 }
                 setup.push(jsast::expr_stmt(jsast::compound_assign(
                     jsast::CompoundOp::Add,
@@ -6446,6 +6616,43 @@ impl JsCx<'_> {
         let mut setup = Vec::new();
         let v_expr = self.expr_of(*v_v)?;
         let v = self.bind_temp_if_needed(v_expr, &mut setup);
+        if matches!(info.storage, NativeVecStorage::Utf16Str) {
+            if let Some(pair_id) = self
+                .state
+                .cur_op_loc
+                .and_then(|loc| self.utf16_chains.pop_restores.get(&loc).copied())
+            {
+                let pb_name = format!("$u16pb{pair_id}");
+                let pc_name = format!("$u16pc{pair_id}");
+                self.ensure_temp_declared(&pb_name);
+                self.ensure_temp_declared(&pc_name);
+                let some_fields = match value::key_name(self.interns, some_key) {
+                    Some(k) => vec![(k, jsast::id(pc_name))],
+                    None => Vec::new(),
+                };
+                if let Some(some_expr) =
+                    value::enum_value(table, self.interns, ret_ty, some_idx, some_fields)
+                {
+                    setup.push(jsast::assign_stmt(
+                        jsast::AssignTarget::member(v.clone(), "len"),
+                        jsast::binary(
+                            jsast::BinOp::BitOr,
+                            jsast::binary(
+                                jsast::BinOp::Sub,
+                                jsast::member(v.clone(), "len"),
+                                jsast::num(1),
+                            ),
+                            jsast::num(0),
+                        ),
+                    ));
+                    setup.push(jsast::assign_stmt(
+                        jsast::AssignTarget::member(v, "buf"),
+                        jsast::id(pb_name),
+                    ));
+                    return Ok(Some(Lowered::Value(setup, some_expr)));
+                }
+            }
+        }
         let res_name = self.alloc_temp();
         let res_id = jsast::id(res_name.clone());
 
@@ -6598,19 +6805,23 @@ impl JsCx<'_> {
                 setup.push(bo);
                 out
             }
-            NativeVecStorage::JsArray { packed: true, .. } => jsast::cond(
-                jsast::binary(jsast::BinOp::StrictEq, l.clone(), jsast::num(0)),
-                call_rt(ShimHelper::NvEa, vec![jsast::num(info.align as f64)]),
-                info.buf_expr(v),
-            ),
+            NativeVecStorage::JsArray { packed: true, .. } => {
+                let empty_arr = self.nv_ea_expr(info.align);
+                jsast::cond(
+                    jsast::binary(jsast::BinOp::StrictEq, l.clone(), jsast::num(0)),
+                    empty_arr,
+                    info.buf_expr(v),
+                )
+            }
             NativeVecStorage::JsArray { packed: false, .. } => {
+                let empty_arr = self.nv_ea_expr(info.align);
                 let b_name = self.alloc_temp();
                 let b_id = jsast::id(b_name.clone());
                 setup.push(jsast::if_else(
                     jsast::binary(jsast::BinOp::StrictEq, l.clone(), jsast::num(0)),
                     vec![jsast::assign_stmt(
                         jsast::AssignTarget::ident(b_name.clone()),
-                        call_rt(ShimHelper::NvEa, vec![jsast::num(info.align as f64)]),
+                        empty_arr,
                     )],
                     vec![
                         jsast::assign_stmt(
@@ -6693,7 +6904,8 @@ impl JsCx<'_> {
                 let [v_v] = args else {
                     return Ok(None);
                 };
-                if !is_u16_vec_ref(*v_v)? {
+                if !is_u16_vec_ref(*v_v)? || self.utf16_chains.typed_array_u16_values.contains(v_v)
+                {
                     return Ok(None);
                 }
                 let v = self.expr_of(*v_v)?;
@@ -6707,7 +6919,8 @@ impl JsCx<'_> {
                 let [v_v, n_v] = args else {
                     return Ok(None);
                 };
-                if !is_u16_vec_ref(*v_v)? {
+                if !is_u16_vec_ref(*v_v)? || self.utf16_chains.typed_array_u16_values.contains(v_v)
+                {
                     return Ok(None);
                 }
                 let mut setup = Vec::new();
@@ -6715,6 +6928,48 @@ impl JsCx<'_> {
                 let v = self.bind_atom(&mut setup, v_e).into_expr();
                 let n_e = self.expr_of(*n_v)?;
                 let n = self.bind_atom(&mut setup, n_e).into_expr();
+                if let Some(pair_id) = self
+                    .state
+                    .cur_op_loc
+                    .and_then(|loc| self.utf16_chains.trunc_restores.get(&loc).copied())
+                {
+                    let pb_name = format!("$u16pb{pair_id}");
+                    self.ensure_temp_declared(&pb_name);
+                    let (bl, l_id) = self.temp(jsast::member(v.clone(), "len"));
+                    setup.push(bl);
+                    setup.push(jsast::if_else(
+                        jsast::binary(
+                            jsast::BinOp::StrictEq,
+                            n.clone(),
+                            jsast::binary(jsast::BinOp::Sub, l_id.clone(), jsast::num(1)),
+                        ),
+                        vec![
+                            jsast::assign_stmt(
+                                jsast::AssignTarget::member(v.clone(), "buf"),
+                                jsast::id(pb_name),
+                            ),
+                            jsast::assign_stmt(
+                                jsast::AssignTarget::member(v.clone(), "len"),
+                                n.clone(),
+                            ),
+                        ],
+                        vec![jsast::if_(
+                            jsast::binary(jsast::BinOp::Lt, n.clone(), l_id),
+                            vec![
+                                jsast::assign_stmt(
+                                    jsast::AssignTarget::member(v.clone(), "buf"),
+                                    jsast::method_call(
+                                        jsast::member(v.clone(), "buf"),
+                                        "slice",
+                                        vec![jsast::num(0), n.clone()],
+                                    ),
+                                ),
+                                jsast::assign_stmt(jsast::AssignTarget::member(v, "len"), n),
+                            ],
+                        )],
+                    ));
+                    return Ok(Some(Lowered::Done(setup)));
+                }
                 setup.push(jsast::if_(
                     jsast::binary(jsast::BinOp::Lt, n.clone(), jsast::member(v.clone(), "len")),
                     vec![
@@ -6735,7 +6990,8 @@ impl JsCx<'_> {
                 let [v_v] = args else {
                     return Ok(None);
                 };
-                if !is_u16_vec_ref(*v_v)? {
+                if !is_u16_vec_ref(*v_v)? || self.utf16_chains.typed_array_u16_values.contains(v_v)
+                {
                     return Ok(None);
                 }
                 let mut setup = Vec::new();
@@ -6763,6 +7019,19 @@ impl JsCx<'_> {
                 let v = self.bind_atom(&mut setup, v_e).into_expr();
                 let s_e = self.expr_of(*s_v)?;
                 let s = self.bind_atom(&mut setup, s_e).into_expr();
+                if self.utf16_chains.typed_array_u16_values.contains(v_v) {
+                    setup.push(jsast::expr_stmt(call_rt(
+                        ShimHelper::HstrExtendU16Vec,
+                        vec![
+                            v,
+                            s.clone(),
+                            jsast::num(0),
+                            jsast::member(s, "length"),
+                            jsast::num(0),
+                        ],
+                    )));
+                    return Ok(Some(Lowered::Done(setup)));
+                }
                 setup.push(jsast::expr_stmt(jsast::compound_assign(
                     jsast::CompoundOp::Add,
                     jsast::AssignTarget::member(v.clone(), "buf"),
@@ -15116,6 +15385,323 @@ assert.strictEqual(v7.buf.length, 1);
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr),
             script
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs synthetic [u16; 1], [u16; 4], and Vec<(u16, u16)> types to verify small-len Utf16Str and _nv_ea hoisting"
+    )]
+    fn utf16_str_from_array_small_len_and_nv_ea_hoisting() {
+        use crate::lower::plan::{Plan, NO_ORIGIN};
+        use crate::lower::WholeProgramPlans;
+        use mires_object::jir::origin::CallerLocation;
+        use mires_object::jir::semantic::CallSemantic;
+        use mires_object::jir::types::NominalAbi;
+
+        let mut interns = Interns::default();
+        let sized =
+            |sz: u64, al: u64| LayoutFacts::sized(sz, std::num::NonZeroU64::new(al).unwrap());
+        let t_u16 = TypeId(10);
+        let t_arr1 = TypeId(11);
+        let t_arr4 = TypeId(12);
+        let t_vec_u16 = TypeId(13);
+        let t_pair = TypeId(14);
+        let t_vec_pair = TypeId(15);
+        interns.intern_type(TypeDescriptor {
+            id: t_u16,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16,
+            },
+            layout: sized(2, 2),
+            js: JsFacts::plain(t_u16),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_arr1,
+            name: None,
+            kind: TypeKind::Array {
+                element: t_u16,
+                length: 1,
+            },
+            layout: sized(2, 2),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(t_arr1)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_arr4,
+            name: None,
+            kind: TypeKind::Array {
+                element: t_u16,
+                length: 4,
+            },
+            layout: sized(8, 2),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(t_arr4)
+            },
+        });
+        let sym_vec = interns.intern_str("alloc::vec::Vec");
+        interns.intern_type(TypeDescriptor {
+            id: t_vec_u16,
+            name: Some(sym_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 13,
+                },
+                args: vec![t_u16],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_vec,
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta {
+                        candidate: mires_object::jir::types::StructCandidate::Vec(
+                            mires_object::jir::types::HeapAllocator::Global,
+                        ),
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(24, 8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_vec_u16)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_pair,
+            name: None,
+            kind: TypeKind::Tuple(vec![t_u16, t_u16]),
+            layout: sized(8, 8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_pair)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_vec_pair,
+            name: Some(sym_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 15,
+                },
+                args: vec![t_pair],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_vec,
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta {
+                        candidate: mires_object::jir::types::StructCandidate::Vec(
+                            mires_object::jir::types::HeapAllocator::Global,
+                        ),
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(24, 8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_vec_pair)
+            },
+        });
+
+        let sym_from_arr = interns.intern_str("nv_from_array");
+        let sym_new = interns.intern_str("nv_new");
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 99,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_arr1, t_arr4],
+                result: t_vec_pair,
+                abi: AbiSignature::default(),
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let a1 = b.param(t_arr1, NO_ORIGIN);
+        let a4 = b.param(t_arr4, NO_ORIGIN);
+        let a1_cp = b.op(e, OpKind::Copy(a1), t_arr1, NO_ORIGIN);
+        let v1 = b.op(
+            e,
+            OpKind::Call {
+                callee: mires_jir_ssa::repr::RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 1,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: sym_from_arr,
+                },
+                args: vec![a1_cp],
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecFromArray),
+                track_caller: CallerLocation::None,
+            },
+            t_vec_u16,
+            NO_ORIGIN,
+        );
+        let v4 = b.op(
+            e,
+            OpKind::Call {
+                callee: mires_jir_ssa::repr::RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 2,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: sym_from_arr,
+                },
+                args: vec![a4],
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecFromArray),
+                track_caller: CallerLocation::None,
+            },
+            t_vec_u16,
+            NO_ORIGIN,
+        );
+        let vp = b.op(
+            e,
+            OpKind::Call {
+                callee: mires_jir_ssa::repr::RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 3,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: sym_new,
+                },
+                args: Vec::new(),
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+                track_caller: CallerLocation::None,
+            },
+            t_vec_pair,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(vp)));
+        let func = b.finish();
+
+        let mut plan = Plan::default();
+        plan.names.insert(a1, "k".to_owned());
+        plan.names.insert(a4, "arr4".to_owned());
+        plan.inline.insert(a1_cp);
+        plan.names.insert(v1, "v1".to_owned());
+        plan.names.insert(v4, "v4".to_owned());
+        plan.names.insert(vp, "vp".to_owned());
+
+        let mut heap = HeapPlan::default().with_native_vec(true);
+        heap.set_utf16_str_enabled(true);
+        let mut items = crate::lower::js::host::ItemIndex::new();
+        items.insert(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            crate::lower::js::host::ItemEntry {
+                name: "dummy".to_owned(),
+                params: Some(0),
+                result: Some(t_u16),
+                arguments: Vec::new(),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let glue = crate::lower::js::host::DropGlueIndex::new();
+        let plans = WholeProgramPlans {
+            items: &items,
+            drop_glue: &glue,
+            heap: &heap,
+            ..WholeProgramPlans::default()
+        };
+        let opts = Opts::default().with_optimized();
+        let summary = ItemSummary::synthetic_available(crate::item::JsName::from("f"), None);
+        let mut cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+
+        let l1 = cx
+            .lower_native_vec_call(
+                &func.blocks[e].plain_ops[1],
+                StandardOperation::NativeVecFromArray,
+                &[a1_cp],
+            )
+            .unwrap()
+            .unwrap();
+        let js1 = match l1 {
+            Lowered::Value(_, expr) => jsast::expr_to_string(&expr),
+            _ => panic!("expected Value"),
+        };
+        assert_eq!(
+            js1, "{ buf: String.fromCharCode(k[0]), len: 1 }",
+            "len==1 Copy([u16; 1]) must strip .slice() and emit String.fromCharCode(k[0])"
+        );
+
+        let l4 = cx
+            .lower_native_vec_call(
+                &func.blocks[e].plain_ops[2],
+                StandardOperation::NativeVecFromArray,
+                &[a4],
+            )
+            .unwrap()
+            .unwrap();
+        let js4 = match l4 {
+            Lowered::Value(_, expr) => jsast::expr_to_string(&expr),
+            _ => panic!("expected Value"),
+        };
+        assert!(
+            js4.contains("String.fromCharCode(arr4[0], arr4[1], arr4[2], arr4[3])")
+                && !js4.contains("u16_key"),
+            "len==4 [u16; 4] must emit String.fromCharCode directly: {js4}"
+        );
+
+        let lp = cx
+            .lower_native_vec_call(
+                &func.blocks[e].plain_ops[3],
+                StandardOperation::NativeVecNew,
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        let jsp = match lp {
+            Lowered::Value(_, expr) => jsast::expr_to_string(&expr),
+            _ => panic!("expected Value"),
+        };
+        assert_eq!(jsp, "{ buf: $nv_ea_8, len: 0 }");
+        assert!(
+            cx.state.hoisted_consts.contains_key("$nv_ea_8"),
+            "constant _nv_ea(8) must be hoisted into hoisted_consts"
         );
     }
 }

@@ -32,7 +32,7 @@ use crate::item::{JsName, LinkItem};
 use crate::link::compile::{ReprBlock, ReprDecision};
 use crate::lower::semantic_ops::map::{
     self, HashAuxOp, HashIterFamily, JsMapIterMode, JsMapValueMode, MapInlineOp, MapOp, MapProofs,
-    MapStorage, NativeCollectionKind, Tier1Layout,
+    MapStorage, NativeCollectionKind, ObjIdRawPtrMode, Tier1Layout, ValueClonePlan,
 };
 use crate::lower::semantic_ops::{self, LowerCx, MapLowerConfig, SemanticDecline};
 use crate::lower::StrWireRepr;
@@ -759,6 +759,7 @@ fn record_collection_aux_types(
 fn index_collection_items(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
+    heap: &crate::analysis::heap::HeapPlan,
 ) -> CollectionIndex {
     let mut supported_map_items: BTreeMap<JsName, SupportedMapItem> = BTreeMap::new();
     let mut maps: BTreeMap<TypeId, MapPlanEntry> = BTreeMap::new();
@@ -776,7 +777,7 @@ fn index_collection_items(
         let (Some(body_ref), Some(interns)) = (item.jir.body_ref(), item.jir.interns()) else {
             continue;
         };
-        if let Some(info) = classify_collection_item(item, interns, body_ref) {
+        if let Some(info) = classify_collection_item(item, interns, body_ref, heap) {
             maps.entry(info.map_ty).or_insert(MapPlanEntry {
                 kind: info.kind,
                 state: MapPlanState::Candidate,
@@ -1156,16 +1157,44 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
     outcome.block.families = 4;
 
     // 1. Index every reachable supported collection method, `BTreeMap` iterator, and `DropGlue`.
-    let mut index = index_collection_items(table, live);
+    let mut index = index_collection_items(table, live, cx.heap);
 
-    // 1a. Prove pure custom `BuildHasher`s and derived-`Eq`/`Hash`/`Borrow` newtype keys,
+    // 1a. Prove pure custom `BuildHasher`s, derived-`Eq`/`Hash`/`Borrow` newtype keys,
+    //     non-trivial `V: Clone` plans, and canonical object-identity raw-pointer keys,
     //     preserving already-proven post-Phase-O maps whose dead trait methods were pruned.
-    let mut map_proofs =
-        prove_map_extensions(table, funcs, live, &index.supported_map_items, &index.maps);
+    let mut map_proofs = prove_map_extensions(
+        table,
+        funcs,
+        live,
+        cx,
+        &index.supported_map_items,
+        &index.maps,
+    );
     if let Some(locked) = locked_state {
         for (&map_ty, prev) in locked.proofs {
             if locked.configs.contains_key(&map_ty) {
-                map_proofs.entry(map_ty).or_insert_with(|| prev.clone());
+                let entry = map_proofs.entry(map_ty).or_default();
+                entry.pure_custom_hasher |= prev.pure_custom_hasher;
+                if entry.newtype_key.is_none() {
+                    entry.newtype_key = prev.newtype_key.clone();
+                }
+                if entry.obj_id_raw_ptr.is_none() {
+                    entry.obj_id_raw_ptr = prev.obj_id_raw_ptr;
+                }
+                if entry.value_clone.is_none() {
+                    let prev_clone_live = match &prev.value_clone {
+                        Some(ValueClonePlan::CallFn { fn_name, .. }) => live.contains(fn_name),
+                        Some(
+                            ValueClonePlan::NativeRc { .. }
+                            | ValueClonePlan::RcFree { .. }
+                            | ValueClonePlan::RcCounted { .. },
+                        ) => true,
+                        None => false,
+                    };
+                    if prev_clone_live {
+                        entry.value_clone = prev.value_clone.clone();
+                    }
+                }
             }
         }
     }
@@ -1347,12 +1376,16 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
             let first_glue = index.maps[&canon].active_drop_glue().cloned();
             let first_key_glue = index.maps[&canon].active_key_drop_glue().cloned();
             let first_newtype = map_proofs.get(&canon).and_then(|p| p.newtype_key.as_ref());
+            let first_val_clone = map_proofs.get(&canon).and_then(|p| p.value_clone.as_ref());
+            let first_obj_id = map_proofs.get(&canon).and_then(|p| p.obj_id_raw_ptr);
             let glue_compatible = group.iter().all(|m| {
                 let e = &index.maps[m];
                 e.kind == kind
                     && e.active_drop_glue().cloned() == first_glue
                     && e.active_key_drop_glue().cloned() == first_key_glue
                     && map_proofs.get(m).and_then(|p| p.newtype_key.as_ref()) == first_newtype
+                    && map_proofs.get(m).and_then(|p| p.value_clone.as_ref()) == first_val_clone
+                    && map_proofs.get(m).and_then(|p| p.obj_id_raw_ptr) == first_obj_id
             });
             if !glue_compatible {
                 for &m in group {
@@ -1899,10 +1932,69 @@ fn classify_btree_map_item(
     })
 }
 
+fn from_iter_arg_is_fast_set_source(
+    table: &TypeTable,
+    heap: &crate::analysis::heap::HeapPlan,
+    map_ty: TypeId,
+    arg0: TypeId,
+) -> bool {
+    let Some(map_desc) = table.get(map_ty) else {
+        return false;
+    };
+    let TypeKind::Adt { args, .. } = &map_desc.kind else {
+        return false;
+    };
+    let Some(&raw_k_ty) = args.first() else {
+        return false;
+    };
+    let k_peeled = table.peeled(raw_k_ty);
+    let Some(k_desc) = table.get(k_peeled) else {
+        return false;
+    };
+    let k_eligible = matches!(
+        &k_desc.kind,
+        TypeKind::Reference {
+            pointee,
+            mutable: false,
+        } if !heap.fat_str()
+            && table
+                .get(table.peeled(*pointee))
+                .is_some_and(|d| d.kind == TypeKind::Str)
+    ) || matches!(
+        &k_desc.kind,
+        TypeKind::Char
+            | TypeKind::Integer {
+                width: mires_object::jir::types::IntWidth::W8
+                    | mires_object::jir::types::IntWidth::W16
+                    | mires_object::jir::types::IntWidth::W32,
+                ..
+            }
+    ) || k_desc.boundary_kind() == BoundaryKind::JsString
+        || (k_desc.candidate() == RepresentationCandidate::String
+            && k_desc.allocator() == AllocatorIdentity::Global
+            && !k_desc.layout.has_own_drop()
+            && heap.native_string_enabled());
+    if !k_eligible {
+        return false;
+    }
+    let arg0_peeled = table.peeled(arg0);
+    let Some(arg0_desc) = table.get(arg0_peeled) else {
+        return false;
+    };
+    if let TypeKind::Array { element, .. } = arg0_desc.kind {
+        return table.peeled(element) == k_peeled;
+    }
+    crate::analysis::heap::is_global_vec_ty(table, arg0_peeled)
+        && heap.is_native_vec_ty(table, arg0_peeled)
+        && crate::analysis::heap::global_vec_elem_ty(table, arg0_peeled).map(|e| table.peeled(e))
+            == Some(k_peeled)
+}
+
 fn classify_collection_item(
     item: &LinkItem,
     interns: &Interns,
     body: crate::item::BodyRef<'_>,
+    heap: &crate::analysis::heap::HeapPlan,
 ) -> Option<SupportedMapItem> {
     let table = &interns.types;
     let sig = body.fn_signature()?;
@@ -1979,6 +2071,8 @@ fn classify_collection_item(
         "with_capacity" if args.len() == 1 => sig.result,
         "with_hasher" if args.len() == 1 => sig.result,
         "with_capacity_and_hasher" if args.len() == 2 => sig.result,
+        "from_iter" if args.len() == 1 && path.contains("FromIterator<") => sig.result,
+        "from" if args.len() == 1 && path.contains("From<[") => sig.result,
         _ => *args.first()?,
     };
 
@@ -2023,6 +2117,22 @@ fn classify_collection_item(
                 "with_capacity" if args.len() == 1 => MapOp::WithCapacity,
                 "with_hasher" if args.len() == 1 => MapOp::WithHasher,
                 "with_capacity_and_hasher" if args.len() == 2 => MapOp::WithCapacityAndHasher,
+                "from_iter"
+                    if args.len() == 1
+                        && path.contains("FromIterator<")
+                        && kind == NativeCollectionKind::StdHashSet
+                        && from_iter_arg_is_fast_set_source(table, heap, map_ty, args[0]) =>
+                {
+                    MapOp::FromIter
+                }
+                "from"
+                    if args.len() == 1
+                        && path.contains("From<[")
+                        && kind == NativeCollectionKind::StdHashSet
+                        && from_iter_arg_is_fast_set_source(table, heap, map_ty, args[0]) =>
+                {
+                    MapOp::FromIter
+                }
                 "clone" if args.len() == 1 && path.contains("Clone>::clone") => MapOp::Clone,
                 "len" if args.len() == 1 => MapOp::Len,
                 "is_empty" if args.len() == 1 => MapOp::IsEmpty,
@@ -2096,6 +2206,7 @@ fn classify_collection_item(
                         && matches!(
                             op,
                             MapOp::New
+                                | MapOp::Clone
                                 | MapOp::Len
                                 | MapOp::IsEmpty
                                 | MapOp::Clear
@@ -2837,6 +2948,11 @@ fn map_has_owned_heap_key(
                         .as_ref()
                         .filter(|nt| nt.outer_ty == raw_k_ty)
                         .map_or(raw_k_ty, |nt| nt.inner_ty);
+                    if proofs.obj_id_raw_ptr == Some(ObjIdRawPtrMode::DirectObj)
+                        && ty_is_thin_raw_ptr_key(&interns.types, k_ty)
+                    {
+                        return false;
+                    }
                     if ty_is_owned_heap_key_leaf(&interns.types, interns, k_ty, allow_extended) {
                         return true;
                     }
@@ -3008,6 +3124,7 @@ fn op_yields_collection_value_ref(kind: NativeCollectionKind, op: CollectionItem
             | MapOp::WithCapacity
             | MapOp::WithHasher
             | MapOp::WithCapacityAndHasher
+            | MapOp::FromIter
             | MapOp::Clone
             | MapOp::Len
             | MapOp::IsEmpty
@@ -3315,16 +3432,242 @@ fn compute_group_storage(
         MapStorage::Tier1I64 { val, signed }
     } else {
         let unboxed_values = direct_unboxed_ok();
-        MapStorage::JsMap {
-            values: if unboxed_values {
-                JsMapValueMode::UnboxedDirect
-            } else {
-                JsMapValueMode::BoxedSlot
-            },
-            iter: iter_mode,
+        let values = if unboxed_values {
+            JsMapValueMode::UnboxedDirect
+        } else {
+            JsMapValueMode::BoxedSlot
+        };
+        let is_adaptive_str = !has_key_drop_glue
+            && matches!(
+                kind,
+                NativeCollectionKind::StdHashMap | NativeCollectionKind::StdHashSet
+            )
+            && group.iter().all(|&m| {
+                sample_interns_for(m).is_some_and(|interns| {
+                    let Some(desc) = interns.types.get(m) else {
+                        return false;
+                    };
+                    let TypeKind::Adt { args, .. } = &desc.kind else {
+                        return false;
+                    };
+                    let Some(&raw_k) = args.first() else {
+                        return false;
+                    };
+                    let k_ty = proofs_for(m)
+                        .newtype_key
+                        .as_ref()
+                        .filter(|nt| nt.outer_ty == raw_k)
+                        .map_or(raw_k, |nt| nt.inner_ty);
+                    map::key_ty_is_adaptive_str(&interns.types, k_ty)
+                })
+            });
+        if is_adaptive_str {
+            MapStorage::AdaptiveStrMap {
+                values,
+                iter: iter_mode,
+            }
+        } else {
+            MapStorage::JsMap {
+                values,
+                iter: iter_mode,
+            }
         }
     };
     (storage, map_cfg, iter_mode)
+}
+
+/// Resolves how `MapOp::Clone` clones non-trivial map values `V` when `classify_clone_val`'s
+/// built-in `Zst` / `DirectCopy` / `NativeString` fast paths do not apply.
+///
+/// Always fails closed (`None`) when no unique live non-dead-hook `<V as Clone>::clone` callee
+/// (or eligible `NativeRc` carrier) can be proven from the collection's own `Clone` body.
+pub(super) fn resolve_value_clone_plan(
+    item: &LinkItem,
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    kind: NativeCollectionKind,
+    map_ty: TypeId,
+    cx: &ReprCx<'_>,
+) -> Option<ValueClonePlan> {
+    let interns = item.jir.interns()?;
+    let types = &interns.types;
+    let raw_v_ty = map::collection_value_ty(types, kind, map_ty)?;
+    let v_peeled = types.peeled(raw_v_ty);
+    let v_desc = types.get(v_peeled)?;
+    if v_desc.layout.is_zst() {
+        return None;
+    }
+    let is_direct_copy = !v_desc.js.is_indirect
+        && (matches!(
+            v_desc.kind,
+            TypeKind::Bool | TypeKind::Char | TypeKind::Integer { .. } | TypeKind::Float(_)
+        ) || (!cx.heap.fat_str()
+            && matches!(
+                v_desc.kind,
+                TypeKind::Reference {
+                    pointee,
+                    mutable: false,
+                } if types
+                    .get(types.peeled(pointee))
+                    .is_some_and(|d| d.kind == TypeKind::Str)
+            )));
+    if is_direct_copy {
+        return None;
+    }
+    if v_desc.js.is_indirect
+        && v_desc.candidate() == RepresentationCandidate::String
+        && v_desc.allocator() == AllocatorIdentity::Global
+        && !v_desc.layout.has_own_drop()
+        && cx.heap.native_string_enabled()
+        && !cx.heap.fat_str()
+    {
+        return None;
+    }
+    let val_is_indirect = v_desc.js.is_indirect;
+    let map_crate_id = match types.get(map_ty).map(|d| &d.kind) {
+        Some(TypeKind::Adt { def, .. }) => Some(def.crate_id),
+        _ => None,
+    };
+
+    let mut found_clones: BTreeSet<JsName> = BTreeSet::new();
+    let mut visited: BTreeSet<JsName> = BTreeSet::new();
+    let mut queue: std::collections::VecDeque<(&LinkItem, u8)> = std::collections::VecDeque::new();
+    queue.push_back((item, 0));
+    while let Some((cur_item, depth)) = queue.pop_front() {
+        let (Some(fn_body), Some(cur_interns)) = (
+            cur_item
+                .jir
+                .body()
+                .and_then(mires_object::jir::semantic::Body::as_fn),
+            cur_item.jir.interns(),
+        ) else {
+            continue;
+        };
+        for block in &fn_body.blocks {
+            let Terminator::Call(call) = &block.terminator else {
+                continue;
+            };
+            let Callee::Direct(callee_ref) = &call.callee else {
+                continue;
+            };
+            let Some(callee_str) = cur_interns.str(callee_ref.link_name) else {
+                continue;
+            };
+            let callee_name = JsName::new(callee_str.to_owned());
+            let Some(callee_item) = table.get(&callee_name) else {
+                continue;
+            };
+            let Some(callee_interns) = callee_item.jir.interns() else {
+                continue;
+            };
+            let Some(callee_sig) = callee_item.jir.fn_signature() else {
+                continue;
+            };
+            let callee_types = &callee_interns.types;
+            let (_, callee_path) = semantic_ops::item_origin_info(callee_item, callee_interns);
+            let is_clone_sig = callee_sig.arguments.len() == 1
+                && callee_sig.abi.parameters == 1
+                && callee_sig.abi.spread.is_none()
+                && !callee_sig.abi.caller_location
+                && callee_types.peeled(callee_sig.result) == v_peeled
+                && callee_types
+                    .get(callee_types.peeled(callee_sig.arguments[0]))
+                    .is_some_and(|d| {
+                        matches!(
+                            d.kind,
+                            TypeKind::Reference {
+                                pointee,
+                                mutable: false,
+                            } if callee_types.peeled(pointee) == v_peeled
+                        )
+                    });
+            let is_clone_item = is_clone_sig
+                && (callee_path.contains("Clone>::clone")
+                    || matches!(
+                        callee_item.jir.semantic(),
+                        Some(BodySemantic::Standard(
+                            StandardOperation::RcClone | StandardOperation::VecClone
+                        ))
+                    ));
+            if is_clone_item {
+                if live.contains(&callee_name)
+                    && !crate::analysis::heap::is_dead_native_hook_item(cx.heap, callee_item)
+                {
+                    found_clones.insert(callee_name);
+                }
+                continue;
+            }
+            if depth >= 8 || !visited.insert(callee_name.clone()) {
+                continue;
+            }
+            let callee_crate = callee_item
+                .jir
+                .body_item_id()
+                .map(|id| id.definition.crate_id);
+            let is_internal_helper = callee_crate == map_crate_id
+                || callee_path.contains("hash_map::")
+                || callee_path.contains("hashbrown::")
+                || callee_path.contains("btree::")
+                || callee_path.contains("MapEntry")
+                || callee_path.contains("Clone>::clone")
+                || callee_path.contains("Clone>::clone_from");
+            if is_internal_helper {
+                queue.push_back((callee_item, depth + 1));
+            }
+        }
+    }
+    if found_clones.len() == 1 {
+        let fn_name = found_clones.into_iter().next()?;
+        return Some(ValueClonePlan::CallFn {
+            fn_name,
+            val_is_indirect,
+        });
+    }
+    if !found_clones.is_empty() {
+        return None;
+    }
+
+    if crate::analysis::heap::is_global_rc_or_arc_ty(types, raw_v_ty)
+        && cx.heap.is_native_rc_ty(types, raw_v_ty)
+    {
+        let raw_v_desc = types.get(raw_v_ty)?;
+        let TypeKind::Adt { args, .. } = &raw_v_desc.kind else {
+            return None;
+        };
+        let pointee_ty = *args.first()?;
+        let pointee_desc = types.get(pointee_ty)?;
+        let is_fat = if pointee_desc.layout.is_sized() {
+            false
+        } else if matches!(
+            &pointee_desc.kind,
+            TypeKind::Slice(_) | TypeKind::Str | TypeKind::Dynamic { .. }
+        ) {
+            true
+        } else {
+            return None;
+        };
+        let ptr_field = types
+            .struct_fields(v_peeled)
+            .and_then(|fields| {
+                fields.iter().find_map(|f| {
+                    if types.is_zst(f.ty) {
+                        return None;
+                    }
+                    match f.key {
+                        FieldKey::Name(sym) => interns.str(sym).map(str::to_owned),
+                        FieldKey::Index(i) => Some(i.to_string()),
+                        FieldKey::Transparent => None,
+                    }
+                })
+            })
+            .unwrap_or_else(|| "ptr".to_owned());
+        return Some(ValueClonePlan::NativeRc {
+            val_is_indirect,
+            ptr_field,
+            is_fat,
+        });
+    }
+    None
 }
 
 struct GroupRewriteParams<'a> {
@@ -3858,6 +4201,22 @@ fn emit_retain_native_body(
             types,
             kind,
             values,
+            false,
+            map_cfg,
+            k_desc,
+            k_outer_desc,
+            newtype_prop,
+            v_desc,
+            element_glue,
+            key_drop_glue,
+            &plan,
+            f_ref,
+        )?,
+        MapStorage::AdaptiveStrMap { values, .. } => emit_retain_js_map(
+            types,
+            kind,
+            values,
+            true,
             map_cfg,
             k_desc,
             k_outer_desc,
@@ -3920,6 +4279,7 @@ fn emit_retain_js_map(
     types: &TypeTable,
     kind: NativeCollectionKind,
     values: JsMapValueMode,
+    adaptive_str: bool,
     map_cfg: MapLowerConfig,
     k_desc: &TypeDescriptor,
     k_outer_desc: &TypeDescriptor,
@@ -3931,6 +4291,44 @@ fn emit_retain_js_map(
     f_ref: Expr,
 ) -> Result<Vec<Stmt>, String> {
     let nm = jsast::id("$nm");
+    let emit_delete_stmt = || -> Stmt {
+        if adaptive_str {
+            let dec_size = jsast::expr_stmt(jsast::compound_assign(
+                CompoundOp::Sub,
+                jsast::AssignTarget::member(nm.clone(), "size"),
+                jsast::num(1),
+            ));
+            jsast::if_else(
+                jsast::binary(
+                    BinOp::StrictNe,
+                    jsast::member(nm.clone(), "d"),
+                    jsast::null(),
+                ),
+                vec![
+                    jsast::expr_stmt(jsast::method_call(
+                        jsast::id("Reflect"),
+                        "deleteProperty",
+                        vec![jsast::member(nm.clone(), "d"), jsast::id("$rk")],
+                    )),
+                    dec_size.clone(),
+                ],
+                vec![jsast::if_(
+                    jsast::method_call(
+                        jsast::member(nm.clone(), "m"),
+                        "delete",
+                        vec![jsast::id("$rk")],
+                    ),
+                    vec![dec_size],
+                )],
+            )
+        } else {
+            jsast::expr_stmt(jsast::method_call(
+                nm.clone(),
+                "delete",
+                vec![jsast::id("$rk")],
+            ))
+        }
+    };
     if kind == NativeCollectionKind::StdHashSet {
         let mut body = vec![
             jsast::const_("$ns", jsast::method_call(jsast::id("$nit"), "next", vec![])),
@@ -3953,14 +4351,31 @@ fn emit_retain_js_map(
         let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, None);
         body.push(jsast::if_(
             jsast::unary(jsast::UnOp::Not, call_expr),
-            vec![jsast::expr_stmt(jsast::method_call(
-                nm.clone(),
-                "delete",
-                vec![jsast::id("$rk")],
-            ))],
+            vec![emit_delete_stmt()],
         ));
+        let iter_init = if adaptive_str {
+            jsast::cond(
+                jsast::binary(
+                    BinOp::StrictNe,
+                    jsast::member(nm.clone(), "d"),
+                    jsast::null(),
+                ),
+                jsast::method_call(
+                    jsast::method_call(
+                        jsast::id("Object"),
+                        "keys",
+                        vec![jsast::member(nm.clone(), "d")],
+                    ),
+                    "values",
+                    vec![],
+                ),
+                jsast::method_call(jsast::member(nm, "m"), "values", vec![]),
+            )
+        } else {
+            jsast::method_call(nm, "values", vec![])
+        };
         return Ok(vec![
-            jsast::const_("$nit", jsast::method_call(nm, "values", vec![])),
+            jsast::const_("$nit", iter_init),
             jsast::while_(jsast::boolean(true), body),
         ]);
     }
@@ -4010,11 +4425,7 @@ fn emit_retain_js_map(
         crate::ptr::slot(jsast::id("$rv"), jsast::num(0))
     };
     let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, Some(v_ref));
-    let mut remove_stmts = vec![jsast::expr_stmt(jsast::method_call(
-        nm.clone(),
-        "delete",
-        vec![jsast::id("$rk")],
-    ))];
+    let mut remove_stmts = vec![emit_delete_stmt()];
     let v_drop = element_glue.map(|g| {
         let arg = if v_desc.js.is_indirect {
             if preserve {
@@ -4042,8 +4453,29 @@ fn emit_retain_js_map(
         jsast::unary(jsast::UnOp::Not, call_expr),
         remove_stmts,
     ));
+    let iter_init = if adaptive_str {
+        jsast::cond(
+            jsast::binary(
+                BinOp::StrictNe,
+                jsast::member(nm.clone(), "d"),
+                jsast::null(),
+            ),
+            jsast::method_call(
+                jsast::method_call(
+                    jsast::id("Object"),
+                    "entries",
+                    vec![jsast::member(nm.clone(), "d")],
+                ),
+                "values",
+                vec![],
+            ),
+            jsast::method_call(jsast::member(nm, "m"), "entries", vec![]),
+        )
+    } else {
+        jsast::method_call(nm, "entries", vec![])
+    };
     Ok(vec![
-        jsast::const_("$nit", jsast::method_call(nm, "entries", vec![])),
+        jsast::const_("$nit", iter_init),
         jsast::while_(jsast::boolean(true), body),
     ])
 }
@@ -4925,6 +5357,7 @@ fn try_emit_key_drop_override_body(
             | MapOp::WithCapacity
             | MapOp::WithHasher
             | MapOp::WithCapacityAndHasher
+            | MapOp::FromIter
             | MapOp::Clone
             | MapOp::Len
             | MapOp::IsEmpty
@@ -6457,6 +6890,7 @@ fn emit_hybrid_btree_basic(cx: &HybridBTreeCx<'_>, map_op: MapOp) -> Result<Nati
         MapOp::WithCapacity
         | MapOp::WithHasher
         | MapOp::WithCapacityAndHasher
+        | MapOp::FromIter
         | MapOp::Clone
         | MapOp::Iter
         | MapOp::IterMut
@@ -6660,6 +7094,7 @@ fn emit_hybrid_btree_mutation(cx: &HybridBTreeCx<'_>, map_op: MapOp) -> Result<N
         | MapOp::WithCapacity
         | MapOp::WithHasher
         | MapOp::WithCapacityAndHasher
+        | MapOp::FromIter
         | MapOp::Clone
         | MapOp::Iter
         | MapOp::IterMut
@@ -7458,6 +7893,7 @@ fn normalize_btree_item_semantic(
             MapOp::WithCapacity
             | MapOp::WithHasher
             | MapOp::WithCapacityAndHasher
+            | MapOp::FromIter
             | MapOp::Clone
             | MapOp::GetKeyValue
             | MapOp::RemoveEntry
@@ -7815,6 +8251,7 @@ fn apply_locked_map_constraints(
         (
             MapStorage::Tier1(_),
             MapStorage::JsMap { .. }
+            | MapStorage::AdaptiveStrMap { .. }
             | MapStorage::Tier1I64 { .. }
             | MapStorage::NestedStrMap { .. },
         ) => true,
@@ -7830,7 +8267,10 @@ fn apply_locked_map_constraints(
         ) => pv != cv || ps != cs,
         (
             MapStorage::Tier1I64 { .. },
-            MapStorage::JsMap { .. } | MapStorage::Tier1(_) | MapStorage::NestedStrMap { .. },
+            MapStorage::JsMap { .. }
+            | MapStorage::AdaptiveStrMap { .. }
+            | MapStorage::Tier1(_)
+            | MapStorage::NestedStrMap { .. },
         ) => true,
         (
             MapStorage::JsMap {
@@ -7852,7 +8292,30 @@ fn apply_locked_map_constraints(
             },
             MapStorage::Tier1(_) | MapStorage::Tier1I64 { .. },
         ) => prev_vals.is_unboxed() || (!prev_iter.is_snapshot() && iter_mode.is_snapshot()),
-        (MapStorage::JsMap { .. }, MapStorage::NestedStrMap { .. }) => true,
+        (
+            MapStorage::JsMap { .. },
+            MapStorage::AdaptiveStrMap { .. } | MapStorage::NestedStrMap { .. },
+        ) => true,
+        (
+            MapStorage::AdaptiveStrMap {
+                values: prev_vals,
+                iter: prev_iter,
+            },
+            MapStorage::AdaptiveStrMap {
+                values: cur_vals,
+                iter: cur_iter,
+            },
+        ) => {
+            (prev_vals.is_unboxed() && !cur_vals.is_unboxed())
+                || (!prev_iter.is_snapshot() && cur_iter.is_snapshot())
+        }
+        (
+            MapStorage::AdaptiveStrMap { .. },
+            MapStorage::JsMap { .. }
+            | MapStorage::Tier1(_)
+            | MapStorage::Tier1I64 { .. }
+            | MapStorage::NestedStrMap { .. },
+        ) => true,
         (
             MapStorage::NestedStrMap {
                 values: prev_vals,
@@ -7868,7 +8331,10 @@ fn apply_locked_map_constraints(
         }
         (
             MapStorage::NestedStrMap { .. },
-            MapStorage::JsMap { .. } | MapStorage::Tier1(_) | MapStorage::Tier1I64 { .. },
+            MapStorage::JsMap { .. }
+            | MapStorage::AdaptiveStrMap { .. }
+            | MapStorage::Tier1(_)
+            | MapStorage::Tier1I64 { .. },
         ) => true,
     };
     if storage_drifted
@@ -7982,10 +8448,36 @@ fn validate_collection_group_items(
                     } else {
                         JsMapValueMode::BoxedSlot
                     };
-                    storage = MapStorage::JsMap {
-                        values,
-                        iter: iter_mode,
-                    };
+                    let baked_adaptive = items_for_group
+                        .iter()
+                        .filter_map(|name| table.get(name)?.jir.interns())
+                        .find(|interns| interns.types.get(m).is_some())
+                        .is_some_and(|interns| {
+                            map::is_adaptive_str_map_meta(&interns.types, *baked)
+                        });
+                    if baked_adaptive {
+                        if !matches!(storage, MapStorage::AdaptiveStrMap { .. }) {
+                            return Err(
+                                "legality.post-o-baked-meta-drift baked AdaptiveStrMap conflicts with audit"
+                                    .to_owned(),
+                            );
+                        }
+                        storage = MapStorage::AdaptiveStrMap {
+                            values,
+                            iter: iter_mode,
+                        };
+                    } else {
+                        if matches!(storage, MapStorage::AdaptiveStrMap { .. }) {
+                            return Err(
+                                "legality.post-o-baked-meta-drift baked JsMap conflicts with AdaptiveStrMap audit"
+                                    .to_owned(),
+                            );
+                        }
+                        storage = MapStorage::JsMap {
+                            values,
+                            iter: iter_mode,
+                        };
+                    }
                 }
                 mires_jir_ssa::repr::NativeMapKind::Tier1Map
                 | mires_jir_ssa::repr::NativeMapKind::Tier1Set => {
@@ -8232,15 +8724,98 @@ fn commit_collections(
     committed_configs
 }
 
+fn rc_cell_clone_plan_for_val(
+    outcome: &ReprOutcome,
+    table: &BTreeMap<JsName, LinkItem>,
+    sample_types: &TypeTable,
+    v_ty: TypeId,
+) -> Option<ValueClonePlan> {
+    if !crate::analysis::heap::is_global_rc_or_arc_ty(sample_types, v_ty) {
+        return None;
+    }
+    for (op_name, inline) in &outcome.rc_cell_ops {
+        let Some(payload) = &inline.rc_payload else {
+            continue;
+        };
+        let Some(item) = table.get(op_name) else {
+            continue;
+        };
+        let Some(interns) = item.jir.interns() else {
+            continue;
+        };
+        let target_ty = match item.jir.semantic() {
+            Some(BodySemantic::DropGlue { ty, .. }) => Some(ty),
+            _ => item.jir.fn_signature().and_then(|sig| {
+                let pointee_of = |arg_ty: TypeId| match interns
+                    .types
+                    .get(interns.types.peeled(arg_ty))
+                    .map(|d| &d.kind)
+                {
+                    Some(
+                        TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. },
+                    ) => Some(*pointee),
+                    _ => None,
+                };
+                if matches!(
+                    inline.op,
+                    StandardOperation::RcNew
+                        | StandardOperation::RcClone
+                        | StandardOperation::RcFromVec
+                        | StandardOperation::RcFromSliceCopy
+                        | StandardOperation::RcFromBox
+                        | StandardOperation::RcFromStr
+                        | StandardOperation::RcFromString
+                ) {
+                    Some(sig.result)
+                } else if inline.op == StandardOperation::RcTryUnwrap {
+                    sig.arguments.first().copied()
+                } else if matches!(
+                    inline.op,
+                    StandardOperation::RcDeref
+                        | StandardOperation::RcDrop
+                        | StandardOperation::RcSameAlloc
+                        | StandardOperation::RcPtrEq
+                        | StandardOperation::RcStrongCount
+                        | StandardOperation::RcGetMut
+                        | StandardOperation::RcMakeMut
+                ) {
+                    sig.arguments.first().copied().and_then(pointee_of)
+                } else {
+                    None
+                }
+            }),
+        };
+        if target_ty == Some(v_ty) {
+            if payload.is_rcfree() {
+                return Some(ValueClonePlan::RcFree {
+                    rc_direct: inline.rc_direct,
+                });
+            }
+            if matches!(payload, crate::plan::rc_cell::RcPayloadKind::Counted { .. }) {
+                return Some(ValueClonePlan::RcCounted {
+                    rc_direct: inline.rc_direct,
+                });
+            }
+        }
+    }
+    if outcome.committed_rcfree_types.contains(&v_ty) {
+        return Some(ValueClonePlan::RcFree {
+            rc_direct: !sample_types.is_indirect(v_ty),
+        });
+    }
+    None
+}
+
 /// Refines committed collection `Drop` / `Clear` / `IterDrop` items whose element drop glue is
-/// now provably a no-op because its `Rc`/`Arc` payload committed to `rcfree`.
+/// now provably a no-op because its `Rc`/`Arc` payload committed to `rcfree`, and updates
+/// committed `MapOp::Clone` bodies whose `Rc`/`Arc` value committed to `rcfree`/`rc_counted`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "refines collection drop/clear/iter-drop bodies after rcfree using full repr context"
+    reason = "refines collection drop/clear/iter-drop/clone bodies after rc_cell using full repr context"
 )]
 #[expect(
     clippy::too_many_lines,
-    reason = "refines both value and key drop glue across all committed native collection operations after rcfree"
+    reason = "refines value/key drop glue and Rc/Arc clone plans across all committed native collection operations"
 )]
 fn refine_drops_after_rcfree(
     table: &BTreeMap<JsName, LinkItem>,
@@ -8256,7 +8831,9 @@ fn refine_drops_after_rcfree(
     let maps = &index.maps;
     let iter_to_maps = &index.iter_to_maps;
     let supported_map_items = &index.supported_map_items;
-    if outcome.committed_rcfree_types.is_empty() || committed_map_configs.is_empty() {
+    if (outcome.committed_rcfree_types.is_empty() && outcome.rc_cell_ops.is_empty())
+        || committed_map_configs.is_empty()
+    {
         return;
     }
     let committed_rcfree = outcome.committed_rcfree_types.clone();
@@ -8267,9 +8844,6 @@ fn refine_drops_after_rcfree(
         };
         let orig_v_glue = entry.active_drop_glue();
         let orig_k_glue = entry.active_key_drop_glue();
-        if orig_v_glue.is_none() && orig_k_glue.is_none() {
-            continue;
-        }
         let Some(items_for_map) = final_map_items.get(&map_ty) else {
             continue;
         };
@@ -8298,7 +8872,20 @@ fn refine_drops_after_rcfree(
                         || committed_rcfree.contains(&sample_interns.types.peeled(kt))
                 }))
             });
-        if !v_now_noop && !k_now_noop {
+        let has_clone_item = entry.kind != NativeCollectionKind::BTreeMap
+            && items_for_map.iter().any(|name| {
+                supported_map_items
+                    .get(name)
+                    .is_some_and(|info| info.op == CollectionItemOp::Basic(MapOp::Clone))
+            });
+        let rc_clone_plan = if has_clone_item {
+            map::collection_value_ty(&sample_interns.types, entry.kind, map_ty).and_then(|v_ty| {
+                rc_cell_clone_plan_for_val(outcome, table, &sample_interns.types, v_ty)
+            })
+        } else {
+            None
+        };
+        if !v_now_noop && !k_now_noop && rc_clone_plan.is_none() {
             continue;
         }
         let next_v_glue = if v_now_noop { None } else { orig_v_glue };
@@ -8328,6 +8915,11 @@ fn refine_drops_after_rcfree(
             if info.aux_ty.is_none() && info.map_ty != map_ty {
                 continue;
             }
+            let is_clone_refine =
+                info.op == CollectionItemOp::Basic(MapOp::Clone) && rc_clone_plan.is_some();
+            if !v_now_noop && !k_now_noop && !is_clone_refine {
+                continue;
+            }
             if !refined_items.insert(name.clone()) {
                 continue;
             }
@@ -8352,6 +8944,31 @@ fn refine_drops_after_rcfree(
                 str_repr: StrWireRepr::from_fat(cx.heap.fat_str()),
                 utf16_str_enabled: cx.heap.utf16_str_enabled(),
             };
+            if is_clone_refine && !is_hybrid_btree && entry.kind != NativeCollectionKind::BTreeMap {
+                let mut refined_proofs = map_proofs.get(&map_ty).unwrap_or(&default_proofs).clone();
+                refined_proofs.value_clone = rc_clone_plan.clone();
+                if let Ok(rewrite) = map::rewrite_collection_with_proofs(
+                    &lcx,
+                    entry.kind,
+                    MapOp::Clone,
+                    storage,
+                    map_cfg,
+                    &committed_rcfree,
+                    &refined_proofs,
+                ) {
+                    outcome.bodies.insert(
+                        name.clone(),
+                        NativeBody {
+                            parameters: rewrite.parameters,
+                            statements: rewrite.statements,
+                        },
+                    );
+                }
+                continue;
+            }
+            if !v_now_noop && !k_now_noop {
+                continue;
+            }
             if is_hybrid_btree {
                 let effective_op = if index.into_iter_drop_glues.contains(name) {
                     CollectionItemOp::BTreeOrdered(StandardOperation::BTreeMapIntoIterDrop)
@@ -8535,6 +9152,7 @@ fn refine_drops_after_rcfree(
                     | MapOp::WithCapacity
                     | MapOp::WithHasher
                     | MapOp::WithCapacityAndHasher
+                    | MapOp::FromIter
                     | MapOp::Clear
                     | MapOp::Drop
                     | MapOp::Clone

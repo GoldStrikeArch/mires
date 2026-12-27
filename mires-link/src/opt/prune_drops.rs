@@ -135,6 +135,7 @@ pub fn run_with_extra_noops_rcfree_and_dyn_noops<S: FuncStage>(
         BTreeSet::new()
     };
     pruner.elide_dead_region_rc_drops(funcs, &mut modified);
+    pruner.elide_empty_native_vec_drops(funcs, &mut modified);
     pruner.prune_dead_drop_loops(funcs, &noop_funcs, &mut modified);
     modified
 }
@@ -2019,6 +2020,716 @@ impl<'a> DropPruner<'a> {
     /// Pass 4: prunes dead, pure, provably-terminating Copy/no-op-drop loops across all functions
     /// (e.g. inlined `drop_in_place::<[T]>` / `Vec<T>::drop` loops whose element drops became
     /// `DropGlue::None`, leaving `for(;;){if(r===X)break;else r=r+1>>>0}`).
+    /// Elides `OpKind::Drop` on a native JS `Vec<T, Global>` when every path to the drop is
+    /// dominated either by a check proving `len == 0` (`NativeVecLen == 0` / `NativeVecIsEmpty` /
+    /// `.len == 0`) or by a fresh empty `Vec::new()` / `Vec::with_capacity(...)`, with no
+    /// intervening mutation, mutable borrow, or raw-pointer alias on that path.
+    fn elide_empty_native_vec_drops<S: FuncStage>(
+        &self,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
+        modified: &mut BTreeSet<JsName>,
+    ) {
+        if !self.nvec {
+            return;
+        }
+        for (name, res) in funcs.iter_mut() {
+            let Ok(func) = res else { continue };
+            let Some(interns) = self.table.get(name).and_then(|i| i.jir.interns()) else {
+                continue;
+            };
+            let to_clear = self.find_empty_native_vec_drops_in_func(func, interns);
+            if to_clear.is_empty() {
+                continue;
+            }
+            if let Some((verified, ())) = verify_mutated_func(func, Some(interns), |candidate| {
+                for (bi, oi) in to_clear {
+                    if let Some(mut op) = candidate.blocks[bi].op_mut(oi) {
+                        if let Some(ThrowingOpMut::Drop { glue, .. }) = op.as_throwing_mut() {
+                            *glue = DropGlue::None;
+                        }
+                    }
+                }
+                Some(())
+            }) {
+                *func = verified;
+                modified.insert(name.clone());
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dominance- and mutation-checked empty NativeVec drop_glue pruner covering len==0 guards and fresh Vec::new()"
+    )]
+    fn find_empty_native_vec_drops_in_func(
+        &self,
+        func: &Func,
+        interns: &Interns,
+    ) -> Vec<(RBlockId, usize)> {
+        let table = &interns.types;
+        // Fast scan: find candidate direct `OpKind::Drop` sites on native JS `Vec<T, Global>`
+        // places with static field/downcast paths (no `Deref`, no dynamic `Index`, no union).
+        let mut candidates: Vec<(RBlockId, usize, Root, Vec<Proj>, TypeId)> = Vec::new();
+        for (bi, block) in func.blocks.iter_enumerated() {
+            for (oi, op) in block.all_ops().enumerate() {
+                let OpKind::Drop {
+                    root,
+                    path,
+                    glue: DropGlue::Direct(_),
+                } = &op.kind
+                else {
+                    continue;
+                };
+                if !path
+                    .iter()
+                    .all(|p| matches!(p, Proj::Field { .. } | Proj::Downcast { .. }))
+                {
+                    continue;
+                }
+                let Some(vec_ty) = resolve_drop_place_ty(func, root, path, table) else {
+                    continue;
+                };
+                if !crate::analysis::heap::is_direct_global_vec_ty(table, vec_ty)
+                    || !self.heap.is_native_vec_ty(table, vec_ty)
+                {
+                    continue;
+                }
+                // Reject crossing any union or transparent union along the projection path.
+                let Some(mut cur_ty) = func.root_ty(*root) else {
+                    continue;
+                };
+                let mut path_ok = !table.crosses_transparent_union(cur_ty)
+                    && !matches!(
+                        table.get(table.peeled(cur_ty)).map(|d| &d.kind),
+                        Some(TypeKind::Adt {
+                            kind: AdtKind::Union { .. },
+                            ..
+                        })
+                    );
+                if path_ok {
+                    for step in path {
+                        if let Proj::Field { ty, .. } = *step {
+                            cur_ty = ty;
+                            if table.crosses_transparent_union(cur_ty)
+                                || matches!(
+                                    table.get(table.peeled(cur_ty)).map(|d| &d.kind),
+                                    Some(TypeKind::Adt {
+                                        kind: AdtKind::Union { .. },
+                                        ..
+                                    })
+                                )
+                            {
+                                path_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !path_ok {
+                    continue;
+                }
+                candidates.push((bi, oi, *root, path.clone(), vec_ty));
+            }
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        let cfg = Cfg::of(func);
+        let def_use = DefUse::of(func);
+
+        // Peel pure `Copy`/`Move` chains on SSA values.
+        let peel_val = |mut v: ValueId| -> ValueId {
+            for _ in 0..8 {
+                match def_use.def_kind(func, v) {
+                    Some(OpKind::Copy(src) | OpKind::Move(src)) => v = *src,
+                    _ => break,
+                }
+            }
+            v
+        };
+
+        let same_root = |a: Root, b: Root| -> bool {
+            match (a, b) {
+                (Root::Cell(ca), Root::Cell(cb)) => ca == cb,
+                (Root::Value(va), Root::Value(vb)) => peel_val(va) == peel_val(vb),
+                _ => false,
+            }
+        };
+
+        // Check whether `v` is a constant scalar 0 or 1.
+        let const_u128 = |v: ValueId| -> Option<u128> {
+            match def_use.def_kind(func, peel_val(v)) {
+                Some(OpKind::Const(ConstTree::Scalar { bits, .. })) => Some(*bits),
+                _ => None,
+            }
+        };
+
+        // Match a `(Root, &[Proj])` place produced by a `BorrowView` or `Field`/`CellLoad` chain.
+        let match_val_to_place =
+            |mut v: ValueId, target_root: Root, target_path: &[Proj]| -> bool {
+                let mut rev_fields: Vec<(Option<u32>, u32)> = Vec::new();
+                for _ in 0..8 {
+                    v = peel_val(v);
+                    if let Root::Value(tv) = target_root {
+                        if v == peel_val(tv) {
+                            break;
+                        }
+                    }
+                    match def_use.def_kind(func, v) {
+                        Some(OpKind::Field {
+                            base,
+                            variant,
+                            field,
+                        }) => {
+                            rev_fields.push((*variant, *field));
+                            v = *base;
+                        }
+                        Some(OpKind::CellLoad(c)) if target_root == Root::Cell(*c) => {
+                            break;
+                        }
+                        _ => return false,
+                    }
+                }
+                rev_fields.reverse();
+                let mut expected: Vec<(Option<u32>, u32)> = Vec::new();
+                let mut cur_var: Option<u32> = None;
+                for step in target_path {
+                    match *step {
+                        Proj::Downcast { variant, .. } => cur_var = Some(variant),
+                        Proj::Field { field, .. } => {
+                            expected.push((cur_var.take(), field));
+                        }
+                        _ => return false,
+                    }
+                }
+                rev_fields == expected
+            };
+
+        let match_ref_to_place = |ptr_v: ValueId,
+                                  target_root: Root,
+                                  target_path: &[Proj]|
+         -> bool {
+            let p = peel_val(ptr_v);
+            match def_use.def_kind(func, p) {
+                Some(OpKind::BorrowView {
+                    root,
+                    path,
+                    mutable: false,
+                }) if same_root(*root, target_root) && path.as_slice() == target_path => true,
+                Some(OpKind::BorrowView {
+                    root: Root::Value(base),
+                    path,
+                    mutable: false,
+                }) if path.is_empty() && match_val_to_place(*base, target_root, target_path) => {
+                    true
+                }
+                _ => false,
+            }
+        };
+
+        // Determine if an op proves `len == 0` (either as `len` integer or `is_empty` bool) for
+        // `(target_root, target_path, vec_ty)`.
+        enum LenCheckKind {
+            /// Value equals `0` iff the Vec is empty.
+            LenVal,
+            /// Value is non-zero (`true`) iff the Vec is empty.
+            IsEmptyBool,
+        }
+        let classify_len_obs = |op: &Op,
+                                target_root: Root,
+                                target_path: &[Proj],
+                                vec_ty: TypeId|
+         -> Option<LenCheckKind> {
+            match &op.kind {
+                OpKind::Call {
+                    args,
+                    semantic: CallSemantic::Standard(StandardOperation::VecLen),
+                    ..
+                } if args.len() == 1 && match_ref_to_place(args[0], target_root, target_path) => {
+                    Some(LenCheckKind::LenVal)
+                }
+                OpKind::Call {
+                    args,
+                    semantic: CallSemantic::Standard(StandardOperation::VecIsEmpty),
+                    ..
+                } if args.len() == 1 && match_ref_to_place(args[0], target_root, target_path) => {
+                    Some(LenCheckKind::IsEmptyBool)
+                }
+                OpKind::Field { base, field, .. }
+                    if crate::analysis::heap::is_vec_len_field(table, interns, vec_ty, *field)
+                        && match_val_to_place(*base, target_root, target_path) =>
+                {
+                    Some(LenCheckKind::LenVal)
+                }
+                OpKind::Deref(ptr) => {
+                    let p = peel_val(*ptr);
+                    if let Some(OpKind::BorrowView {
+                        root,
+                        path,
+                        mutable: false,
+                    }) = def_use.def_kind(func, p)
+                    {
+                        if same_root(*root, target_root)
+                            && path.len() == target_path.len() + 1
+                            && &path[..target_path.len()] == target_path
+                            && matches!(
+                                path.last(),
+                                Some(Proj::Field { field, .. })
+                                    if crate::analysis::heap::is_vec_len_field(
+                                        table, interns, vec_ty, *field
+                                    )
+                            )
+                        {
+                            return Some(LenCheckKind::LenVal);
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            }
+        };
+
+        // Determine if an SSA value represents a freshly constructed empty `Vec` (`Vec::new()` /
+        // `Vec::with_capacity(_)` / `Aggregate` with `len == 0`).
+        let is_fresh_empty_vec_val = |v: ValueId, vec_ty: TypeId| -> bool {
+            let pv = peel_val(v);
+            match def_use.def_kind(func, pv) {
+                Some(OpKind::Call {
+                    semantic:
+                        CallSemantic::Standard(
+                            StandardOperation::NativeVecNew
+                            | StandardOperation::NativeVecWithCapacity,
+                        ),
+                    ..
+                }) => true,
+                Some(OpKind::Aggregate {
+                    ty,
+                    active_field: None,
+                    fields,
+                    ..
+                }) if table.peeled(*ty) == table.peeled(vec_ty) => {
+                    fields.iter().enumerate().any(|(fi, &fv)| {
+                        crate::analysis::heap::is_vec_len_field(table, interns, vec_ty, fi as u32)
+                            && const_u128(fv) == Some(0)
+                    })
+                }
+                _ => false,
+            }
+        };
+
+        // Given `scrut` tested in `chk_bb`'s `Switch`, determine whether `scrut` proves
+        // `(target_root, target_path)` is empty on a specific `case_is_empty` polarity:
+        // returns `Some((obs_bb, obs_oi, zero_means_empty))` where `zero_means_empty == true`
+        // means `scrut == 0` implies empty, and `false` means `scrut != 0` implies empty.
+        let resolve_empty_scrut = |scrut: ValueId,
+                                   target_root: Root,
+                                   target_path: &[Proj],
+                                   vec_ty: TypeId|
+         -> Option<(RBlockId, usize, bool)> {
+            let s = peel_val(scrut);
+            let (s_bb, s_oi) = def_use.def_site(s)?;
+            let s_op = func.blocks[s_bb].op(s_oi)?;
+            if let Some(kind) = classify_len_obs(s_op, target_root, target_path, vec_ty) {
+                return Some((s_bb, s_oi, matches!(kind, LenCheckKind::LenVal)));
+            }
+            match &s_op.kind {
+                OpKind::Unary {
+                    op: UnaryOp::Not,
+                    v,
+                    ..
+                } => {
+                    let iv = peel_val(*v);
+                    let (i_bb, i_oi) = def_use.def_site(iv)?;
+                    let i_op = func.blocks[i_bb].op(i_oi)?;
+                    if matches!(
+                        classify_len_obs(i_op, target_root, target_path, vec_ty),
+                        Some(LenCheckKind::IsEmptyBool)
+                    ) {
+                        return Some((i_bb, i_oi, true));
+                    }
+                    None
+                }
+                OpKind::Binary { op: bin, l, r, ty } => {
+                    let is_unsigned = matches!(table.int_info(*ty), Some((false, _)));
+                    let check_pair = |val: ValueId, cst: ValueId, flipped: bool| {
+                        if const_u128(cst) != Some(0) {
+                            return None;
+                        }
+                        let pv = peel_val(val);
+                        let (v_bb, v_oi) = def_use.def_site(pv)?;
+                        let v_op = func.blocks[v_bb].op(v_oi)?;
+                        let LenCheckKind::LenVal =
+                            classify_len_obs(v_op, target_root, target_path, vec_ty)?
+                        else {
+                            return None;
+                        };
+                        let eff_bin = if flipped { flip_cmp(*bin) } else { *bin };
+                        // `eff_bin` compares `len <op> 0`:
+                        match eff_bin {
+                            BinaryOp::Eq => Some((v_bb, v_oi, false)), // `len == 0` -> non-zero(true) means empty
+                            BinaryOp::Ne => Some((v_bb, v_oi, true)), // `len != 0` -> zero(false) means empty
+                            BinaryOp::Le if is_unsigned => Some((v_bb, v_oi, false)), // `len <= 0` -> true means empty
+                            BinaryOp::Gt if is_unsigned => Some((v_bb, v_oi, true)), // `len > 0` -> false means empty
+                            _ => None,
+                        }
+                    };
+                    check_pair(*l, *r, false).or_else(|| check_pair(*r, *l, true))
+                }
+                _ => None,
+            }
+        };
+
+        // Check that `target_root` has ZERO `RawView`s anywhere in `func`, and ZERO mutable
+        // borrows (`BorrowView { mutable: true }`) that can escape across blocks or remain live.
+        let root_has_safe_alias_discipline = |target_root: Root| -> bool {
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    match &op.kind {
+                        OpKind::RawView { root, .. } if same_root(*root, target_root) => {
+                            return false;
+                        }
+                        OpKind::BorrowView {
+                            root,
+                            mutable: true,
+                            ..
+                        } if same_root(*root, target_root) => {
+                            // Allow `&mut root` ONLY if every use of its result is a direct
+                            // argument to a `Call` / `Intrinsic` or `StoreThrough` / `Deref`
+                            // (never stored in a cell/aggregate/pointer or returned/passed across
+                            // block parameters), so Rust's non-escaping borrow ends before any
+                            // subsequent `&self` `len`/`is_empty` check.
+                            let Some(bres) = op.result else {
+                                return false;
+                            };
+                            for use_block in &func.blocks {
+                                for use_op in use_block.all_ops() {
+                                    let mut used = false;
+                                    use_op.kind.for_each_use(|u| {
+                                        if u == bres {
+                                            used = true;
+                                        }
+                                    });
+                                    if !used {
+                                        continue;
+                                    }
+                                    let safe_use = matches!(
+                                        &use_op.kind,
+                                        OpKind::Call { .. }
+                                            | OpKind::Deref(_)
+                                            | OpKind::Drop {
+                                                glue: DropGlue::None,
+                                                ..
+                                            }
+                                    ) || matches!(
+                                        &use_op.kind,
+                                        OpKind::StoreThrough { ptr, v } if *ptr == bres && *v != bres
+                                    );
+                                    if !safe_use {
+                                        return false;
+                                    }
+                                }
+                                let mut term_used = false;
+                                use_block.term.for_each_use(|u| {
+                                    if u == bres {
+                                        term_used = true;
+                                    }
+                                });
+                                if term_used {
+                                    return false;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            true
+        };
+
+        // Check that NO op strictly between `(start_bb, start_after_oi)` and `(drop_bb, drop_oi)`
+        // along ANY CFG path can mutate `(target_root, target_path)`.
+        let path_is_mutation_free = |start_bb: RBlockId,
+                                     start_after_oi: Option<usize>,
+                                     drop_bb: RBlockId,
+                                     drop_oi: usize,
+                                     target_root: Root,
+                                     target_path: &[Proj]|
+         -> bool {
+            if !cfg.doms.dominates(start_bb, drop_bb) {
+                return false;
+            }
+            // Collect all blocks on any path from `start_bb` to `drop_bb`.
+            let mut on_path: BTreeSet<RBlockId> = BTreeSet::new();
+            let mut work: Vec<RBlockId> = Vec::new();
+            if drop_bb != start_bb {
+                on_path.insert(drop_bb);
+                work.push(drop_bb);
+                while let Some(cur) = work.pop() {
+                    for pred in cfg.reachable_preds(cur) {
+                        if pred == start_bb {
+                            continue;
+                        }
+                        if on_path.insert(pred) {
+                            work.push(pred);
+                        }
+                    }
+                }
+            }
+
+            let op_may_mutate_target = |op: &Op| -> bool {
+                match &op.kind {
+                    OpKind::CellStore { cell, .. } => target_root == Root::Cell(*cell),
+                    OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
+                        same_root(Root::Value(*base), target_root)
+                    }
+                    OpKind::BorrowView {
+                        root,
+                        mutable: true,
+                        ..
+                    }
+                    | OpKind::RawView { root, .. } => same_root(*root, target_root),
+                    OpKind::CellLoad(c) if target_root == Root::Cell(*c) => {
+                        // A `CellLoad` is safe only if its result is NOT passed to a mutating op,
+                        // mutable borrow, call, or drop targeting `target_path` (e.g. moving a
+                        // sibling field `f.value` out of `f` while `f.issues` is dropped).
+                        let Some(res) = op.result else {
+                            return true;
+                        };
+                        let first_field = target_path.iter().find_map(|p| match *p {
+                            Proj::Field { field, .. } => Some(field),
+                            _ => None,
+                        });
+                        for b in &func.blocks {
+                            for uop in b.all_ops() {
+                                let mut used = false;
+                                uop.kind.for_each_use(|u| {
+                                    if u == res {
+                                        used = true;
+                                    }
+                                });
+                                if !used {
+                                    continue;
+                                }
+                                let ok = match &uop.kind {
+                                    OpKind::Field { base, field, .. } if *base == res => {
+                                        first_field.is_some_and(|tf| *field != tf)
+                                    }
+                                    OpKind::Discriminant(base) if *base == res => true,
+                                    OpKind::Drop {
+                                        root: Root::Value(v),
+                                        path,
+                                        glue: DropGlue::None,
+                                    } if *v == res && path.is_empty() => true,
+                                    _ => false,
+                                };
+                                if !ok {
+                                    return true;
+                                }
+                            }
+                        }
+                        false
+                    }
+                    OpKind::Call {
+                        semantic:
+                            CallSemantic::Standard(
+                                StandardOperation::VecLen
+                                | StandardOperation::VecIsEmpty
+                                | StandardOperation::VecCapacity
+                                | StandardOperation::NativeVecCapacity,
+                            ),
+                        ..
+                    } => false,
+                    OpKind::Call { args, .. } | OpKind::Intrinsic { args, .. } => args.iter().any(
+                        |&a| matches!(target_root, Root::Value(tv) if peel_val(a) == peel_val(tv)),
+                    ),
+                    OpKind::Host { .. } => true,
+                    OpKind::Drop {
+                        root,
+                        glue: DropGlue::Direct(_) | DropGlue::Dynamic,
+                        ..
+                    } => same_root(*root, target_root),
+                    _ => false,
+                }
+            };
+
+            // Check `start_bb` (from `start_after_oi + 1` up to `drop_oi` if same block, else end).
+            let start_lo = start_after_oi.map_or(0, |i| i + 1);
+            let start_hi = if start_bb == drop_bb {
+                if start_lo > drop_oi {
+                    return false;
+                }
+                drop_oi
+            } else {
+                func.blocks[start_bb].op_count()
+            };
+            for oi in start_lo..start_hi {
+                if let Some(op) = func.blocks[start_bb].op(oi) {
+                    if op_may_mutate_target(op) {
+                        return false;
+                    }
+                }
+            }
+            for &bb in &on_path {
+                let hi = if bb == drop_bb {
+                    drop_oi
+                } else {
+                    func.blocks[bb].op_count()
+                };
+                for oi in 0..hi {
+                    if let Some(op) = func.blocks[bb].op(oi) {
+                        if op_may_mutate_target(op) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        };
+
+        let mut to_clear: Vec<(RBlockId, usize)> = Vec::new();
+        for (drop_bb, drop_oi, root, path, vec_ty) in candidates {
+            if !cfg.doms.is_reachable(drop_bb) || !root_has_safe_alias_discipline(root) {
+                continue;
+            }
+
+            // Proof A: Dominated by a `len == 0` / `is_empty()` branch edge `chk_bb -> empty_succ`.
+            let mut proven_empty = false;
+            let mut cur_dom = drop_bb;
+            for _ in 0..func.blocks.len() {
+                let preds: Vec<RBlockId> = cfg.reachable_preds(cur_dom).collect();
+                if preds.len() == 1 {
+                    let chk_bb = preds[0];
+                    if let RTerm::Switch {
+                        scrut,
+                        cases,
+                        default,
+                        ..
+                    } = &func.blocks[chk_bb].term
+                    {
+                        if let Some((obs_bb, obs_oi, zero_means_empty)) =
+                            resolve_empty_scrut(*scrut, root, &path, vec_ty)
+                        {
+                            // Verify `chk_bb` routes ONLY the empty-proving branch to `cur_dom`.
+                            let branch_proves_empty = if zero_means_empty {
+                                // `scrut == 0` implies empty: `cur_dom` must be reached ONLY via
+                                // `case 0` (never via default or any non-zero case).
+                                cases
+                                    .iter()
+                                    .any(|c| c.value == 0 && c.target.block == cur_dom)
+                                    && cases
+                                        .iter()
+                                        .all(|c| c.value == 0 || c.target.block != cur_dom)
+                                    && default.block != cur_dom
+                            } else {
+                                // `scrut != 0` implies empty: `cur_dom` must NOT be reached by
+                                // `case 0`, and if `default.block == cur_dom` then `case 0` must
+                                // exist and target a different block.
+                                let has_zero_case_elsewhere = cases
+                                    .iter()
+                                    .any(|c| c.value == 0 && c.target.block != cur_dom);
+                                let zero_case_not_here = cases
+                                    .iter()
+                                    .all(|c| c.value != 0 || c.target.block != cur_dom);
+                                let reached_here = default.block == cur_dom
+                                    || cases
+                                        .iter()
+                                        .any(|c| c.value != 0 && c.target.block == cur_dom);
+                                reached_here
+                                    && zero_case_not_here
+                                    && (default.block != cur_dom || has_zero_case_elsewhere)
+                            };
+                            if branch_proves_empty
+                                && path_is_mutation_free(
+                                    obs_bb,
+                                    Some(obs_oi),
+                                    drop_bb,
+                                    drop_oi,
+                                    root,
+                                    &path,
+                                )
+                            {
+                                proven_empty = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                let Some(idom) = cfg.doms.idom[cur_dom] else {
+                    break;
+                };
+                if idom == cur_dom {
+                    break;
+                }
+                cur_dom = idom;
+            }
+
+            // Proof B: Freshly constructed empty `Vec::new()` / `Vec::with_capacity(...)` (or
+            // single-store `CellStore` of one, or field inside a fresh `Aggregate` struct) with
+            // zero mutations along every path to `(drop_bb, drop_oi)`.
+            if !proven_empty {
+                let fresh_origin: Option<(RBlockId, usize)> = match (root, path.as_slice()) {
+                    (Root::Value(v), []) if is_fresh_empty_vec_val(v, vec_ty) => {
+                        def_use.def_site(peel_val(v))
+                    }
+                    (Root::Value(v), [Proj::Field { field, .. }]) => {
+                        let pv = peel_val(v);
+                        match def_use.def_kind(func, pv) {
+                            Some(OpKind::Aggregate {
+                                active_field: None,
+                                fields,
+                                ..
+                            }) if fields
+                                .get(*field as usize)
+                                .is_some_and(|&fv| is_fresh_empty_vec_val(fv, vec_ty)) =>
+                            {
+                                def_use.def_site(pv)
+                            }
+                            _ => None,
+                        }
+                    }
+                    (Root::Cell(c), []) => {
+                        // Single dominating `CellStore(c, empty_vec)`.
+                        let mut store: Option<(RBlockId, usize, ValueId)> = None;
+                        let mut multi = false;
+                        for (bi, blk) in func.blocks.iter_enumerated() {
+                            for (oi, op) in blk.plain_ops.iter().enumerate() {
+                                if let OpKind::CellStore { cell, v } = op.kind {
+                                    if cell == c {
+                                        if store.is_some() {
+                                            multi = true;
+                                        } else {
+                                            store = Some((bi, oi, v));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !multi {
+                            store.and_then(|(bi, oi, v)| {
+                                is_fresh_empty_vec_val(v, vec_ty).then_some((bi, oi))
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((orig_bb, orig_oi)) = fresh_origin {
+                    if path_is_mutation_free(orig_bb, Some(orig_oi), drop_bb, drop_oi, root, &path)
+                    {
+                        proven_empty = true;
+                    }
+                }
+            }
+
+            if proven_empty {
+                to_clear.push((drop_bb, drop_oi));
+            }
+        }
+        to_clear
+    }
+
     fn prune_dead_drop_loops<S: FuncStage>(
         &self,
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
@@ -7562,5 +8273,489 @@ mod tests {
         // 4. Negative: open-world exported fn taking `Box<dyn Trait>` fails closed!
         let (mod3, caller_none3) = run_case(3);
         assert!(!mod3.contains("dg_box_dyn") && !caller_none3);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs JIR fixtures covering positive len==0 and Vec::new() drop pruning plus post-check push and non-native negative controls"
+    )]
+    fn elides_empty_native_vec_drop_glue_on_len_zero_and_vec_new_and_fails_closed() {
+        use mires_jir_ssa::repr::{BlockTarget, SwitchCase};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::origin::OriginId;
+        use mires_object::jir::semantic::{
+            AbiSignature, BodySemantic, DirectItemRef, ItemId, Signature,
+        };
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, HeapAllocator, IntFacts, IntWidth, JsFacts,
+            JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructCandidate,
+            StructMeta, TypeDescriptor, TypeKind,
+        };
+        use std::num::NonZeroU64;
+        use std::sync::Arc;
+
+        const O: OriginId = OriginId(0);
+        const UNIT: TypeId = TypeId(1);
+        const U32: TypeId = TypeId(2);
+        const BOOL: TypeId = TypeId(3);
+        const ISSUE: TypeId = TypeId(4);
+        const VEC_ISSUE: TypeId = TypeId(5);
+        const REF_VEC: TypeId = TypeId(6);
+        const MUT_REF_VEC: TypeId = TypeId(7);
+        const PAYLOAD: TypeId = TypeId(8);
+
+        let mut interns = Interns::new();
+        let s_vec = interns.intern_str("Vec");
+        let s_len = interns.intern_str("len");
+        let s_buf = interns.intern_str("buf");
+        let s_issue = interns.intern_str("Issue");
+        let s_payload = interns.intern_str("Payload");
+        let s_issues = interns.intern_str("issues");
+        let s_dg = interns.intern_str("dg_vec_issue");
+        let s_len_fn = interns.intern_str("vec_len");
+        let s_new_fn = interns.intern_str("vec_new");
+        let s_push_fn = interns.intern_str("vec_push");
+
+        let mut mk_ty = |id: TypeId, kind: TypeKind, size: u64, needs_drop: bool, js: JsFacts| {
+            let mut layout = LayoutFacts::sized(size, NonZeroU64::MIN);
+            if needs_drop {
+                layout.drop = mires_object::jir::types::DropKind::Own;
+            }
+            interns.types.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout,
+                js,
+            });
+        };
+        mk_ty(
+            UNIT,
+            TypeKind::Tuple(vec![]),
+            0,
+            false,
+            plain_js_facts(UNIT),
+        );
+        let mut u32_js = plain_js_facts(U32);
+        u32_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        mk_ty(
+            U32,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            u32_js,
+        );
+        mk_ty(BOOL, TypeKind::Bool, 1, false, plain_js_facts(BOOL));
+        mk_ty(
+            ISSUE,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 40,
+                },
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_issue,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: U32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            4,
+            true,
+            plain_js_facts(ISSUE),
+        );
+        let mut vec_js = plain_js_facts(VEC_ISSUE);
+        vec_js.is_indirect = true;
+        vec_js.needs_clone = true;
+        mk_ty(
+            VEC_ISSUE,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 50,
+                },
+                args: vec![ISSUE],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_buf),
+                            ty: U32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_len),
+                            ty: U32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            8,
+            true,
+            vec_js,
+        );
+        let mut ref_js = plain_js_facts(REF_VEC);
+        ref_js.shape = JsShape::Pointer(PointerForm::Thin);
+        mk_ty(
+            REF_VEC,
+            TypeKind::Reference {
+                pointee: VEC_ISSUE,
+                mutable: false,
+            },
+            4,
+            false,
+            ref_js,
+        );
+        let mut mref_js = plain_js_facts(MUT_REF_VEC);
+        mref_js.shape = JsShape::Pointer(PointerForm::Thin);
+        mk_ty(
+            MUT_REF_VEC,
+            TypeKind::Reference {
+                pointee: VEC_ISSUE,
+                mutable: true,
+            },
+            4,
+            false,
+            mref_js,
+        );
+        let mut pay_js = plain_js_facts(PAYLOAD);
+        pay_js.is_indirect = true;
+        pay_js.needs_clone = true;
+        mk_ty(
+            PAYLOAD,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 80,
+                },
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_payload,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_issues),
+                        ty: VEC_ISSUE,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            8,
+            true,
+            pay_js,
+        );
+
+        let interns = Arc::new(interns);
+        let dg_ref = DirectItemRef {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 901,
+                },
+                instantiation: 0,
+            },
+            link_name: s_dg,
+        };
+        let len_callee = RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 902,
+                },
+                instantiation: 0,
+            },
+            link_name: s_len_fn,
+        };
+        let new_callee = RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 903,
+                },
+                instantiation: 0,
+            },
+            link_name: s_new_fn,
+        };
+        let push_callee = RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 904,
+                },
+                instantiation: 0,
+            },
+            link_name: s_push_fn,
+        };
+
+        let run_case = |mode: u8, native_vec: bool| -> bool {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 950 + u64::from(mode),
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![PAYLOAD],
+                    result: UNIT,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(PAYLOAD, O);
+            let drop_bb = match mode {
+                0 => {
+                    // Positive A: dominated by `f.issues.len() == 0` -> pruned!
+                    let bb_empty = b.block();
+                    let bb_nonempty = b.block();
+                    let r = b.op(
+                        e,
+                        OpKind::BorrowView {
+                            root: Root::Value(p),
+                            path: vec![Proj::Field {
+                                field: 0,
+                                ty: VEC_ISSUE,
+                            }],
+                            mutable: false,
+                        },
+                        REF_VEC,
+                        O,
+                    );
+                    let len = b.op(
+                        e,
+                        OpKind::Call {
+                            callee: len_callee,
+                            args: vec![r],
+                            track_caller: mires_object::jir::origin::CallerLocation::None,
+                            semantic: CallSemantic::Standard(StandardOperation::VecLen),
+                        },
+                        U32,
+                        O,
+                    );
+                    let zero = b.op(
+                        e,
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 0,
+                            width: IntWidth::W32,
+                        }),
+                        U32,
+                        O,
+                    );
+                    let is_zero = b.op(
+                        e,
+                        OpKind::Binary {
+                            op: BinaryOp::Eq,
+                            l: len,
+                            r: zero,
+                            ty: U32,
+                        },
+                        BOOL,
+                        O,
+                    );
+                    b.terminate(
+                        e,
+                        RTerm::Switch {
+                            scrut: is_zero,
+                            scrut_ty: BOOL,
+                            cases: vec![SwitchCase::bare(0, bb_nonempty)],
+                            default: BlockTarget::bare(bb_empty),
+                        },
+                    );
+                    b.effect(
+                        bb_empty,
+                        OpKind::Drop {
+                            root: Root::Value(p),
+                            path: vec![Proj::Field {
+                                field: 0,
+                                ty: VEC_ISSUE,
+                            }],
+                            glue: DropGlue::Direct(dg_ref),
+                        },
+                        O,
+                    );
+                    b.terminate(bb_empty, RTerm::Return(None));
+                    b.terminate(bb_nonempty, RTerm::Return(None));
+                    bb_empty
+                }
+                1 => {
+                    // Positive B: freshly constructed `Vec::new()` with no push -> pruned!
+                    let v = b.op(
+                        e,
+                        OpKind::Call {
+                            callee: new_callee,
+                            args: vec![],
+                            track_caller: mires_object::jir::origin::CallerLocation::None,
+                            semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+                        },
+                        VEC_ISSUE,
+                        O,
+                    );
+                    b.effect(
+                        e,
+                        OpKind::Drop {
+                            root: Root::Value(v),
+                            path: vec![],
+                            glue: DropGlue::Direct(dg_ref),
+                        },
+                        O,
+                    );
+                    b.terminate(e, RTerm::Return(None));
+                    e
+                }
+                _ => {
+                    // Negative: `Vec::push(&mut f.issues, ...)` AFTER `len == 0` check -> MUST KEEP!
+                    let bb_empty = b.block();
+                    let bb_nonempty = b.block();
+                    let r = b.op(
+                        e,
+                        OpKind::BorrowView {
+                            root: Root::Value(p),
+                            path: vec![Proj::Field {
+                                field: 0,
+                                ty: VEC_ISSUE,
+                            }],
+                            mutable: false,
+                        },
+                        REF_VEC,
+                        O,
+                    );
+                    let len = b.op(
+                        e,
+                        OpKind::Call {
+                            callee: len_callee,
+                            args: vec![r],
+                            track_caller: mires_object::jir::origin::CallerLocation::None,
+                            semantic: CallSemantic::Standard(StandardOperation::VecLen),
+                        },
+                        U32,
+                        O,
+                    );
+                    b.terminate(
+                        e,
+                        RTerm::Switch {
+                            scrut: len,
+                            scrut_ty: U32,
+                            cases: vec![SwitchCase::bare(0, bb_empty)],
+                            default: BlockTarget::bare(bb_nonempty),
+                        },
+                    );
+                    let mr = b.op(
+                        bb_empty,
+                        OpKind::BorrowView {
+                            root: Root::Value(p),
+                            path: vec![Proj::Field {
+                                field: 0,
+                                ty: VEC_ISSUE,
+                            }],
+                            mutable: true,
+                        },
+                        MUT_REF_VEC,
+                        O,
+                    );
+                    b.effect(
+                        bb_empty,
+                        OpKind::Call {
+                            callee: push_callee,
+                            args: vec![mr],
+                            track_caller: mires_object::jir::origin::CallerLocation::None,
+                            semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+                        },
+                        O,
+                    );
+                    b.effect(
+                        bb_empty,
+                        OpKind::Drop {
+                            root: Root::Value(p),
+                            path: vec![Proj::Field {
+                                field: 0,
+                                ty: VEC_ISSUE,
+                            }],
+                            glue: DropGlue::Direct(dg_ref),
+                        },
+                        O,
+                    );
+                    b.terminate(bb_empty, RTerm::Return(None));
+                    b.terminate(bb_nonempty, RTerm::Return(None));
+                    bb_empty
+                }
+            };
+            let verified = b
+                .finish()
+                .into_verified::<crate::jir::repr::PreAbi>(&interns.types)
+                .expect("valid test func");
+            let mut table = BTreeMap::new();
+            table.insert(
+                JsName::new("test_fn".to_owned()),
+                make_synthetic_link_item(
+                    "test_fn",
+                    DefinitionId {
+                        crate_id: 1,
+                        local_hash: 999,
+                    },
+                    UNIT,
+                    BodySemantic::Ordinary,
+                    s_vec,
+                    &interns,
+                ),
+            );
+            let mut funcs = BTreeMap::new();
+            funcs.insert(JsName::new("test_fn".to_owned()), Ok(verified));
+            let heap = HeapPlan::default().with_native_vec(native_vec);
+            run(&table, &mut funcs, &heap);
+            funcs["test_fn"].as_ref().unwrap().blocks[drop_bb]
+                .plain_ops
+                .iter()
+                .any(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        }
+                    )
+                })
+        };
+
+        assert!(
+            run_case(0, true),
+            "len == 0 dominated native Vec drop must prune to DropGlue::None"
+        );
+        assert!(
+            run_case(1, true),
+            "fresh Vec::new() native Vec drop must prune to DropGlue::None"
+        );
+        assert!(
+            !run_case(0, false),
+            "non-native Vec drop must fail closed even when len == 0"
+        );
+        assert!(
+            !run_case(2, true),
+            "native Vec mutated via push after len == 0 check must fail closed"
+        );
     }
 }
