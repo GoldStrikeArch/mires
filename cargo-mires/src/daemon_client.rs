@@ -42,9 +42,16 @@ pub(crate) const DAEMON_RESP_PONG_TAG: u8 = 0;
 #[cfg(unix)]
 const DAEMON_CONTROL_TIMEOUT: Duration = Duration::from_millis(250);
 #[cfg(unix)]
+const DAEMON_SIBLING_PROBE_TIMEOUT: Duration = Duration::from_millis(50);
+/// Maximum number of idle sibling auto-daemons kept alive in the per-user socket directory when
+/// spawning a new daemon for a different target directory (so alternating between two projects
+/// stays warm while multi-crate CI suites never accumulate dozens of idle daemons in RAM).
+#[cfg(unix)]
+const MAX_IDLE_SIBLING_AUTO_DAEMONS: usize = 1;
+#[cfg(unix)]
 const AUTO_DAEMON_IDLE_TIMEOUT_SECS: u64 = 180;
 #[cfg(unix)]
-const AUTO_DAEMON_READY_TIMEOUT: Duration = Duration::from_millis(500);
+const AUTO_DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const AUTO_DAEMON_POLL_STEP: Duration = Duration::from_millis(5);
 
@@ -279,6 +286,8 @@ fn ensure_persistent_daemon_at(
         }
     }
 
+    prune_idle_sibling_daemons(parent, sock_path, MAX_IDLE_SIBLING_AUTO_DAEMONS);
+
     let mut cmd = Command::new(mires_link_bin);
     cmd.arg("--daemon")
         .arg("--socket")
@@ -334,8 +343,67 @@ fn ensure_persistent_daemon_at(
     .then(|| sock_path.to_path_buf())
 }
 
+/// Reap stale socket files and gracefully shut down excess idle sibling auto-daemons in `parent`
+/// when spawning a new daemon for `current_sock`. Busy daemons serving concurrent links are never
+/// interrupted, and up to `max_other_idle` newest idle siblings stay warm.
+#[cfg(unix)]
+fn prune_idle_sibling_daemons(parent: &Path, current_sock: &Path, max_other_idle: usize) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let mut siblings: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == current_sock {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("mires-d-") || !name.ends_with(".sock") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        siblings.push((mtime, path));
+    }
+    // Sort newest first, with deterministic path tie-breaker.
+    siblings.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut kept_idle = 0usize;
+    for (_, sibling) in siblings {
+        match probe_daemon_status_with_timeout(&sibling, DAEMON_SIBLING_PROBE_TIMEOUT) {
+            DaemonProbe::Dead => {
+                if fs::remove_file(&sibling).is_err() {
+                    // Best-effort cleanup of stale socket file.
+                }
+            }
+            DaemonProbe::Busy => {
+                // Actively serving a concurrent link — never interrupt.
+            }
+            DaemonProbe::Alive => {
+                if kept_idle < max_other_idle {
+                    kept_idle += 1;
+                } else {
+                    let _shut_down = send_daemon_shutdown(&sibling);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 fn probe_daemon_status(socket_path: &Path) -> DaemonProbe {
+    probe_daemon_status_with_timeout(socket_path, DAEMON_CONTROL_TIMEOUT)
+}
+
+#[cfg(unix)]
+fn probe_daemon_status_with_timeout(socket_path: &Path, timeout: Duration) -> DaemonProbe {
     use std::io::{ErrorKind, Read, Write};
     use std::os::unix::net::UnixStream;
 
@@ -352,12 +420,8 @@ fn probe_daemon_status(socket_path: &Path) -> DaemonProbe {
             };
         }
     };
-    if stream
-        .set_read_timeout(Some(DAEMON_CONTROL_TIMEOUT))
-        .is_err()
-        || stream
-            .set_write_timeout(Some(DAEMON_CONTROL_TIMEOUT))
-            .is_err()
+    if stream.set_read_timeout(Some(timeout)).is_err()
+        || stream.set_write_timeout(Some(timeout)).is_err()
     {
         return DaemonProbe::Busy;
     }
@@ -688,5 +752,107 @@ mod tests {
         if busy_sock.exists() {
             fs::remove_file(&busy_sock).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_idle_sibling_daemons_shuts_down_excess_idle_preserves_busy_and_reaps_stale() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let priv_dir_name = format!("mires-pr-{}-{}", std::process::id(), nanos % 100_000);
+        let priv_dir = {
+            let candidate = env::temp_dir().join(&priv_dir_name);
+            if candidate.join("mires-d-new.sock").as_os_str().len() <= MAX_UNIX_SOCK_PATH_LEN {
+                candidate
+            } else {
+                PathBuf::from("/tmp").join(&priv_dir_name)
+            }
+        };
+        let _dir_guard = crate::util::TempDirGuard::new(priv_dir.clone());
+        fs::DirBuilder::new().mode(0o700).create(&priv_dir).unwrap();
+
+        let old_idle = priv_dir.join("mires-d-a-old.sock");
+        let new_idle = priv_dir.join("mires-d-b-new.sock");
+        let busy_sock = priv_dir.join("mires-d-c-busy.sock");
+        let stale_sock = priv_dir.join("mires-d-d-stale.sock");
+        let current_sock = priv_dir.join("mires-d-e-current.sock");
+        fs::write(&stale_sock, b"dead").unwrap();
+
+        // Spawn two responding mock daemons (`old_idle` created slightly before `new_idle`).
+        let spawn_mock_idle = |sock: PathBuf| {
+            let listener = UnixListener::bind(&sock).unwrap();
+            let got_shutdown = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&got_shutdown);
+            let handle = thread::spawn(move || {
+                listener.set_nonblocking(false).unwrap();
+                for stream in listener.incoming().take(2) {
+                    let Ok(mut stream) = stream else { break };
+                    let mut hdr = [0u8; 6];
+                    if stream.read_exact(&mut hdr).is_err() {
+                        break;
+                    }
+                    if hdr == PING_FRAME {
+                        let resp: [u8; 8] = [
+                            0x04,
+                            0x00,
+                            0x00,
+                            0x00,
+                            DAEMON_PROTOCOL_VERSION,
+                            DAEMON_RESP_PONG_TAG,
+                            0x00,
+                            0x00,
+                        ];
+                        if stream.write_all(&resp).is_err() {
+                            break;
+                        }
+                    } else if hdr == SHUTDOWN_FRAME {
+                        flag.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
+            });
+            (got_shutdown, handle)
+        };
+
+        let (old_shutdown, old_handle) = spawn_mock_idle(old_idle);
+        thread::sleep(Duration::from_millis(20));
+        let (new_shutdown, new_handle) = spawn_mock_idle(new_idle.clone());
+
+        // Spawn a busy mock daemon that holds connections open without replying.
+        let busy_listener = UnixListener::bind(&busy_sock).unwrap();
+        let (busy_tx, busy_rx) = std::sync::mpsc::channel::<()>();
+        let busy_handle = thread::spawn(move || {
+            let _accepted = busy_listener.accept();
+            assert!(busy_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        });
+
+        prune_idle_sibling_daemons(&priv_dir, &current_sock, 1);
+
+        assert!(!stale_sock.exists(), "dead stale socket must be reaped");
+        assert!(busy_sock.exists(), "busy sibling socket must stay intact");
+        assert!(
+            !new_shutdown.load(Ordering::SeqCst),
+            "newest idle sibling must be preserved"
+        );
+        assert!(
+            old_shutdown.load(Ordering::SeqCst),
+            "older excess idle sibling must receive Shutdown"
+        );
+
+        // Shut down the remaining mock servers cleanly.
+        assert!(send_daemon_shutdown(&new_idle));
+        busy_tx.send(()).expect("signal busy mock daemon");
+        old_handle.join().unwrap();
+        new_handle.join().unwrap();
+        busy_handle.join().unwrap();
     }
 }

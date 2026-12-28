@@ -21,7 +21,7 @@ use super::fingerprint::{
     compute_link_fp, effective_cfgs, resolve_codegen_units,
 };
 use super::leaf_replay::{
-    compute_plan_key_and_path, is_leaf_fastpath_disabled, record_leaf_plan, try_replay,
+    compute_plan_key_and_path, is_leaf_fastpath_enabled, record_leaf_plan, try_replay,
     LeafReplayIdentity, LeafReplayOutcome, PreBuildInputSnapshot,
 };
 use super::plan::BuildPlan;
@@ -94,7 +94,7 @@ pub(super) fn run_cargo_rustc(
         plan.verbose,
     );
 
-    let leaf_enabled = !is_leaf_fastpath_disabled()
+    let leaf_enabled = is_leaf_fastpath_enabled()
         && !ctx.package.has_build_script
         && !ctx.package.manifest_dir.join("build.rs").is_file();
     let invocation_cwd = env::current_dir().ok();

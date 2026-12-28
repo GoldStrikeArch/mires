@@ -252,6 +252,7 @@ impl<'a> KeyedSitePlanner<'a> {
             sunk_regions: self.sunk_regions,
             slot_box_len,
             clear_kc0_on_miss,
+            site_id: 0,
         })
     }
 

@@ -789,7 +789,8 @@ impl<'a> KeyedSiteCfgEmitter<'a> {
         let ids = self.ctx.ids;
         let origin = self.origin;
         let needs_slot_box = self.site.slot_box_len > 0;
-        let inner_slot_idx = 1 + mat_deps.len() as u32;
+        // Entry layout: `[el, site_id, dep_0, ..., dep_{k-1}, (inner_box)?, gen]`.
+        let inner_slot_idx = 2 + mat_deps.len() as u32;
         let gen_slot = inner_slot_idx + u32::from(needs_slot_box);
         let expected_entry_len = gen_slot + 1;
 
@@ -845,13 +846,15 @@ impl<'a> KeyedSiteCfgEmitter<'a> {
             default: BlockTarget::bare(len_chk_bb),
         };
 
-        // Verify `prev_entry.length === expected_entry_len` so peer sites in the same frame with
-        // different dep counts cleanly allocate a fresh shaped entry; decrement `state[2]` if
-        // the replaced entry was already stamped in the current generation.
+        // Verify `prev_entry.length === expected_entry_len` AND `prev_entry[1] === site_id` so
+        // different `rsx!` sites sharing a frame and key (e.g. `if`/`else` branches, chained
+        // iterators, or dual-list loops) never alias each other's cached element or `slot_box`;
+        // decrement `state[2]` if the replaced entry was already stamped in the current generation.
         let prev_len_raw =
             emit_prop_get_str(self.func, len_chk_bb, ids, prev_entry, ids.s_length, origin);
         let exp_len_v = emit_const_u32(self.func, len_chk_bb, ids, expected_entry_len, origin);
         let len_ok = emit_strict_eq(self.func, len_chk_bb, ids, prev_len_raw, exp_len_v, origin);
+        let site_chk_bb = push_empty_block(self.func);
         let first_cmp_bb = if mat_deps.is_empty() {
             hit_bb
         } else {
@@ -864,6 +867,24 @@ impl<'a> KeyedSiteCfgEmitter<'a> {
             len_chk_bb,
             ids,
             len_ok,
+            site_chk_bb,
+            mismatch_len_bb,
+        );
+        let prev_site_raw = emit_slot_get(self.func, site_chk_bb, ids, prev_entry, 1, origin);
+        let exp_site_v = emit_const_u32(self.func, site_chk_bb, ids, self.site.site_id, origin);
+        let site_ok = emit_strict_eq(
+            self.func,
+            site_chk_bb,
+            ids,
+            prev_site_raw,
+            exp_site_v,
+            origin,
+        );
+        emit_branch_bool(
+            self.func,
+            site_chk_bb,
+            ids,
+            site_ok,
             first_cmp_bb,
             mismatch_len_bb,
         );
@@ -950,7 +971,7 @@ impl<'a> KeyedSiteCfgEmitter<'a> {
                 self.ctx,
                 &SlotDepCheckSpec {
                     container: prev_entry,
-                    base_slot: 1,
+                    base_slot: 2,
                     deps: mat_deps,
                     first_cmp_bb,
                     hit_bb,
@@ -1317,11 +1338,13 @@ impl<'a> KeyedSiteCfgEmitter<'a> {
             update_inplace_bb,
         );
 
-        // Brand-new key (`prev_entry === undefined`): allocate packed entry array, `map.set`,
-        // `touched++`.
+        // Brand-new key (`prev_entry === undefined`): allocate packed entry array
+        // `[el, site_id, deps..., (inner_box)?, gen]`, `map.set`, `touched++`.
+        let site_id_v = emit_const_u32(self.func, brand_new_bb, ids, self.site.site_id, origin);
         let mut entry_elems: Vec<ValueId> =
-            Vec::with_capacity(2 + saved_deps.len() + usize::from(inner_box.is_some()));
+            Vec::with_capacity(3 + saved_deps.len() + usize::from(inner_box.is_some()));
         entry_elems.push(fresh_out);
+        entry_elems.push(site_id_v);
         entry_elems.extend(saved_deps.iter().copied());
         if let Some(inner_box) = inner_box {
             entry_elems.push(inner_box);
@@ -1344,8 +1367,8 @@ impl<'a> KeyedSiteCfgEmitter<'a> {
             args: vec![fresh_out],
         });
 
-        // Existing key miss (`prev_entry !== undefined`): mutate `prev_entry` IN PLACE (zero alloc,
-        // zero `map.set`!).
+        // Existing key miss (`prev_entry !== undefined`, verified matching `length` and `site_id`):
+        // mutate `prev_entry` IN PLACE (zero alloc, zero `map.set`!).
         emit_slot_set(
             self.func,
             update_inplace_bb,
@@ -1361,7 +1384,7 @@ impl<'a> KeyedSiteCfgEmitter<'a> {
                 update_inplace_bb,
                 ids,
                 h.prev_entry_param,
-                1 + j as u32,
+                2 + j as u32,
                 sd,
                 origin,
             );
@@ -2153,6 +2176,20 @@ impl<'a> NestedListEmitter<'a> {
         );
         self.candidate.blocks[fast_ret_bb].term = RTerm::Return(Some(cached_ret));
 
+        // Clear cached returned element (`slot_box[2] = undefined`) BEFORE storing the new `vec`
+        // and `extra_deps`: if code after the loop throws/panics, React's synchronous render retry
+        // must observe `slot_box[2] === undefined` and re-execute (re-throwing) instead of hitting
+        // `fast_ret_bb` with the newly written deps and returning the previous render's stale DOM.
+        let u_clear_el = emit_undefined(self.candidate, update_vec_bb, ids, origin);
+        emit_slot_set(
+            self.candidate,
+            update_vec_bb,
+            ids,
+            self.box_env.slot_box,
+            2,
+            u_clear_el,
+            origin,
+        );
         let packed_vec = emit_raw_to_js(self.candidate, update_vec_bb, ids, cur_vec_val, origin);
         emit_slot_set(
             self.candidate,

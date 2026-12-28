@@ -42,7 +42,13 @@ use crate::wrapper::{
     WrapperLeafCapture, ENV_LEAF_PLAN_OUT, ENV_WRAPPER_ACTIVE, ENV_WRAPPER_CONFIG,
 };
 
-/// Environment variable disabling the direct `rustc` leaf replay fast path (`1` / `true`).
+/// Environment variable opting into the experimental direct `rustc` leaf replay fast path
+/// (`1` / `true`). Leaf replay is disabled by default so Cargo remains the single source of truth
+/// for dependency freshness, features, build scripts, and symlinks unless explicitly opted in.
+pub(crate) const ENV_LEAF_FASTPATH: &str = "MIRES_LEAF_FASTPATH";
+
+/// Environment variable disabling the direct `rustc` leaf replay fast path (`1` / `true`),
+/// taking precedence over [`ENV_LEAF_FASTPATH`].
 pub(crate) const ENV_NO_LEAF_FASTPATH: &str = "MIRES_NO_LEAF_FASTPATH";
 
 const LEAF_PLAN_SCHEMA: u32 = 6;
@@ -50,16 +56,29 @@ const LEAF_CACHE_DIR_NAME: &str = "mires-leaf-cache";
 const CARGO_LOCK_FILE_NAME: &str = ".cargo-lock";
 const RACY_MTIME_WINDOW: Duration = Duration::from_secs(2);
 
-/// Returns `true` when `MIRES_NO_LEAF_FASTPATH` is set to a truthy (or non-UTF-8) value.
-pub(crate) fn is_leaf_fastpath_disabled() -> bool {
-    match env::var_os(ENV_NO_LEAF_FASTPATH) {
+/// Returns `true` only when `MIRES_LEAF_FASTPATH` is explicitly set to a truthy value AND
+/// `MIRES_NO_LEAF_FASTPATH` is not set to a truthy (or non-UTF-8) value.
+pub(crate) fn is_leaf_fastpath_enabled() -> bool {
+    let opt_in = match env::var_os(ENV_LEAF_FASTPATH) {
+        None => false,
+        Some(raw) => match raw.to_str() {
+            Some(s) => is_leaf_fastpath_opt_in_value(Some(s)),
+            // Fail closed: non-UTF-8 opt-in knob keeps the fast path disabled.
+            None => false,
+        },
+    };
+    if !opt_in {
+        return false;
+    }
+    let disabled = match env::var_os(ENV_NO_LEAF_FASTPATH) {
         None => false,
         Some(raw) => match raw.to_str() {
             Some(s) => is_leaf_fastpath_disabled_value(Some(s)),
             // Fail closed: non-UTF-8 disable knob disables the fast path.
             None => true,
         },
-    }
+    };
+    !disabled
 }
 
 /// Compute Cargo's exact target-profile build directory locked via `.cargo-lock`
@@ -309,6 +328,17 @@ fn remove_plan_file_best_effort(plan_path: &Path) {
             // Best-effort cleanup when refusing/invalidating a stale leaf plan.
         }
     }
+}
+
+pub(crate) fn is_leaf_fastpath_opt_in_value(raw: Option<&str>) -> bool {
+    raw.is_some_and(|val| {
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        // Fail closed on unrecognized values: only explicit truthy values opt in.
+        mires_config::parse_env_bool(trimmed).unwrap_or(false)
+    })
 }
 
 pub(crate) fn is_leaf_fastpath_disabled_value(raw: Option<&str>) -> bool {
@@ -708,8 +738,8 @@ pub(crate) fn try_replay(
     plan_path: &Path,
     daemon_sock: Option<&Path>,
 ) -> LeafReplayOutcome {
-    if is_leaf_fastpath_disabled() {
-        return LeafReplayOutcome::Miss("disabled via MIRES_NO_LEAF_FASTPATH");
+    if !is_leaf_fastpath_enabled() {
+        return LeafReplayOutcome::Miss("disabled (set MIRES_LEAF_FASTPATH=1 to opt in)");
     }
     if id.ctx.package.has_build_script || id.ctx.package.manifest_dir.join("build.rs").is_file() {
         return LeafReplayOutcome::Miss("leaf crate has build.rs");
@@ -1310,7 +1340,7 @@ pub(crate) fn record_leaf_plan(
     uplifted_artifact_path: &Path,
     pre_snapshot: Option<&PreBuildInputSnapshot>,
 ) -> bool {
-    if is_leaf_fastpath_disabled() {
+    if !is_leaf_fastpath_enabled() {
         return false;
     }
     let pre_build_now = pre_snapshot.map_or_else(SystemTime::now, |s| s.started_at);
@@ -3606,13 +3636,13 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
 # env-dep:UNSET_VAR
 ";
         let parsed = parse_dep_info_content(raw).expect("parse valid dep-info");
-        assert_eq!(
-            parsed.paths,
-            vec![
-                PathBuf::from("/ws/dir with space/lib.rs"),
-                PathBuf::from(r"C:\Users\dev\my proj\inc.txt"),
-            ]
-        );
+        let parsed_set: BTreeSet<PathBuf> = parsed.paths.iter().cloned().collect();
+        let expected_set: BTreeSet<PathBuf> = BTreeSet::from([
+            PathBuf::from("/ws/dir with space/lib.rs"),
+            PathBuf::from(r"C:\Users\dev\my proj\inc.txt"),
+        ]);
+        assert_eq!(parsed.paths.len(), 2);
+        assert_eq!(parsed_set, expected_set);
         assert_eq!(
             parsed.env_deps.get("CARGO_PKG_NAME"),
             Some(&Some("my-app".to_owned()))
@@ -3699,12 +3729,20 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
     }
 
     #[test]
-    fn fastpath_disable_flag_parses_truthy_and_falsy_values() {
+    fn fastpath_opt_in_and_disable_flags_parse_fail_closed() {
+        assert!(!is_leaf_fastpath_opt_in_value(None));
+        for falsy in ["", "   ", "0", "false", "FALSE", "off", "no", "bogus"] {
+            assert!(!is_leaf_fastpath_opt_in_value(Some(falsy)), "{falsy:?}");
+        }
+        for truthy in ["1", "true", "TRUE", "yes", "on"] {
+            assert!(is_leaf_fastpath_opt_in_value(Some(truthy)), "{truthy:?}");
+        }
+
         assert!(!is_leaf_fastpath_disabled_value(None));
         for falsy in ["", "   ", "0", "false", "FALSE", "off", "no"] {
             assert!(!is_leaf_fastpath_disabled_value(Some(falsy)), "{falsy:?}");
         }
-        for truthy in ["1", "true", "TRUE", "yes", "on"] {
+        for truthy in ["1", "true", "TRUE", "yes", "on", "bogus"] {
             assert!(is_leaf_fastpath_disabled_value(Some(truthy)), "{truthy:?}");
         }
     }

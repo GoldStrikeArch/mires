@@ -788,9 +788,7 @@ fn is_potential_drop_glue_item(item: &LinkItem) -> bool {
     if let Some(thin) = item.jir.summary().and_then(ItemSummary::thin) {
         return thin.drop_glue_ty().is_some();
     }
-    item.name.as_str().starts_with("core$ptr$drop_glue$")
-        || item.debug_path.contains("drop_in_place")
-        || item.debug_path.contains("drop_glue")
+    false
 }
 
 fn combine_partition_epochs(
@@ -1753,12 +1751,36 @@ mod drop_glue_epoch_tests {
     use super::*;
     use crate::item::{ItemMap, LinkJir, Linkage};
     use mires_object::item::AllocatorProvider;
-    use mires_object::jir::summary::ItemSummary;
+    use mires_object::jir::semantic::{InlineHint, TypeId};
+    use mires_object::jir::summary::{
+        ItemSummary, ThinFlags, ThinFnSummary, ThinSummary, ThinSummaryKind,
+    };
 
-    fn mk_item(name: &str, refs: &[&str], hash_tag: &[u8]) -> LinkItem {
+    fn mk_item(
+        name: &str,
+        refs: &[&str],
+        hash_tag: &[u8],
+        drop_glue_ty: Option<TypeId>,
+    ) -> LinkItem {
         let js_name = JsName::new(name.to_owned());
         let h = Hash128::of(hash_tag);
-        let summary = ItemSummary::synthetic_available(js_name.clone(), None).with_hashes(h, h);
+        let thin = ThinSummary::new(
+            ThinFlags::empty(),
+            16,
+            ThinSummaryKind::Function(ThinFnSummary {
+                inline_hint: InlineHint::None,
+                block_count: 1,
+                op_count: 1,
+                param_count: 1,
+                call_edges: Vec::new(),
+                dyn_disqualified_traits: Vec::new(),
+                enum_escape_types: Vec::new(),
+                drop_glue_ty,
+            }),
+        );
+        let summary = ItemSummary::synthetic_available(js_name.clone(), None)
+            .with_hashes(h, h)
+            .with_thin(Some(thin));
         LinkItem {
             name: js_name,
             kind: ItemKind::Fn,
@@ -1788,17 +1810,25 @@ mod drop_glue_epoch_tests {
         let mut table = BTreeMap::new();
         table.insert(
             d_box.clone(),
-            mk_item(d_box.as_str(), &[d_n.as_str()], b"box_v1"),
+            mk_item(d_box.as_str(), &[d_n.as_str()], b"box_v1", Some(TypeId(1))),
         );
         table.insert(
             d_n.clone(),
-            mk_item(d_n.as_str(), &[d_inner.as_str()], b"n_v1"),
+            mk_item(d_n.as_str(), &[d_inner.as_str()], b"n_v1", Some(TypeId(2))),
         );
         table.insert(
             d_inner.clone(),
-            mk_item(d_inner.as_str(), &[d_box.as_str()], b"inner_v1"),
+            mk_item(
+                d_inner.as_str(),
+                &[d_box.as_str()],
+                b"inner_v1",
+                Some(TypeId(3)),
+            ),
         );
-        table.insert(plain.clone(), mk_item(plain.as_str(), &[], b"plain_v1"));
+        table.insert(
+            plain.clone(),
+            mk_item(plain.as_str(), &[], b"plain_v1", None),
+        );
 
         // Non-drop-glue partitions incur zero drop-glue epoch overhead.
         assert_eq!(
@@ -1818,7 +1848,12 @@ mod drop_glue_epoch_tests {
         // Editing the 2-hop wrapper `d_inner` (not a direct ref of `d_box`) MUST invalidate `d_box`!
         table.insert(
             d_inner.clone(),
-            mk_item(d_inner.as_str(), &[d_box.as_str()], b"inner_v2"),
+            mk_item(
+                d_inner.as_str(),
+                &[d_box.as_str()],
+                b"inner_v2",
+                Some(TypeId(3)),
+            ),
         );
         let e_v2 = compute_partition_drop_glue_epoch(&table, std::slice::from_ref(&d_box), false)
             .expect("2-hop edit epoch");

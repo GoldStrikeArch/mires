@@ -72,12 +72,37 @@ impl RetainedToolchain {
     }
 }
 
+/// Maximum watched file size (256 KiB) hashed for same-length/same-mtime edit detection.
+/// Manifests (`Cargo.toml`, `Cargo.lock`) are always hashed regardless of size.
+const MAX_WATCH_CONTENT_HASH_BYTES: u64 = 256 * 1024;
+
 fn stat_file_stamp(path: &Path) -> Option<FileStamp> {
     let meta = fs::metadata(path).ok()?;
     meta.is_file().then(|| FileStamp {
         len: meta.len(),
         modified: meta.modified().ok(),
+        content_sha256: None,
     })
+}
+
+fn watched_file_stamp(path: &Path, meta: &fs::Metadata) -> FileStamp {
+    let len = meta.len();
+    let is_manifest = matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("Cargo.toml" | "Cargo.lock")
+    );
+    let content_sha256 = if is_manifest || len <= MAX_WATCH_CONTENT_HASH_BYTES {
+        fs::read(path)
+            .ok()
+            .map(|bytes| Sha256::digest(&bytes).into())
+    } else {
+        None
+    };
+    FileStamp {
+        len,
+        modified: meta.modified().ok(),
+        content_sha256,
+    }
 }
 
 const SKIP_DIRS: [&str; 6] = ["target", "build", ".git", "node_modules", ".hg", ".svn"];
@@ -89,11 +114,14 @@ const DAEMON_POLL_STEP: Duration = Duration::from_millis(10);
 #[cfg(unix)]
 const DAEMON_SHUTDOWN_WAIT: Duration = Duration::from_millis(500);
 
-/// Lightweight metadata stamp used to detect source edits without hashing file bodies.
+/// Metadata and content-digest stamp used to detect source and manifest edits reliably even
+/// when file length and coarse filesystem timestamps (e.g. Windows NTFS ticks or preserved
+/// mtimes) do not change.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileStamp {
     pub len: u64,
     pub modified: Option<SystemTime>,
+    pub content_sha256: Option<[u8; 32]>,
 }
 
 /// Snapshot of watched `.rs` and `Cargo.toml` files mapped to their metadata stamps.
@@ -688,13 +716,8 @@ fn scan_dir_iterative(
                 }
             } else if file_type.is_file() && is_watched_file(&path) {
                 if let Ok(meta) = entry.metadata() {
-                    snapshot.insert(
-                        path,
-                        FileStamp {
-                            len: meta.len(),
-                            modified: meta.modified().ok(),
-                        },
-                    );
+                    let stamp = watched_file_stamp(&path, &meta);
+                    snapshot.insert(path, stamp);
                 }
             }
         }
@@ -1245,8 +1268,19 @@ mod tests {
         let mut session = WatchSession::new(make_ctx("0.1.0"), None);
         assert!(session.metadata_valid);
 
-        // 1. Corrupt Cargo.toml -> metadata reload fails -> must NOT build (`None`) and stay invalid.
-        fs::write(&cargo_toml, "[package\nbroken = true\n").unwrap();
+        // 1. Corrupt Cargo.toml with the exact same 23-byte length and preserved mtime (matching
+        //    Windows NTFS coarse timestamp ticks and tools that preserve mtime) -> content hash
+        //    must detect the edit, reload metadata, skip building (`None`), and stay invalid.
+        let orig_mtime = fs::metadata(&cargo_toml).unwrap().modified().unwrap();
+        let corrupt = "[package\nbroken = true\n";
+        assert_eq!(corrupt.len(), "[package]\nname = \"app\"\n".len());
+        fs::write(&cargo_toml, corrupt).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&cargo_toml)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
         let snap1 = session.watch_state.snapshot();
         let mut err_buf = Vec::new();
         let mut reload_calls = 0usize;

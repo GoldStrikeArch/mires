@@ -1,21 +1,18 @@
 #!/usr/bin/env bash
 # End-to-end regression suite for incremental edit-then-rebuild parity across
 # `release-fast`, `release-speed`, `release-size`, and `dev`:
-# - Enforces via `--verbose` logs that `leaf_replay` ACTUALLY records plans,
-#   hits zero-change skips, and executes direct `rustc` replays (failing if
-#   replay silently falls back to Cargo).
-# - Scoped `mires-link --daemon` + `leaf_replay` incremental rebuilds match
-#   clean (`MIRES_DAEMON_DISABLE=1 MIRES_CACHE_DISABLE=1 MIRES_NO_LEAF_FASTPATH=1`)
-#   builds in runtime behavior, exact `.mjs` bytes, and exact `.artifacts.json` bytes.
-# - Covers `thread_local! { ... = const { ... } }`, ABI-flattened `$n1` clones on
-#   edit-and-revert, `.cargo/config.toml` `include` + optional include + secret
-#   scrubbing, concurrent leaf-replay vs Cargo builds sharing a target dir,
-#   nested path dependency edit invalidation, `env A -> replay env B -> revert
-#   env A + Cargo fallback` fingerprint coherence, and subdirectory
-#   `.cargo/config.toml` invocation-directory isolation.
+# - Default mode (`MIRES_LEAF_FASTPATH` unset -> Cargo + `mires-link --daemon`):
+#   verifies leaf replay stays OFF by default, edit-then-rebuild byte-for-byte
+#   parity across all 4 profiles, same-package `lib.rs` + `main.rs` (`--bin`),
+#   and simultaneous different-`--features` builds sharing a target dir.
+# - Explicit opt-in mode (`MIRES_LEAF_FASTPATH=1`): enforces via `--verbose`
+#   logs that `leaf_replay` records plans, hits zero-change skips, executes
+#   direct `rustc` replays, invalidates on `.cargo/config.toml` includes and
+#   nested path deps, scrubs secrets, preserves Cargo fingerprint coherence on
+#   env revert, and isolates subdirectory `.cargo/config.toml` invocations.
 
 set -euo pipefail
-unset CARGO_INCREMENTAL MIRES_DAEMON_DISABLE MIRES_CACHE_DISABLE MIRES_CACHE_DIR MIRES_NO_LEAF_FASTPATH
+unset CARGO_INCREMENTAL MIRES_DAEMON_DISABLE MIRES_CACHE_DISABLE MIRES_CACHE_DIR MIRES_LEAF_FASTPATH MIRES_NO_LEAF_FASTPATH
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/.." && pwd)
@@ -264,6 +261,30 @@ assert_log_not_contains() {
 	fi
 }
 
+build_default_inc() {
+	local profile="$1"
+	local target_dir="$2"
+	local out_dir="$3"
+	local log_file="$out_dir.stderr.log"
+	rm -rf "$out_dir" "$log_file"
+	if ! (
+		cd "$proj"
+		MIRES_DAEMON_SOCK="$daemon_sock" \
+			CARGO_REGISTRY_TOKEN="super-secret-ci-token" \
+			"$cargo_mires" build \
+			--manifest-path "$proj/Cargo.toml" \
+			-p app \
+			--profile "$profile" \
+			--mires-root "$root" \
+			--target-dir "$target_dir" \
+			--out-dir "$out_dir" \
+			--verbose >/dev/null 2>"$log_file"
+	); then
+		cat "$log_file" >&2
+		exit 1
+	fi
+}
+
 build_inc() {
 	local profile="$1"
 	local target_dir="$2"
@@ -273,6 +294,7 @@ build_inc() {
 	if ! (
 		cd "$proj"
 		MIRES_DAEMON_SOCK="$daemon_sock" \
+			MIRES_LEAF_FASTPATH=1 \
 			CARGO_REGISTRY_TOKEN="super-secret-ci-token" \
 			"$cargo_mires" build \
 			--manifest-path "$proj/Cargo.toml" \
@@ -351,16 +373,159 @@ assert_parity() {
 	echo "  PASS [$label]: output=$val_a (JS + artifacts.json byte-identical)"
 }
 
-echo "==> Mires incremental edit-then-rebuild, leaf-replay engagement & daemon parity E2E"
+echo "==> Mires default-mode (Cargo + daemon, leaf-replay OFF by default) edit-rebuild parity E2E"
+
+for profile in release-fast release-speed release-size dev; do
+	t_def="$tmp/target-def-$profile"
+	t_cln="$tmp/target-cln-$profile"
+
+	write_app_v1
+	build_default_inc "$profile" "$t_def" "$tmp/out-def-$profile-v1"
+	assert_log_not_contains "$tmp/out-def-$profile-v1.stderr.log" "recorded leaf compile plan" "$profile default replay off"
+	build_clean "$profile" "$t_cln" "$tmp/out-$profile-v1-cln"
+	assert_parity "$profile default v1 base" "$tmp/out-def-$profile-v1" "$tmp/out-$profile-v1-cln"
+
+	write_app_v2
+	build_default_inc "$profile" "$t_def" "$tmp/out-def-$profile-v2"
+	assert_log_not_contains "$tmp/out-def-$profile-v2.stderr.log" "direct rustc replay for" "$profile default replay off"
+	build_clean "$profile" "$t_cln" "$tmp/out-$profile-v2-cln"
+	assert_parity "$profile default v2 edited" "$tmp/out-def-$profile-v2" "$tmp/out-$profile-v2-cln"
+
+	write_app_v1
+	build_default_inc "$profile" "$t_def" "$tmp/out-def-$profile-v3"
+	assert_parity "$profile default v3 reverted" "$tmp/out-def-$profile-v3" "$tmp/out-$profile-v1-cln"
+done
+
+echo "==> Checking default-mode same-package lib.rs + main.rs (--bin) invalidation"
+ownlib_proj="$tmp/proj-ownlib"
+mkdir -p "$ownlib_proj/src"
+cp "$root/Cargo.lock" "$ownlib_proj/Cargo.lock"
+cat >"$ownlib_proj/Cargo.toml" <<EOF
+[package]
+name = "ownapp"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+mires = { path = "$root/mires" }
+
+[package.metadata.mires]
+format = "esm"
+runtime = "inline"
+dts = false
+EOF
+cat >"$ownlib_proj/src/lib.rs" <<'EOF'
+pub fn answer() -> u32 { 11 }
+EOF
+cat >"$ownlib_proj/src/main.rs" <<'EOF'
+#[mires::js_export(name = "run_check")]
+pub fn run_check(bias: u32) -> u32 {
+    bias.wrapping_add(ownapp::answer())
+}
+fn main() {
+    let _ = ownapp::answer();
+}
+EOF
+t_ownlib="$tmp/target-ownlib"
+(
+	cd "$ownlib_proj"
+	MIRES_DAEMON_SOCK="$daemon_sock" "$cargo_mires" build \
+		--manifest-path "$ownlib_proj/Cargo.toml" --bin ownapp \
+		--profile release-fast --mires-root "$root" \
+		--target-dir "$t_ownlib" --out-dir "$tmp/out-ownlib-1" >/dev/null
+)
+val_own1=$(run_js_check "$tmp/out-ownlib-1/ownapp.mjs")
+if [ "$val_own1" != "53" ]; then
+	echo "FAIL [ownlib v1]: expected 53, got $val_own1" >&2
+	exit 1
+fi
+cat >"$ownlib_proj/src/lib.rs" <<'EOF'
+pub fn answer() -> u32 { 22 }
+EOF
+(
+	cd "$ownlib_proj"
+	MIRES_DAEMON_SOCK="$daemon_sock" "$cargo_mires" build \
+		--manifest-path "$ownlib_proj/Cargo.toml" --bin ownapp \
+		--profile release-fast --mires-root "$root" \
+		--target-dir "$t_ownlib" --out-dir "$tmp/out-ownlib-2" >/dev/null
+)
+val_own2=$(run_js_check "$tmp/out-ownlib-2/ownapp.mjs")
+if [ "$val_own2" != "64" ]; then
+	echo "FAIL [ownlib v2]: expected 64 after lib.rs edit, got $val_own2" >&2
+	exit 1
+fi
+echo "  PASS [ownlib]: default --bin rebuild picks up src/lib.rs edits ($val_own1 -> $val_own2)"
+
+echo "==> Checking default-mode simultaneous different-features builds sharing target dir"
+feat_proj="$tmp/proj-feat"
+mkdir -p "$feat_proj/src"
+cp "$root/Cargo.lock" "$feat_proj/Cargo.lock"
+cat >"$feat_proj/Cargo.toml" <<EOF
+[package]
+name = "featapp"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+extra = []
+
+[dependencies]
+mires = { path = "$root/mires" }
+
+[package.metadata.mires]
+format = "esm"
+runtime = "inline"
+dts = false
+EOF
+cat >"$feat_proj/src/lib.rs" <<'EOF'
+#[mires::js_export(name = "run_check")]
+pub fn run_check(bias: u32) -> u32 {
+    if cfg!(feature = "extra") { bias.wrapping_add(100) } else { bias.wrapping_add(1) }
+}
+EOF
+t_feat="$tmp/target-feat"
+for fround in 1 2 3; do
+	(
+		cd "$feat_proj"
+		MIRES_DAEMON_SOCK="$daemon_sock" "$cargo_mires" build \
+			--manifest-path "$feat_proj/Cargo.toml" --profile release-fast \
+			--mires-root "$root" --target-dir "$t_feat" \
+			--out-dir "$tmp/out-feat-plain-$fround" >/dev/null
+	) &
+	pid_a=$!
+	conc_pids+=("$pid_a")
+	(
+		cd "$feat_proj"
+		MIRES_DAEMON_SOCK="$daemon_sock" "$cargo_mires" build \
+			--manifest-path "$feat_proj/Cargo.toml" --profile release-fast \
+			--features extra --mires-root "$root" --target-dir "$t_feat" \
+			--out-dir "$tmp/out-feat-extra-$fround" >/dev/null
+	) &
+	pid_b=$!
+	conc_pids+=("$pid_b")
+	wait "$pid_a"
+	wait "$pid_b"
+	conc_pids=()
+	vp=$(run_js_check "$tmp/out-feat-plain-$fround/featapp.mjs")
+	ve=$(run_js_check "$tmp/out-feat-extra-$fround/featapp.mjs")
+	if [ "$vp" != "43" ] || [ "$ve" != "142" ]; then
+		echo "FAIL [simultaneous features round $fround]: plain=$vp (want 43) extra=$ve (want 142)" >&2
+		exit 1
+	fi
+done
+echo "  PASS [simultaneous features]: 3/3 parallel different-feature rounds produced exact bundles"
+
+echo "==> Mires opt-in leaf-replay (MIRES_LEAF_FASTPATH=1) & daemon parity E2E"
 
 for profile in release-fast release-speed release-size dev; do
 	t_inc="$tmp/target-inc-$profile"
-	t_cln="$tmp/target-cln-$profile"
 
 	write_app_v1
 	build_inc "$profile" "$t_inc" "$tmp/out-$profile-v1-inc"
 	assert_log_contains "$tmp/out-$profile-v1-inc.stderr.log" "recorded leaf compile plan" "$profile v1 record"
-	build_clean "$profile" "$t_cln" "$tmp/out-$profile-v1-cln"
 	assert_parity "$profile v1 base" "$tmp/out-$profile-v1-inc" "$tmp/out-$profile-v1-cln"
 
 	# Repeat with zero edits -> MUST hit zero-change skip (never invoke Cargo or rustc).
@@ -375,7 +540,6 @@ for profile in release-fast release-speed release-size dev; do
 	build_inc "$profile" "$t_inc" "$tmp/out-$profile-v2-inc"
 	assert_log_contains "$tmp/out-$profile-v2-inc.stderr.log" "direct rustc replay for" "$profile v2 direct-replay"
 	assert_log_not_contains "$tmp/out-$profile-v2-inc.stderr.log" "falling back to cargo rustc" "$profile v2 direct-replay"
-	build_clean "$profile" "$t_cln" "$tmp/out-$profile-v2-cln"
 	assert_parity "$profile v2 edited" "$tmp/out-$profile-v2-inc" "$tmp/out-$profile-v2-cln"
 
 	# Leaf source revert -> MUST execute direct `rustc` replay and match v1 byte-for-byte.
@@ -434,7 +598,7 @@ echo "==> Checking concurrent leaf-replay vs Cargo builds sharing target dir"
 for round in 1 2 3 4; do
 	(
 		cd "$proj"
-		MIRES_DAEMON_SOCK="$daemon_sock" "$cargo_mires" build \
+		MIRES_DAEMON_SOCK="$daemon_sock" MIRES_LEAF_FASTPATH=1 "$cargo_mires" build \
 			--manifest-path "$proj/Cargo.toml" -p app --profile release-fast \
 			--mires-root "$root" --target-dir "$t_cfg" \
 			--out-dir "$tmp/out-conc-a-$round" >/dev/null
@@ -514,7 +678,7 @@ run_nested_build() {
 	rm -rf "$out_dir" "$log_file"
 	if ! (
 		cd "$nested_proj/app"
-		MIRES_DAEMON_SOCK="$daemon_sock" "$cargo_mires" build \
+		MIRES_DAEMON_SOCK="$daemon_sock" MIRES_LEAF_FASTPATH=1 "$cargo_mires" build \
 			--manifest-path "$nested_proj/app/Cargo.toml" \
 			--profile release-fast \
 			--mires-root "$root" \
@@ -611,6 +775,7 @@ run_env_build() {
 		cd "$env_proj"
 		API_URL="$api_val" \
 			MIRES_DAEMON_SOCK="$daemon_sock" \
+			MIRES_LEAF_FASTPATH=1 \
 			MIRES_NO_LEAF_FASTPATH="$extra_no_fp" \
 			"$cargo_mires" build \
 			--manifest-path "$env_proj/Cargo.toml" \
@@ -723,7 +888,7 @@ run_cwd_build() {
 	rm -rf "$out_dir" "$log_file"
 	if ! (
 		cd "$work_dir"
-		MIRES_DAEMON_SOCK="$daemon_sock" "$cargo_mires" build \
+		MIRES_DAEMON_SOCK="$daemon_sock" MIRES_LEAF_FASTPATH=1 "$cargo_mires" build \
 			--manifest-path "$cwd_proj/Cargo.toml" \
 			--profile release-fast \
 			--mires-root "$root" \

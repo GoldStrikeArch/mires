@@ -7,7 +7,6 @@
 //! memory usage remains strictly bounded and deterministic across daemon runs.
 
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -37,72 +36,72 @@ use crate::plan::physical_cost::LocalDelta;
 use crate::plan::pod_flat::PodFlatPlan;
 use mires_jir_ssa::repr::CarrierPolicy;
 
-/// Default memory budget (5 MiB) for cached post-opt `Func` scan + type-closure metadata.
-pub(crate) const DEFAULT_MAX_OPT_POST_META_BYTES: usize = 5 * 1024 * 1024;
+/// Default memory budget (32 MiB) for cached post-opt `Func` scan + type-closure metadata.
+pub(crate) const DEFAULT_MAX_OPT_POST_META_BYTES: usize = 32 * 1024 * 1024;
 
-/// Default memory budget (3 MiB) for cached per-function local effect summaries.
-pub(crate) const DEFAULT_MAX_EFFECTS_LOCAL_BYTES: usize = 3 * 1024 * 1024;
+/// Default memory budget (24 MiB) for cached per-function local effect summaries.
+pub(crate) const DEFAULT_MAX_EFFECTS_LOCAL_BYTES: usize = 24 * 1024 * 1024;
 
-/// Default memory budget (3 MiB) for cached per-function local bounds summaries.
-pub(crate) const DEFAULT_MAX_BOUNDS_LOCAL_BYTES: usize = 3 * 1024 * 1024;
+/// Default memory budget (24 MiB) for cached per-function local bounds summaries.
+pub(crate) const DEFAULT_MAX_BOUNDS_LOCAL_BYTES: usize = 24 * 1024 * 1024;
 
-/// Default memory budget (2 MiB) for whole-program bounds snapshots (also capped at 2 entries).
-pub(crate) const DEFAULT_MAX_BOUNDS_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
+/// Default memory budget (16 MiB) for whole-program bounds snapshots (also capped at 2 entries).
+pub(crate) const DEFAULT_MAX_BOUNDS_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 
-/// Default memory budget (3 MiB) for cached per-function local ASCII provenance summaries.
-pub(crate) const DEFAULT_MAX_ASCII_LOCAL_BYTES: usize = 3 * 1024 * 1024;
+/// Default memory budget (24 MiB) for cached per-function local ASCII provenance summaries.
+pub(crate) const DEFAULT_MAX_ASCII_LOCAL_BYTES: usize = 24 * 1024 * 1024;
 
-/// Default memory budget (2 MiB) for whole-program ASCII snapshots (also capped at 2 entries).
-pub(crate) const DEFAULT_MAX_ASCII_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
+/// Default memory budget (16 MiB) for whole-program ASCII snapshots (also capped at 2 entries).
+pub(crate) const DEFAULT_MAX_ASCII_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 
-/// Default memory budget (3 MiB) for cached per-function `post_dce` scan summaries.
-pub(crate) const DEFAULT_MAX_POST_DCE_LOCAL_BYTES: usize = 3 * 1024 * 1024;
+/// Default memory budget (24 MiB) for cached per-function `post_dce` scan summaries.
+pub(crate) const DEFAULT_MAX_POST_DCE_LOCAL_BYTES: usize = 24 * 1024 * 1024;
 
-/// Default memory budget (3 MiB) for whole-program `post_dce` snapshots (also capped at 2 entries).
-pub(crate) const DEFAULT_MAX_POST_DCE_SNAPSHOT_BYTES: usize = 3 * 1024 * 1024;
+/// Default memory budget (24 MiB) for whole-program `post_dce` snapshots (also capped at 2 entries).
+pub(crate) const DEFAULT_MAX_POST_DCE_SNAPSHOT_BYTES: usize = 24 * 1024 * 1024;
 
-/// Default memory budget (3 MiB across 16 shards) for per-function `PtrWorldPlan::resolve_func`
+/// Default memory budget (16 MiB across 16 shards) for per-function `PtrWorldPlan::resolve_func`
 /// output digests in `compute_fn_lower_key`.
-pub(crate) const DEFAULT_MAX_PTR_WORLD_RESOLVE_BYTES: usize = 3 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_PTR_WORLD_RESOLVE_BYTES: usize = 16 * 1024 * 1024;
 
 const PTR_WORLD_RESOLVE_SHARDS: usize = 16;
 
-/// Default memory budget (10 MiB) for shared CoW retained ASTs and hoist pre-scans.
-pub(crate) const DEFAULT_MAX_RETAINED_AST_BYTES: usize = 10 * 1024 * 1024;
+/// Default memory budget (64 MiB) for shared CoW retained ASTs and hoist pre-scans.
+pub(crate) const DEFAULT_MAX_RETAINED_AST_BYTES: usize = 64 * 1024 * 1024;
 
-/// Default memory budget (3 MiB) for Stage-1 whole-program `EnumReprPlan` + `PodFlatPlan` solve cache.
-pub(crate) const DEFAULT_MAX_STAGE1_REPR_SOLVE_BYTES: usize = 3 * 1024 * 1024;
+/// Default memory budget (16 MiB) for Stage-1 whole-program `EnumReprPlan` + `PodFlatPlan` solve cache.
+pub(crate) const DEFAULT_MAX_STAGE1_REPR_SOLVE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Default memory budget (4 MiB) for Stage-1 whole-program `PartitionHeapSolveResult` solve cache.
-pub(crate) const DEFAULT_MAX_STAGE1_HEAP_SOLVE_BYTES: usize = 4 * 1024 * 1024;
+/// Default memory budget (24 MiB) for Stage-1 whole-program `PartitionHeapSolveResult` solve cache.
+pub(crate) const DEFAULT_MAX_STAGE1_HEAP_SOLVE_BYTES: usize = 24 * 1024 * 1024;
 
-/// Default memory budget (2 MiB) for Stage-1 whole-program `ErasedCastSolveResult` solve cache.
-pub(crate) const DEFAULT_MAX_STAGE1_ECAST_SOLVE_BYTES: usize = 2 * 1024 * 1024;
+/// Default memory budget (16 MiB) for Stage-1 whole-program `ErasedCastSolveResult` solve cache.
+pub(crate) const DEFAULT_MAX_STAGE1_ECAST_SOLVE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Default memory budget (1 MiB each) for memoized Stage-1 `Key -> content_hash` tables.
-pub(crate) const DEFAULT_MAX_STAGE1_CONTENT_HASH_BYTES: usize = 1024 * 1024;
+/// Default memory budget (8 MiB each) for memoized Stage-1 `Key -> content_hash` tables.
+pub(crate) const DEFAULT_MAX_STAGE1_CONTENT_HASH_BYTES: usize = 8 * 1024 * 1024;
 
-/// Default memory budget (5 MiB) for edit-stable Stage-1b `PartitionReprFacts` micro-shards.
-pub(crate) const DEFAULT_MAX_REPR_MICRO_SHARDS_BYTES: usize = 5 * 1024 * 1024;
+/// Default memory budget (24 MiB) for edit-stable Stage-1b `PartitionReprFacts` micro-shards.
+pub(crate) const DEFAULT_MAX_REPR_MICRO_SHARDS_BYTES: usize = 24 * 1024 * 1024;
 
-/// Default memory budget (5 MiB) for cached post-DCE `CachedOptPostMeta` entries.
-pub(crate) const DEFAULT_MAX_POST_DCE_POST_META_BYTES: usize = 5 * 1024 * 1024;
+/// Default memory budget (32 MiB) for cached post-DCE `CachedOptPostMeta` entries.
+pub(crate) const DEFAULT_MAX_POST_DCE_POST_META_BYTES: usize = 32 * 1024 * 1024;
 
-/// Default memory budget (5 MiB) for ABA-safe cached [`super::fn_cache::PrehashedInterns`] tables
+/// Default memory budget (24 MiB) for ABA-safe cached [`super::fn_cache::PrehashedInterns`] tables
 /// retaining strong [`mires_object::item::InternsSnapshot`] provenance handles.
-pub(crate) const DEFAULT_MAX_PREHASHED_INTERNS_BYTES: usize = 5 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_PREHASHED_INTERNS_BYTES: usize = 24 * 1024 * 1024;
 
-/// Default memory budget (1 MiB) for cached `(enum_repr_digest, obj_content_key) -> enum_repr_hash`.
-pub(crate) const DEFAULT_MAX_OBJECT_ENUM_REPR_HASH_BYTES: usize = 1024 * 1024;
+/// Default memory budget (8 MiB) for cached `(enum_repr_digest, obj_content_key) -> enum_repr_hash`.
+pub(crate) const DEFAULT_MAX_OBJECT_ENUM_REPR_HASH_BYTES: usize = 8 * 1024 * 1024;
 
-/// Default memory budget (4 MiB) for edit-stable Stage-1c `PartitionErasedCastFacts` micro-shards.
-pub(crate) const DEFAULT_MAX_ECAST_MICRO_SHARDS_BYTES: usize = 4 * 1024 * 1024;
+/// Default memory budget (16 MiB) for edit-stable Stage-1c `PartitionErasedCastFacts` micro-shards.
+pub(crate) const DEFAULT_MAX_ECAST_MICRO_SHARDS_BYTES: usize = 16 * 1024 * 1024;
 
-/// Default memory budget (4 MiB) for cached pre-opt `Func` scan + type-closure summaries.
-pub(crate) const DEFAULT_MAX_PRE_OPT_SCANS_BYTES: usize = 4 * 1024 * 1024;
+/// Default memory budget (24 MiB) for cached pre-opt `Func` scan + type-closure summaries.
+pub(crate) const DEFAULT_MAX_PRE_OPT_SCANS_BYTES: usize = 24 * 1024 * 1024;
 
-/// Default memory budget (3 MiB) for ABA-safe per-`Interns` `hoist_consts` boundary walks.
-pub(crate) const DEFAULT_MAX_BOUNDARY_EXCLUSIONS_BYTES: usize = 3 * 1024 * 1024;
+/// Default memory budget (16 MiB) for ABA-safe per-`Interns` `hoist_consts` boundary walks.
+pub(crate) const DEFAULT_MAX_BOUNDARY_EXCLUSIONS_BYTES: usize = 16 * 1024 * 1024;
 
 /// Default memory budget (2 MiB) for incremental per-economic-group ABI cost screening cache.
 pub(crate) const DEFAULT_MAX_ABI_SCREEN_GROUPS_BYTES: usize = 2 * 1024 * 1024;
@@ -264,6 +263,7 @@ fn estimate_boundary_group_walk_bytes(walk: &CachedBoundaryGroupWalk) -> usize {
 struct CachedBoundaryGroupEntry {
     snapshot: mires_object::item::InternsSnapshot,
     walk: Arc<CachedBoundaryGroupWalk>,
+    last_used_gen: AtomicU64,
 }
 
 /// Owned subset of [`super::fn_cache::FuncScanRefs`] allowing `compute_fn_lower_key` to skip
@@ -482,11 +482,19 @@ pub(crate) struct PhaseCSubCacheStats {
 struct CachedPrehashedInterns {
     snapshot: mires_object::item::InternsSnapshot,
     prehashed: Arc<super::fn_cache::PrehashedInterns>,
+    last_used_gen: AtomicU64,
+}
+
+#[derive(Debug)]
+struct CachedCanonOptEntry {
+    outcome: Arc<CachedCanonOptOutcome>,
+    last_used_gen: AtomicU64,
 }
 
 /// Daemon-RAM caches for Phase C whole-program analyses and per-row hoist/apply reuse.
 #[derive(Debug)]
 pub(crate) struct PhaseCAnalysesMemCache {
+    link_gen: AtomicU64,
     opt_post_meta: Mutex<BoundedLru<OptFuncKey, Arc<CachedOptPostMeta>>>,
     effects_local: Mutex<BoundedLru<Hash128, Arc<LocalEffectsSummary>>>,
     bounds_local: Mutex<BoundedLru<Hash128, Arc<ArenaFuncLocalFacts>>>,
@@ -517,7 +525,7 @@ pub(crate) struct PhaseCAnalysesMemCache {
     post_dce_post_meta: Mutex<BoundedLru<Hash128, Arc<CachedOptPostMeta>>>,
     prehashed_interns: Mutex<BoundedLru<usize, CachedPrehashedInterns>>,
     abi_screen_groups: Mutex<BoundedLru<Hash128, Arc<CachedAbiGroupScreen>>>,
-    canon_opt_outcomes: Mutex<BoundedLru<Hash128, Arc<CachedCanonOptOutcome>>>,
+    canon_opt_outcomes: Mutex<BoundedLru<Hash128, CachedCanonOptEntry>>,
     ascii_static_digests: Mutex<BoundedLru<Hash128, Hash128>>,
     fn_lower_key_memo: Mutex<BoundedLru<Hash128, FnLowerKey>>,
     hoist_rewrites: Mutex<BoundedLru<Hash128, Arc<CachedHoistRewrite>>>,
@@ -554,6 +562,7 @@ impl PhaseCAnalysesMemCache {
     ) -> Self {
         let per_shard_pw = (DEFAULT_MAX_PTR_WORLD_RESOLVE_BYTES / PTR_WORLD_RESOLVE_SHARDS).max(64);
         Self {
+            link_gen: AtomicU64::new(1),
             opt_post_meta: Mutex::new(BoundedLru::new(opt_post_meta_bytes)),
             effects_local: Mutex::new(BoundedLru::new(effects_local_bytes)),
             bounds_local: Mutex::new(BoundedLru::new(bounds_local_bytes)),
@@ -1131,8 +1140,8 @@ impl PhaseCAnalysesMemCache {
             .bounds_snapshots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Keep at most 2 snapshots to bound retained `ProgramBoundsFacts` across alternating builds.
-        if guard.len() >= 2 && guard.get(&env_digest).is_none() {
+        // Keep only the latest whole-program snapshot to bound retained `ProgramBoundsFacts`.
+        if guard.get(&env_digest).is_none() {
             guard.clear();
         }
         guard.insert(env_digest, snapshot, bytes);
@@ -1292,7 +1301,7 @@ impl PhaseCAnalysesMemCache {
             .ascii_snapshots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.len() >= 2 && guard.get(&env_digest).is_none() {
+        if guard.get(&env_digest).is_none() {
             guard.clear();
         }
         guard.insert(env_digest, snapshot, bytes);
@@ -1319,7 +1328,7 @@ impl PhaseCAnalysesMemCache {
             .post_dce_snapshots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.len() >= 2 && guard.get(&env_digest).is_none() {
+        if guard.get(&env_digest).is_none() {
             guard.clear();
         }
         guard.insert(env_digest, snapshot, bytes);
@@ -1674,6 +1683,7 @@ impl PhaseCAnalysesMemCache {
         &self,
         queries: &[(&mires_object::jir::interns::Interns, Hash128)],
     ) -> Vec<Option<Arc<CachedBoundaryGroupWalk>>> {
+        let cur_gen = self.link_gen.load(Ordering::Relaxed);
         let mut guard = self
             .boundary_exclusions
             .lock()
@@ -1684,11 +1694,16 @@ impl PhaseCAnalysesMemCache {
             .map(|&(interns, seeds_digest)| {
                 let addr = std::ptr::from_ref(interns) as usize;
                 let hit = guard.get(&(addr, seeds_digest)).and_then(|entry| {
-                    entry
+                    if entry
                         .snapshot
                         .interns()
                         .is_some_and(|cached_ref| std::ptr::eq(cached_ref, interns))
-                        .then(|| Arc::clone(&entry.walk))
+                    {
+                        entry.last_used_gen.store(cur_gen, Ordering::Relaxed);
+                        Some(Arc::clone(&entry.walk))
+                    } else {
+                        None
+                    }
                 });
                 if hit.is_some() {
                     hits += 1;
@@ -1714,6 +1729,7 @@ impl PhaseCAnalysesMemCache {
             ),
         >,
     ) {
+        let cur_gen = self.link_gen.load(Ordering::Relaxed);
         let mut guard = self
             .boundary_exclusions
             .lock()
@@ -1726,7 +1742,11 @@ impl PhaseCAnalysesMemCache {
                 let bytes = estimate_boundary_group_walk_bytes(&walk);
                 guard.insert(
                     (addr, seeds_digest),
-                    CachedBoundaryGroupEntry { snapshot, walk },
+                    CachedBoundaryGroupEntry {
+                        snapshot,
+                        walk,
+                        last_used_gen: AtomicU64::new(cur_gen),
+                    },
                     bytes,
                 );
             }
@@ -1785,6 +1805,7 @@ impl PhaseCAnalysesMemCache {
             Option<mires_object::item::InternsSnapshot>,
         )>,
     ) -> Vec<Arc<super::fn_cache::PrehashedInterns>> {
+        let cur_gen = self.link_gen.load(Ordering::Relaxed);
         let mut out: Vec<Option<Arc<super::fn_cache::PrehashedInterns>>> =
             (0..entries.len()).map(|_| None).collect();
         let mut misses: Vec<(
@@ -1801,11 +1822,16 @@ impl PhaseCAnalysesMemCache {
             for (idx, (interns, snapshot)) in entries.into_iter().enumerate() {
                 let addr = std::ptr::from_ref(interns) as usize;
                 let cached = guard.get(&addr).and_then(|entry| {
-                    entry
+                    if entry
                         .snapshot
                         .interns()
                         .is_some_and(|cached_ref| std::ptr::eq(cached_ref, interns))
-                        .then(|| Arc::clone(&entry.prehashed))
+                    {
+                        entry.last_used_gen.store(cur_gen, Ordering::Relaxed);
+                        Some(Arc::clone(&entry.prehashed))
+                    } else {
+                        None
+                    }
                 });
                 if let Some(hit) = cached {
                     out[idx] = Some(hit);
@@ -1856,6 +1882,7 @@ impl PhaseCAnalysesMemCache {
                             CachedPrehashedInterns {
                                 snapshot: snap,
                                 prehashed: Arc::clone(&pre),
+                                last_used_gen: AtomicU64::new(cur_gen),
                             },
                             bytes,
                         );
@@ -2215,6 +2242,7 @@ impl PhaseCAnalysesMemCache {
         &self,
         keys: &[Hash128],
     ) -> Vec<Option<Arc<CachedCanonOptOutcome>>> {
+        let cur_gen = self.link_gen.load(Ordering::Relaxed);
         let mut guard = self
             .canon_opt_outcomes
             .lock()
@@ -2223,7 +2251,10 @@ impl PhaseCAnalysesMemCache {
         let out: Vec<Option<Arc<CachedCanonOptOutcome>>> = keys
             .iter()
             .map(|k| {
-                let hit = guard.get(k).map(Arc::clone);
+                let hit = guard.get(k).map(|entry| {
+                    entry.last_used_gen.store(cur_gen, Ordering::Relaxed);
+                    Arc::clone(&entry.outcome)
+                });
                 if hit.is_some() {
                     hits += 1;
                 }
@@ -2241,14 +2272,89 @@ impl PhaseCAnalysesMemCache {
         &self,
         entries: impl IntoIterator<Item = (Hash128, Arc<CachedCanonOptOutcome>)>,
     ) {
+        let cur_gen = self.link_gen.load(Ordering::Relaxed);
         let mut guard = self
             .canon_opt_outcomes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (key, entry) in entries {
-            let bytes = estimate_canon_opt_outcome_bytes(&entry);
-            guard.insert(key, entry, bytes);
+        for (key, outcome) in entries {
+            let bytes = estimate_canon_opt_outcome_bytes(&outcome);
+            guard.insert(
+                key,
+                CachedCanonOptEntry {
+                    outcome,
+                    last_used_gen: AtomicU64::new(cur_gen),
+                },
+                bytes,
+            );
         }
+    }
+
+    /// Advances the link generation counter before a daemon link so
+    /// [`Self::prune_stale_interns_snapshots`] can distinguish entries used in the latest link
+    /// from superseded previous-edit `InternsSnapshot` (`Arc<Object>` / `Arc<Interns>`) pins.
+    pub(crate) fn begin_link(&self) {
+        self.link_gen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Drops entries in `InternsSnapshot`-pinning caches (`prehashed_interns`,
+    /// `boundary_exclusions`, `canon_opt_outcomes`) that were not touched during the most recent
+    /// link, immediately releasing superseded `Arc<Object>` / `Arc<Interns>` allocations while
+    /// keeping every active-link entry hot.
+    pub(crate) fn prune_stale_interns_snapshots(&self) -> usize {
+        let cur_gen = self.link_gen.load(Ordering::Relaxed);
+        let mut freed = 0usize;
+        freed = freed.saturating_add(
+            self.prehashed_interns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|_, entry| entry.last_used_gen.load(Ordering::Relaxed) >= cur_gen),
+        );
+        freed = freed.saturating_add(
+            self.boundary_exclusions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|_, entry| entry.last_used_gen.load(Ordering::Relaxed) >= cur_gen),
+        );
+        freed = freed.saturating_add(
+            self.canon_opt_outcomes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|_, entry| entry.last_used_gen.load(Ordering::Relaxed) >= cur_gen),
+        );
+        freed
+    }
+
+    /// Clears all `InternsSnapshot`-pinning caches (`prehashed_interns`, `boundary_exclusions`,
+    /// `canon_opt_outcomes`) when the global memory budget must evict parsed `.o`/`.rlib` objects
+    /// so strong `Arc<Object>` handles do not keep evicted objects resident in RAM.
+    pub(crate) fn clear_interns_pinned_caches(&self) -> usize {
+        let mut freed = 0usize;
+        {
+            let mut g = self
+                .prehashed_interns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            freed = freed.saturating_add(g.total_weight());
+            g.clear();
+        }
+        {
+            let mut g = self
+                .boundary_exclusions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            freed = freed.saturating_add(g.total_weight());
+            g.clear();
+        }
+        {
+            let mut g = self
+                .canon_opt_outcomes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            freed = freed.saturating_add(g.total_weight());
+            g.clear();
+        }
+        freed
     }
 
     pub(crate) fn get_ascii_static_digests_batch(&self, keys: &[Hash128]) -> Vec<Option<Hash128>> {
@@ -5339,5 +5445,55 @@ mod tests {
         cache.clear();
         assert!(cache.get_abi_screen_group(group_key).is_none());
         assert!(cache.get_canon_opt_outcomes_batch(&[opt_key])[0].is_none());
+    }
+
+    #[test]
+    fn prune_stale_interns_snapshots_drops_superseded_arcs_and_keeps_active_link_entries() {
+        let cache = PhaseCAnalysesMemCache::new();
+        let interns_live = Arc::new(base_interns());
+        let interns_stale = Arc::new(base_interns());
+        let mk_summary = |name: &str| {
+            ItemSummary::synthetic_available(JsName::new(name.to_owned()), Some(mk_item_id(88)))
+        };
+        let jir_live =
+            LinkJir::from_summary_with_interns(mk_summary("live"), Arc::clone(&interns_live));
+        let jir_stale =
+            LinkJir::from_summary_with_interns(mk_summary("stale"), Arc::clone(&interns_stale));
+        let snap_live = jir_live.snapshot_interns().expect("live snapshot");
+        let snap_stale = jir_stale.snapshot_interns().expect("stale snapshot");
+
+        // Link 1 populates both `interns_live` and `interns_stale`.
+        cache.begin_link();
+        let gen1 = cache.get_or_build_prehashed_interns_batch(vec![
+            (interns_live.as_ref(), Some(snap_live.clone())),
+            (interns_stale.as_ref(), Some(snap_stale)),
+        ]);
+        assert_eq!(gen1.len(), 2);
+        drop(jir_stale);
+        assert_eq!(
+            Arc::strong_count(&interns_stale),
+            2,
+            "cache pins interns_stale while active in link 1"
+        );
+
+        // Link 2 touches only `interns_live`; pruning drops `interns_stale` immediately while
+        // preserving `interns_live` with pointer identity intact.
+        cache.begin_link();
+        let gen2 = cache
+            .get_or_build_prehashed_interns_batch(vec![(interns_live.as_ref(), Some(snap_live))]);
+        assert!(Arc::ptr_eq(&gen1[0], &gen2[0]));
+        let freed = cache.prune_stale_interns_snapshots();
+        assert!(freed > 0, "pruning must drop untouched link-1 entry");
+        assert_eq!(
+            Arc::strong_count(&interns_stale),
+            1,
+            "superseded InternsSnapshot Arc must be released immediately after link 2"
+        );
+        assert_eq!(
+            Arc::strong_count(&interns_live),
+            3,
+            "active link-2 InternsSnapshot Arc remains cached (local + jir_live + cache)"
+        );
+        drop(jir_live);
     }
 }

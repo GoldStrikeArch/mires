@@ -373,11 +373,15 @@ pub(super) fn hash_opt_abi_signature(hasher: &mut Hasher128, abi: Option<AbiSign
 }
 
 fn is_drop_glue_sym(sym: &str, table: &BTreeMap<JsName, LinkItem>) -> bool {
-    sym.starts_with("core$ptr$drop_glue$")
-        || table
-            .get(sym)
-            .and_then(|it| it.jir.semantic())
-            .is_some_and(|sem| matches!(sem, BodySemantic::DropGlue { .. }))
+    table.get(sym).is_some_and(|it| {
+        if let Some(sem) = it.jir.semantic() {
+            return matches!(sem, BodySemantic::DropGlue { .. });
+        }
+        it.jir
+            .summary()
+            .and_then(mires_object::jir::summary::ItemSummary::thin)
+            .is_some_and(|thin| thin.drop_glue_ty().is_some())
+    })
 }
 
 fn is_drop_glue_item(name: &JsName, table: &BTreeMap<JsName, LinkItem>) -> bool {
@@ -10087,7 +10091,24 @@ mod tests {
             optimization: OptimizationInfo::default(),
             allocator_provider: AllocatorProvider::default(),
             jir: LinkJir::from_summary_with_interns(
-                ItemSummary::synthetic_available(JsName::from(name), None),
+                ItemSummary::synthetic_available(JsName::from(name), None).with_thin(Some(
+                    mires_object::jir::summary::ThinSummary::new(
+                        mires_object::jir::summary::ThinFlags::empty(),
+                        16,
+                        mires_object::jir::summary::ThinSummaryKind::Function(
+                            mires_object::jir::summary::ThinFnSummary {
+                                inline_hint: mires_object::jir::semantic::InlineHint::None,
+                                block_count: 1,
+                                op_count: 1,
+                                param_count: 1,
+                                call_edges: Vec::new(),
+                                dyn_disqualified_traits: Vec::new(),
+                                enum_escape_types: Vec::new(),
+                                drop_glue_ty: Some(TypeId(1)),
+                            },
+                        ),
+                    ),
+                )),
                 Arc::new(interns),
             ),
         };

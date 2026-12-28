@@ -550,6 +550,7 @@ fn is_excluded_control_env_key(key: &str) -> bool {
             | ENV_REAL_JSC_LINK
             | ENV_TEST_CRATE_NAME
             | "MIRES_LINK_BIN"
+            | "MIRES_LEAF_FASTPATH"
             | "MIRES_NO_LEAF_FASTPATH"
     ) || key == crate::daemon_client::ENV_DAEMON_SOCK
 }

@@ -30,6 +30,7 @@ mod slice;
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_object::index_vec::IndexVec;
+use mires_object::jir::hash::Hasher128;
 use mires_object::jir::semantic::TypeId;
 
 use crate::analysis::heap::HeapPlan;
@@ -155,6 +156,11 @@ struct PlannedKeyedSite {
     sunk_regions: Vec<SunkGuardedRegion>,
     slot_box_len: u32,
     clear_kc0_on_miss: bool,
+    /// Deterministic non-zero 31-bit identifier unique across all instrumented keyed sites in the
+    /// program, stored at slot `1` of each `Map` entry so two sites sharing a frame and key
+    /// (e.g. `if`/`else` branches, chained iterators, or dual-list loops) never alias each
+    /// other's cached element or nested `slot_box`.
+    site_id: u32,
 }
 
 enum ExtractedOp {
@@ -325,6 +331,28 @@ struct KeyedRoundState {
     /// Round 2 and must block `$kc[1]` `slot_box` propagation / reachability descent into their
     /// unframed loop bodies.
     blocked_r2_inline_nested: BTreeSet<JsName>,
+    /// Allocated 31-bit keyed-site identifiers across the program (guarantees zero hash
+    /// collisions across all functions and sites).
+    used_site_ids: BTreeSet<u32>,
+}
+
+fn allocate_keyed_site_id(fn_name: &JsName, site_ordinal: usize, used: &mut BTreeSet<u32>) -> u32 {
+    let mut salt = 0u32;
+    loop {
+        let mut h = Hasher128::new();
+        h.write(b"mires.react.keyed_site_id.v1\0");
+        h.write(fn_name.as_str().as_bytes());
+        h.write(&[0]);
+        h.write(&(site_ordinal as u64).to_le_bytes());
+        h.write(&salt.to_le_bytes());
+        let bytes = h.finish().to_bytes();
+        let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) & 0x7FFF_FFFF;
+        let candidate = if raw == 0 { 1 } else { raw };
+        if used.insert(candidate) {
+            return candidate;
+        }
+        salt = salt.wrapping_add(1);
+    }
 }
 
 struct KeyedPassState<'a> {
@@ -1052,6 +1080,7 @@ impl<'a> KeyedPassState<'a> {
             keyed_wrappers,
             callee_slot_box_len,
             reaches_keyed_site,
+            &mut round_state.used_site_ids,
         ) {
             self.touched.insert(fn_name.clone());
             round_state.instrumented_site_fns.insert(fn_name.clone());
@@ -1067,6 +1096,7 @@ impl<'a> KeyedPassState<'a> {
         keyed_wrappers: &BTreeMap<JsName, KeyedWrapperInfo>,
         callee_slot_box_len: &BTreeMap<JsName, u32>,
         reaches_keyed_site: &BTreeSet<JsName>,
+        used_site_ids: &mut BTreeSet<u32>,
     ) -> Option<bool> {
         let is_c0 = self.facts.c0_anchors.contains_key(fn_name);
         let (planned, next_interns) = {
@@ -1105,7 +1135,8 @@ impl<'a> KeyedPassState<'a> {
                     claimed: &claimed,
                     claimed_sunk_blocks: &claimed_sunk_blocks,
                 };
-                if let Ok(ps) = plan_keyed_site(&env, func, orig_interns, &inputs, site) {
+                if let Ok(mut ps) = plan_keyed_site(&env, func, orig_interns, &inputs, site) {
+                    ps.site_id = allocate_keyed_site_id(fn_name, planned.len(), used_site_ids);
                     for &loc in &ps.slice_ops {
                         claimed.insert(loc);
                     }

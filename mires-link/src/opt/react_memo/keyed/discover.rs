@@ -1389,34 +1389,153 @@ fn detect_nested_list_plan(
     let (vec_src, vec_ty) =
         find_list_call_vec_output(func, interns, heap, &du, doms, lc_op, lc_bi)?;
 
-    // Find every entry parameter used AFTER `lc_op` (in blocks dominated by `lc_bi`, excluding
-    // `lc_op`, ops before it in `lc_bi`, and pure `OpKind::Drop` ops). Every such param must be
-    // comparable (e.g. `group: u32`)!
-    let mut extra_deps: Vec<(ValueId, TypeId)> = Vec::new();
-    for &p in &func.blocks[RBlockId(0)].params {
-        if interns.types.is_zst(func.values[p].ty) {
-            continue;
+    // Collect every external value (both entry params and pre-call computed values such as a
+    // sibling list or derived field) used strictly AFTER `(lc_bi, lc_oi)`, excluding `vec_src`,
+    // ZSTs, and zero-cost leaves. Fail closed on external cells or non-comparable / mutated values
+    // so `fast_ret_bb` can never skip a post-call dependency change.
+    let mut_info = build_func_mut_info(env, func, interns, doms);
+    let post_blocks: BTreeSet<RBlockId> = func
+        .blocks
+        .indices()
+        .filter(|&bi| bi != lc_bi && doms.is_reachable(bi) && doms.dominates(lc_bi, bi))
+        .collect();
+    let is_post_loc = |b: RBlockId, o: usize| {
+        if b == lc_bi {
+            o > lc_oi
+        } else {
+            post_blocks.contains(&b)
         }
-        let used_after = du.uses[p].iter().any(|&(ubi, uoi)| {
-            if !doms.is_reachable(ubi)
-                || !doms.dominates(lc_bi, ubi)
-                || (ubi == lc_bi && uoi <= lc_oi)
-            {
-                return false;
+    };
+    let mut post_defs: BTreeSet<ValueId> = BTreeSet::new();
+    let mut post_cells_alloc: BTreeSet<CellId> = BTreeSet::new();
+    if let Some(res) = lc_op.result {
+        post_defs.insert(res);
+    }
+    let lc_blk = &func.blocks[lc_bi];
+    let lc_max_oi = lc_blk.plain_ops.len() + usize::from(lc_blk.invoke_op().is_some());
+    for oi in (lc_oi + 1)..lc_max_oi {
+        if let Some(op) = lc_blk.op(oi) {
+            if let Some(res) = op.result {
+                post_defs.insert(res);
             }
-            !matches!(
-                func.blocks[ubi].op(uoi).map(|o| &o.kind),
-                Some(OpKind::Drop { .. })
-            )
+            if let OpKind::CellAlloc(c) = op.kind {
+                post_cells_alloc.insert(c);
+            }
+        }
+    }
+    for &pb in &post_blocks {
+        post_defs.extend(func.blocks[pb].params.iter().copied());
+        for op in func.blocks[pb].all_ops() {
+            if let Some(res) = op.result {
+                post_defs.insert(res);
+            }
+            if let OpKind::CellAlloc(c) = op.kind {
+                post_cells_alloc.insert(c);
+            }
+        }
+    }
+
+    let mut ext_vals: BTreeSet<ValueId> = BTreeSet::new();
+    let check_post_op = |op: &Op, ext_vals: &mut BTreeSet<ValueId>| -> bool {
+        if matches!(op.kind, OpKind::Drop { .. }) {
+            return true;
+        }
+        match &op.kind {
+            OpKind::CellLoad(c)
+            | OpKind::CellStore { cell: c, .. }
+            | OpKind::BorrowView {
+                root: Root::Cell(c),
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Cell(c),
+                ..
+            } => {
+                let is_vec_cell = matches!(vec_src, NestedVecSrc::Cell(vc) if *c == vc)
+                    && !matches!(
+                        op.kind,
+                        OpKind::CellStore { .. }
+                            | OpKind::BorrowView { mutable: true, .. }
+                            | OpKind::RawView { mutable: true, .. }
+                    );
+                let is_private_post_cell = post_cells_alloc.contains(c)
+                    && mut_info.cell_uses[*c]
+                        .iter()
+                        .all(|&(ub, uo)| !doms.is_reachable(ub) || is_post_loc(ub, uo));
+                if !is_vec_cell && !is_private_post_cell {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        op.kind.for_each_use(|u| {
+            if !post_defs.contains(&u) {
+                ext_vals.insert(u);
+            }
         });
-        if !used_after {
+        true
+    };
+    for oi in (lc_oi + 1)..lc_max_oi {
+        if let Some(op) = lc_blk.op(oi) {
+            if !check_post_op(op, &mut ext_vals) {
+                return None;
+            }
+        }
+    }
+    if !lc_inv {
+        lc_blk.term.for_each_use(|u| {
+            if !post_defs.contains(&u) {
+                ext_vals.insert(u);
+            }
+        });
+    }
+    for &pb in &post_blocks {
+        let blk = &func.blocks[pb];
+        for op in blk.all_ops() {
+            if !check_post_op(op, &mut ext_vals) {
+                return None;
+            }
+        }
+        blk.term.for_each_use(|u| {
+            if !post_defs.contains(&u) {
+                ext_vals.insert(u);
+            }
+        });
+    }
+
+    let mut extra_deps: Vec<(ValueId, TypeId)> = Vec::new();
+    for u in ext_vals {
+        let uty = func.values[u].ty;
+        if interns.types.is_zst(uty) || is_zero_cost_leaf_val(func, interns, &du, u) {
             continue;
         }
-        let pty = func.values[p].ty;
-        if !eq_class_of_with_rcfree(interns, heap, committed_rcfree, pty).is_comparable() {
+        if matches!(vec_src, NestedVecSrc::Value(v) | NestedVecSrc::RefDeref(v) if u == v) {
+            continue;
+        }
+        let dominates_lc = if let Some((db, do_)) = du.defs[u] {
+            doms.dominates(db, lc_bi) && (db != lc_bi || do_ < lc_oi)
+        } else if let Some(&(pb, _)) = mut_info.param_block.get(&u) {
+            doms.dominates(pb, lc_bi)
+        } else {
+            false
+        };
+        if !dominates_lc {
             return None;
         }
-        extra_deps.push((p, pty));
+        if mut_info.mutable_box.vals[u]
+            || mut_info.val_mut_locs[u]
+                .iter()
+                .any(|&(mb, mo)| mb == lc_bi && mo >= lc_oi || post_blocks.contains(&mb))
+        {
+            return None;
+        }
+        if !eq_class_of_with_rcfree(interns, heap, committed_rcfree, uty).is_comparable() {
+            return None;
+        }
+        extra_deps.push((u, uty));
+    }
+    if extra_deps.len() > MAX_KEYED_DEPS {
+        return None;
     }
 
     Some(NestedListPlan {

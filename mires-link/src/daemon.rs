@@ -69,49 +69,51 @@ pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
 /// Maximum accepted frame payload size (64 MiB) to reject corrupt streams before allocating.
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
-/// Default process-wide total memory budget (96 MiB estimated cache bytes, corresponding to
-/// ~200-350 MB real live heap / ~400-800 MB OS footprint including allocator overhead) enforced
-/// across all in-RAM daemon caches inside [`LinkCaches`] so concurrent daemons stay well within
-/// CI and workstation RAM limits while keeping warm single-target rebuilds hot.
-pub(crate) const DEFAULT_MAX_DAEMON_TOTAL_MEM_BYTES: usize = 96 * 1024 * 1024;
+/// Default process-wide total memory budget (768 MiB estimated cache bytes) enforced across all
+/// in-RAM daemon caches inside [`LinkCaches`]. Sized so a large single crate (e.g. `regex` with
+/// ~6,000 functions across 10 partitions) keeps `phase_o_parts`, `post_o_b1`, `part_abis`,
+/// `phase_c_analyses`, `opt_fns`, and `fn_lowers` completely warm across repeated edits, while
+/// [`LinkCaches::begin_daemon_link`] clears target-specific caches and trims shared caches on
+/// target switches so multi-crate CI workers stay bounded.
+pub(crate) const DEFAULT_MAX_DAEMON_TOTAL_MEM_BYTES: usize = 768 * 1024 * 1024;
 
 /// Default maximum number of cached `.o` / `.rlib` files held in [`ObjectFileCache`].
 pub(crate) const DEFAULT_MAX_OBJECT_FILES: usize = 1024;
 
-/// Default total memory budget (48 MiB) for parsed `.o` / `.rlib` files in [`ObjectFileCache`].
-pub(crate) const DEFAULT_MAX_OBJECT_FILE_MEM_BYTES: usize = 48 * 1024 * 1024;
+/// Default total memory budget (160 MiB) for parsed `.o` / `.rlib` files in [`ObjectFileCache`].
+pub(crate) const DEFAULT_MAX_OBJECT_FILE_MEM_BYTES: usize = 160 * 1024 * 1024;
 
-/// Default total memory budget (32 MiB) for lowered partitions held in [`PartitionMemCache`].
-pub(crate) const DEFAULT_MAX_PARTITION_MEM_BYTES: usize = 32 * 1024 * 1024;
+/// Default total memory budget (96 MiB) for lowered partitions held in [`PartitionMemCache`].
+pub(crate) const DEFAULT_MAX_PARTITION_MEM_BYTES: usize = 96 * 1024 * 1024;
 
-/// Default total memory budget (16 MiB) for pre-ABI SSA functions held in [`PreAbiFuncMemCache`].
-pub(crate) const DEFAULT_MAX_PRE_ABI_FN_MEM_BYTES: usize = 16 * 1024 * 1024;
+/// Default total memory budget (96 MiB) for pre-ABI SSA functions held in [`PreAbiFuncMemCache`].
+pub(crate) const DEFAULT_MAX_PRE_ABI_FN_MEM_BYTES: usize = 96 * 1024 * 1024;
 
-/// Default total memory budget (32 MiB) for post-Phase-O partitions held in [`PhaseOMemCache`].
-pub(crate) const DEFAULT_MAX_PHASE_O_MEM_BYTES: usize = 32 * 1024 * 1024;
+/// Default total memory budget (320 MiB) for post-Phase-O partitions held in [`PhaseOMemCache`].
+pub(crate) const DEFAULT_MAX_PHASE_O_MEM_BYTES: usize = 320 * 1024 * 1024;
 
 /// Maximum number of per-partition [`AbiPlan`] entries retained in [`PartitionAbiMemCache`].
 pub(crate) const DEFAULT_MAX_PART_ABI_ENTRIES: usize = 4_096;
 
-/// Default per-table memory budget (8 MiB each for `entries` and `latest_by_pid`, 16 MiB total)
+/// Default per-table memory budget (48 MiB each for `entries` and `latest_by_pid`, 96 MiB total)
 /// for per-partition [`AbiPlan`]s in [`PartitionAbiMemCache`].
-pub(crate) const DEFAULT_MAX_PART_ABI_MEM_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_PART_ABI_MEM_BYTES: usize = 48 * 1024 * 1024;
 
-/// Default total memory budget (16 MiB) for post-opt SSA functions in [`OptFuncMemCache`].
-pub(crate) const DEFAULT_MAX_OPT_FN_MEM_BYTES: usize = 16 * 1024 * 1024;
+/// Default total memory budget (256 MiB) for post-opt SSA functions in [`OptFuncMemCache`].
+pub(crate) const DEFAULT_MAX_OPT_FN_MEM_BYTES: usize = 256 * 1024 * 1024;
 
-/// Default total memory budget (20 MiB) for lowered functions in [`FnLowerMemCache`].
-pub(crate) const DEFAULT_MAX_FN_LOWER_MEM_BYTES: usize = 20 * 1024 * 1024;
+/// Default total memory budget (192 MiB) for lowered functions in [`FnLowerMemCache`].
+pub(crate) const DEFAULT_MAX_FN_LOWER_MEM_BYTES: usize = 192 * 1024 * 1024;
 
-/// Default total memory budget (12 MiB) for rendered `prepare_apply` payloads in
+/// Default total memory budget (64 MiB) for rendered `prepare_apply` payloads in
 /// [`PrepareApplyMemCache`].
-pub(crate) const DEFAULT_MAX_PREPARE_APPLY_MEM_BYTES: usize = 12 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_PREPARE_APPLY_MEM_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum number of pre-deduped `.rlib` base snapshots held in [`RlibBaseCache`].
 const MAX_RLIB_BASE_ENTRIES: usize = 2;
 
-/// Default total memory budget (24 MiB) for pre-deduped `.rlib` snapshots in [`RlibBaseCache`].
-const DEFAULT_MAX_RLIB_BASE_MEM_BYTES: usize = 24 * 1024 * 1024;
+/// Default total memory budget (64 MiB) for pre-deduped `.rlib` snapshots in [`RlibBaseCache`].
+const DEFAULT_MAX_RLIB_BASE_MEM_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum number of compact [`PartitionMeta`] sidecars retained in [`PartitionMemCache`].
 const MAX_PARTITION_META_ENTRIES: usize = 4096;
@@ -706,6 +708,21 @@ impl<K: Ord + Clone, V> BoundedLru<K, V> {
         before.saturating_sub(self.total_weight)
     }
 
+    /// Retains only entries satisfying `keep(key, value)`, returning the total weight freed.
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) -> usize {
+        let before = self.total_weight;
+        let to_remove: Vec<K> = self
+            .entries
+            .iter()
+            .filter(|&(k, slot)| !keep(k, &slot.value))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in to_remove {
+            drop(self.remove(&key));
+        }
+        before.saturating_sub(self.total_weight)
+    }
+
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.lru.clear();
@@ -755,8 +772,8 @@ fn estimate_stamped_file_bytes(stamp: FileStamp, value: &CachedFileKind) -> usiz
     let raw_len = usize::try_from(stamp.len).unwrap_or(usize::MAX / 8);
     match value {
         CachedFileKind::Object(Some(obj)) => raw_len
-            .saturating_mul(3)
-            .saturating_add(obj.items().len().saturating_mul(1024))
+            .saturating_mul(2)
+            .saturating_add(obj.items().len().saturating_mul(256))
             .saturating_add(obj.loaded_sources_bytes())
             .saturating_add(4096)
             .max(1),
@@ -769,10 +786,10 @@ fn estimate_stamped_file_bytes(stamp: FileStamp, value: &CachedFileKind) -> usiz
                 .map(|m| m.object.loaded_sources_bytes())
                 .sum();
             raw_len
-                .saturating_mul(5)
-                .saturating_add(member_items.saturating_mul(1024))
+                .saturating_mul(2)
+                .saturating_add(member_items.saturating_mul(256))
                 .saturating_add(member_sources)
-                .saturating_add(rlib.members.len().saturating_mul(16_384))
+                .saturating_add(rlib.members.len().saturating_mul(4096))
                 .max(256)
         }
     }
@@ -2277,8 +2294,17 @@ impl PhaseOMemCache {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Replace any superseded entry for the same `PartitionId` so repeated edits to one
+        // partition never retain stale copies that evict clean sibling partitions.
+        if let Some(old_key) = guard.latest_by_pid.get(&pid).copied() {
+            if old_key != key {
+                drop(guard.entries.remove(&old_key));
+            }
+        }
         if guard.entries.insert(key, entry, bytes) {
             guard.latest_by_pid.insert(pid, key);
+        } else {
+            guard.latest_by_pid.remove(&pid);
         }
     }
 
@@ -4073,10 +4099,12 @@ impl LinkCaches {
             self.str_prov_snapshots.clear();
             self.item_heap_facts.clear();
             self.stage1_facts.clear();
-            let keep_half = self.total_mem_budget_bytes / 2;
-            let _freed_parts = self.partitions.trim_to_bytes(keep_half / 2);
-            let _freed_objs = self.objects.trim_to_bytes(keep_half / 2);
+            let keep_parts = (self.total_mem_budget_bytes / 4).min(32 * 1024 * 1024);
+            let keep_objs = (self.total_mem_budget_bytes / 4).min(64 * 1024 * 1024);
+            let _freed_parts = self.partitions.trim_to_bytes(keep_parts);
+            let _freed_objs = self.objects.trim_to_bytes(keep_objs);
         }
+        self.phase_c_analyses.begin_link();
     }
 
     /// Enforces the process-wide daemon memory budget (`self.total_mem_budget_bytes`) across all
@@ -4109,34 +4137,47 @@ impl LinkCaches {
             freed_total = freed_total.saturating_add(freed);
         };
 
-        // Deterministic eviction order: rebuildable downstream/mid-pipeline caches first; hot
-        // Stage-1 summaries, `.rlib` bases, and parsed input objects last.
+        // Deterministic ROI-ordered eviction: drop lowest ms/MiB or redundant caches first
+        // (`prepare_applies`, `pre_abi_fns`, `partitions`, then re-readable `objects` /
+        // `rlib_bases` and cold Round-1 `opt_fns`), preserving the highest-leverage single-edit
+        // Stage-2 caches (`phase_o_parts`, `fn_lowers`, `phase_c_analyses`, `post_o_b1`,
+        // `part_abis`, and Stage-1 summaries) as long as possible.
         trim_step(self.prepare_applies.total_bytes(), &|t| {
             self.prepare_applies.trim_to_bytes(t)
-        });
-        trim_step(self.fn_lowers.total_bytes(), &|t| {
-            self.fn_lowers.trim_to_bytes(t)
-        });
-        trim_step(self.opt_fns.total_bytes(), &|t| {
-            self.opt_fns.trim_to_bytes(t)
-        });
-        trim_step(self.post_o_b1.estimated_bytes(), &|t| {
-            self.post_o_b1.trim_to_bytes(t)
-        });
-        trim_step(self.phase_c_analyses.estimated_bytes(), &|t| {
-            self.phase_c_analyses.trim_to_bytes(t)
-        });
-        trim_step(self.part_abis.estimated_bytes(), &|t| {
-            self.part_abis.trim_to_bytes(t)
         });
         trim_step(self.pre_abi_fns.total_bytes(), &|t| {
             self.pre_abi_fns.trim_to_bytes(t)
         });
+        trim_step(self.partitions.total_bytes(), &|t| {
+            self.partitions.trim_to_bytes(t)
+        });
+        // Before evicting parsed `.o`/`.rlib` objects, drop `InternsSnapshot`-pinning Phase-C
+        // caches (`prehashed_interns`, `boundary_exclusions`, `canon_opt_outcomes`) so evicted
+        // `Arc<Object>` allocations are actually released back to the allocator.
+        trim_step(1, &|_| self.phase_c_analyses.clear_interns_pinned_caches());
+        trim_step(self.objects.total_bytes(), &|t| {
+            self.objects.trim_to_bytes(t)
+        });
+        trim_step(self.rlib_bases.total_bytes(), &|t| {
+            self.rlib_bases.trim_to_bytes(t)
+        });
+        trim_step(self.opt_fns.total_bytes(), &|t| {
+            self.opt_fns.trim_to_bytes(t)
+        });
         trim_step(self.phase_o_parts.total_bytes(), &|t| {
             self.phase_o_parts.trim_to_bytes(t)
         });
-        trim_step(self.partitions.total_bytes(), &|t| {
-            self.partitions.trim_to_bytes(t)
+        trim_step(self.fn_lowers.total_bytes(), &|t| {
+            self.fn_lowers.trim_to_bytes(t)
+        });
+        trim_step(self.phase_c_analyses.estimated_bytes(), &|t| {
+            self.phase_c_analyses.trim_to_bytes(t)
+        });
+        trim_step(self.post_o_b1.estimated_bytes(), &|t| {
+            self.post_o_b1.trim_to_bytes(t)
+        });
+        trim_step(self.part_abis.estimated_bytes(), &|t| {
+            self.part_abis.trim_to_bytes(t)
         });
         trim_step(self.item_heap_facts.total_bytes(), &|t| {
             self.item_heap_facts.trim_to_bytes(t)
@@ -4146,12 +4187,6 @@ impl LinkCaches {
         });
         trim_step(self.stage1_facts.estimated_bytes(), &|t| {
             self.stage1_facts.trim_to_bytes(t)
-        });
-        trim_step(self.rlib_bases.total_bytes(), &|t| {
-            self.rlib_bases.trim_to_bytes(t)
-        });
-        trim_step(self.objects.total_bytes(), &|t| {
-            self.objects.trim_to_bytes(t)
         });
 
         freed_total
@@ -4557,9 +4592,59 @@ impl DaemonProcessor {
             test_main: test_main_sym.clone(),
             profile: manifest.opts.profile(),
         });
-        let (errors, captured_stderr) =
+        let (errors, mut captured_stderr) =
             crate::link::run_for_daemon(&manifest, test_main_sym.as_deref(), &self.caches);
-        let _freed = self.caches.enforce_global_memory_budget();
+        // Immediately release stale `InternsSnapshot` (`Arc<Object>` / `Arc<Interns>`) pins from
+        // superseded edits so old object files never accumulate across repeated edit cycles.
+        let _pruned_interns = self.caches.phase_c_analyses.prune_stale_interns_snapshots();
+        let cost_profile = crate::env::knob_enabled(EnvKnob::CostProfile);
+        let mem_before = self.caches.estimated_total_bytes();
+        let before_breakdown = if cost_profile {
+            Some(format!(
+                "mires-cost-profile: daemon.mem.pre_trim_kb={} objects_kb={} rlib_kb={} parts_kb={} pre_abi_kb={} phase_o_kb={} part_abi_kb={} opt_fns_kb={} fn_lowers_kb={} prepare_kb={} stage1_kb={} item_heap_kb={} strprov_kb={} post_o_b1_kb={} phase_c_kb={}\n",
+                mem_before / 1024,
+                self.caches.objects.total_bytes() / 1024,
+                self.caches.rlib_bases.total_bytes() / 1024,
+                self.caches.partitions.total_bytes() / 1024,
+                self.caches.pre_abi_fns.total_bytes() / 1024,
+                self.caches.phase_o_parts.total_bytes() / 1024,
+                self.caches.part_abis.estimated_bytes() / 1024,
+                self.caches.opt_fns.total_bytes() / 1024,
+                self.caches.fn_lowers.total_bytes() / 1024,
+                self.caches.prepare_applies.total_bytes() / 1024,
+                self.caches.stage1_facts.estimated_bytes() / 1024,
+                self.caches.item_heap_facts.total_bytes() / 1024,
+                self.caches.str_prov_snapshots.total_bytes() / 1024,
+                self.caches.post_o_b1.estimated_bytes() / 1024,
+                self.caches.phase_c_analyses.estimated_bytes() / 1024,
+            ))
+        } else {
+            None
+        };
+        let freed = self.caches.enforce_global_memory_budget();
+        if let Some(pre_line) = before_breakdown {
+            captured_stderr.push_str(&pre_line);
+            captured_stderr.push_str(&format!(
+                "mires-cost-profile: daemon.mem.before_kb={} freed_kb={} after_kb={} objects_kb={} rlib_kb={} parts_kb={} pre_abi_kb={} phase_o_kb={} part_abi_kb={} opt_fns_kb={} fn_lowers_kb={} prepare_kb={} stage1_kb={} item_heap_kb={} strprov_kb={} post_o_b1_kb={} phase_c_kb={}\n",
+                mem_before / 1024,
+                freed / 1024,
+                self.caches.estimated_total_bytes() / 1024,
+                self.caches.objects.total_bytes() / 1024,
+                self.caches.rlib_bases.total_bytes() / 1024,
+                self.caches.partitions.total_bytes() / 1024,
+                self.caches.pre_abi_fns.total_bytes() / 1024,
+                self.caches.phase_o_parts.total_bytes() / 1024,
+                self.caches.part_abis.estimated_bytes() / 1024,
+                self.caches.opt_fns.total_bytes() / 1024,
+                self.caches.fn_lowers.total_bytes() / 1024,
+                self.caches.prepare_applies.total_bytes() / 1024,
+                self.caches.stage1_facts.estimated_bytes() / 1024,
+                self.caches.item_heap_facts.total_bytes() / 1024,
+                self.caches.str_prov_snapshots.total_bytes() / 1024,
+                self.caches.post_o_b1.estimated_bytes() / 1024,
+                self.caches.phase_c_analyses.estimated_bytes() / 1024,
+            ));
+        }
 
         DaemonResponse::LinkResult {
             exit_code: u8::from(errors > 0),
@@ -4577,8 +4662,8 @@ impl DaemonProcessor {
     /// while the next build transparently auto-spawns a clean daemon if needed.
     #[cfg(target_os = "linux")]
     pub(crate) fn check_post_link_rss_pressure(&self) -> bool {
-        const LINUX_RSS_SOFT_TRIM_BYTES: usize = 1024 * 1024 * 1024;
-        const LINUX_RSS_HARD_RECYCLE_BYTES: usize = 1536 * 1024 * 1024;
+        const LINUX_RSS_SOFT_TRIM_BYTES: usize = 1792 * 1024 * 1024;
+        const LINUX_RSS_HARD_RECYCLE_BYTES: usize = 2560 * 1024 * 1024;
 
         let Some(rss) = read_linux_self_vm_rss_bytes() else {
             return false;
@@ -6518,10 +6603,15 @@ mod tests {
             crate_name: "crate_b".to_owned(),
             bucket: 0,
         };
+        let pid_c = PartitionId {
+            crate_name: "crate_c".to_owned(),
+            bucket: 0,
+        };
         let pk_bad = PhaseOKey::from_hash(Hash128::of(b"po_bad"));
         let pk1 = PhaseOKey::from_hash(Hash128::of(b"po1"));
         let pk2 = PhaseOKey::from_hash(Hash128::of(b"po2"));
         let pk3 = PhaseOKey::from_hash(Hash128::of(b"po3"));
+        let pk4 = PhaseOKey::from_hash(Hash128::of(b"po4"));
         assert_eq!(pk1.as_hash(), Hash128::of(b"po1"));
         po_cache.insert(pid_a.clone(), pk_bad, mk_phase_o(1));
         assert_eq!(
@@ -6534,18 +6624,32 @@ mod tests {
         assert_eq!(po_cache.total_bytes(), po_bytes * 2);
         assert!(po_cache.get_latest_for_partition(&pid_a).is_some());
         po_cache.record_partial_hit();
+        // Updating `pid_a` replaces its superseded `pk1` in-place rather than evicting clean
+        // sibling `pid_b`.
         po_cache.insert(pid_a.clone(), pk3, mk_phase_o(0));
+        assert!(
+            po_cache.get(pk1).is_none(),
+            "superseded pk1 for pid_a must be replaced on re-insert"
+        );
+        assert!(po_cache.get(pk3).is_some());
+        assert!(
+            po_cache.get_latest_for_partition(&pid_b).is_some(),
+            "updating pid_a must not evict clean sibling pid_b"
+        );
+        // Touch `pid_a` (`pk3`) so `pid_b` (`pk2`) is LRU, then insert `pid_c` to force eviction
+        // of `pid_b` and verify stale `latest_by_pid` cleanup.
+        assert!(po_cache.get(pk3).is_some());
+        po_cache.insert(pid_c, pk4, mk_phase_o(0));
         assert!(
             po_cache.get_latest_for_partition(&pid_b).is_none(),
             "evicted pid_b entry must clean up stale latest_by_pid"
         );
-        assert!(po_cache.get(pk3).is_some());
         assert_eq!(
             po_cache.stats(),
             PhaseOCacheStats {
                 entries: 2,
-                hits: 1,
-                misses: 0,
+                hits: 2,
+                misses: 1,
                 partial_hits: 1,
             }
         );

@@ -29382,6 +29382,927 @@ fn keyed_nested_inner_helper_rollback_and_shared_kc0_isolation() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies distinct keyed site_id tags across same-fn and cross-fn sites plus slot_box[2] invalidation before post-loop code"
+)]
+fn keyed_sites_emit_distinct_site_ids_and_nested_miss_clears_cached_element() {
+    // Extracts all `(site_id)` constants checked at slot `1` of a `Map.get` result (`SlotGet(e, 1)`
+    // compared via `StrictEq`).
+    let extract_checked_site_ids = |func: &Func, ins: &Interns| -> BTreeSet<u32> {
+        let mut const_u32s: BTreeMap<ValueId, u32> = BTreeMap::new();
+        let mut slot1_reads: BTreeSet<ValueId> = BTreeSet::new();
+        for blk in &func.blocks {
+            for op in blk.all_ops() {
+                let Some(res) = op.result else {
+                    continue;
+                };
+                if let OpKind::Const(ConstTree::Scalar { bits, .. }) = op.kind {
+                    if let Ok(v) = u32::try_from(bits) {
+                        const_u32s.insert(res, v);
+                    }
+                }
+            }
+        }
+        for blk in &func.blocks {
+            for op in blk.all_ops() {
+                if call_host_intrinsic(op, ins) == Some(HostIntrinsic::SlotGet) {
+                    if let (Some(res), OpKind::Call { args, .. }) = (op.result, &op.kind) {
+                        if args.len() == 2 && const_u32s.get(&args[1]) == Some(&1) {
+                            slot1_reads.insert(res);
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = BTreeSet::new();
+        for blk in &func.blocks {
+            for op in blk.all_ops() {
+                if call_host_intrinsic(op, ins) == Some(HostIntrinsic::StrictEq) {
+                    if let OpKind::Call { args, .. } = &op.kind {
+                        if args.len() == 2 {
+                            if slot1_reads.contains(&args[0]) {
+                                if let Some(&id) = const_u32s.get(&args[1]) {
+                                    out.insert(id);
+                                }
+                            } else if slot1_reads.contains(&args[1]) {
+                                if let Some(&id) = const_u32s.get(&args[0]) {
+                                    out.insert(id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    // 1. Two keyed sites in the same `if`/`else` loop (`IfElseApp`) with identical key + dep
+    //    arity, PLUS a separate keyed helper function (`OtherRow`) -> all 3 sites must emit
+    //    distinct non-zero `site_id`s checked at `prev_entry[1]`.
+    {
+        let mut env = KeyedPhase2Env::new();
+        let d_other = DefinitionId {
+            crate_id: 60,
+            local_hash: 1,
+        };
+        let d_app = DefinitionId {
+            crate_id: 60,
+            local_hash: 2,
+        };
+        let s_other = env.interns.intern_str("OtherRow");
+
+        // `OtherRow(n: u32, label: u32) -> JsVal` (non-wrapper list helper with its own loop so
+        // it is instrumented as a separate keyed-site function rather than a `KeyedWrapper`).
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: d_other,
+                    instantiation: 0,
+                },
+                KeyedPhase2Env::mk_sig(vec![U32, U32], JS_VAL),
+            );
+            let e = FuncBuilder::ENTRY;
+            let hdr = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let n = b.param(U32, O);
+            let label = b.param(U32, O);
+            let arr = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(6000),
+                        link_name: env.s_arrlit,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: KeyedPhase2Env::mk_marker(env.s_arrlit, 6001),
+                },
+                JS_VAL,
+                O,
+            );
+            let zero = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let one = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            b.terminate(
+                e,
+                RTerm::Goto(BlockTarget {
+                    block: hdr,
+                    args: vec![zero],
+                }),
+            );
+            let i = b.block_param(hdr, U32, O);
+            let done = b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: i,
+                    r: n,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: done,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase {
+                        value: 1,
+                        target: BlockTarget::bare(exit),
+                    }],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let k_cls = b.op(
+                body,
+                OpKind::Const(ConstTree::Str(env.s_k_class)),
+                env.ref_str,
+                O,
+            );
+            let props = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(6002),
+                        link_name: env.s_objlit,
+                    },
+                    args: vec![k_cls, label],
+                    track_caller: CallerLocation::None,
+                    semantic: KeyedPhase2Env::mk_marker(env.s_objlit, 6003),
+                },
+                JS_VAL,
+                O,
+            );
+            let el = env.emit_react_el(&mut b, body, env.s_span, i, props, 6004);
+            b.effect(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(6005),
+                        link_name: env.s_arr_push,
+                    },
+                    args: vec![arr, el],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Extern(env.push_bytes)),
+                },
+                O,
+            );
+            let next = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(
+                body,
+                RTerm::Goto(BlockTarget {
+                    block: hdr,
+                    args: vec![next],
+                }),
+            );
+            b.terminate(exit, RTerm::Return(Some(arr)));
+            env.add_fn("OtherRow", d_other, vec![U32, U32], JS_VAL, b.finish(), &[]);
+        }
+
+        // `IfElseApp(n: u32, done: bool, label: u32)`:
+        //   loop calling two `rsx!` sites on `if done` / `else` with the SAME key `i` and SAME dep
+        //   `label`, plus a non-loop call to `OtherRow(n, label)`.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: d_app,
+                    instantiation: 0,
+                },
+                KeyedPhase2Env::mk_sig(vec![U32, BOOL, U32], JS_VAL),
+            );
+            let e = FuncBuilder::ENTRY;
+            let hdr1 = b.block();
+            let b_then = b.block();
+            let b_else = b.block();
+            let b_join = b.block();
+            let exit = b.block();
+
+            let n = b.param(U32, O);
+            let done_flag = b.param(BOOL, O);
+            let label = b.param(U32, O);
+            let _c = env.emit_c0(&mut b, e, 6010);
+            let out_arr = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(6011),
+                        link_name: env.s_arrlit,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: KeyedPhase2Env::mk_marker(env.s_arrlit, 6012),
+                },
+                JS_VAL,
+                O,
+            );
+            let zero = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let one = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            b.terminate(
+                e,
+                RTerm::Goto(BlockTarget {
+                    block: hdr1,
+                    args: vec![zero],
+                }),
+            );
+
+            let i1 = b.block_param(hdr1, U32, O);
+            let end1 = b.op(
+                hdr1,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: i1,
+                    r: n,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            let check_done = b.block();
+            b.terminate(
+                hdr1,
+                RTerm::Switch {
+                    scrut: end1,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase {
+                        value: 1,
+                        target: BlockTarget::bare(exit),
+                    }],
+                    default: BlockTarget::bare(check_done),
+                },
+            );
+            b.terminate(
+                check_done,
+                RTerm::Switch {
+                    scrut: done_flag,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase {
+                        value: 1,
+                        target: BlockTarget::bare(b_then),
+                    }],
+                    default: BlockTarget::bare(b_else),
+                },
+            );
+
+            // Site 1 (`<li>` with key `i1` and dep `label`).
+            let k_cls1 = b.op(
+                b_then,
+                OpKind::Const(ConstTree::Str(env.s_k_class)),
+                env.ref_str,
+                O,
+            );
+            let p1 = b.op(
+                b_then,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(6013),
+                        link_name: env.s_objlit,
+                    },
+                    args: vec![k_cls1, label],
+                    track_caller: CallerLocation::None,
+                    semantic: KeyedPhase2Env::mk_marker(env.s_objlit, 6014),
+                },
+                JS_VAL,
+                O,
+            );
+            let el1 = env.emit_react_el(&mut b, b_then, env.s_li, i1, p1, 6015);
+            b.terminate(
+                b_then,
+                RTerm::Goto(BlockTarget {
+                    block: b_join,
+                    args: vec![el1],
+                }),
+            );
+
+            // Site 2 (`<div>` with SAME key `i1` and SAME dep `label`).
+            let k_cls2 = b.op(
+                b_else,
+                OpKind::Const(ConstTree::Str(env.s_k_class)),
+                env.ref_str,
+                O,
+            );
+            let p2 = b.op(
+                b_else,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(6016),
+                        link_name: env.s_objlit,
+                    },
+                    args: vec![k_cls2, label],
+                    track_caller: CallerLocation::None,
+                    semantic: KeyedPhase2Env::mk_marker(env.s_objlit, 6017),
+                },
+                JS_VAL,
+                O,
+            );
+            let el2 = env.emit_react_el(&mut b, b_else, env.s_div, i1, p2, 6018);
+            b.terminate(
+                b_else,
+                RTerm::Goto(BlockTarget {
+                    block: b_join,
+                    args: vec![el2],
+                }),
+            );
+
+            let chosen = b.block_param(b_join, JS_VAL, O);
+            b.effect(
+                b_join,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(6019),
+                        link_name: env.s_arr_push,
+                    },
+                    args: vec![out_arr, chosen],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Extern(env.push_bytes)),
+                },
+                O,
+            );
+            let nxt1 = b.op(
+                b_join,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i1,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(
+                b_join,
+                RTerm::Goto(BlockTarget {
+                    block: hdr1,
+                    args: vec![nxt1],
+                }),
+            );
+
+            // Non-loop call to separate list helper `OtherRow(n, label)`.
+            let other_list = b.op(
+                exit,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: d_other,
+                            instantiation: 0,
+                        },
+                        link_name: s_other,
+                    },
+                    args: vec![n, label],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                JS_VAL,
+                O,
+            );
+            b.effect(
+                exit,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(6020),
+                        link_name: env.s_arr_push,
+                    },
+                    args: vec![out_arr, other_list],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Extern(env.push_bytes)),
+                },
+                O,
+            );
+            b.terminate(exit, RTerm::Return(Some(out_arr)));
+            env.add_fn(
+                "IfElseApp",
+                d_app,
+                vec![U32, BOOL, U32],
+                JS_VAL,
+                b.finish(),
+                &["OtherRow"],
+            );
+        }
+
+        let heap = native_heap_plan();
+        let (_touched, _counts) = env.run_keyed(&heap);
+        let app_ids = extract_checked_site_ids(
+            env.funcs[&JsName::from("IfElseApp")].as_ref().unwrap(),
+            env.table[&JsName::from("IfElseApp")].jir.interns().unwrap(),
+        );
+        let other_ids = extract_checked_site_ids(
+            env.funcs[&JsName::from("OtherRow")].as_ref().unwrap(),
+            env.table[&JsName::from("OtherRow")].jir.interns().unwrap(),
+        );
+        assert_eq!(
+            app_ids.len(),
+            2,
+            "if/else keyed sites in IfElseApp must emit 2 distinct site_ids: {app_ids:?}"
+        );
+        assert_eq!(
+            other_ids.len(),
+            1,
+            "OtherRow must emit 1 site_id: {other_ids:?}"
+        );
+        assert!(
+            app_ids.is_disjoint(&other_ids),
+            "site_ids across functions must be globally distinct: app={app_ids:?}, other={other_ids:?}"
+        );
+        assert!(
+            !app_ids.contains(&0) && !other_ids.contains(&0),
+            "site_ids must be non-zero"
+        );
+    }
+
+    // 2. Verify a nested `InlineLoop` component clears `slot_box[2] = undefined` BEFORE storing
+    //    `slot_box[1]` in `update_vec_bb` (preventing post-loop panics from returning stale DOM
+    //    on React synchronous retry).
+    {
+        let mut env = KeyedPhase2Env::new();
+        let d_grp = DefinitionId {
+            crate_id: 61,
+            local_hash: 1,
+        };
+        let d_app = DefinitionId {
+            crate_id: 61,
+            local_hash: 2,
+        };
+        let s_grp = env.interns.intern_str("PanicNestedGroup");
+
+        // `PanicNestedGroup(extra: u32, count: u32, sel: u32)` with inline keyed loop + `extra`
+        // used in post-loop `<div>` props.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: d_grp,
+                    instantiation: 0,
+                },
+                KeyedPhase2Env::mk_sig(vec![U32, U32, U32], JS_VAL),
+            );
+            let e = FuncBuilder::ENTRY;
+            let hdr = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let extra = b.param(U32, O);
+            let count = b.param(U32, O);
+            let sel = b.param(U32, O);
+            let vec_v = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(6100),
+                        link_name: env.s_std_op,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::VecNew),
+                },
+                env.native_vec_el_ty,
+                O,
+            );
+            let zero = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let one = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            b.terminate(
+                e,
+                RTerm::Goto(BlockTarget {
+                    block: hdr,
+                    args: vec![zero],
+                }),
+            );
+            let i = b.block_param(hdr, U32, O);
+            let done = b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: i,
+                    r: count,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: done,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase {
+                        value: 1,
+                        target: BlockTarget::bare(exit),
+                    }],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let is_sel = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: i,
+                    r: sel,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            let k_cls = b.op(
+                body,
+                OpKind::Const(ConstTree::Str(env.s_k_class)),
+                env.ref_str,
+                O,
+            );
+            let props = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(6101),
+                        link_name: env.s_objlit,
+                    },
+                    args: vec![k_cls, is_sel],
+                    track_caller: CallerLocation::None,
+                    semantic: KeyedPhase2Env::mk_marker(env.s_objlit, 6102),
+                },
+                JS_VAL,
+                O,
+            );
+            let el = env.emit_react_el(&mut b, body, env.s_span, i, props, 6103);
+            let vref = b.op(
+                body,
+                OpKind::BorrowView {
+                    root: Root::Value(vec_v),
+                    path: vec![],
+                    mutable: true,
+                },
+                env.mut_ref_vec_el_ty,
+                O,
+            );
+            b.effect(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(6104),
+                        link_name: env.s_std_op,
+                    },
+                    args: vec![vref, el],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+                },
+                O,
+            );
+            let next = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(
+                body,
+                RTerm::Goto(BlockTarget {
+                    block: hdr,
+                    args: vec![next],
+                }),
+            );
+            let mv = b.op(exit, OpKind::Move(vec_v), env.native_vec_el_ty, O);
+            let arr = b.op(
+                exit,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(6105),
+                        link_name: env.s_vecarr,
+                    },
+                    args: vec![mv],
+                    track_caller: CallerLocation::None,
+                    semantic: KeyedPhase2Env::mk_marker(env.s_vecarr, 6106),
+                },
+                JS_VAL,
+                O,
+            );
+            let k_cls2 = b.op(
+                exit,
+                OpKind::Const(ConstTree::Str(env.s_k_class)),
+                env.ref_str,
+                O,
+            );
+            let k_ch2 = b.op(
+                exit,
+                OpKind::Const(ConstTree::Str(env.s_k_children)),
+                env.ref_str,
+                O,
+            );
+            let div_props = b.op(
+                exit,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(6107),
+                        link_name: env.s_objlit,
+                    },
+                    args: vec![k_cls2, extra, k_ch2, arr],
+                    track_caller: CallerLocation::None,
+                    semantic: KeyedPhase2Env::mk_marker(env.s_objlit, 6108),
+                },
+                JS_VAL,
+                O,
+            );
+            let null_k = b.op(
+                exit,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(6109),
+                        link_name: env.s_null,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: KeyedPhase2Env::mk_marker(env.s_null, 6110),
+                },
+                JS_VAL,
+                O,
+            );
+            let div = env.emit_react_el(&mut b, exit, env.s_div, null_k, div_props, 6111);
+            b.terminate(exit, RTerm::Return(Some(div)));
+            env.add_fn(
+                "PanicNestedGroup",
+                d_grp,
+                vec![U32, U32, U32],
+                JS_VAL,
+                b.finish(),
+                &[],
+            );
+        }
+
+        // `OuterApp(ngroups, count, sel)` calling `PanicNestedGroup`.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: d_app,
+                    instantiation: 0,
+                },
+                KeyedPhase2Env::mk_sig(vec![U32, U32, U32], JS_VAL),
+            );
+            let e = FuncBuilder::ENTRY;
+            let hdr = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let ngroups = b.param(U32, O);
+            let count = b.param(U32, O);
+            let sel = b.param(U32, O);
+            let _c = env.emit_c0(&mut b, e, 6120);
+            let out_arr = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(6121),
+                        link_name: env.s_arrlit,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: KeyedPhase2Env::mk_marker(env.s_arrlit, 6122),
+                },
+                JS_VAL,
+                O,
+            );
+            let zero = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let one = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            b.terminate(
+                e,
+                RTerm::Goto(BlockTarget {
+                    block: hdr,
+                    args: vec![zero],
+                }),
+            );
+            let g = b.block_param(hdr, U32, O);
+            let done = b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: g,
+                    r: ngroups,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: done,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase {
+                        value: 1,
+                        target: BlockTarget::bare(exit),
+                    }],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let el = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: d_grp,
+                            instantiation: 0,
+                        },
+                        link_name: s_grp,
+                    },
+                    args: vec![g, count, sel],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                JS_VAL,
+                O,
+            );
+            let k_key = b.op(
+                body,
+                OpKind::Const(ConstTree::Str(env.s_k_key)),
+                env.ref_str,
+                O,
+            );
+            b.effect(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(6123),
+                        link_name: env.s_propset,
+                    },
+                    args: vec![el, k_key, g],
+                    track_caller: CallerLocation::None,
+                    semantic: KeyedPhase2Env::mk_marker(env.s_propset, 6124),
+                },
+                O,
+            );
+            b.effect(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(6125),
+                        link_name: env.s_arr_push,
+                    },
+                    args: vec![out_arr, el],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Extern(env.push_bytes)),
+                },
+                O,
+            );
+            let next = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: g,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(
+                body,
+                RTerm::Goto(BlockTarget {
+                    block: hdr,
+                    args: vec![next],
+                }),
+            );
+            b.terminate(exit, RTerm::Return(Some(out_arr)));
+            env.add_fn(
+                "OuterApp",
+                d_app,
+                vec![U32, U32, U32],
+                JS_VAL,
+                b.finish(),
+                &["PanicNestedGroup"],
+            );
+        }
+
+        let heap = native_heap_plan();
+        let (_touched, _counts) = env.run_keyed(&heap);
+        let grp_fn = env.funcs[&JsName::from("PanicNestedGroup")]
+            .as_ref()
+            .unwrap();
+        let grp_ins = env.table[&JsName::from("PanicNestedGroup")]
+            .jir
+            .interns()
+            .unwrap();
+
+        // Find the `update_vec_bb` block that writes `slot_box[1]` and `slot_box[3]` and verify it
+        // clears `slot_box[2] = undefined` BEFORE writing `slot_box[1]`.
+        let mut undef_vals = BTreeSet::new();
+        let mut const_u32s: BTreeMap<ValueId, u32> = BTreeMap::new();
+        for blk in &grp_fn.blocks {
+            for op in blk.all_ops() {
+                let Some(res) = op.result else {
+                    continue;
+                };
+                if call_host_intrinsic(op, grp_ins) == Some(HostIntrinsic::Undefined) {
+                    undef_vals.insert(res);
+                }
+                if let OpKind::Const(ConstTree::Scalar { bits, .. }) = op.kind {
+                    if let Ok(v) = u32::try_from(bits) {
+                        const_u32s.insert(res, v);
+                    }
+                }
+            }
+        }
+        let saw_clear_before_store = grp_fn.blocks.iter().any(|blk| {
+            let mut clear_pos = None;
+            let mut store1_pos = None;
+            for (idx, op) in blk.plain_ops.iter().enumerate() {
+                if call_host_intrinsic(op, grp_ins) == Some(HostIntrinsic::SlotSet) {
+                    if let OpKind::Call { args, .. } = &op.kind {
+                        if args.len() == 3 {
+                            if const_u32s.get(&args[1]) == Some(&2) && undef_vals.contains(&args[2])
+                            {
+                                clear_pos = Some(idx);
+                            }
+                            if const_u32s.get(&args[1]) == Some(&1) {
+                                store1_pos = Some(idx);
+                            }
+                        }
+                    }
+                }
+            }
+            matches!((clear_pos, store1_pos), (Some(c), Some(s)) if c < s)
+        });
+        assert!(
+            saw_clear_before_store,
+            "nested miss update block must clear slot_box[2] = undefined before storing slot_box[1]/slot_box[3..]"
+        );
+    }
+}
+
+#[test]
 fn cleanup_c0_cfg_and_params_respects_shared_borrow_interior_mutability() {
     // Regression test for `Cell<Option<T>>` initialized to `None`, shared-borrowed (`&out`,
     // `mutable: false`) into a closure / host call (`try_host`), then loaded and switched on its

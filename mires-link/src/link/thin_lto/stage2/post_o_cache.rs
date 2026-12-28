@@ -76,14 +76,16 @@ use crate::ptr_key::InternsKey;
 /// failing closed to a snapshot miss (and falling through to per-function incremental caches).
 const MAX_EQUIV_DIFF_FUNCS: usize = 32;
 
-const SNAPSHOT_HEAP_MAX_BYTES: usize = 8 * 1024 * 1024;
-const SNAPSHOT_MEDIUM_MAX_BYTES: usize = 4 * 1024 * 1024;
-const SNAPSHOT_SMALL_MAX_BYTES: usize = 2 * 1024 * 1024;
-const FN_SCAN_LARGE_MAX_BYTES: usize = 8 * 1024 * 1024;
-const FN_SCAN_MEDIUM_MAX_BYTES: usize = 4 * 1024 * 1024;
-const FN_SCAN_SMALL_MAX_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum number of whole-program snapshots retained per `SnapshotCache` (latest edit + undo).
-const MAX_SNAPSHOT_ENTRIES: usize = 2;
+const SNAPSHOT_HEAP_MAX_BYTES: usize = 48 * 1024 * 1024;
+const SNAPSHOT_MEDIUM_MAX_BYTES: usize = 32 * 1024 * 1024;
+const SNAPSHOT_SMALL_MAX_BYTES: usize = 16 * 1024 * 1024;
+const FN_SCAN_LARGE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const FN_SCAN_MEDIUM_MAX_BYTES: usize = 24 * 1024 * 1024;
+const FN_SCAN_SMALL_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of whole-program snapshots retained per `SnapshotCache` (latest edit;
+/// literal-blind equivalence checks match against the immediately preceding build without keeping
+/// duplicate multi-megabyte whole-program snapshots resident).
+const MAX_SNAPSHOT_ENTRIES: usize = 1;
 
 // -------------------------------------------------------------------------------------------
 // Deterministic byte-bounded LRU caches (Hash128 identity-hashed O(1) lookup, BTreeMap order)
@@ -376,7 +378,7 @@ struct CachedArcUniverse {
     tick: u64,
 }
 
-const UNIVERSE_ARC_MAX_ENTRIES: usize = 256;
+const UNIVERSE_ARC_MAX_ENTRIES: usize = 1024;
 
 #[derive(Debug, Default)]
 struct UniverseArcCache {
