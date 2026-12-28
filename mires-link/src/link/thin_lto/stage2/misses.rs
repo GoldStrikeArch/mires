@@ -63,7 +63,7 @@ use super::post_o_cache::{
 use super::{
     build_cached_evicted_fn_header, compute_pre_abi_fn_key, finalize_evicted_fn_header,
     finalize_evicted_fn_header_in_place, hash_opt_hash, materialize_defined_and_live,
-    object_section_checksum, AbiRewrittenFuncMap, ArrayParamMaps, MissMode,
+    object_section_checksum, AbiRewrittenFuncMap, ArrayParamMaps, FreshTypeIndex, MissMode,
     ObjectEnumReprHashCache, PartitionWork, PreAbiFuncMap, ThinLtoHitSpliceState,
     ThinLtoIndexInput, ThinLtoItemOutcome, ThinLtoLowerBatchInput, ThinLtoLowerEnv, ThinLtoLowerer,
     ZERO_HASH,
@@ -402,6 +402,7 @@ pub(super) struct BuiltMissWork {
     pre_abi_hit_names: BTreeSet<JsName>,
     pre_o_digest_ineligible: BTreeSet<JsName>,
     pre_o_non_fn_handoff: Option<PreONonFnHandoff>,
+    fresh_type_index: FreshTypeIndex,
 }
 
 pub(super) struct PhaseOCollected {
@@ -826,6 +827,8 @@ impl<'a> ThinLtoMissRunner<'a> {
             },
         );
 
+        let fresh_type_index = self.evict_conflicting_pre_abi_hits(&build_list, &mut pre_abi_hits);
+
         let (item_index, drop_glue_index, vtable_index, vec_oob_asserts) =
             crate::profile::time("thin_lto.build_indexes", || {
                 self.runner.build_indexes(ThinLtoIndexInput {
@@ -847,6 +850,7 @@ impl<'a> ThinLtoMissRunner<'a> {
             &build_list,
             &vec_oob_skip_set,
             &mut pre_abi_hits,
+            &fresh_type_index,
             &item_index,
             &drop_glue_index,
             &vtable_index,
@@ -937,7 +941,101 @@ impl<'a> ThinLtoMissRunner<'a> {
             pre_abi_hit_names,
             pre_o_digest_ineligible,
             pre_o_non_fn_handoff: None,
+            fresh_type_index,
         }
+    }
+
+    /// Builds [`FreshTypeIndex`] over freshly decoded objects and evicts any `PreAbiFuncMemCache`
+    /// hits whose cached CGU `Arc<Interns>` disagrees with fresh objects on a shared `TypeId`
+    /// (e.g. after adding/removing `impl Drop` or editing struct/enum layout), re-decoding and
+    /// re-specializing evicted items from their current objects before `build_indexes` and Phase O.
+    fn evict_conflicting_pre_abi_hits(
+        &mut self,
+        build_list: &[JsName],
+        pre_abi_hits: &mut BTreeMap<JsName, Arc<CachedPreAbiFn>>,
+    ) -> FreshTypeIndex {
+        let has_enum_plan = !self.plan.enum_repr.decisions.is_empty()
+            || !self.plan.enum_repr.newtype_erasures.is_empty()
+            || !self.plan.enum_repr.immutable_int_tag_enums.is_empty();
+        let mut fresh_type_index = if self.ram_caches.is_some() {
+            FreshTypeIndex::from_decoded_table(
+                self.table,
+                &self.plan.specialized_items,
+                has_enum_plan,
+            )
+        } else {
+            return FreshTypeIndex::default();
+        };
+        if pre_abi_hits.is_empty() || fresh_type_index.is_empty() {
+            return fresh_type_index;
+        }
+        let build_set: BTreeSet<&JsName> = build_list.iter().collect();
+        let whole_prog = self.miss_mode.is_whole_program();
+        loop {
+            let mut checked: Vec<(Arc<Interns>, bool)> = Vec::new();
+            let mut conflicting_names: Vec<JsName> = Vec::new();
+            for (name, cached) in pre_abi_hits.iter() {
+                let conflicts = if let Some((_, res)) = checked
+                    .iter()
+                    .find(|(arc, _)| Arc::ptr_eq(arc, &cached.interns))
+                {
+                    *res
+                } else {
+                    let res = fresh_type_index.conflicts_with(&cached.interns);
+                    checked.push((Arc::clone(&cached.interns), res));
+                    res
+                };
+                if conflicts {
+                    conflicting_names.push(name.clone());
+                }
+            }
+            if conflicting_names.is_empty() {
+                break;
+            }
+            let mut redecode_conflict: Vec<JsName> = Vec::new();
+            for name in conflicting_names {
+                pre_abi_hits.remove(&name);
+                self.plan.specialized_items.remove(&name);
+                self.plan.prebuilt_funcs.remove(&name);
+                if let Some(item) = self.table.get_mut(&name) {
+                    if matches!(item.jir, LinkJir::EvictedFn { .. }) {
+                        let prev = std::mem::take(&mut item.jir);
+                        if let LinkJir::EvictedFn {
+                            summary, object, ..
+                        } = prev
+                        {
+                            item.jir = LinkJir::Encoded {
+                                summary,
+                                object,
+                                linked_interns: None,
+                            };
+                            if whole_prog || build_set.contains(&name) {
+                                redecode_conflict.push(name);
+                            }
+                        }
+                    }
+                }
+            }
+            if redecode_conflict.is_empty() {
+                break;
+            }
+            decode_name_set(self.dcx, self.table, &redecode_conflict, self.opts);
+            super::super::stage1::specialize_enum_subset_once(
+                self.table,
+                &self.plan.enum_repr,
+                &redecode_conflict,
+                &mut self.plan.specialized_items,
+            );
+            for name in &redecode_conflict {
+                if let Some(item) = self.table.get(name) {
+                    fresh_type_index.ingest_item(item);
+                }
+            }
+            if pre_abi_hits.is_empty() {
+                break;
+            }
+        }
+        fresh_type_index
     }
 
     #[expect(
@@ -949,6 +1047,7 @@ impl<'a> ThinLtoMissRunner<'a> {
         build_list: &[JsName],
         vec_oob_skip_set: &BTreeSet<JsName>,
         pre_abi_hits: &mut BTreeMap<JsName, Arc<CachedPreAbiFn>>,
+        fresh_type_index: &FreshTypeIndex,
         item_index: &ItemIndex,
         drop_glue_index: &DropGlueIndex,
         vtable_index: &VtableIndex,
@@ -1029,6 +1128,7 @@ impl<'a> ThinLtoMissRunner<'a> {
                 let mut really_missing_build_list: Vec<JsName> =
                     Vec::with_capacity(missing_build_list.len());
                 if let Some(pre_abi_cache) = self.ram_caches.map(|c| &c.pre_abi_fns) {
+                    let mut checked_interns: Vec<(Arc<Interns>, bool)> = Vec::new();
                     for name in &missing_build_list {
                         if vec_oob_skip_set.contains(name) {
                             really_missing_build_list.push(name.clone());
@@ -1049,7 +1149,23 @@ impl<'a> ThinLtoMissRunner<'a> {
                             let key =
                                 compute_pre_abi_fn_key(item, self.opts, &mut enum_hash_cache)?;
                             pre_abi_cache.get(key).filter(|cached| {
-                                !key.requires_origins() || cached.origins.is_some()
+                                if key.requires_origins() && cached.origins.is_none() {
+                                    return false;
+                                }
+                                if fresh_type_index.is_empty() {
+                                    return true;
+                                }
+                                let conflicts = if let Some((_, res)) = checked_interns
+                                    .iter()
+                                    .find(|(arc, _)| Arc::ptr_eq(arc, &cached.interns))
+                                {
+                                    *res
+                                } else {
+                                    let res = fresh_type_index.conflicts_with(&cached.interns);
+                                    checked_interns.push((Arc::clone(&cached.interns), res));
+                                    res
+                                };
+                                !conflicts
                             })
                         });
                         if let Some(cached) = hit {
@@ -1501,6 +1617,7 @@ impl<'a> ThinLtoMissRunner<'a> {
                 table_has_vtables,
                 table_fn_count,
                 item_to_part: &item_to_part,
+                fresh_type_index: &work.fresh_type_index,
             });
             crate::profile::time("thin_lto.phase_o", || {
                 run_miss_partitions_phase_o(

@@ -4,6 +4,7 @@ mod add;
 mod archive;
 mod bindgen;
 mod build_cmd;
+mod cargo_config;
 mod cli;
 mod compile;
 mod daemon_client;

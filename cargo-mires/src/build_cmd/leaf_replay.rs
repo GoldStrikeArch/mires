@@ -21,6 +21,10 @@ use mires_config::Sha256Hex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::cargo_config::{
+    collect_cargo_config_ancestor_candidates, collect_cargo_config_include_paths_best_effort,
+    resolve_cargo_config_stamp_path, walk_cargo_config_includes_fail_closed, ConfigPresence,
+};
 use crate::cli::CargoSelection;
 use crate::daemon_client::ENV_DAEMON_SOCK;
 use crate::error::{command_failed, MiresError};
@@ -30,8 +34,8 @@ use crate::metadata::{
 use crate::sysroot::ToolchainInfo;
 use crate::toolchain;
 use crate::util::{
-    append_ext, canonicalize_clean, generate_env_digest_salt, hash_env_entry, update_hasher_os_str,
-    write_file_atomic,
+    append_ext, canonicalize_clean, generate_env_digest_salt, hash_env_entry,
+    strip_windows_verbatim_prefix, update_hasher_os_str, write_file_atomic, TempDirGuard,
 };
 use crate::wrapper::{
     self, is_secret_cargo_env_key, leaf_capture_multi_marker, ProgramOutputPaths,
@@ -41,12 +45,10 @@ use crate::wrapper::{
 /// Environment variable disabling the direct `rustc` leaf replay fast path (`1` / `true`).
 pub(crate) const ENV_NO_LEAF_FASTPATH: &str = "MIRES_NO_LEAF_FASTPATH";
 
-const LEAF_PLAN_SCHEMA: u32 = 5;
+const LEAF_PLAN_SCHEMA: u32 = 6;
 const LEAF_CACHE_DIR_NAME: &str = "mires-leaf-cache";
 const CARGO_LOCK_FILE_NAME: &str = ".cargo-lock";
 const RACY_MTIME_WINDOW: Duration = Duration::from_secs(2);
-const MAX_CARGO_CONFIG_INCLUDE_DEPTH: usize = 16;
-const MAX_CARGO_CONFIG_INCLUDE_VISITS: usize = 256;
 
 /// Returns `true` when `MIRES_NO_LEAF_FASTPATH` is set to a truthy (or non-UTF-8) value.
 pub(crate) fn is_leaf_fastpath_disabled() -> bool {
@@ -140,7 +142,11 @@ pub(crate) struct PreBuildInputSnapshot {
 impl PreBuildInputSnapshot {
     /// Capture input file timestamps and racy digests right **before** invoking `cargo rustc`.
     pub(crate) fn capture_before_cargo(id: &LeafReplayIdentity<'_>, plan_path: &Path) -> Self {
-        Self::capture_before_cargo_inner(id, plan_path, None, SystemTime::now())
+        // Resolve transitive local dep_files BEFORE anchoring `started_at` so any initial
+        // `Cargo.lock` update performed by `cargo metadata` completes before the TOCTOU baseline.
+        let cached_deps = metadata::collect_dep_files_cached(id.ctx, id.cargo);
+        let started_at = SystemTime::now();
+        Self::capture_before_cargo_inner(id, plan_path, cached_deps.as_deref(), started_at)
     }
 
     fn capture_before_cargo_inner(
@@ -161,12 +167,11 @@ impl PreBuildInputSnapshot {
         candidate_paths.insert(ws_canon.join("Cargo.toml"));
         candidate_paths.insert(ws_canon.join("Cargo.lock"));
 
-        let cwd = env::current_dir().ok();
         let mut cargo_config_paths = BTreeSet::new();
         collect_cargo_config_candidate_paths(
             &leaf_crate_dir,
             &ws_canon,
-            cwd.as_deref(),
+            &[id.invocation_cwd],
             &mut cargo_config_paths,
         );
         collect_cargo_config_include_paths_best_effort(&cargo_config_paths, &mut candidate_paths);
@@ -288,7 +293,7 @@ enum LiveEnvSource<'a> {
     Process(std::marker::PhantomData<&'a ()>),
     #[cfg(test)]
     Utf8(&'a BTreeMap<String, String>),
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     Os(&'a BTreeMap<OsString, OsString>),
 }
 
@@ -337,10 +342,26 @@ pub(crate) struct LeafReplayIdentity<'a> {
     pub(crate) cargo: &'a CargoSelection,
     pub(crate) toolchain: &'a ToolchainInfo,
     pub(crate) target_dir: &'a Path,
+    pub(crate) invocation_cwd: &'a Path,
     pub(crate) build_fp: &'a str,
     pub(crate) link_fp: &'a str,
     pub(crate) react_report: bool,
     pub(crate) verbose: bool,
+}
+
+/// Tracks whether the latest up-to-date outputs reside in Cargo's target directory (read-only)
+/// or in leaf replay's isolated `<target_dir>/mires-leaf-cache/<key_prefix>/` directory.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum ActiveLeafOutput {
+    /// Latest build came from `cargo rustc`; zero-change hits return Cargo's original artifacts.
+    Cargo,
+    /// Latest build came from direct `rustc` replay; outputs and `.d` live inside the isolated
+    /// leaf-replay directory so Cargo's own artifacts and `.fingerprint/` stay 100% coherent.
+    Replay {
+        raw_output_path: PathBuf,
+        artifact_path: PathBuf,
+        dep_info_path: PathBuf,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -385,10 +406,13 @@ pub(crate) struct LeafCompilePlan {
     pub(crate) cargo_expected_path: PathBuf,
     pub(crate) uplifted_artifact_path: PathBuf,
     pub(crate) dep_info_path: PathBuf,
+    pub(crate) active_output: ActiveLeafOutput,
     pub(crate) extern_stamps: Vec<LeafPathStamp>,
     pub(crate) non_leaf_dep_stamps: Vec<LeafPathStamp>,
     pub(crate) manifest_stamps: Vec<LeafPathStamp>,
     pub(crate) leaf_crate_dir: PathBuf,
+    #[serde(default)]
+    pub(crate) nested_pkg_dirs: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) leaf_extra_src_root: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -412,6 +436,117 @@ pub(crate) struct LeafCompilePlan {
     pub(crate) has_parts_dir: bool,
 }
 
+impl LeafCompilePlan {
+    fn active_raw_output_path(&self) -> &Path {
+        match &self.active_output {
+            ActiveLeafOutput::Cargo => &self.raw_output_path,
+            ActiveLeafOutput::Replay {
+                raw_output_path, ..
+            } => raw_output_path,
+        }
+    }
+
+    fn active_artifact_path(&self) -> &Path {
+        match &self.active_output {
+            ActiveLeafOutput::Cargo => &self.uplifted_artifact_path,
+            ActiveLeafOutput::Replay { artifact_path, .. } => artifact_path,
+        }
+    }
+
+    fn active_dep_info_path(&self) -> &Path {
+        match &self.active_output {
+            ActiveLeafOutput::Cargo => &self.dep_info_path,
+            ActiveLeafOutput::Replay { dep_info_path, .. } => dep_info_path,
+        }
+    }
+}
+
+/// Isolated output paths owned exclusively by direct `rustc` leaf replay under
+/// `<target_dir>/mires-leaf-cache/<key_prefix>/`.
+struct IsolatedReplayPaths {
+    out_dir: PathBuf,
+    stage_dir: PathBuf,
+    old_dir: PathBuf,
+    incremental_dir: PathBuf,
+    stage_raw_output: PathBuf,
+    stage_cargo_expected: PathBuf,
+    stage_dep_info: PathBuf,
+    final_raw_output: PathBuf,
+    final_artifact: PathBuf,
+    final_dep_info: PathBuf,
+}
+
+impl IsolatedReplayPaths {
+    fn for_plan(plan: &LeafCompilePlan, plan_path: &Path) -> Option<Self> {
+        let cache_dir = plan_path.parent()?;
+        let key_prefix = &plan.cache_key[..plan.cache_key.len().min(24)];
+        if key_prefix.is_empty() {
+            return None;
+        }
+        let raw_name = plan.raw_output_path.file_name()?;
+        let expected_name = plan.cargo_expected_path.file_name()?;
+        let uplifted_name = plan.uplifted_artifact_path.file_name()?;
+        let dep_info_name = plan.dep_info_path.file_name()?;
+
+        let replay_root = cache_dir.join(key_prefix);
+        let out_dir = replay_root.join("out");
+        let stage_dir = replay_root.join("out.stage");
+        let old_dir = replay_root.join("out.old");
+        let incremental_dir = replay_root.join("incremental");
+        let uplifted_dir = replay_root.join("uplifted");
+
+        Some(Self {
+            stage_raw_output: stage_dir.join(raw_name),
+            stage_cargo_expected: stage_dir.join(expected_name),
+            stage_dep_info: stage_dir.join(dep_info_name),
+            final_raw_output: out_dir.join(raw_name),
+            final_artifact: uplifted_dir.join(uplifted_name),
+            final_dep_info: out_dir.join(dep_info_name),
+            out_dir,
+            stage_dir,
+            old_dir,
+            incremental_dir,
+        })
+    }
+}
+
+fn cleanup_stale_replay_outputs(plan_path: &Path, cache_key: &str) {
+    let Some(cache_dir) = plan_path.parent() else {
+        return;
+    };
+    let key_prefix = &cache_key[..cache_key.len().min(24)];
+    if key_prefix.is_empty() {
+        return;
+    }
+    let replay_root = cache_dir.join(key_prefix);
+    for sub in ["out", "out.stage", "out.old", "uplifted"] {
+        let dir = replay_root.join(sub);
+        if dir.exists() && fs::remove_dir_all(&dir).is_err() {
+            // Best-effort cleanup of stale isolated replay artifacts after fresh Cargo build.
+        }
+    }
+}
+
+fn replace_dir_from_stage(stage_dir: &Path, dst_dir: &Path, old_dir: &Path) -> std::io::Result<()> {
+    if old_dir.exists() {
+        fs::remove_dir_all(old_dir)?;
+    }
+    let had_dst = dst_dir.exists();
+    if had_dst {
+        fs::rename(dst_dir, old_dir)?;
+    }
+    if let Err(err) = fs::rename(stage_dir, dst_dir) {
+        if had_dst && fs::rename(old_dir, dst_dir).is_err() {
+            // Best-effort rollback of previous replay output directory.
+        }
+        return Err(err);
+    }
+    if had_dst && fs::remove_dir_all(old_dir).is_err() {
+        // Best-effort cleanup of replaced replay output directory.
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ParsedDepInfo {
     pub(crate) paths: Vec<PathBuf>,
@@ -420,14 +555,19 @@ pub(crate) struct ParsedDepInfo {
 
 /// Compute the deterministic sidecar path `<target_dir>/mires-leaf-cache/<key[..24]>.json`
 /// and full SHA-256 cache key for this build identity.
-pub(crate) fn compute_plan_key_and_path(id: &LeafReplayIdentity<'_>) -> (String, PathBuf) {
+///
+/// Fails closed (`None`) if `id.invocation_cwd` cannot be canonicalized.
+pub(crate) fn compute_plan_key_and_path(id: &LeafReplayIdentity<'_>) -> Option<(String, PathBuf)> {
+    let cwd_canon = fs::canonicalize(id.invocation_cwd)
+        .ok()
+        .map(strip_windows_verbatim_prefix)?;
     let env_map = collect_key_affecting_env();
-    let key = compute_leaf_cache_key(id, &env_map);
+    let key = compute_leaf_cache_key(id, &cwd_canon, &env_map);
     let path = id
         .target_dir
         .join(LEAF_CACHE_DIR_NAME)
         .join(format!("{}.json", &key.as_str()[..24]));
-    (key.as_str().to_owned(), path)
+    Some((key.as_str().to_owned(), path))
 }
 
 fn collect_key_affecting_env() -> BTreeMap<OsString, OsString> {
@@ -489,6 +629,7 @@ where
 
 fn compute_leaf_cache_key(
     id: &LeafReplayIdentity<'_>,
+    invocation_cwd_canon: &Path,
     env_map: &BTreeMap<OsString, OsString>,
 ) -> Sha256Hex {
     let mut hasher = Sha256::new();
@@ -500,7 +641,7 @@ fn compute_leaf_cache_key(
     };
 
     for part in [
-        "mires-leaf-replay-v2",
+        "mires-leaf-replay-v3",
         &manifest_canon.to_string_lossy(),
         &id.ctx.package.id,
         &id.ctx.package.name,
@@ -536,6 +677,9 @@ fn compute_leaf_cache_key(
         hasher.update(part.as_bytes());
         hasher.update([0u8]);
     }
+    hasher.update(b"cwd=");
+    update_hasher_os_str(&mut hasher, invocation_cwd_canon.as_os_str());
+    hasher.update([0u8]);
     hasher.update((id.cargo.features.len() as u64).to_le_bytes());
     for feat in &id.cargo.features {
         hasher.update(feat.as_bytes());
@@ -643,18 +787,43 @@ fn try_replay_locked(
     }
 
     if can_skip_rustc_unchanged(&plan, now, live_env) {
+        let artifact_path = plan.active_artifact_path().to_path_buf();
+        let raw_output_path = plan.active_raw_output_path().to_path_buf();
         if id.verbose {
             eprintln!(
                 "cargo-mires (leaf-replay): zero-change hit for `{}` ({})",
                 id.ctx.package.name,
-                plan.uplifted_artifact_path.display()
+                artifact_path.display()
             );
         }
         return LeafReplayOutcome::Hit {
-            artifact_path: plan.uplifted_artifact_path,
-            raw_output_path: plan.raw_output_path,
+            artifact_path,
+            raw_output_path,
         };
     }
+
+    let Some(replay) = IsolatedReplayPaths::for_plan(&plan, plan_path) else {
+        return LeafReplayOutcome::Miss("failed to derive isolated replay output paths");
+    };
+    let Some(direct_args) = rewrite_argv_for_direct_rustc_isolated(
+        &plan.argv,
+        &replay.stage_dir,
+        &replay.stage_raw_output,
+        &replay.stage_dep_info,
+        &replay.incremental_dir,
+    ) else {
+        return LeafReplayOutcome::Miss("rustc argv cannot be isolated from Cargo target dir");
+    };
+
+    if replay.stage_dir.exists() && fs::remove_dir_all(&replay.stage_dir).is_err() {
+        return LeafReplayOutcome::Miss("failed to clean replay staging directory");
+    }
+    if fs::create_dir_all(&replay.stage_dir).is_err()
+        || fs::create_dir_all(&replay.incremental_dir).is_err()
+    {
+        return LeafReplayOutcome::Miss("failed to create isolated replay directories");
+    }
+    let stage_guard = TempDirGuard::new(replay.stage_dir.clone());
 
     // Snapshot all tracked inputs right BEFORE spawning direct `rustc` so any mid-replay save
     // invalidates the plan rather than stamping post-compile inputs onto stale JS output.
@@ -668,7 +837,7 @@ fn try_replay_locked(
         );
     }
 
-    match execute_direct_rustc(&plan, daemon_sock, live_env) {
+    match execute_direct_rustc(&plan, &direct_args, daemon_sock, live_env) {
         DirectRustcResult::Success => {}
         DirectRustcResult::CompileFailed(err) => return LeafReplayOutcome::CompileFailed(err),
         DirectRustcResult::SpawnFailed => {
@@ -676,19 +845,36 @@ fn try_replay_locked(
         }
     }
 
-    let paths = ProgramOutputPaths {
-        raw_output: plan.raw_output_path.clone(),
-        cargo_expected: plan.cargo_expected_path.clone(),
+    let stage_paths = ProgramOutputPaths {
+        raw_output: replay.stage_raw_output.clone(),
+        cargo_expected: replay.stage_cargo_expected.clone(),
     };
-    let Some(actual_raw) = wrapper::bridge_program_output(&paths) else {
+    let Some(actual_raw) = wrapper::bridge_program_output(&stage_paths) else {
         return LeafReplayOutcome::Miss("direct rustc produced no raw artifact");
     };
-    if actual_raw != plan.raw_output_path || !plan.raw_output_path.is_file() {
+    if actual_raw != replay.stage_raw_output || !replay.stage_raw_output.is_file() {
         return LeafReplayOutcome::Miss("raw artifact path mismatch after direct rustc");
     }
-    if hard_link_or_copy(&plan.raw_output_path, &plan.uplifted_artifact_path).is_err() {
-        return LeafReplayOutcome::Miss("failed to uplift direct rustc output");
+    if !replay.stage_dep_info.is_file() {
+        return LeafReplayOutcome::Miss("direct rustc produced no isolated .d dep-info file");
     }
+
+    let stage_dir_owned = stage_guard.defuse();
+    if replace_dir_from_stage(&stage_dir_owned, &replay.out_dir, &replay.old_dir).is_err() {
+        if stage_dir_owned.exists() && fs::remove_dir_all(&stage_dir_owned).is_err() {
+            // Best-effort cleanup of failed stage directory.
+        }
+        return LeafReplayOutcome::Miss("failed to promote isolated replay output directory");
+    }
+    if hard_link_or_copy(&replay.final_raw_output, &replay.final_artifact).is_err() {
+        return LeafReplayOutcome::Miss("failed to link isolated direct rustc artifact");
+    }
+
+    plan.active_output = ActiveLeafOutput::Replay {
+        raw_output_path: replay.final_raw_output.clone(),
+        artifact_path: replay.final_artifact.clone(),
+        dep_info_path: replay.final_dep_info.clone(),
+    };
 
     // Refresh `.d`-derived stamps and output stamps ONLY if zero tracked inputs changed during
     // direct `rustc` and no newly discovered `.d` input has `mtime >= pre_replay_now`. Otherwise
@@ -710,8 +896,8 @@ fn try_replay_locked(
     }
 
     LeafReplayOutcome::Hit {
-        artifact_path: plan.uplifted_artifact_path,
-        raw_output_path: plan.raw_output_path,
+        artifact_path: replay.final_artifact,
+        raw_output_path: replay.final_raw_output,
     }
 }
 
@@ -745,7 +931,8 @@ fn validate_plan_for_replay(
     if !plan.cwd.is_dir() {
         return Err("recorded cwd missing");
     }
-    if !plan.dep_info_path.is_file() {
+    let active_dep_info = plan.active_dep_info_path();
+    if !active_dep_info.is_file() {
         return Err("dep-info .d file missing");
     }
 
@@ -774,7 +961,7 @@ fn validate_plan_for_replay(
 
     // Re-parse the live `.d` file and ensure every external (non-leaf) file it currently lists
     // is accounted for in `non_leaf_dep_stamps` (defends against stale or externally rewritten `.d`).
-    let Ok(dep_text) = fs::read_to_string(&plan.dep_info_path) else {
+    let Ok(dep_text) = fs::read_to_string(active_dep_info) else {
         return Err("failed to read live .d dep-info file");
     };
     let Some(parsed_dep) = parse_dep_info_content(&dep_text) else {
@@ -789,6 +976,7 @@ fn validate_plan_for_replay(
         .collect();
     let leaf_scope = LeafSrcScope {
         crate_dir: &leaf_dir_canon,
+        nested_pkg_dirs: &plan.nested_pkg_dirs,
         extra_src_root: plan.leaf_extra_src_root.as_deref(),
         extra_src_dir: plan.leaf_extra_src_dir.as_deref(),
     };
@@ -818,11 +1006,13 @@ fn can_skip_rustc_unchanged(
     if plan.leaf_dep_stamps.is_empty() || plan.output_stamps.is_empty() {
         return false;
     }
-    if !plan.raw_output_path.is_file() || !plan.uplifted_artifact_path.is_file() {
+    let active_raw = plan.active_raw_output_path();
+    let active_artifact = plan.active_artifact_path();
+    if !active_raw.is_file() || !active_artifact.is_file() {
         return false;
     }
     if plan.has_parts_dir {
-        let Some(parts_dir) = parts_dir_for_raw(&plan.raw_output_path) else {
+        let Some(parts_dir) = parts_dir_for_raw(active_raw) else {
             return false;
         };
         if !parts_dir.is_dir() {
@@ -852,7 +1042,7 @@ fn read_live_env_value(key: &str, live_env: LiveEnvSource<'_>) -> LiveEnvValue {
             Some(s) => LiveEnvValue::Utf8(s.clone()),
             None => LiveEnvValue::Unset,
         },
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         LiveEnvSource::Os(overrides) => match overrides.get(OsStr::new(key)) {
             None => LiveEnvValue::Unset,
             Some(os) => match os.to_str() {
@@ -935,12 +1125,12 @@ enum DirectRustcResult {
 
 fn execute_direct_rustc(
     plan: &LeafCompilePlan,
+    direct_args: &[String],
     daemon_sock: Option<&Path>,
     live_env: LiveEnvSource<'_>,
 ) -> DirectRustcResult {
-    let direct_args = rewrite_argv_for_direct_rustc(&plan.argv);
     let mut cmd = Command::new(&plan.rustc_bin);
-    cmd.args(&direct_args)
+    cmd.args(direct_args)
         .current_dir(&plan.cwd)
         .env_remove(ENV_WRAPPER_ACTIVE)
         .env_remove(ENV_WRAPPER_CONFIG)
@@ -959,7 +1149,7 @@ fn execute_direct_rustc(
                 cmd.env(k, v);
             }
         }
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         LiveEnvSource::Os(overrides) => {
             for (k, v) in overrides {
                 cmd.env(k, v);
@@ -986,11 +1176,41 @@ fn execute_direct_rustc(
     }
 }
 
-/// Strip Cargo's JSON-diagnostic flags (`--error-format=json`, `--json=...`,
-/// `--diagnostic-width=...`) and select `--error-format=human` so direct `rustc` streams clean
-/// human-rendered errors/warnings directly to stderr.
-pub(crate) fn rewrite_argv_for_direct_rustc(argv: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(argv.len() + 1);
+fn rewrite_emit_spec_for_isolation(spec: &str, dep_info: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for item in spec.split(',') {
+        if item.starts_with("dep-info=") {
+            parts.push(format!("dep-info={dep_info}"));
+        } else if item.contains('=') {
+            // Any other explicit `--emit=<kind>=<path>` could write outside the isolated dir.
+            return None;
+        } else {
+            parts.push(item.to_owned());
+        }
+    }
+    Some(parts.join(","))
+}
+
+/// Strip Cargo's JSON-diagnostic flags, select `--error-format=human`, and redirect `--out-dir`,
+/// `-o`, `--emit=dep-info=...`, and `-C incremental=...` into leaf replay's isolated directory so
+/// direct `rustc` replay NEVER overwrites Cargo-owned artifacts, `.d` files, or incremental state.
+///
+/// Fails closed (`None`) if the invocation lacks both `--out-dir` and `-o`, contains an explicit
+/// `--emit=<kind>=<path>` other than `dep-info=`, or uses non-UTF-8 isolated output paths.
+pub(crate) fn rewrite_argv_for_direct_rustc_isolated(
+    argv: &[String],
+    out_dir: &Path,
+    raw_output: &Path,
+    dep_info: &Path,
+    incremental_dir: &Path,
+) -> Option<Vec<String>> {
+    let out_dir_str = out_dir.to_str()?;
+    let raw_output_str = raw_output.to_str()?;
+    let dep_info_str = dep_info.to_str()?;
+    let inc_dir_str = incremental_dir.to_str()?;
+
+    let mut out = Vec::with_capacity(argv.len() + 2);
+    let mut saw_output_target = false;
     let mut index = 0;
     while index < argv.len() {
         let arg = argv[index].as_str();
@@ -1005,11 +1225,75 @@ pub(crate) fn rewrite_argv_for_direct_rustc(argv: &[String]) -> Vec<String> {
             index += 1;
             continue;
         }
+        if arg == "--out-dir" {
+            let _ = argv.get(index + 1)?;
+            out.push("--out-dir".to_owned());
+            out.push(out_dir_str.to_owned());
+            saw_output_target = true;
+            index += 2;
+            continue;
+        }
+        if arg.starts_with("--out-dir=") {
+            out.push("--out-dir".to_owned());
+            out.push(out_dir_str.to_owned());
+            saw_output_target = true;
+            index += 1;
+            continue;
+        }
+        if arg == "-o" {
+            let _ = argv.get(index + 1)?;
+            out.push("-o".to_owned());
+            out.push(raw_output_str.to_owned());
+            saw_output_target = true;
+            index += 2;
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("-o") {
+            if !rest.is_empty() {
+                out.push("-o".to_owned());
+                out.push(raw_output_str.to_owned());
+                saw_output_target = true;
+                index += 1;
+                continue;
+            }
+        }
+        if arg == "--emit" {
+            let spec = argv.get(index + 1)?;
+            let rewritten = rewrite_emit_spec_for_isolation(spec, dep_info_str)?;
+            out.push("--emit".to_owned());
+            out.push(rewritten);
+            index += 2;
+            continue;
+        }
+        if let Some(spec) = arg.strip_prefix("--emit=") {
+            let rewritten = rewrite_emit_spec_for_isolation(spec, dep_info_str)?;
+            out.push(format!("--emit={rewritten}"));
+            index += 1;
+            continue;
+        }
+        if arg == "-C" {
+            if let Some(next) = argv.get(index + 1) {
+                if next.starts_with("incremental=") {
+                    out.push("-C".to_owned());
+                    out.push(format!("incremental={inc_dir_str}"));
+                    index += 2;
+                    continue;
+                }
+            }
+        } else if arg.starts_with("-Cincremental=") {
+            out.push("-C".to_owned());
+            out.push(format!("incremental={inc_dir_str}"));
+            index += 1;
+            continue;
+        }
         out.push(argv[index].clone());
         index += 1;
     }
+    if !saw_output_target {
+        return None;
+    }
     out.push("--error-format=human".to_owned());
-    out
+    Some(out)
 }
 
 /// Finalize and atomically persist a [`LeafCompilePlan`] after a successful `cargo rustc` run.
@@ -1124,7 +1408,7 @@ fn record_leaf_plan_inner(
         return false;
     };
 
-    let Some(plan) = build_leaf_compile_plan(
+    let plan = match build_leaf_compile_plan(
         id,
         cache_key,
         capture_path,
@@ -1132,9 +1416,15 @@ fn record_leaf_plan_inner(
         dep_files_override,
         timing,
         live_env,
-    ) else {
-        remove_plan_file_best_effort(plan_path);
-        return false;
+    ) {
+        Ok(plan) => plan,
+        Err(reason) => {
+            if id.verbose {
+                eprintln!("cargo-mires (leaf-replay): declined to record leaf plan ({reason})");
+            }
+            remove_plan_file_best_effort(plan_path);
+            return false;
+        }
     };
 
     let Ok(serialized) = serde_json::to_vec(&plan) else {
@@ -1145,6 +1435,7 @@ fn record_leaf_plan_inner(
         remove_plan_file_best_effort(plan_path);
         return false;
     }
+    cleanup_stale_replay_outputs(plan_path, cache_key);
     true
 }
 
@@ -1156,37 +1447,38 @@ fn build_leaf_compile_plan(
     dep_files_override: Option<&[PathBuf]>,
     timing: RecordTiming<'_>,
     live_env: LiveEnvSource<'_>,
-) -> Option<LeafCompilePlan> {
+) -> std::result::Result<LeafCompilePlan, &'static str> {
     if id.ctx.package.has_build_script || id.ctx.package.manifest_dir.join("build.rs").is_file() {
-        return None;
+        return Err("leaf crate has build.rs");
     }
     if leaf_capture_multi_marker(capture_path).exists() {
-        return None;
+        return Err("multiple program invocations or uncapturable env");
     }
 
-    let capture_bytes = fs::read(capture_path).ok()?;
-    let capture = serde_json::from_slice::<WrapperLeafCapture>(&capture_bytes).ok()?;
+    let capture_bytes = fs::read(capture_path).map_err(|_| "no wrapper leaf capture written")?;
+    let capture = serde_json::from_slice::<WrapperLeafCapture>(&capture_bytes)
+        .map_err(|_| "corrupt wrapper leaf capture")?;
 
     // Defense in depth: refuse to persist any capture that somehow carried a secret Cargo key.
     if capture.env.keys().any(|k| is_secret_cargo_env_key(k)) {
-        return None;
+        return Err("secret Cargo env key in capture");
     }
 
-    let dep_info_path = capture.dep_info_path?;
+    let dep_info_path = capture.dep_info_path.ok_or("missing dep_info_path")?;
     let dep_info_abs = resolve_against_base(&dep_info_path, &capture.cwd);
-    let dep_text = fs::read_to_string(&dep_info_abs).ok()?;
-    let parsed_dep = parse_dep_info_content(&dep_text)?;
+    let dep_text = fs::read_to_string(&dep_info_abs).map_err(|_| "failed to read leaf .d file")?;
+    let parsed_dep = parse_dep_info_content(&dep_text).ok_or("failed to parse leaf .d file")?;
     if parsed_dep
         .env_deps
         .keys()
         .any(|k| is_secret_cargo_env_key(k))
     {
-        return None;
+        return Err("secret Cargo env key in leaf .d");
     }
 
     let rustc_bin = resolve_direct_rustc_bin(&capture.rustc_bin, &id.toolchain.channel);
     if !rustc_bin.is_file() {
-        return None;
+        return Err("resolved rustc_bin does not exist");
     }
 
     let mut externs = collect_extern_and_search_stamps(
@@ -1194,38 +1486,70 @@ fn build_leaf_compile_plan(
         &capture.cwd,
         &id.toolchain.sysroot_dir,
         timing.post_build_now,
-    )?;
+    )
+    .ok_or("failed to stamp extern or search-dir artifacts")?;
 
     let leaf_crate_dir = canonicalize_clean(&id.ctx.package.manifest_dir);
-    let leaf_src_targets =
-        scan_src_auto_targets(&leaf_crate_dir.join("src")).map(|t| t.to_sorted_paths())?;
+    let leaf_src_targets = scan_src_auto_targets(&leaf_crate_dir.join("src"))
+        .map(|t| t.to_sorted_paths())
+        .ok_or("failed to scan leaf src auto-targets")?;
     if let Some(pre) = timing.pre_snapshot {
         if pre.leaf_src_targets.as_ref() != Some(&leaf_src_targets) {
-            return None;
+            return Err("leaf src auto-targets changed during build");
         }
     }
 
     let dep_files: Vec<PathBuf> = match dep_files_override {
         Some(explicit) => explicit.to_vec(),
-        None => metadata::collect_dep_files_cached(id.ctx, id.cargo)?,
+        None => metadata::collect_dep_files_cached(id.ctx, id.cargo)
+            .ok_or("failed to load cached dep_files")?,
     };
 
-    let local_dep_pkgs =
-        collect_local_dep_packages(&dep_files, &leaf_crate_dir, &id.ctx.workspace_root)?;
+    let nested_pkg_dirs =
+        collect_nested_pkg_dirs(&leaf_crate_dir, &id.ctx.workspace_package_dirs, &dep_files);
+    // Fail closed if a nested Cargo package resides inside `leaf/src` (ambiguous ownership with
+    // leaf auto-target discovery) or if the leaf crate root `.rs` itself lies inside a nested pkg.
+    let leaf_src_dir = leaf_crate_dir.join("src");
+    if nested_pkg_dirs
+        .iter()
+        .any(|nested| nested.starts_with(&leaf_src_dir))
+    {
+        return Err("nested Cargo package inside leaf src/");
+    }
+    if let Some(input_src) =
+        extract_rustc_input_src_path(&capture.argv, &capture.cwd, &parsed_dep.paths)
+    {
+        if nested_pkg_dirs
+            .iter()
+            .any(|nested| input_src.starts_with(nested))
+        {
+            return Err("leaf crate root inside nested Cargo package");
+        }
+    }
+
+    let local_dep_pkgs = collect_local_dep_packages(
+        &dep_files,
+        &leaf_crate_dir,
+        &nested_pkg_dirs,
+        &id.ctx.workspace_root,
+    )
+    .ok_or("local path dependency has build.rs or invalid manifest")?;
 
     let (manifest_stamps, config_env_keys) = collect_manifest_stamps(
         &id.ctx.package.manifest_path,
         &leaf_crate_dir,
+        &nested_pkg_dirs,
         &id.ctx.workspace_root,
-        &capture.cwd,
+        &[&capture.cwd, id.invocation_cwd],
         &dep_files,
         timing,
-    )?;
+    )
+    .ok_or("manifest or Cargo config stamp verification failed")?;
     if config_env_keys
         .iter()
         .any(|key| is_secret_cargo_env_key(key))
     {
-        return None;
+        return Err("secret Cargo env key in Cargo config");
     }
     let has_cargo_config_env = !config_env_keys.is_empty();
     let manifest_paths: BTreeSet<PathBuf> =
@@ -1245,13 +1569,15 @@ fn build_leaf_compile_plan(
         &manifest_paths,
         timing,
         live_env,
-    )?;
+    )
+    .ok_or("failed to verify local path dependency .d dep-info")?;
 
     let (leaf_extra_src_root, leaf_extra_src_dir) = resolve_external_leaf_src_scope(
         &capture.argv,
         &capture.cwd,
         &parsed_dep.paths,
         &leaf_crate_dir,
+        &nested_pkg_dirs,
         &target_dir_canon,
         &dep_files,
         &manifest_paths,
@@ -1259,6 +1585,7 @@ fn build_leaf_compile_plan(
 
     let leaf_scope = LeafSrcScope {
         crate_dir: &leaf_crate_dir,
+        nested_pkg_dirs: &nested_pkg_dirs,
         extra_src_root: leaf_extra_src_root.as_deref(),
         extra_src_dir: leaf_extra_src_dir.as_deref(),
     };
@@ -1269,7 +1596,8 @@ fn build_leaf_compile_plan(
         &parsed_dep.paths,
         &manifest_paths,
         timing,
-    )?;
+    )
+    .ok_or("dependency source stamp verification failed")?;
     if !local_dep_info_stamps.is_empty() {
         let mut merged: BTreeMap<PathBuf, LeafPathStamp> = non_leaf_dep_stamps
             .into_iter()
@@ -1282,8 +1610,30 @@ fn build_leaf_compile_plan(
     let raw_output_path = resolve_against_base(&capture.raw_output_path, &capture.cwd);
     let cargo_expected_path = resolve_against_base(&capture.cargo_expected_path, &capture.cwd);
     let uplifted_path = canonicalize_clean(uplifted_artifact_path);
+    // Validate that outputs have filenames and `argv` can be isolated away from Cargo's target dir
+    // before persisting a replay plan.
+    if raw_output_path.file_name().is_none()
+        || cargo_expected_path.file_name().is_none()
+        || uplifted_path.file_name().is_none()
+        || dep_info_abs.file_name().is_none()
+    {
+        return Err("missing output or dep-info filename");
+    }
+    let probe_out = PathBuf::from("out");
+    let probe_raw = probe_out.join("raw");
+    let probe_dep = probe_out.join("dep.d");
+    let probe_inc = PathBuf::from("inc");
+    rewrite_argv_for_direct_rustc_isolated(
+        &capture.argv,
+        &probe_out,
+        &probe_raw,
+        &probe_dep,
+        &probe_inc,
+    )
+    .ok_or("rustc argv cannot be isolated from Cargo target dir")?;
     let (output_stamps, has_parts_dir) =
-        collect_output_stamps(&raw_output_path, &uplifted_path, timing.post_build_now)?;
+        collect_output_stamps(&raw_output_path, &uplifted_path, timing.post_build_now)
+            .ok_or("failed to stamp build outputs")?;
 
     let mut all_outer_env_keys: BTreeSet<String> =
         capture.cargo_injected_keys.iter().cloned().collect();
@@ -1300,7 +1650,7 @@ fn build_leaf_compile_plan(
         cargo_injected_outer_env.insert(key.clone(), outer_hash);
     }
 
-    Some(LeafCompilePlan {
+    Ok(LeafCompilePlan {
         schema: LEAF_PLAN_SCHEMA,
         cache_key: cache_key.to_owned(),
         build_fp: id.build_fp.to_owned(),
@@ -1316,10 +1666,12 @@ fn build_leaf_compile_plan(
         cargo_expected_path,
         uplifted_artifact_path: uplifted_path,
         dep_info_path: dep_info_abs,
+        active_output: ActiveLeafOutput::Cargo,
         extern_stamps: externs.stamps.into_values().collect(),
         non_leaf_dep_stamps,
         manifest_stamps,
         leaf_crate_dir,
+        nested_pkg_dirs,
         leaf_extra_src_root,
         leaf_extra_src_dir,
         leaf_src_targets,
@@ -1366,7 +1718,7 @@ fn refresh_plan_after_replay(
         return false;
     }
 
-    let Ok(dep_text) = fs::read_to_string(&plan.dep_info_path) else {
+    let Ok(dep_text) = fs::read_to_string(plan.active_dep_info_path()) else {
         return false;
     };
     let Some(parsed_dep) = parse_dep_info_content(&dep_text) else {
@@ -1394,6 +1746,7 @@ fn refresh_plan_after_replay(
     let mut leaf_map: BTreeMap<PathBuf, LeafPathStamp> = BTreeMap::new();
     let leaf_scope = LeafSrcScope {
         crate_dir: &leaf_dir_canon,
+        nested_pkg_dirs: &plan.nested_pkg_dirs,
         extra_src_root: plan.leaf_extra_src_root.as_deref(),
         extra_src_dir: plan.leaf_extra_src_dir.as_deref(),
     };
@@ -1416,8 +1769,8 @@ fn refresh_plan_after_replay(
     }
 
     let Some((output_stamps, has_parts_dir)) = collect_output_stamps(
-        &plan.raw_output_path,
-        &plan.uplifted_artifact_path,
+        plan.active_raw_output_path(),
+        plan.active_artifact_path(),
         post_replay_now,
     ) else {
         return false;
@@ -1870,22 +2223,68 @@ fn parse_local_dep_manifest(manifest_path: &Path) -> Option<ParsedLocalDepManife
     }))
 }
 
-/// Discovers every non-leaf local path dependency package from `dep_files` and fails closed
-/// (`None`) if any local path dependency has a `build.rs` or custom build script.
+/// Discover every nested Cargo package directory strictly inside `leaf_crate_dir` from both
+/// `cargo metadata`'s workspace packages and `dep_files` manifests.
+fn collect_nested_pkg_dirs(
+    leaf_crate_dir: &Path,
+    workspace_package_dirs: &[PathBuf],
+    dep_files: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut nested: BTreeSet<PathBuf> = BTreeSet::new();
+    for dir in workspace_package_dirs {
+        let canon = canonicalize_clean(dir);
+        if canon != leaf_crate_dir && canon.starts_with(leaf_crate_dir) {
+            nested.insert(canon);
+        }
+    }
+    for dep in dep_files {
+        let canon = canonicalize_clean(dep);
+        if canon.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml") {
+            if let Some(parent) = canon.parent() {
+                if parent != leaf_crate_dir && parent.starts_with(leaf_crate_dir) {
+                    nested.insert(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    nested.into_iter().collect()
+}
+
+fn is_in_nested_pkg_dirs(canon: &Path, nested_pkg_dirs: &[PathBuf]) -> bool {
+    nested_pkg_dirs
+        .iter()
+        .any(|nested| canon.starts_with(nested))
+}
+
+fn is_leaf_owned_under_crate_dir(
+    canon: &Path,
+    leaf_crate_dir: &Path,
+    nested_pkg_dirs: &[PathBuf],
+) -> bool {
+    canon.starts_with(leaf_crate_dir) && !is_in_nested_pkg_dirs(canon, nested_pkg_dirs)
+}
+
+/// Discovers every non-leaf local path dependency package from `dep_files` (including nested
+/// packages located strictly inside `leaf_crate_dir`) and fails closed (`None`) if any local path
+/// dependency has a `build.rs` or custom build script.
 fn collect_local_dep_packages(
     dep_files: &[PathBuf],
     leaf_crate_dir: &Path,
+    nested_pkg_dirs: &[PathBuf],
     workspace_root: &Path,
 ) -> Option<Vec<LocalDepPackage>> {
     let canon_deps: Vec<PathBuf> = dep_files.iter().map(|p| canonicalize_clean(p)).collect();
     let ws_dir = canonicalize_clean(workspace_root);
     let ws_manifest = ws_dir.join("Cargo.toml");
     let ws_lock = ws_dir.join("Cargo.lock");
+    let leaf_manifest = leaf_crate_dir.join("Cargo.toml");
 
     let mut manifests: BTreeSet<PathBuf> = BTreeSet::new();
     let mut manifest_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     for canon in &canon_deps {
-        if canon.starts_with(leaf_crate_dir) {
+        if *canon == leaf_manifest
+            || is_leaf_owned_under_crate_dir(canon, leaf_crate_dir, nested_pkg_dirs)
+        {
             continue;
         }
         match canon.file_name().and_then(|n| n.to_str()) {
@@ -1903,6 +2302,9 @@ fn collect_local_dep_packages(
     let mut pkgs: BTreeMap<PathBuf, LocalDepPackage> = BTreeMap::new();
     for manifest in manifests {
         if manifest == ws_manifest {
+            if ws_dir == leaf_crate_dir {
+                continue;
+            }
             // `collect_workspace_root_files` always includes `<workspace_root>/Cargo.toml`.
             // Only treat a non-virtual root package manifest as a local path dependency when
             // `dep_files` actually contains source paths belonging to `workspace_root` itself.
@@ -1910,7 +2312,7 @@ fn collect_local_dep_packages(
                 dep.starts_with(&ws_dir)
                     && *dep != ws_manifest
                     && *dep != ws_lock
-                    && !dep.starts_with(leaf_crate_dir)
+                    && !is_leaf_owned_under_crate_dir(dep, leaf_crate_dir, nested_pkg_dirs)
                     && !manifest_dirs
                         .iter()
                         .any(|other_dir| *other_dir != ws_dir && dep.starts_with(other_dir))
@@ -2003,42 +2405,77 @@ fn resolve_dep_info_entry(
     None
 }
 
+/// Infer the Cargo profile directory name (`debug`, `release`, or custom) from either Cargo's
+/// legacy flat `<target>/<triple>/<profile>/deps` or Cargo 1.102+'s per-unit
+/// `<target>/<triple>/<profile>/build/<pkg>/<unit-hash>/out` layout.
+fn infer_profile_name_from_out_dir(out_dir_canon: Option<&Path>, cargo_release: bool) -> &str {
+    if let Some(dir) = out_dir_canon {
+        match dir.file_name().and_then(OsStr::to_str) {
+            Some("deps") => {
+                if let Some(profile) = dir
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(OsStr::to_str)
+                {
+                    return profile;
+                }
+            }
+            Some("out") => {
+                let build_dir = dir.parent().and_then(Path::parent).and_then(Path::parent);
+                if build_dir.and_then(Path::file_name).and_then(OsStr::to_str) == Some("build") {
+                    if let Some(profile) = build_dir
+                        .and_then(Path::parent)
+                        .and_then(Path::file_name)
+                        .and_then(OsStr::to_str)
+                    {
+                        return profile;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if cargo_release {
+        "release"
+    } else {
+        "debug"
+    }
+}
+
 fn scan_host_deps_artifacts(
     target_dir_canon: &Path,
     out_dir_canon: Option<&Path>,
     cargo_release: bool,
     leaf_crate_name: Option<&str>,
 ) -> Vec<PathBuf> {
-    let profile_name = out_dir_canon
-        .filter(|dir| dir.file_name().and_then(|n| n.to_str()) == Some("deps"))
-        .and_then(|dir| dir.parent())
-        .and_then(|profile_dir| profile_dir.file_name())
-        .and_then(|n| n.to_str())
-        .unwrap_or(if cargo_release { "release" } else { "debug" });
-    let host_deps = canonicalize_clean(&target_dir_canon.join(profile_name).join("deps"));
-    if !host_deps.is_dir() {
-        return Vec::new();
-    }
-    let is_out_dir = out_dir_canon == Some(host_deps.as_path());
-    let Ok(entries) = fs::read_dir(&host_deps) else {
-        return Vec::new();
-    };
+    let profile_name = infer_profile_name_from_out_dir(out_dir_canon, cargo_release);
+    let host_profile_dir = target_dir_canon.join(profile_name);
     let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !is_rustc_dep_artifact_ext(&path) || !path.is_file() {
+    for dir in crate::util::collect_cargo_artifact_dirs(&host_profile_dir) {
+        let dir_canon = canonicalize_clean(&dir);
+        let is_out_dir = out_dir_canon == Some(dir_canon.as_path());
+        let Ok(entries) = fs::read_dir(&dir_canon) else {
             continue;
-        }
-        if is_out_dir {
-            if let (Some(name), Some(krate)) =
-                (path.file_name().and_then(|n| n.to_str()), leaf_crate_name)
-            {
-                if is_leaf_own_output_filename(name, krate) {
-                    continue;
+        };
+        let mut dir_artifacts = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !is_rustc_dep_artifact_ext(&path) || !path.is_file() {
+                continue;
+            }
+            if is_out_dir {
+                if let (Some(name), Some(krate)) =
+                    (path.file_name().and_then(|n| n.to_str()), leaf_crate_name)
+                {
+                    if is_leaf_own_output_filename(name, krate) {
+                        continue;
+                    }
                 }
             }
+            dir_artifacts.push(canonicalize_clean(&path));
         }
-        out.push(canonicalize_clean(&path));
+        dir_artifacts.sort();
+        out.extend(dir_artifacts);
     }
     out
 }
@@ -2178,24 +2615,13 @@ fn collect_local_dep_info_stamps(
 fn collect_cargo_config_candidate_paths(
     leaf_crate_dir: &Path,
     ws_canon: &Path,
-    cwd: Option<&Path>,
+    cwds: &[&Path],
     out: &mut BTreeSet<PathBuf>,
 ) {
-    let mut add_cargo_configs = |start: &Path| {
-        let mut cursor = canonicalize_clean(start);
-        loop {
-            let cargo_dir = cursor.join(".cargo");
-            out.insert(cargo_dir.join("config.toml"));
-            out.insert(cargo_dir.join("config"));
-            if !cursor.pop() {
-                break;
-            }
-        }
-    };
-    add_cargo_configs(leaf_crate_dir);
-    add_cargo_configs(ws_canon);
-    if let Some(cwd_dir) = cwd {
-        add_cargo_configs(cwd_dir);
+    collect_cargo_config_ancestor_candidates(leaf_crate_dir, out);
+    collect_cargo_config_ancestor_candidates(ws_canon, out);
+    for cwd_dir in cwds {
+        collect_cargo_config_ancestor_candidates(cwd_dir, out);
     }
 
     if let Some(cargo_home) = env::var_os("CARGO_HOME")
@@ -2203,1074 +2629,60 @@ fn collect_cargo_config_candidate_paths(
         .map(PathBuf::from)
         .or_else(default_cargo_home_dir)
     {
-        let home_clean = canonicalize_clean(&cargo_home);
-        out.insert(home_clean.join("config.toml"));
-        out.insert(home_clean.join("config"));
+        out.insert(resolve_cargo_config_stamp_path(
+            &cargo_home.join("config.toml"),
+        ));
+        out.insert(resolve_cargo_config_stamp_path(&cargo_home.join("config")));
     }
 }
 
-struct TomlScanner<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> TomlScanner<'a> {
-    fn new(s: &'a str) -> Self {
-        Self {
-            bytes: s.as_bytes(),
-            pos: 0,
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn starts_with(&self, pat: &[u8]) -> bool {
-        self.bytes[self.pos..].starts_with(pat)
-    }
-
-    fn skip_hws(&mut self) {
-        while let Some(b' ' | b'\t') = self.peek() {
-            self.pos += 1;
-        }
-    }
-
-    fn skip_ws_and_comments(&mut self) {
-        loop {
-            match self.peek() {
-                Some(b' ' | b'\t' | b'\r' | b'\n') => self.pos += 1,
-                Some(b'#') => {
-                    while let Some(ch) = self.peek() {
-                        self.pos += 1;
-                        if ch == b'\n' {
-                            break;
-                        }
-                    }
-                }
-                _ => break,
-            }
-        }
-    }
-
-    fn skip_line_tail(&mut self) -> Option<()> {
-        self.skip_hws();
-        match self.peek() {
-            None => Some(()),
-            Some(b'\n') => {
-                self.pos += 1;
-                Some(())
-            }
-            Some(b'\r') => {
-                self.pos += 1;
-                if self.peek() == Some(b'\n') {
-                    self.pos += 1;
-                }
-                Some(())
-            }
-            Some(b'#') => {
-                while let Some(ch) = self.peek() {
-                    self.pos += 1;
-                    if ch == b'\n' {
-                        break;
-                    }
-                }
-                Some(())
-            }
-            Some(_) => None,
-        }
-    }
-
-    fn parse_basic_escape(&mut self, out: &mut String) -> Option<()> {
-        let esc = self.peek()?;
-        self.pos += 1;
-        match esc {
-            b'"' => out.push('"'),
-            b'\\' => out.push('\\'),
-            b'b' => out.push('\u{0008}'),
-            b'e' => out.push('\u{001B}'),
-            b'f' => out.push('\u{000C}'),
-            b'n' => out.push('\n'),
-            b'r' => out.push('\r'),
-            b't' => out.push('\t'),
-            b'x' | b'u' | b'U' => {
-                let n = match esc {
-                    b'x' => 2,
-                    b'u' => 4,
-                    _ => 8,
-                };
-                if self.pos + n > self.bytes.len() {
-                    return None;
-                }
-                let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + n]).ok()?;
-                if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return None;
-                }
-                self.pos += n;
-                let code = u32::from_str_radix(hex, 16).ok()?;
-                out.push(char::from_u32(code)?);
-            }
-            _ => return None,
-        }
-        Some(())
-    }
-
-    fn parse_basic_string(&mut self) -> Option<String> {
-        if self.peek() != Some(b'"') {
-            return None;
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        while let Some(b) = self.peek() {
-            self.pos += 1;
-            match b {
-                b'"' => return Some(out),
-                b'\n' | b'\r' => return None,
-                b'\\' => self.parse_basic_escape(&mut out)?,
-                _ => {
-                    let start = self.pos - 1;
-                    let s = std::str::from_utf8(&self.bytes[start..]).ok()?;
-                    let ch = s.chars().next()?;
-                    out.push(ch);
-                    self.pos = start + ch.len_utf8();
-                }
-            }
-        }
-        None
-    }
-
-    fn parse_literal_string(&mut self) -> Option<String> {
-        if self.peek() != Some(b'\'') {
-            return None;
-        }
-        self.pos += 1;
-        let start = self.pos;
-        while let Some(b) = self.peek() {
-            if b == b'\'' {
-                let s = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
-                self.pos += 1;
-                return Some(s.to_owned());
-            }
-            if b == b'\n' || b == b'\r' {
-                return None;
-            }
-            self.pos += 1;
-        }
-        None
-    }
-
-    fn parse_multiline_basic_string(&mut self) -> Option<String> {
-        if !self.starts_with(b"\"\"\"") {
-            return None;
-        }
-        self.pos += 3;
-        if self.peek() == Some(b'\n') {
-            self.pos += 1;
-        } else if self.starts_with(b"\r\n") {
-            self.pos += 2;
-        }
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            if self.starts_with(b"\"\"\"") {
-                self.pos += 3;
-                let mut extra = 0usize;
-                while self.peek() == Some(b'"') {
-                    self.pos += 1;
-                    extra += 1;
-                }
-                if extra > 2 {
-                    return None;
-                }
-                for _ in 0..extra {
-                    out.push('"');
-                }
-                return Some(out);
-            }
-            let b = self.bytes[self.pos];
-            self.pos += 1;
-            if b == b'\\' {
-                let next = self.peek()?;
-                if matches!(next, b' ' | b'\t' | b'\r' | b'\n') {
-                    let mut saw_newline = false;
-                    while let Some(ws) = self.peek() {
-                        match ws {
-                            b' ' | b'\t' => self.pos += 1,
-                            b'\n' => {
-                                saw_newline = true;
-                                self.pos += 1;
-                            }
-                            b'\r' => {
-                                if self.bytes.get(self.pos + 1) == Some(&b'\n') {
-                                    saw_newline = true;
-                                    self.pos += 2;
-                                } else {
-                                    return None;
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
-                    if !saw_newline {
-                        return None;
-                    }
-                } else {
-                    self.parse_basic_escape(&mut out)?;
-                }
-            } else {
-                let start = self.pos - 1;
-                let s = std::str::from_utf8(&self.bytes[start..]).ok()?;
-                let ch = s.chars().next()?;
-                out.push(ch);
-                self.pos = start + ch.len_utf8();
-            }
-        }
-        None
-    }
-
-    fn parse_multiline_literal_string(&mut self) -> Option<String> {
-        if !self.starts_with(b"'''") {
-            return None;
-        }
-        self.pos += 3;
-        if self.peek() == Some(b'\n') {
-            self.pos += 1;
-        } else if self.starts_with(b"\r\n") {
-            self.pos += 2;
-        }
-        let start = self.pos;
-        while self.pos < self.bytes.len() {
-            if self.starts_with(b"'''") {
-                let end = self.pos;
-                self.pos += 3;
-                let mut extra = 0usize;
-                while self.peek() == Some(b'\'') {
-                    self.pos += 1;
-                    extra += 1;
-                }
-                if extra > 2 {
-                    return None;
-                }
-                let mut out = std::str::from_utf8(&self.bytes[start..end])
-                    .ok()?
-                    .to_owned();
-                for _ in 0..extra {
-                    out.push('\'');
-                }
-                return Some(out);
-            }
-            self.pos += 1;
-        }
-        None
-    }
-
-    fn parse_string(&mut self) -> Option<String> {
-        self.skip_hws();
-        if self.starts_with(b"\"\"\"") {
-            return self.parse_multiline_basic_string();
-        }
-        if self.starts_with(b"'''") {
-            return self.parse_multiline_literal_string();
-        }
-        match self.peek()? {
-            b'"' => self.parse_basic_string(),
-            b'\'' => self.parse_literal_string(),
-            _ => None,
-        }
-    }
-
-    fn parse_bool(&mut self) -> Option<bool> {
-        self.skip_hws();
-        let (val, len) = if self.starts_with(b"true") {
-            (true, 4)
-        } else if self.starts_with(b"false") {
-            (false, 5)
-        } else {
-            return None;
-        };
-        let next = self.bytes.get(self.pos + len).copied();
-        if !matches!(
-            next,
-            None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'#' | b',' | b'}' | b']')
-        ) {
-            return None;
-        }
-        self.pos += len;
-        Some(val)
-    }
-
-    fn skip_multiline_basic_string(&mut self) -> Option<()> {
-        if !self.starts_with(b"\"\"\"") {
-            return None;
-        }
-        self.pos += 3;
-        while self.pos < self.bytes.len() {
-            if self.starts_with(b"\"\"\"") {
-                self.pos += 3;
-                // TOML allows up to 2 extra quotes at the end of a multiline basic string.
-                let mut extra = 0;
-                while extra < 2 && self.peek() == Some(b'"') {
-                    self.pos += 1;
-                    extra += 1;
-                }
-                return Some(());
-            }
-            let b = self.bytes[self.pos];
-            self.pos += 1;
-            if b == b'\\' {
-                let next = self.peek()?;
-                if matches!(next, b' ' | b'\t' | b'\r' | b'\n') {
-                    while let Some(b' ' | b'\t' | b'\r' | b'\n') = self.peek() {
-                        self.pos += 1;
-                    }
-                } else {
-                    self.pos += 1;
-                }
-            }
-        }
-        None
-    }
-
-    fn skip_multiline_literal_string(&mut self) -> Option<()> {
-        if !self.starts_with(b"'''") {
-            return None;
-        }
-        self.pos += 3;
-        while self.pos < self.bytes.len() {
-            if self.starts_with(b"'''") {
-                self.pos += 3;
-                let mut extra = 0;
-                while extra < 2 && self.peek() == Some(b'\'') {
-                    self.pos += 1;
-                    extra += 1;
-                }
-                return Some(());
-            }
-            self.pos += 1;
-        }
-        None
-    }
-
-    fn parse_key_segment(&mut self) -> Option<String> {
-        self.skip_hws();
-        match self.peek()? {
-            b'"' => self.parse_basic_string(),
-            b'\'' => self.parse_literal_string(),
-            _ => {
-                let start = self.pos;
-                while let Some(b) = self.peek() {
-                    if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if self.pos == start {
-                    return None;
-                }
-                std::str::from_utf8(&self.bytes[start..self.pos])
-                    .ok()
-                    .map(str::to_owned)
-            }
-        }
-    }
-
-    fn parse_dotted_key(&mut self) -> Option<Vec<String>> {
-        let mut segs = vec![self.parse_key_segment()?];
-        loop {
-            self.skip_hws();
-            if self.peek() == Some(b'.') {
-                self.pos += 1;
-                segs.push(self.parse_key_segment()?);
-            } else {
-                break;
-            }
-        }
-        Some(segs)
-    }
-
-    fn skip_value(&mut self, depth: usize) -> Option<()> {
-        if depth > 64 {
-            return None;
-        }
-        self.skip_hws();
-        if self.starts_with(b"\"\"\"") {
-            return self.skip_multiline_basic_string();
-        }
-        if self.starts_with(b"'''") {
-            return self.skip_multiline_literal_string();
-        }
-        match self.peek()? {
-            b'"' => self.parse_basic_string().map(|_| ()),
-            b'\'' => self.parse_literal_string().map(|_| ()),
-            b'[' => {
-                self.pos += 1;
-                loop {
-                    self.skip_ws_and_comments();
-                    if self.peek() == Some(b']') {
-                        self.pos += 1;
-                        return Some(());
-                    }
-                    self.skip_value(depth + 1)?;
-                    self.skip_ws_and_comments();
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b']') => {
-                            self.pos += 1;
-                            return Some(());
-                        }
-                        _ => return None,
-                    }
-                }
-            }
-            b'{' => {
-                self.pos += 1;
-                self.skip_ws_and_comments();
-                if self.peek() == Some(b'}') {
-                    self.pos += 1;
-                    return Some(());
-                }
-                loop {
-                    self.skip_ws_and_comments();
-                    let _ = self.parse_dotted_key()?;
-                    self.skip_hws();
-                    if self.peek() != Some(b'=') {
-                        return None;
-                    }
-                    self.pos += 1;
-                    self.skip_value(depth + 1)?;
-                    self.skip_ws_and_comments();
-                    match self.peek() {
-                        Some(b',') => {
-                            self.pos += 1;
-                            self.skip_ws_and_comments();
-                            if self.peek() == Some(b'}') {
-                                self.pos += 1;
-                                return Some(());
-                            }
-                        }
-                        Some(b'}') => {
-                            self.pos += 1;
-                            return Some(());
-                        }
-                        _ => return None,
-                    }
-                }
-            }
-            b'\n' | b'\r' | b'#' | b',' | b']' | b'}' => None,
-            _ => {
-                let start = self.pos;
-                while let Some(b) = self.peek() {
-                    if matches!(b, b'\n' | b'\r' | b'#' | b',' | b']' | b'}') {
-                        break;
-                    }
-                    self.pos += 1;
-                }
-                (self.pos > start).then_some(())
-            }
-        }
-    }
-
-    fn parse_env_inline_table(&mut self, env_keys: &mut BTreeSet<String>) -> Option<()> {
-        self.skip_hws();
-        if self.peek() != Some(b'{') {
-            return None;
-        }
-        self.pos += 1;
-        self.skip_ws_and_comments();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Some(());
-        }
-        loop {
-            self.skip_ws_and_comments();
-            let key = self.parse_dotted_key()?;
-            env_keys.insert(key[0].clone());
-            self.skip_hws();
-            if self.peek() != Some(b'=') {
-                return None;
-            }
-            self.pos += 1;
-            self.skip_value(1)?;
-            self.skip_ws_and_comments();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                    self.skip_ws_and_comments();
-                    if self.peek() == Some(b'}') {
-                        self.pos += 1;
-                        return Some(());
-                    }
-                }
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Some(());
-                }
-                _ => return None,
-            }
-        }
-    }
-    fn parse_include_inline_table(&mut self) -> Option<CargoConfigInclude> {
-        self.skip_hws();
-        if self.peek() != Some(b'{') {
-            return None;
-        }
-        self.pos += 1;
-        self.skip_ws_and_comments();
-        if self.peek() == Some(b'}') {
-            return None;
-        }
-        let mut path: Option<String> = None;
-        let mut optional: Option<bool> = None;
-        loop {
-            self.skip_ws_and_comments();
-            let key = self.parse_dotted_key()?;
-            if key.len() != 1 {
-                return None;
-            }
-            self.skip_hws();
-            if self.peek() != Some(b'=') {
-                return None;
-            }
-            self.pos += 1;
-            match key[0].as_str() {
-                "path" => {
-                    if path.is_some() {
-                        return None;
-                    }
-                    let parsed = self.parse_string()?;
-                    if !is_valid_cargo_include_path(&parsed) {
-                        return None;
-                    }
-                    path = Some(parsed);
-                }
-                "optional" => {
-                    if optional.is_some() {
-                        return None;
-                    }
-                    optional = Some(self.parse_bool()?);
-                }
-                _ => return None,
-            }
-            self.skip_ws_and_comments();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                    self.skip_ws_and_comments();
-                    if self.peek() == Some(b'}') {
-                        self.pos += 1;
-                        break;
-                    }
-                }
-                Some(b'}') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => return None,
-            }
-        }
-        Some(CargoConfigInclude {
-            path: path?,
-            optional: optional.unwrap_or(false),
-        })
-    }
-
-    fn parse_include_value(&mut self, includes: &mut Vec<CargoConfigInclude>) -> Option<()> {
-        self.skip_hws();
-        match self.peek()? {
-            b'"' | b'\'' => {
-                let path = self.parse_string()?;
-                if !is_valid_cargo_include_path(&path) {
-                    return None;
-                }
-                includes.push(CargoConfigInclude {
-                    path,
-                    optional: false,
-                });
-                Some(())
-            }
-            b'{' => {
-                includes.push(self.parse_include_inline_table()?);
-                Some(())
-            }
-            b'[' => {
-                self.pos += 1;
-                loop {
-                    self.skip_ws_and_comments();
-                    if self.peek() == Some(b']') {
-                        self.pos += 1;
-                        return Some(());
-                    }
-                    let entry = match self.peek()? {
-                        b'"' | b'\'' => {
-                            let path = self.parse_string()?;
-                            if !is_valid_cargo_include_path(&path) {
-                                return None;
-                            }
-                            CargoConfigInclude {
-                                path,
-                                optional: false,
-                            }
-                        }
-                        b'{' => self.parse_include_inline_table()?,
-                        _ => return None,
-                    };
-                    includes.push(entry);
-                    self.skip_ws_and_comments();
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b']') => {
-                            self.pos += 1;
-                            return Some(());
-                        }
-                        _ => return None,
-                    }
-                }
-            }
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct CargoConfigInclude {
-    path: String,
-    optional: bool,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct ParsedCargoConfig {
-    env_keys: BTreeSet<String>,
-    includes: Vec<CargoConfigInclude>,
-}
-
-struct PendingIncludeItem {
-    path: Option<String>,
-    optional: Option<bool>,
-}
-
-fn is_valid_cargo_include_path(path: &str) -> bool {
-    !path.is_empty() && !path.contains('\0') && !path.ends_with('/') && !path.ends_with('\\')
-}
-
-fn finish_pending_include(
-    pending: &mut Option<PendingIncludeItem>,
-    includes: &mut Vec<CargoConfigInclude>,
-) -> Option<()> {
-    if let Some(item) = pending.take() {
-        let path = item.path?;
-        if !is_valid_cargo_include_path(&path) {
-            return None;
-        }
-        includes.push(CargoConfigInclude {
-            path,
-            optional: item.optional.unwrap_or(false),
-        });
-    }
-    Some(())
-}
-
-/// Fail-closed TOML `[env]` key and top-level `include` extractor for `.cargo/config(.toml)`
-/// files.
-///
-/// Parses standard `[env]`, `[ env ]`, `["env"]`, `['env']`, `[env.KEY]`, `[[env.KEY]]`,
-/// top-level dotted `env.KEY = ...`, top-level inline table `env = { ... }`, and Cargo's
-/// top-level `include` forms (`include = "..."`, `include = [...]`, `include = { ... }`, and
-/// `[[include]]`) while respecting TOML basic/literal/multiline strings and `#` comments.
-/// Returns `None` (fail closed, refusing leaf replay recording) on any malformed, unclosed,
-/// unrecognized `include`, or deeply nested TOML construct.
-fn parse_cargo_config(text: &str) -> Option<ParsedCargoConfig> {
-    #[derive(Clone, Copy, Eq, PartialEq)]
-    enum Section {
-        Root,
-        EnvTable,
-        EnvSubtable,
-        IncludeArrayItem,
-        Other,
-    }
-
-    #[derive(Clone, Copy, Eq, PartialEq)]
-    enum IncludeDefinitionKind {
-        None,
-        RootValue,
-        ArrayOfTables,
-    }
-
-    let mut scanner = TomlScanner::new(text);
-    let mut section = Section::Root;
-    let mut include_kind = IncludeDefinitionKind::None;
-    let mut pending_include: Option<PendingIncludeItem> = None;
-    let mut env_keys = BTreeSet::new();
-    let mut includes = Vec::new();
-
-    loop {
-        scanner.skip_ws_and_comments();
-        let Some(next) = scanner.peek() else {
-            break;
-        };
-        if next == b'[' {
-            finish_pending_include(&mut pending_include, &mut includes)?;
-            scanner.pos += 1;
-            let is_array = scanner.peek() == Some(b'[');
-            if is_array {
-                scanner.pos += 1;
-            }
-            let path = scanner.parse_dotted_key()?;
-            scanner.skip_hws();
-            if scanner.peek() != Some(b']') {
-                return None;
-            }
-            scanner.pos += 1;
-            if is_array {
-                if scanner.peek() != Some(b']') {
-                    return None;
-                }
-                scanner.pos += 1;
-            }
-            scanner.skip_line_tail()?;
-
-            if !is_array && path.len() == 1 && path[0] == "env" {
-                section = Section::EnvTable;
-            } else if path.len() >= 2 && path[0] == "env" {
-                env_keys.insert(path[1].clone());
-                section = Section::EnvSubtable;
-            } else if is_array && path.len() == 1 && path[0] == "env" {
-                // `[[env]]` is not valid Cargo `[env]` syntax; fail closed.
-                return None;
-            } else if is_array && path.len() == 1 && path[0] == "include" {
-                if include_kind == IncludeDefinitionKind::RootValue {
-                    return None;
-                }
-                include_kind = IncludeDefinitionKind::ArrayOfTables;
-                pending_include = Some(PendingIncludeItem {
-                    path: None,
-                    optional: None,
-                });
-                section = Section::IncludeArrayItem;
-            } else if path[0] == "include" {
-                // `[include]`, `[include.foo]`, or `[[include.foo]]`: fail closed.
-                return None;
-            } else {
-                section = Section::Other;
-            }
-        } else {
-            let path = scanner.parse_dotted_key()?;
-            scanner.skip_hws();
-            if scanner.peek() != Some(b'=') {
-                return None;
-            }
-            scanner.pos += 1;
-
-            match section {
-                Section::EnvTable => {
-                    env_keys.insert(path[0].clone());
-                    scanner.skip_value(0)?;
-                }
-                Section::Root => {
-                    if path.len() == 1 && path[0] == "env" {
-                        scanner.parse_env_inline_table(&mut env_keys)?;
-                    } else if path.len() >= 2 && path[0] == "env" {
-                        env_keys.insert(path[1].clone());
-                        scanner.skip_value(0)?;
-                    } else if path.len() == 1 && path[0] == "include" {
-                        if include_kind != IncludeDefinitionKind::None {
-                            return None;
-                        }
-                        include_kind = IncludeDefinitionKind::RootValue;
-                        scanner.parse_include_value(&mut includes)?;
-                    } else if path.len() >= 2 && path[0] == "include" {
-                        return None;
-                    } else {
-                        scanner.skip_value(0)?;
-                    }
-                }
-                Section::IncludeArrayItem => {
-                    let item = pending_include.as_mut()?;
-                    if path.len() != 1 {
-                        return None;
-                    }
-                    match path[0].as_str() {
-                        "path" => {
-                            if item.path.is_some() {
-                                return None;
-                            }
-                            let parsed = scanner.parse_string()?;
-                            if !is_valid_cargo_include_path(&parsed) {
-                                return None;
-                            }
-                            item.path = Some(parsed);
-                        }
-                        "optional" => {
-                            if item.optional.is_some() {
-                                return None;
-                            }
-                            item.optional = Some(scanner.parse_bool()?);
-                        }
-                        _ => return None,
-                    }
-                }
-                Section::EnvSubtable | Section::Other => {
-                    scanner.skip_value(0)?;
-                }
-            }
-            scanner.skip_line_tail()?;
-        }
-    }
-
-    finish_pending_include(&mut pending_include, &mut includes)?;
-    Some(ParsedCargoConfig { env_keys, includes })
-}
-
-#[cfg(test)]
-fn extract_cargo_config_env_keys(text: &str) -> Option<BTreeSet<String>> {
-    parse_cargo_config(text).map(|cfg| cfg.env_keys)
-}
-
-struct IncludeWalkFrame {
-    stamp_path: PathBuf,
-    cycle_id: PathBuf,
-    depth: usize,
-    next_idx: usize,
-}
-
-/// Canonicalize `path` when it exists, or canonicalize its longest existing ancestor and re-join
-/// trailing path components so absent optional `include` paths (including `../opt.toml`) resolve
-/// to the exact same `PathBuf` before and after creation or deletion.
-fn canonicalize_cargo_config_path(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return crate::util::strip_windows_verbatim_prefix(canon);
-    }
-    let mut tail = Vec::new();
-    let mut cursor = path;
-    while let (Some(name), Some(parent)) = (cursor.file_name(), cursor.parent()) {
-        tail.push(name.to_os_string());
-        cursor = parent;
-        if let Ok(canon_ancestor) = fs::canonicalize(cursor) {
-            let mut out = crate::util::strip_windows_verbatim_prefix(canon_ancestor);
-            for seg in tail.into_iter().rev() {
-                out.push(seg);
-            }
-            return out;
-        }
-    }
-    path.to_path_buf()
-}
-
-/// Resolve a Cargo config `include` path by canonicalizing its parent directory (or longest
-/// existing ancestor) while preserving the final filename so symlinked config files remain
-/// tracked at their link path.
-fn resolve_cargo_config_stamp_path(resolved: &Path) -> PathBuf {
-    if let (Some(name), Some(parent)) = (resolved.file_name(), resolved.parent()) {
-        return canonicalize_cargo_config_path(parent).join(name);
-    }
-    canonicalize_cargo_config_path(resolved)
-}
-
-/// Best-effort iterative traversal of `include` directives from existing root Cargo config files
-/// so `PreBuildInputSnapshot` captures pre-build stamps for recently edited or absent optional
-/// included config files before `cargo rustc` starts.
-fn collect_cargo_config_include_paths_best_effort(
-    root_configs: &BTreeSet<PathBuf>,
-    out: &mut BTreeSet<PathBuf>,
-) {
-    let mut parsed_cache: BTreeMap<PathBuf, Vec<CargoConfigInclude>> = BTreeMap::new();
-    let mut active_set: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut stack: Vec<IncludeWalkFrame> = Vec::new();
-    let mut visits = 0usize;
-
-    for root_cfg in root_configs {
-        if !root_cfg.is_file() {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(root_cfg) else {
-            continue;
-        };
-        let Some(parsed) = parse_cargo_config(&text) else {
-            continue;
-        };
-        if parsed.includes.is_empty() {
-            continue;
-        }
-        let root_cycle_id = canonicalize_cargo_config_path(root_cfg);
-        parsed_cache.insert(root_cycle_id.clone(), parsed.includes);
-        active_set.insert(root_cycle_id.clone());
-        stack.push(IncludeWalkFrame {
-            stamp_path: root_cfg.clone(),
-            cycle_id: root_cycle_id,
-            depth: 0,
-            next_idx: 0,
-        });
-
-        while let Some(top) = stack.last_mut() {
-            let next_inc = parsed_cache
-                .get(&top.cycle_id)
-                .and_then(|list| list.get(top.next_idx))
-                .cloned();
-            let Some(inc) = next_inc else {
-                if let Some(frame) = stack.pop() {
-                    active_set.remove(&frame.cycle_id);
-                }
-                continue;
-            };
-            top.next_idx += 1;
-            let next_depth = top.depth + 1;
-            if next_depth > MAX_CARGO_CONFIG_INCLUDE_DEPTH {
-                continue;
-            }
-            visits += 1;
-            if visits > MAX_CARGO_CONFIG_INCLUDE_VISITS {
-                return;
-            }
-            let Some(base_dir) = top.stamp_path.parent() else {
-                continue;
-            };
-            let resolved = resolve_against_base(Path::new(&inc.path), base_dir);
-            let stamp_path = resolve_cargo_config_stamp_path(&resolved);
-            let cycle_id = canonicalize_cargo_config_path(&stamp_path);
-            if active_set.contains(&cycle_id) {
-                continue;
-            }
-            out.insert(stamp_path.clone());
-            if !stamp_path.is_file() {
-                continue;
-            }
-            if !parsed_cache.contains_key(&cycle_id) {
-                let Ok(text) = fs::read_to_string(&stamp_path) else {
-                    continue;
-                };
-                let Some(parsed) = parse_cargo_config(&text) else {
-                    continue;
-                };
-                parsed_cache.insert(cycle_id.clone(), parsed.includes);
-            }
-            active_set.insert(cycle_id.clone());
-            stack.push(IncludeWalkFrame {
-                stamp_path,
-                cycle_id,
-                depth: next_depth,
-                next_idx: 0,
-            });
-        }
-    }
-}
-
-/// Fail-closed iterative traversal of Cargo config files and all transitive `include` directives.
-///
-/// Stamps every included file (or `Absent` for missing `optional = true` includes) into `stamps`,
-/// collects every `[env]` key across the entire include graph, and fails closed (`None`) on
-/// missing required includes, cycles, depth/visit cap overflows, directories, unreadable files,
-/// mid-build TOCTOU edits, or malformed TOML.
+/// Fail-closed iterative traversal of Cargo config files and all transitive `include` directives
+/// backed by `crate::cargo_config`.
 fn collect_cargo_config_includes_and_env_keys(
     cargo_config_files: &BTreeSet<PathBuf>,
     stamps: &mut BTreeMap<PathBuf, LeafPathStamp>,
     timing: RecordTiming<'_>,
 ) -> Option<BTreeSet<String>> {
-    let mut config_env_keys = BTreeSet::new();
-    let mut parsed_cache: BTreeMap<PathBuf, ParsedCargoConfig> = BTreeMap::new();
-    let mut active_set: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut stack: Vec<IncludeWalkFrame> = Vec::new();
-    let mut visits = 0usize;
-
-    for cfg_path in cargo_config_files {
-        if !matches!(
-            stamps.get(cfg_path).map(|s| &s.kind),
-            Some(LeafStampKind::File { .. })
-        ) {
-            continue;
-        }
-        let root_cycle_id = canonicalize_cargo_config_path(cfg_path);
-        if !parsed_cache.contains_key(&root_cycle_id) {
-            let text = fs::read_to_string(cfg_path).ok()?;
-            let parsed = parse_cargo_config(&text)?;
-            config_env_keys.extend(parsed.env_keys.iter().cloned());
-            parsed_cache.insert(root_cycle_id.clone(), parsed);
-        }
-        active_set.insert(root_cycle_id.clone());
-        stack.push(IncludeWalkFrame {
-            stamp_path: cfg_path.clone(),
-            cycle_id: root_cycle_id,
-            depth: 0,
-            next_idx: 0,
-        });
-
-        while let Some(top) = stack.last_mut() {
-            let next_inc = parsed_cache
-                .get(&top.cycle_id)
-                .and_then(|cfg| cfg.includes.get(top.next_idx))
-                .cloned();
-            let Some(inc) = next_inc else {
-                if let Some(frame) = stack.pop() {
-                    active_set.remove(&frame.cycle_id);
-                }
-                continue;
-            };
-            top.next_idx += 1;
-            let next_depth = top.depth + 1;
-            if next_depth > MAX_CARGO_CONFIG_INCLUDE_DEPTH {
-                return None;
-            }
-            visits += 1;
-            if visits > MAX_CARGO_CONFIG_INCLUDE_VISITS {
-                return None;
-            }
-            let base_dir = top.stamp_path.parent()?;
-            let resolved = resolve_against_base(Path::new(&inc.path), base_dir);
-            let stamp_path = resolve_cargo_config_stamp_path(&resolved);
-            let cycle_id = canonicalize_cargo_config_path(&stamp_path);
-            if active_set.contains(&cycle_id) {
-                return None;
-            }
-
-            if inc.optional {
-                if !stamps.contains_key(&stamp_path) {
-                    let stamp = capture_verified_input_file_or_absent_stamp(
-                        &stamp_path,
-                        timing.pre_build_now,
-                        timing.pre_snapshot,
-                    )?;
-                    stamps.insert(stamp_path.clone(), stamp);
-                }
-                match stamps.get(&stamp_path).map(|s| &s.kind) {
-                    Some(LeafStampKind::Absent) => continue,
-                    Some(LeafStampKind::File { .. }) => {}
-                    _ => return None,
-                }
-            } else if let Some(existing) = stamps.get(&stamp_path) {
-                if !matches!(existing.kind, LeafStampKind::File { .. }) {
-                    return None;
-                }
-            } else {
-                let stamp = capture_verified_input_file_stamp(
-                    &stamp_path,
+    walk_cargo_config_includes_fail_closed(cargo_config_files, |stamp_path, optional| {
+        if optional {
+            if !stamps.contains_key(stamp_path) {
+                let stamp = capture_verified_input_file_or_absent_stamp(
+                    stamp_path,
                     timing.pre_build_now,
                     timing.pre_snapshot,
                 )?;
-                stamps.insert(stamp_path.clone(), stamp);
+                stamps.insert(stamp_path.to_path_buf(), stamp);
             }
-
-            if !parsed_cache.contains_key(&cycle_id) {
-                let text = fs::read_to_string(&stamp_path).ok()?;
-                let parsed = parse_cargo_config(&text)?;
-                config_env_keys.extend(parsed.env_keys.iter().cloned());
-                parsed_cache.insert(cycle_id.clone(), parsed);
+            match stamps.get(stamp_path).map(|s| &s.kind) {
+                Some(LeafStampKind::Absent) => Some(ConfigPresence::Absent),
+                Some(LeafStampKind::File { .. }) => Some(ConfigPresence::File),
+                _ => None,
             }
-            active_set.insert(cycle_id.clone());
-            stack.push(IncludeWalkFrame {
+        } else if let Some(existing) = stamps.get(stamp_path) {
+            matches!(existing.kind, LeafStampKind::File { .. }).then_some(ConfigPresence::File)
+        } else {
+            let stamp = capture_verified_input_file_stamp(
                 stamp_path,
-                cycle_id,
-                depth: next_depth,
-                next_idx: 0,
-            });
+                timing.pre_build_now,
+                timing.pre_snapshot,
+            )?;
+            stamps.insert(stamp_path.to_path_buf(), stamp);
+            Some(ConfigPresence::File)
         }
-    }
+    })
+}
 
-    Some(config_env_keys)
+#[cfg(test)]
+fn extract_cargo_config_env_keys(text: &str) -> Option<BTreeSet<String>> {
+    crate::cargo_config::parse_cargo_config(text).map(|cfg| cfg.env_keys)
 }
 
 fn collect_manifest_stamps(
     leaf_manifest: &Path,
     leaf_crate_dir: &Path,
+    nested_pkg_dirs: &[PathBuf],
     workspace_root: &Path,
-    cwd: &Path,
+    cwds: &[&Path],
     dep_files: &[PathBuf],
     timing: RecordTiming<'_>,
 ) -> Option<(Vec<LeafPathStamp>, BTreeSet<String>)> {
@@ -3279,7 +2691,7 @@ fn collect_manifest_stamps(
     let mut cargo_config_files: BTreeSet<PathBuf> = BTreeSet::new();
 
     let leaf_manifest_canon = canonicalize_clean(leaf_manifest);
-    required_files.insert(leaf_manifest_canon);
+    required_files.insert(leaf_manifest_canon.clone());
     // Track absence of leaf `build.rs` so adding one invalidates immediately.
     optional_files.insert(leaf_crate_dir.join("build.rs"));
 
@@ -3292,18 +2704,15 @@ fn collect_manifest_stamps(
     }
     optional_files.insert(ws_canon.join("Cargo.lock"));
 
-    collect_cargo_config_candidate_paths(
-        leaf_crate_dir,
-        &ws_canon,
-        Some(cwd),
-        &mut cargo_config_files,
-    );
-    optional_files.extend(cargo_config_files.iter().cloned());
+    collect_cargo_config_candidate_paths(leaf_crate_dir, &ws_canon, cwds, &mut cargo_config_files);
 
-    // Track non-leaf local path dependency manifests & build scripts as manifest stamps.
+    // Track non-leaf local path dependency manifests & build scripts (including nested packages
+    // located strictly inside `leaf_crate_dir`) as manifest stamps.
     for dep in dep_files {
         let canon = canonicalize_clean(dep);
-        if canon.starts_with(leaf_crate_dir) {
+        if canon == leaf_manifest_canon
+            || is_leaf_owned_under_crate_dir(&canon, leaf_crate_dir, nested_pkg_dirs)
+        {
             continue;
         }
         let name = canon.file_name().and_then(|n| n.to_str());
@@ -3420,11 +2829,16 @@ fn extract_rustc_input_src_path(
 ///
 /// Fails closed against overlapping any non-leaf path-dependency crate's `src/` directory,
 /// `manifest_dir`, `manifest_paths`, or `target_dir`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "external leaf source scope resolver threading argv, cwd, dep-info, crate/nested dirs, target dir, and manifests"
+)]
 fn resolve_external_leaf_src_scope(
     argv: &[String],
     cwd: &Path,
     dep_info_paths: &[PathBuf],
     leaf_crate_dir: &Path,
+    nested_pkg_dirs: &[PathBuf],
     target_dir_canon: &Path,
     dep_files: &[PathBuf],
     manifest_paths: &BTreeSet<PathBuf>,
@@ -3433,6 +2847,7 @@ fn resolve_external_leaf_src_scope(
         return (None, None);
     };
     if src_root.starts_with(leaf_crate_dir)
+        || is_in_nested_pkg_dirs(&src_root, nested_pkg_dirs)
         || src_root.starts_with(target_dir_canon)
         || manifest_paths.contains(&src_root)
     {
@@ -3441,11 +2856,17 @@ fn resolve_external_leaf_src_scope(
 
     // Collect non-leaf dependency package directories and their `src/` trees so we never treat a
     // non-leaf dependency crate's own source files as leaf-owned.
-    let mut non_leaf_pkg_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut non_leaf_pkg_dirs: BTreeSet<PathBuf> = nested_pkg_dirs.iter().cloned().collect();
     let mut non_leaf_src_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for nested in nested_pkg_dirs {
+        let src_dir = nested.join("src");
+        if src_dir.is_dir() {
+            non_leaf_src_dirs.insert(src_dir);
+        }
+    }
     for dep in dep_files {
         let canon = canonicalize_clean(dep);
-        if canon.starts_with(leaf_crate_dir) {
+        if is_leaf_owned_under_crate_dir(&canon, leaf_crate_dir, nested_pkg_dirs) {
             continue;
         }
         if canon.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml") {
@@ -3491,12 +2912,16 @@ fn resolve_external_leaf_src_scope(
 #[derive(Clone, Copy)]
 struct LeafSrcScope<'a> {
     crate_dir: &'a Path,
+    nested_pkg_dirs: &'a [PathBuf],
     extra_src_root: Option<&'a Path>,
     extra_src_dir: Option<&'a Path>,
 }
 
 impl LeafSrcScope<'_> {
     fn owns(&self, canon: &Path) -> bool {
+        if is_in_nested_pkg_dirs(canon, self.nested_pkg_dirs) {
+            return false;
+        }
         canon.starts_with(self.crate_dir)
             || self.extra_src_root.is_some_and(|root| canon == root)
             || self.extra_src_dir.is_some_and(|dir| canon.starts_with(dir))
@@ -3977,6 +3402,9 @@ fn hard_link_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cargo_config::{
+        parse_cargo_config, CargoConfigInclude, MAX_CARGO_CONFIG_INCLUDE_DEPTH,
+    };
     use crate::cli::{
         CargoSelection, DiscoverChunks, EcmaTarget, MessageFormat, OutputFormat, PanicFmt,
         PanicMode, RuntimeDelivery,
@@ -4060,7 +3488,7 @@ mod tests {
                 readme: None,
                 edition: "2021".to_owned(),
                 manifest_path: leaf_dir.join("Cargo.toml"),
-                manifest_dir: leaf_dir,
+                manifest_dir: leaf_dir.clone(),
                 has_build_script,
             },
             target: SelectedTarget::Lib {
@@ -4099,6 +3527,7 @@ mod tests {
                 shared_dir.join("src"),
                 shared_dir.join("src").join("lib.rs"),
             ],
+            workspace_package_dirs: vec![leaf_dir.clone(), shared_dir],
         };
 
         let toolchain = ToolchainInfo {
@@ -4125,21 +3554,38 @@ mod tests {
     ) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
 
+        let raw_name = raw_output.file_name().unwrap().to_str().unwrap();
+        let dep_name = dep_info.file_name().unwrap().to_str().unwrap();
+        let default_out_dir = raw_output.parent().unwrap();
         let script = dir.join("mock-rustc.sh");
         let body = format!(
             "#!/bin/sh\n\
              printf 'ran:%s\\n' \"$*\" >> '{}'\n\
+             OUT_DIR='{}'\n\
+             PREV=''\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$PREV\" = \"--out-dir\" ]; then\n\
+                 OUT_DIR=\"$arg\"\n\
+                 PREV=''\n\
+                 continue\n\
+               fi\n\
+               case \"$arg\" in\n\
+                 --out-dir) PREV=\"--out-dir\" ;;\n\
+                 --out-dir=*) OUT_DIR=\"${{arg#--out-dir=}}\" ;;\n\
+               esac\n\
+             done\n\
              if [ \"${{MOCK_RUSTC_FAIL:-0}}\" = \"1\" ]; then\n\
                echo 'error[E0308]: mismatched types' >&2\n\
                exit 1\n\
              fi\n\
-             printf 'export const compiled = %s;\\n' \"${{MOCK_RUSTC_TAG:-ok}}\" > '{}'\n\
+             printf 'export const compiled = %s;\\n' \"${{MOCK_RUSTC_TAG:-ok}}\" > \"$OUT_DIR/{raw_name}\"\n\
              if [ -n \"${{MOCK_EXTRA_DEP:-}}\" ]; then\n\
-               printf '%s: %s %s\\n' '{}' 'crates/app/src/lib.rs' \"$MOCK_EXTRA_DEP\" > '{}'\n\
+               printf '%s: %s %s\\n' \"$OUT_DIR/{dep_name}\" 'crates/app/src/lib.rs' \"$MOCK_EXTRA_DEP\" > \"$OUT_DIR/{dep_name}\"\n\
+             else\n\
+               cp '{}' \"$OUT_DIR/{dep_name}\"\n\
              fi\n",
             log.display(),
-            raw_output.display(),
-            dep_info.display(),
+            default_out_dir.display(),
             dep_info.display(),
         );
         fs::write(&script, body).unwrap();
@@ -4187,7 +3633,7 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
     }
 
     #[test]
-    fn rewrites_argv_stripping_json_diagnostic_flags_for_direct_rustc() {
+    fn rewrites_argv_stripping_json_diagnostic_flags_and_isolating_outputs_for_direct_rustc() {
         let argv: Vec<String> = [
             "--crate-name",
             "app",
@@ -4198,14 +3644,57 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             "json",
             "--json",
             "artifacts",
+            "--out-dir",
+            "/cargo/target/debug/deps",
+            "--emit=dep-info=/cargo/target/debug/deps/app.d,link",
+            "-C",
+            "incremental=/cargo/target/debug/incremental",
             "src/lib.rs",
         ]
         .into_iter()
         .map(str::to_owned)
         .collect();
+        let iso_out = Path::new("/iso/out");
+        let iso_raw = Path::new("/iso/out/app");
+        let iso_dep = Path::new("/iso/out/app.d");
+        let iso_inc = Path::new("/iso/inc");
         assert_eq!(
-            rewrite_argv_for_direct_rustc(&argv),
-            vec!["--crate-name", "app", "src/lib.rs", "--error-format=human"]
+            rewrite_argv_for_direct_rustc_isolated(&argv, iso_out, iso_raw, iso_dep, iso_inc),
+            Some(vec![
+                "--crate-name".to_owned(),
+                "app".to_owned(),
+                "--out-dir".to_owned(),
+                "/iso/out".to_owned(),
+                "--emit=dep-info=/iso/out/app.d,link".to_owned(),
+                "-C".to_owned(),
+                "incremental=/iso/inc".to_owned(),
+                "src/lib.rs".to_owned(),
+                "--error-format=human".to_owned(),
+            ])
+        );
+
+        // Fails closed when neither `--out-dir` nor `-o` is present.
+        let no_out = vec!["--crate-name".to_owned(), "app".to_owned()];
+        assert_eq!(
+            rewrite_argv_for_direct_rustc_isolated(&no_out, iso_out, iso_raw, iso_dep, iso_inc),
+            None
+        );
+
+        // Fails closed on explicit `--emit=link=<path>` that could overwrite Cargo outputs.
+        let explicit_link = vec![
+            "--out-dir".to_owned(),
+            "/cargo/out".to_owned(),
+            "--emit=dep-info,link=/cargo/target/app.wasm".to_owned(),
+        ];
+        assert_eq!(
+            rewrite_argv_for_direct_rustc_isolated(
+                &explicit_link,
+                iso_out,
+                iso_raw,
+                iso_dep,
+                iso_inc
+            ),
+            None
         );
     }
 
@@ -4234,6 +3723,7 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
         capture_path: PathBuf,
     }
 
+    #[cfg(unix)]
     fn settle_file_mtime(path: &Path) {
         let settled = SystemTime::now() - RACY_MTIME_WINDOW - Duration::from_secs(2);
         fs::OpenOptions::new()
@@ -4316,12 +3806,13 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             cargo: &fx.cargo,
             toolchain: &fx.toolchain,
             target_dir: &fx.ctx.target_directory,
+            invocation_cwd: &fx.ctx.workspace_root,
             build_fp: "buildfp-1",
             link_fp: "linkfp-1",
             react_report: false,
             verbose: false,
         };
-        let (key, plan_path) = compute_plan_key_and_path(&id);
+        let (key, plan_path) = compute_plan_key_and_path(&id).expect("compute plan key");
 
         // 1. Record succeeds cleanly (even inside the 2s racy window, via racy sha256!).
         let t0 = SystemTime::now();
@@ -4345,7 +3836,8 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             "unchanged replay should skip invoking rustc completely"
         );
 
-        // 3. Changing `# env-dep:APP_MODE` triggers direct rustc replay (never serves stale!).
+        // 3. Changing `# env-dep:APP_MODE` triggers direct rustc replay (never serves stale!)
+        //    and writes into isolated replay outputs without overwriting Cargo's `uplifted`!
         live_env.insert("APP_MODE".to_owned(), "prod".to_owned());
         live_env.insert("MOCK_RUSTC_TAG".to_owned(), "env_changed".to_owned());
         let env_hit = try_replay_at(
@@ -4356,16 +3848,32 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             SystemTime::now(),
             Some(&live_env),
         );
-        assert!(matches!(env_hit, LeafReplayOutcome::Hit { .. }));
-        assert!(fs::read_to_string(&fx.uplifted)
+        let LeafReplayOutcome::Hit {
+            artifact_path: env_artifact,
+            raw_output_path: env_raw,
+        } = env_hit
+        else {
+            panic!("expected Hit on env_changed replay, got {env_hit:?}");
+        };
+        assert_ne!(env_artifact, fx.uplifted);
+        assert!(fs::read_to_string(&env_artifact)
             .unwrap()
             .contains("env_changed"));
+        assert!(fs::read_to_string(&env_raw)
+            .unwrap()
+            .contains("env_changed"));
+        assert!(
+            fs::read_to_string(&fx.uplifted)
+                .unwrap()
+                .contains("return 1"),
+            "direct replay must never overwrite Cargo's uplifted artifact"
+        );
         assert_eq!(fs::read_to_string(&fx.log).unwrap().lines().count(), 1);
         assert!(fs::read_to_string(&fx.log)
             .unwrap()
             .contains("--error-format=human"));
 
-        // 4. Editing leaf `src/lib.rs` triggers direct rustc replay and updates uplifted artifact.
+        // 4. Editing leaf `src/lib.rs` triggers direct rustc replay and updates isolated artifact.
         fs::write(
             fx.ctx.package.manifest_dir.join("src").join("lib.rs"),
             "pub fn answer() -> i32 { 42 }\n",
@@ -4380,10 +3888,22 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             SystemTime::now(),
             Some(&live_env),
         );
-        assert!(matches!(leaf_hit, LeafReplayOutcome::Hit { .. }));
-        assert!(fs::read_to_string(&fx.uplifted)
+        let LeafReplayOutcome::Hit {
+            artifact_path: leaf_artifact,
+            ..
+        } = leaf_hit
+        else {
+            panic!("expected Hit on leaf_edit replay, got {leaf_hit:?}");
+        };
+        assert!(fs::read_to_string(&leaf_artifact)
             .unwrap()
             .contains("leaf_edit"));
+        assert!(
+            fs::read_to_string(&fx.uplifted)
+                .unwrap()
+                .contains("return 1"),
+            "direct replay must leave Cargo's uplifted artifact untouched"
+        );
         assert_eq!(fs::read_to_string(&fx.log).unwrap().lines().count(), 2);
 
         // 5. Real compile error from direct rustc returns CompileFailed (not Miss!).
@@ -4455,12 +3975,13 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             cargo: &fx.cargo,
             toolchain: &fx.toolchain,
             target_dir: &fx.ctx.target_directory,
+            invocation_cwd: &fx.ctx.workspace_root,
             build_fp: "buildfp-1",
             link_fp: "linkfp-1",
             react_report: false,
             verbose: false,
         };
-        let (key, plan_path) = compute_plan_key_and_path(&id);
+        let (key, plan_path) = compute_plan_key_and_path(&id).expect("compute plan key");
         let live_env = BTreeMap::from([("APP_MODE".to_owned(), "dev".to_owned())]);
 
         let re_record = || {
@@ -4632,12 +4153,14 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             cargo: &cargo,
             toolchain: &toolchain,
             target_dir: &ctx.target_directory,
+            invocation_cwd: &ctx.workspace_root,
             build_fp: "b1",
             link_fp: "l1",
             react_report: false,
             verbose: false,
         };
-        let (key, plan_path) = compute_plan_key_and_path(&id_with_build_rs);
+        let (key, plan_path) =
+            compute_plan_key_and_path(&id_with_build_rs).expect("compute plan key");
 
         // 1. Refuses when `has_build_script == true`.
         assert!(!record_leaf_plan_at(
@@ -4658,6 +4181,7 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             cargo: &cargo,
             toolchain: &toolchain,
             target_dir: &ctx.target_directory,
+            invocation_cwd: &ctx.workspace_root,
             build_fp: "b1",
             link_fp: "l1",
             react_report: false,
@@ -4778,12 +4302,13 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             cargo: &cargo,
             toolchain: &toolchain,
             target_dir: &ctx.target_directory,
+            invocation_cwd: &ctx.workspace_root,
             build_fp: "real-b1",
             link_fp: "real-l1",
             react_report: false,
             verbose: false,
         };
-        let (key, plan_path) = compute_plan_key_and_path(&id);
+        let (key, plan_path) = compute_plan_key_and_path(&id).expect("compute plan key");
         assert!(record_leaf_plan_at(
             &id,
             &key,
@@ -4797,15 +4322,28 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
         // Edit leaf source and replay directly through real `rustc` (zero Cargo!).
         fs::write(&src_rs, "fn main() { println!(\"v2-replayed\"); }\n").unwrap();
         let outcome = try_replay_at(&id, &key, &plan_path, None, SystemTime::now(), None);
-        assert!(
-            matches!(outcome, LeafReplayOutcome::Hit { .. }),
-            "expected direct rustc replay hit, got {outcome:?}"
-        );
+        let LeafReplayOutcome::Hit {
+            artifact_path: replayed_bin,
+            ..
+        } = outcome
+        else {
+            panic!("expected direct rustc replay hit, got {outcome:?}");
+        };
 
-        let out_v2 = Command::new(&uplifted).output().expect("run v2 binary");
+        let out_v2 = Command::new(&replayed_bin)
+            .output()
+            .expect("run v2 replayed binary");
         assert_eq!(
             String::from_utf8_lossy(&out_v2.stdout).trim(),
             "v2-replayed"
+        );
+        // Cargo's original uplifted binary MUST remain untouched (`v1`).
+        let out_cargo_still_v1 = Command::new(&uplifted)
+            .output()
+            .expect("run untouched cargo binary");
+        assert_eq!(
+            String::from_utf8_lossy(&out_cargo_still_v1.stdout).trim(),
+            "v1"
         );
     }
 
@@ -4888,6 +4426,8 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
                 "marked".to_owned(),
                 "--extern".to_owned(),
                 format!("browser_workloads={}", shared_rlib.display()),
+                "--out-dir".to_owned(),
+                deps_dir.display().to_string(),
                 "../../entries/marked.rs".to_owned(),
             ],
             env: BTreeMap::new(),
@@ -4903,12 +4443,13 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             cargo: &cargo,
             toolchain: &toolchain,
             target_dir: &ctx.target_directory,
+            invocation_cwd: &ctx.workspace_root,
             build_fp: "b1",
             link_fp: "l1",
             react_report: false,
             verbose: false,
         };
-        let (key, plan_path) = compute_plan_key_and_path(&id);
+        let (key, plan_path) = compute_plan_key_and_path(&id).expect("compute plan key");
         let t0 = SystemTime::now();
         assert!(record_leaf_plan_at(
             &id,
@@ -5031,12 +4572,13 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             cargo: &fx.cargo,
             toolchain: &fx.toolchain,
             target_dir: &fx.ctx.target_directory,
+            invocation_cwd: &fx.ctx.workspace_root,
             build_fp: "buildfp-1",
             link_fp: "linkfp-1",
             react_report: false,
             verbose: false,
         };
-        let (key, plan_path) = compute_plan_key_and_path(&id);
+        let (key, plan_path) = compute_plan_key_and_path(&id).expect("compute plan key");
         let mut live_env = BTreeMap::from([
             ("APP_MODE".to_owned(), "dev".to_owned()),
             ("SHARED_FEATURE".to_owned(), "alpha".to_owned()),
@@ -5201,12 +4743,13 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             cargo: &cargo,
             toolchain: &toolchain,
             target_dir: &ctx.target_directory,
+            invocation_cwd: &ctx.workspace_root,
             build_fp: "b1",
             link_fp: "l1",
             react_report: false,
             verbose: false,
         };
-        let (key, plan_path) = compute_plan_key_and_path(&id);
+        let (key, plan_path) = compute_plan_key_and_path(&id).expect("compute plan key");
 
         // Baseline without build.rs in local path dep records cleanly.
         assert!(record_leaf_plan_at(
@@ -5273,12 +4816,13 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             cargo: &fx.cargo,
             toolchain: &fx.toolchain,
             target_dir: &fx.ctx.target_directory,
+            invocation_cwd: &fx.ctx.workspace_root,
             build_fp: "buildfp-1",
             link_fp: "linkfp-1",
             react_report: false,
             verbose: false,
         };
-        let (key, plan_path) = compute_plan_key_and_path(&id);
+        let (key, plan_path) = compute_plan_key_and_path(&id).expect("compute plan key");
         let lib_rs = fx.ctx.package.manifest_dir.join("src").join("lib.rs");
 
         // 1. Seed a valid cached plan first so we can verify mid-build saves delete stale plans.
@@ -5369,21 +4913,27 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             .join("debug")
             .join("deps")
             .join("app-aaaa");
-        let dep_info = raw_output.parent().unwrap().join("app-aaaa.d");
 
         // Custom mock rustc that writes stale v2 JS while mutating `src/lib.rs` to v3 mid-compile.
         let racy_rustc = fx.root.join("racy-mock-rustc.sh");
         let script = format!(
             "#!/bin/sh\n\
+             OUT_DIR='{}'\n\
+             PREV=''\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$PREV\" = \"--out-dir\" ]; then OUT_DIR=\"$arg\"; PREV=''; continue; fi\n\
+               case \"$arg\" in\n\
+                 --out-dir) PREV=\"--out-dir\" ;;\n\
+                 --out-dir=*) OUT_DIR=\"${{arg#--out-dir=}}\" ;;\n\
+               esac\n\
+             done\n\
              sleep 0.02\n\
              printf 'pub fn answer() -> i32 {{ 3 }}\\n' > '{}'\n\
-             printf 'export const compiled = stale_v2;\\n' > '{}'\n\
-             printf '%s: crates/app/src/lib.rs {}\\n\\n# env-dep:APP_MODE=dev\\n' '{}' > '{}'\n",
+             printf 'export const compiled = stale_v2;\\n' > \"$OUT_DIR/app-aaaa\"\n\
+             printf '%s: crates/app/src/lib.rs {}\\n\\n# env-dep:APP_MODE=dev\\n' \"$OUT_DIR/app-aaaa.d\" > \"$OUT_DIR/app-aaaa.d\"\n",
+            raw_output.parent().unwrap().display(),
             lib_rs.display(),
-            raw_output.display(),
             fx.outside_inc.display(),
-            dep_info.display(),
-            dep_info.display(),
         );
         fs::write(&racy_rustc, script).unwrap();
         fs::set_permissions(&racy_rustc, fs::Permissions::from_mode(0o755)).unwrap();
@@ -5399,12 +4949,13 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             cargo: &fx.cargo,
             toolchain: &fx.toolchain,
             target_dir: &fx.ctx.target_directory,
+            invocation_cwd: &fx.ctx.workspace_root,
             build_fp: "buildfp-1",
             link_fp: "linkfp-1",
             react_report: false,
             verbose: false,
         };
-        let (key, plan_path) = compute_plan_key_and_path(&id);
+        let (key, plan_path) = compute_plan_key_and_path(&id).expect("compute plan key");
         let live_env = BTreeMap::from([("APP_MODE".to_owned(), "dev".to_owned())]);
 
         assert!(record_leaf_plan_at(
@@ -5474,16 +5025,23 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             .join("app-aaaa");
         let dep_info = raw_output.parent().unwrap().join("app-aaaa.d");
 
-        // Mock rustc echoes API_BASE and FORCED_KEY into the output JS.
+        // Mock rustc echoes API_BASE and FORCED_KEY into the isolated output JS.
         let env_rustc = fx.root.join("env-mock-rustc.sh");
         let script = format!(
             "#!/bin/sh\n\
-             printf 'export const env = \"%s|%s\";\\n' \"${{API_BASE:-UNSET}}\" \"${{FORCED_KEY:-UNSET}}\" > '{}'\n\
-             printf '%s: crates/app/src/lib.rs {}\\n\\n# env-dep:APP_MODE=dev\\n# env-dep:API_BASE=%s\\n# env-dep:FORCED_KEY=%s\\n' '{}' \"${{API_BASE:-}}\" \"${{FORCED_KEY:-}}\" > '{}'\n",
-            raw_output.display(),
+             OUT_DIR='{}'\n\
+             PREV=''\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$PREV\" = \"--out-dir\" ]; then OUT_DIR=\"$arg\"; PREV=''; continue; fi\n\
+               case \"$arg\" in\n\
+                 --out-dir) PREV=\"--out-dir\" ;;\n\
+                 --out-dir=*) OUT_DIR=\"${{arg#--out-dir=}}\" ;;\n\
+               esac\n\
+             done\n\
+             printf 'export const env = \"%s|%s\";\\n' \"${{API_BASE:-UNSET}}\" \"${{FORCED_KEY:-UNSET}}\" > \"$OUT_DIR/app-aaaa\"\n\
+             printf '%s: crates/app/src/lib.rs {}\\n\\n# env-dep:APP_MODE=dev\\n# env-dep:API_BASE=%s\\n# env-dep:FORCED_KEY=%s\\n' \"$OUT_DIR/app-aaaa.d\" \"${{API_BASE:-}}\" \"${{FORCED_KEY:-}}\" > \"$OUT_DIR/app-aaaa.d\"\n",
+            raw_output.parent().unwrap().display(),
             fx.outside_inc.display(),
-            dep_info.display(),
-            dep_info.display(),
         );
         fs::write(&env_rustc, script).unwrap();
         fs::set_permissions(&env_rustc, fs::Permissions::from_mode(0o755)).unwrap();
@@ -5549,12 +5107,13 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             cargo: &fx.cargo,
             toolchain: &fx.toolchain,
             target_dir: &fx.ctx.target_directory,
+            invocation_cwd: &fx.ctx.workspace_root,
             build_fp: "buildfp-1",
             link_fp: "linkfp-1",
             react_report: false,
             verbose: false,
         };
-        let (key, plan_path) = compute_plan_key_and_path(&id);
+        let (key, plan_path) = compute_plan_key_and_path(&id).expect("compute plan key");
 
         let mut live_env = BTreeMap::from([
             ("APP_MODE".to_owned(), "dev".to_owned()),
@@ -5605,9 +5164,15 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             SystemTime::now(),
             Some(&live_env),
         );
-        assert!(matches!(hit, LeafReplayOutcome::Hit { .. }));
+        let LeafReplayOutcome::Hit {
+            artifact_path: cfg_artifact,
+            ..
+        } = hit
+        else {
+            panic!("expected Hit on config env replay, got {hit:?}");
+        };
         assert_eq!(
-            fs::read_to_string(&fx.uplifted).unwrap().trim(),
+            fs::read_to_string(&cfg_artifact).unwrap().trim(),
             "export const env = \"https://cfg.example|forced_v1\";"
         );
 
@@ -5726,12 +5291,13 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             cargo: &fx.cargo,
             toolchain: &fx.toolchain,
             target_dir: &fx.ctx.target_directory,
+            invocation_cwd: &fx.ctx.workspace_root,
             build_fp: "buildfp-1",
             link_fp: "linkfp-1",
             react_report: false,
             verbose: false,
         };
-        let (key, plan_path) = compute_plan_key_and_path(&id);
+        let (key, plan_path) = compute_plan_key_and_path(&id).expect("compute plan key");
         let t0 = SystemTime::now();
         assert!(record_leaf_plan_at(
             &id,
@@ -5785,6 +5351,7 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
                 cargo: &cargo,
                 toolchain: &toolchain,
                 target_dir: &ctx.target_directory,
+                invocation_cwd: &ctx.workspace_root,
                 build_fp: "b1",
                 link_fp: "l1",
                 react_report: false,
@@ -5806,6 +5373,7 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
                 cargo: &cargo,
                 toolchain: &toolchain,
                 target_dir: &ctx.target_directory,
+                invocation_cwd: &ctx.workspace_root,
                 build_fp: "b1",
                 link_fp: "l1",
                 react_report: false,
@@ -5834,6 +5402,7 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
                 cargo: &cargo,
                 toolchain: &toolchain,
                 target_dir: &ctx.target_directory,
+                invocation_cwd: &ctx.workspace_root,
                 build_fp: "b1",
                 link_fp: "l1",
                 react_report: false,
@@ -5858,6 +5427,7 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
                 cargo: &cargo,
                 toolchain: &bad_tc,
                 target_dir: &ctx.target_directory,
+                invocation_cwd: &ctx.workspace_root,
                 build_fp: "b1",
                 link_fp: "l1",
                 react_report: false,
@@ -5873,6 +5443,7 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             cargo: &cargo,
             toolchain: &toolchain,
             target_dir: &ctx.target_directory,
+            invocation_cwd: &ctx.workspace_root,
             build_fp: "b1",
             link_fp: "l1",
             react_report: false,
@@ -5909,7 +5480,7 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
 
         // 3. A `try_replay_at` Miss locks the target-profile dir and drops `.cargo-lock` before
         //    returning so Cargo fallback cannot deadlock.
-        let (key, plan_path) = compute_plan_key_and_path(&id);
+        let (key, plan_path) = compute_plan_key_and_path(&id).expect("compute plan key");
         fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
         fs::write(&plan_path, b"corrupt-plan-triggers-miss").unwrap();
 
@@ -6148,12 +5719,13 @@ optional = false
             cargo: &cargo,
             toolchain: &toolchain,
             target_dir: &ctx.target_directory,
+            invocation_cwd: &ctx.workspace_root,
             build_fp: "b1",
             link_fp: "l1",
             react_report: false,
             verbose: false,
         };
-        let (key, plan_path) = compute_plan_key_and_path(&id);
+        let (key, plan_path) = compute_plan_key_and_path(&id).expect("compute plan key");
         let cargo_dir = root.join(".cargo");
         fs::create_dir_all(&cargo_dir).unwrap();
         let root_cfg = cargo_dir.join("config.toml");
@@ -6377,12 +5949,13 @@ optional = false
             cargo: &fx.cargo,
             toolchain: &fx.toolchain,
             target_dir: &fx.ctx.target_directory,
+            invocation_cwd: &fx.ctx.workspace_root,
             build_fp: "buildfp-1",
             link_fp: "linkfp-1",
             react_report: false,
             verbose: false,
         };
-        let (key, plan_path) = compute_plan_key_and_path(&id);
+        let (key, plan_path) = compute_plan_key_and_path(&id).expect("compute plan key");
 
         // Build 1: outer shell shadows `SHADOWED_INC`, so Cargo did NOT inject it in capture.
         // Recording immediately after writing files succeeds because PreBuildInputSnapshot walks
@@ -6571,6 +6144,7 @@ force = true
         assert!(extract_cargo_config_env_keys("[[env]]\nFOO = \"bar\"\n").is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn shadowed_cargo_config_env_key_invalidates_replay_when_outer_shell_unsets_it() {
         let fx = setup_mock_replay_fixture("shadowed-cfg-env");
@@ -6588,12 +6162,13 @@ force = true
             cargo: &cargo,
             toolchain: &fx.toolchain,
             target_dir: &fx.ctx.target_directory,
+            invocation_cwd: &fx.ctx.workspace_root,
             build_fp: "buildfp-1",
             link_fp: "linkfp-1",
             react_report: false,
             verbose: false,
         };
-        let (key, plan_path) = compute_plan_key_and_path(&id);
+        let (key, plan_path) = compute_plan_key_and_path(&id).expect("compute plan key");
         let settled_now = SystemTime::now() + RACY_MTIME_WINDOW + Duration::from_secs(2);
 
         // Build 1: outer shell shadows `CFG_DEFAULT="from_shell"`, so Cargo does NOT inject it
@@ -6663,5 +6238,743 @@ force = true
         let settled_now = mtime + RACY_MTIME_WINDOW + Duration::from_secs(1);
         assert!(capture_verified_input_file_stamp(&file, settled_now, None).is_some());
         assert!(capture_verified_input_dir_stamp(guard.path(), settled_now, None).is_some());
+    }
+
+    #[test]
+    fn infer_profile_name_supports_legacy_deps_and_cargo_1_102_build_layout() {
+        let legacy_debug = PathBuf::from("target")
+            .join("wasm32-unknown-unknown")
+            .join("debug")
+            .join("deps");
+        assert_eq!(
+            infer_profile_name_from_out_dir(Some(&legacy_debug), false),
+            "debug"
+        );
+        let legacy_release = PathBuf::from("target")
+            .join("mires32-unwind")
+            .join("release")
+            .join("deps");
+        assert_eq!(
+            infer_profile_name_from_out_dir(Some(&legacy_release), true),
+            "release"
+        );
+        let per_unit_custom = PathBuf::from("target")
+            .join("wasm32-unknown-unknown")
+            .join("release-fast")
+            .join("build")
+            .join("app")
+            .join("9489c8813d4652d0")
+            .join("out");
+        assert_eq!(
+            infer_profile_name_from_out_dir(Some(&per_unit_custom), true),
+            "release-fast"
+        );
+        let per_unit_debug = PathBuf::from("target")
+            .join("wasm32-unknown-unknown")
+            .join("debug")
+            .join("build")
+            .join("app")
+            .join("1111222233334444")
+            .join("out");
+        assert_eq!(
+            infer_profile_name_from_out_dir(Some(&per_unit_debug), false),
+            "debug"
+        );
+        assert_eq!(infer_profile_name_from_out_dir(None, false), "debug");
+        assert_eq!(infer_profile_name_from_out_dir(None, true), "release");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_1_102_per_unit_build_layout_records_hits_replays_and_invalidates_host_proc_macro() {
+        let guard =
+            TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-1-102-layout").unwrap();
+        let root = guard.path();
+        let leaf_dir = root.join("crates").join("app");
+        let facade_dir = root.join("crates").join("facade");
+        let macro_dir = root.join("crates").join("my-macro");
+        let abi_dir = root.join("crates").join("macro-abi");
+        let target_dir = root.join("target");
+
+        // Fresh Cargo 1.102+ per-unit `build/<pkg>/<unit-hash>/out/` layout with ZERO `deps/` dirs!
+        let app_out = target_dir
+            .join("wasm32-unknown-unknown")
+            .join("debug")
+            .join("build")
+            .join("app")
+            .join("aaaa1111bbbb2222")
+            .join("out");
+        let facade_out = target_dir
+            .join("wasm32-unknown-unknown")
+            .join("debug")
+            .join("build")
+            .join("facade")
+            .join("cccc3333dddd4444")
+            .join("out");
+        let macro_out = target_dir
+            .join("debug")
+            .join("build")
+            .join("my-macro")
+            .join("eeee5555ffff6666")
+            .join("out");
+        let abi_out = target_dir
+            .join("debug")
+            .join("build")
+            .join("macro-abi")
+            .join("7777888899990000")
+            .join("out");
+        for dir in [
+            leaf_dir.join("src"),
+            facade_dir.join("src"),
+            macro_dir.join("src"),
+            abi_dir.join("src"),
+            app_out.clone(),
+            facade_out.clone(),
+            macro_out.clone(),
+            abi_out.clone(),
+        ] {
+            fs::create_dir_all(&dir).unwrap();
+        }
+        assert!(!target_dir.join("debug").join("deps").exists());
+        assert!(!target_dir
+            .join("wasm32-unknown-unknown")
+            .join("debug")
+            .join("deps")
+            .exists());
+
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/app\", \"crates/facade\", \"crates/my-macro\", \"crates/macro-abi\"]\n",
+        )
+        .unwrap();
+        fs::write(root.join("Cargo.lock"), "# lock\n").unwrap();
+        fs::write(
+            leaf_dir.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            leaf_dir.join("src").join("lib.rs"),
+            "pub fn f() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            facade_dir.join("Cargo.toml"),
+            "[package]\nname = \"facade\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            facade_dir.join("src").join("lib.rs"),
+            "pub fn g() -> u32 { 2 }\n",
+        )
+        .unwrap();
+        fs::write(
+            macro_dir.join("Cargo.toml"),
+            "[package]\nname = \"my-macro\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n",
+        )
+        .unwrap();
+        fs::write(
+            macro_dir.join("src").join("lib.rs"),
+            "pub fn mac() -> u32 { 3 }\n",
+        )
+        .unwrap();
+        fs::write(
+            abi_dir.join("Cargo.toml"),
+            "[package]\nname = \"macro-abi\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let abi_lib_rs = abi_dir.join("src").join("lib.rs");
+        fs::write(&abi_lib_rs, "pub const ABI_V: u32 = 1;\n").unwrap();
+
+        let facade_rlib = facade_out.join("libfacade-cccc3333dddd4444.rlib");
+        let facade_d = facade_out.join("facade-cccc3333dddd4444.d");
+        fs::write(&facade_rlib, b"rlib").unwrap();
+        fs::write(
+            &facade_d,
+            format!(
+                "{}: {}\n",
+                facade_d.display(),
+                facade_dir.join("src").join("lib.rs").display()
+            ),
+        )
+        .unwrap();
+
+        let macro_dylib = macro_out.join("libmy_macro-eeee5555ffff6666.dylib");
+        let macro_d = macro_out.join("my_macro-eeee5555ffff6666.d");
+        fs::write(&macro_dylib, b"dylib").unwrap();
+        fs::write(
+            &macro_d,
+            format!(
+                "{}: {}\n",
+                macro_d.display(),
+                macro_dir.join("src").join("lib.rs").display()
+            ),
+        )
+        .unwrap();
+
+        // Transitive host dependency of proc-macro NOT listed in leaf's `-L` or `--extern`!
+        let abi_rlib = abi_out.join("libmacro_abi-7777888899990000.rlib");
+        let abi_d = abi_out.join("macro_abi-7777888899990000.d");
+        fs::write(&abi_rlib, b"host-rlib").unwrap();
+        fs::write(
+            &abi_d,
+            format!("{}: {}\n", abi_d.display(), abi_lib_rs.display()),
+        )
+        .unwrap();
+
+        let raw_output = app_out.join("app.wasm");
+        let dep_info = app_out.join("app.d");
+        let uplifted = target_dir
+            .join("wasm32-unknown-unknown")
+            .join("debug")
+            .join("app.wasm");
+        fs::write(&raw_output, b"export const v = 1;\n").unwrap();
+        fs::write(&uplifted, b"export const v = 1;\n").unwrap();
+        fs::write(
+            &dep_info,
+            format!("{}: crates/app/src/lib.rs\n", dep_info.display()),
+        )
+        .unwrap();
+
+        let log = root.join("rustc-1-102.log");
+        let mock_rustc = write_mock_rustc_script(root, &raw_output, &dep_info, &log);
+        let capture_path = root.join("cap-1-102.json");
+        let capture = WrapperLeafCapture {
+            rustc_bin: mock_rustc,
+            cwd: root.to_path_buf(),
+            argv: vec![
+                "--crate-name".to_owned(),
+                "app".to_owned(),
+                "--crate-type".to_owned(),
+                "cdylib".to_owned(),
+                "--emit=dep-info,link".to_owned(),
+                "--out-dir".to_owned(),
+                app_out.display().to_string(),
+                "-L".to_owned(),
+                format!("dependency={}", macro_out.display()),
+                "--extern".to_owned(),
+                format!("facade={}", facade_rlib.display()),
+                "crates/app/src/lib.rs".to_owned(),
+            ],
+            env: BTreeMap::new(),
+            cargo_injected_keys: Vec::new(),
+            raw_output_path: raw_output,
+            cargo_expected_path: app_out.join("app.wasm"),
+            dep_info_path: Some(dep_info),
+        };
+        wrapper::write_wrapper_leaf_capture(&capture_path, &capture);
+
+        let (mut ctx, toolchain, _, _, _) = sample_workspace_fixture(root, false);
+        ctx.workspace_root = root.to_path_buf();
+        ctx.target_directory = target_dir;
+        ctx.package.manifest_path = leaf_dir.join("Cargo.toml");
+        ctx.package.manifest_dir = leaf_dir.clone();
+        ctx.dep_files = vec![
+            root.join("Cargo.toml"),
+            root.join("Cargo.lock"),
+            facade_dir.join("Cargo.toml"),
+            facade_dir.join("src"),
+            facade_dir.join("src").join("lib.rs"),
+            macro_dir.join("Cargo.toml"),
+            macro_dir.join("src"),
+            macro_dir.join("src").join("lib.rs"),
+            abi_dir.join("Cargo.toml"),
+            abi_dir.join("src"),
+            abi_lib_rs.clone(),
+        ];
+        ctx.workspace_package_dirs = vec![leaf_dir, facade_dir, macro_dir, abi_dir];
+        let cargo = CargoSelection::default();
+        let id = LeafReplayIdentity {
+            ctx: &ctx,
+            cargo: &cargo,
+            toolchain: &toolchain,
+            target_dir: &ctx.target_directory,
+            invocation_cwd: &ctx.workspace_root,
+            build_fp: "b-1102",
+            link_fp: "l-1102",
+            react_report: false,
+            verbose: false,
+        };
+        let (key, plan_path) = compute_plan_key_and_path(&id).expect("plan key");
+
+        // 1. Recording succeeds cleanly on Cargo 1.102+ layout without any `deps/` directory!
+        let t0 = SystemTime::now();
+        assert!(
+            record_leaf_plan_at(
+                &id,
+                &key,
+                &plan_path,
+                &capture_path,
+                &uplifted,
+                Some(&ctx.dep_files),
+                t0,
+            ),
+            "leaf plan recording must succeed on Cargo 1.102+ per-unit build/ layout"
+        );
+
+        // 2. Zero-change hit succeeds without invoking rustc.
+        let hit0 = try_replay_at(&id, &key, &plan_path, None, t0, None);
+        assert!(matches!(hit0, LeafReplayOutcome::Hit { .. }));
+        assert!(!log.exists());
+
+        // 3. Leaf source edit triggers direct rustc replay!
+        fs::write(
+            ctx.package.manifest_dir.join("src").join("lib.rs"),
+            "pub fn f() -> u32 { 42 }\n",
+        )
+        .unwrap();
+        let hit1 = try_replay_at(&id, &key, &plan_path, None, SystemTime::now(), None);
+        assert!(matches!(hit1, LeafReplayOutcome::Hit { .. }));
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+
+        // 4. Editing transitive host crate `macro-abi` (found via `collect_cargo_artifact_dirs`)
+        //    invalidates replay immediately!
+        fs::write(&abi_lib_rs, "pub const ABI_V: u32 = 2;\n").unwrap();
+        let miss = try_replay_at(&id, &key, &plan_path, None, SystemTime::now(), None);
+        assert!(
+            matches!(miss, LeafReplayOutcome::Miss(_)),
+            "editing transitive host crate under build/<pkg>/<hash>/out must invalidate replay, got {miss:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_replay_isolates_outputs_preserving_cargo_artifacts_and_fingerprint_coherence() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = setup_mock_replay_fixture("cargo-mires-iso-replay");
+        let deps_dir = fx.shared_rlib.parent().unwrap();
+        let cargo_raw = deps_dir.join("app-aaaa");
+        let cargo_dep = deps_dir.join("app-aaaa.d");
+        let cargo_map = deps_dir.join("app-aaaa.map");
+        let cargo_dts = deps_dir.join("app-aaaa.d.ts");
+        let cargo_manifest = deps_dir.join("app-aaaa.artifacts.json");
+
+        // Initial Cargo build with API_URL=one.
+        fs::write(&cargo_raw, "export const API = \"one\";\n").unwrap();
+        fs::write(&fx.uplifted, "export const API = \"one\";\n").unwrap();
+        fs::write(&cargo_map, "{\"version\":3,\"file\":\"one\"}\n").unwrap();
+        fs::write(&cargo_dts, "export declare const API: \"one\";\n").unwrap();
+        fs::write(&cargo_manifest, "{\"tag\":\"one\"}\n").unwrap();
+        fs::write(
+            &cargo_dep,
+            format!(
+                "{}: crates/app/src/lib.rs {}\n\n# env-dep:API_URL=one\n",
+                cargo_dep.display(),
+                fx.outside_inc.display()
+            ),
+        )
+        .unwrap();
+
+        let env_rustc = fx.root.join("iso-mock-rustc.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             OUT_DIR=''\n\
+             PREV=''\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$PREV\" = \"--out-dir\" ]; then OUT_DIR=\"$arg\"; PREV=''; continue; fi\n\
+               case \"$arg\" in\n\
+                 --out-dir) PREV=\"--out-dir\" ;;\n\
+                 --out-dir=*) OUT_DIR=\"${{arg#--out-dir=}}\" ;;\n\
+               esac\n\
+             done\n\
+             printf 'ran:%s\\n' \"$OUT_DIR\" >> '{}'\n\
+             printf 'export const API = \"%s\";\\n' \"${{API_URL:-unset}}\" > \"$OUT_DIR/app-aaaa\"\n\
+             printf '{{\"version\":3,\"file\":\"%s\"}}\\n' \"${{API_URL:-unset}}\" > \"$OUT_DIR/app-aaaa.map\"\n\
+             printf 'export declare const API: \"%s\";\\n' \"${{API_URL:-unset}}\" > \"$OUT_DIR/app-aaaa.d.ts\"\n\
+             printf '{{\"tag\":\"%s\"}}\\n' \"${{API_URL:-unset}}\" > \"$OUT_DIR/app-aaaa.artifacts.json\"\n\
+             printf '%s: crates/app/src/lib.rs {}\\n\\n# env-dep:API_URL=%s\\n' \"$OUT_DIR/app-aaaa.d\" \"${{API_URL:-unset}}\" > \"$OUT_DIR/app-aaaa.d\"\n",
+            fx.log.display(),
+            fx.outside_inc.display(),
+        );
+        fs::write(&env_rustc, script).unwrap();
+        fs::set_permissions(&env_rustc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut capture: WrapperLeafCapture =
+            serde_json::from_slice(&fs::read(&fx.capture_path).unwrap()).unwrap();
+        capture.rustc_bin = env_rustc;
+        fs::remove_file(&fx.capture_path).unwrap();
+        wrapper::write_wrapper_leaf_capture(&fx.capture_path, &capture);
+
+        let id = LeafReplayIdentity {
+            ctx: &fx.ctx,
+            cargo: &fx.cargo,
+            toolchain: &fx.toolchain,
+            target_dir: &fx.ctx.target_directory,
+            invocation_cwd: &fx.ctx.workspace_root,
+            build_fp: "b-iso",
+            link_fp: "l-iso",
+            react_report: false,
+            verbose: false,
+        };
+        let (key, plan_path) = compute_plan_key_and_path(&id).expect("plan key");
+
+        // 1. Record Cargo build (API_URL=one); zero-change hit returns Cargo's original paths.
+        let env_one = BTreeMap::from([("API_URL".to_owned(), "one".to_owned())]);
+        let t0 = SystemTime::now();
+        assert!(record_leaf_plan_with_env(
+            &id,
+            &key,
+            &plan_path,
+            &fx.capture_path,
+            &fx.uplifted,
+            Some(&fx.ctx.dep_files),
+            t0,
+            Some(&env_one),
+        ));
+        let hit_cargo = try_replay_at(&id, &key, &plan_path, None, t0, Some(&env_one));
+        let LeafReplayOutcome::Hit {
+            artifact_path: cargo_hit_art,
+            raw_output_path: cargo_hit_raw,
+        } = hit_cargo
+        else {
+            panic!("expected zero-change Cargo hit, got {hit_cargo:?}");
+        };
+        assert_eq!(cargo_hit_art, canonicalize_clean(&fx.uplifted));
+        assert_eq!(cargo_hit_raw, cargo_raw);
+        assert!(!fx.log.exists());
+
+        // 2. Build with API_URL=two via direct replay -> writes ONLY under `mires-leaf-cache/<key>/`!
+        let env_two = BTreeMap::from([("API_URL".to_owned(), "two".to_owned())]);
+        let hit_replay = try_replay_at(
+            &id,
+            &key,
+            &plan_path,
+            None,
+            SystemTime::now(),
+            Some(&env_two),
+        );
+        let LeafReplayOutcome::Hit {
+            artifact_path: replay_art,
+            raw_output_path: replay_raw,
+        } = hit_replay
+        else {
+            panic!("expected direct replay Hit for API_URL=two, got {hit_replay:?}");
+        };
+        assert!(
+            replay_raw.starts_with(fx.ctx.target_directory.join(LEAF_CACHE_DIR_NAME)),
+            "replay raw output must be isolated under mires-leaf-cache: {}",
+            replay_raw.display()
+        );
+        assert!(
+            replay_art.starts_with(fx.ctx.target_directory.join(LEAF_CACHE_DIR_NAME)),
+            "replay artifact must be isolated under mires-leaf-cache: {}",
+            replay_art.display()
+        );
+        assert_eq!(
+            replay_art.file_name(),
+            fx.uplifted.file_name(),
+            "isolated replay artifact must preserve uplifted filename stem for publisher"
+        );
+        assert_eq!(
+            fs::read_to_string(&replay_art).unwrap().trim(),
+            "export const API = \"two\";"
+        );
+        assert!(fs::read_to_string(append_ext(&replay_raw, ".map"))
+            .unwrap()
+            .contains("\"two\""));
+        assert!(fs::read_to_string(replay_raw.with_extension("d.ts"))
+            .unwrap()
+            .contains("\"two\""));
+        assert!(
+            fs::read_to_string(append_ext(&replay_raw, ".artifacts.json"))
+                .unwrap()
+                .contains("\"two\"")
+        );
+
+        // 3. Zero-change hit right after direct replay returns the isolated replay paths (0 new rustc).
+        let hit_replay_zero = try_replay_at(
+            &id,
+            &key,
+            &plan_path,
+            None,
+            SystemTime::now(),
+            Some(&env_two),
+        );
+        let LeafReplayOutcome::Hit {
+            artifact_path: zero_art,
+            raw_output_path: zero_raw,
+        } = hit_replay_zero
+        else {
+            panic!("expected zero-change replay Hit, got {hit_replay_zero:?}");
+        };
+        assert_eq!(zero_art, replay_art);
+        assert_eq!(zero_raw, replay_raw);
+        assert_eq!(fs::read_to_string(&fx.log).unwrap().lines().count(), 1);
+
+        // 4. Cargo's original artifacts, sidecars, and `.d` MUST STILL contain `"one"` (100% intact)!
+        assert_eq!(
+            fs::read_to_string(&fx.uplifted).unwrap().trim(),
+            "export const API = \"one\";"
+        );
+        assert_eq!(
+            fs::read_to_string(&cargo_raw).unwrap().trim(),
+            "export const API = \"one\";"
+        );
+        assert!(fs::read_to_string(&cargo_map).unwrap().contains("\"one\""));
+        assert!(fs::read_to_string(&cargo_dts).unwrap().contains("\"one\""));
+        assert!(fs::read_to_string(&cargo_manifest)
+            .unwrap()
+            .contains("\"one\""));
+        assert!(fs::read_to_string(&cargo_dep)
+            .unwrap()
+            .contains("# env-dep:API_URL=one"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_path_dependency_inside_leaf_crate_invalidates_replay_and_refuses_build_rs_or_src_overlap(
+    ) {
+        let fx = setup_mock_replay_fixture("cargo-mires-nested-dep");
+        let leaf_dir = fx.ctx.package.manifest_dir.clone();
+        let nested_dir = leaf_dir.join("nested_helper");
+        fs::create_dir_all(nested_dir.join("src")).unwrap();
+        let nested_manifest = nested_dir.join("Cargo.toml");
+        let nested_lib = nested_dir.join("src").join("lib.rs");
+        fs::write(
+            &nested_manifest,
+            "[package]\nname = \"nested_helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(&nested_lib, "pub fn nested() -> u32 { 1 }\n").unwrap();
+
+        let deps_dir = fx.shared_rlib.parent().unwrap();
+        let nested_rlib = deps_dir.join("libnested_helper-2222.rlib");
+        let nested_d = deps_dir.join("nested_helper-2222.d");
+        fs::write(&nested_rlib, b"nested-rlib-v1").unwrap();
+        fs::write(
+            &nested_d,
+            format!("{}: {}\n", nested_d.display(), nested_lib.display()),
+        )
+        .unwrap();
+
+        let mut capture: WrapperLeafCapture =
+            serde_json::from_slice(&fs::read(&fx.capture_path).unwrap()).unwrap();
+        capture.argv.push("--extern".to_owned());
+        capture
+            .argv
+            .push(format!("nested_helper={}", nested_rlib.display()));
+        fs::remove_file(&fx.capture_path).unwrap();
+        wrapper::write_wrapper_leaf_capture(&fx.capture_path, &capture);
+
+        let mut ctx = fx.ctx.clone();
+        ctx.dep_files.push(nested_manifest.clone());
+        ctx.dep_files.push(nested_dir.join("src"));
+        ctx.dep_files.push(nested_lib.clone());
+        ctx.workspace_package_dirs.push(nested_dir.clone());
+
+        let id = LeafReplayIdentity {
+            ctx: &ctx,
+            cargo: &fx.cargo,
+            toolchain: &fx.toolchain,
+            target_dir: &ctx.target_directory,
+            invocation_cwd: &ctx.workspace_root,
+            build_fp: "b-nested",
+            link_fp: "l-nested",
+            react_report: false,
+            verbose: false,
+        };
+        let (key, plan_path) = compute_plan_key_and_path(&id).expect("plan key");
+        let live_env = BTreeMap::from([("APP_MODE".to_owned(), "dev".to_owned())]);
+
+        assert!(record_leaf_plan_with_env(
+            &id,
+            &key,
+            &plan_path,
+            &fx.capture_path,
+            &fx.uplifted,
+            Some(&ctx.dep_files),
+            SystemTime::now(),
+            Some(&live_env),
+        ));
+
+        let plan: LeafCompilePlan = serde_json::from_slice(&fs::read(&plan_path).unwrap()).unwrap();
+        let nested_canon = canonicalize_clean(&nested_dir);
+        assert!(plan.nested_pkg_dirs.contains(&nested_canon));
+        let scope = LeafSrcScope {
+            crate_dir: &canonicalize_clean(&leaf_dir),
+            nested_pkg_dirs: &plan.nested_pkg_dirs,
+            extra_src_root: None,
+            extra_src_dir: None,
+        };
+        assert!(!scope.owns(&canonicalize_clean(&nested_lib)));
+        assert!(!scope.owns(&canonicalize_clean(&nested_manifest)));
+        assert!(scope.owns(&canonicalize_clean(&leaf_dir.join("src").join("lib.rs"))));
+
+        // 1. Editing nested path dep's `src/lib.rs` MUST invalidate replay (Miss -> Cargo fallback)!
+        fs::write(&nested_lib, "pub fn nested() -> u32 { 2 }\n").unwrap();
+        assert!(
+            matches!(
+                try_replay_at(
+                    &id,
+                    &key,
+                    &plan_path,
+                    None,
+                    SystemTime::now(),
+                    Some(&live_env),
+                ),
+                LeafReplayOutcome::Miss(_)
+            ),
+            "editing nested path dependency source inside leaf_crate_dir must invalidate replay"
+        );
+
+        // 2. Re-record, then editing nested path dep's `Cargo.toml` MUST invalidate replay!
+        assert!(record_leaf_plan_with_env(
+            &id,
+            &key,
+            &plan_path,
+            &fx.capture_path,
+            &fx.uplifted,
+            Some(&ctx.dep_files),
+            SystemTime::now(),
+            Some(&live_env),
+        ));
+        fs::write(
+            &nested_manifest,
+            "[package]\nname = \"nested_helper\"\nversion = \"0.2.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            try_replay_at(
+                &id,
+                &key,
+                &plan_path,
+                None,
+                SystemTime::now(),
+                Some(&live_env),
+            ),
+            LeafReplayOutcome::Miss(_)
+        ));
+
+        // 3. Adding `build.rs` inside the nested package MUST refuse recording (fail closed)!
+        let nested_build_rs = nested_dir.join("build.rs");
+        fs::write(&nested_build_rs, "fn main() {}\n").unwrap();
+        assert!(
+            !record_leaf_plan_with_env(
+                &id,
+                &key,
+                &plan_path,
+                &fx.capture_path,
+                &fx.uplifted,
+                Some(&ctx.dep_files),
+                SystemTime::now(),
+                Some(&live_env),
+            ),
+            "nested package with build.rs must refuse leaf replay recording"
+        );
+        fs::remove_file(&nested_build_rs).unwrap();
+
+        // 4. Ambiguous ownership (nested package inside `leaf/src/`) MUST refuse recording!
+        let src_nested = leaf_dir.join("src").join("subpkg");
+        fs::create_dir_all(&src_nested).unwrap();
+        fs::write(
+            src_nested.join("Cargo.toml"),
+            "[package]\nname = \"subpkg\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        ctx.workspace_package_dirs.push(src_nested);
+        let id_ambig = LeafReplayIdentity {
+            ctx: &ctx,
+            cargo: &fx.cargo,
+            toolchain: &fx.toolchain,
+            target_dir: &ctx.target_directory,
+            invocation_cwd: &ctx.workspace_root,
+            build_fp: "b-nested",
+            link_fp: "l-nested",
+            react_report: false,
+            verbose: false,
+        };
+        assert!(
+            !record_leaf_plan_with_env(
+                &id_ambig,
+                &key,
+                &plan_path,
+                &fx.capture_path,
+                &fx.uplifted,
+                Some(&ctx.dep_files),
+                SystemTime::now(),
+                Some(&live_env),
+            ),
+            "nested package inside leaf/src must refuse recording (ambiguous ownership)"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replay_cache_key_includes_invocation_cwd_and_stamps_cwd_cargo_config_includes() {
+        let fx = setup_mock_replay_fixture("cargo-mires-cwd-key");
+        let sub_dir = fx.root.join("subdir");
+        let sub_cargo_dir = sub_dir.join(".cargo");
+        fs::create_dir_all(&sub_cargo_dir).unwrap();
+        let sub_cfg = sub_cargo_dir.join("config.toml");
+        let sub_inc = sub_cargo_dir.join("extra.toml");
+        fs::write(&sub_cfg, "include = \"extra.toml\"\n").unwrap();
+        fs::write(&sub_inc, "[env]\nSUB_ONLY = \"v1\"\n").unwrap();
+
+        let id_root = LeafReplayIdentity {
+            ctx: &fx.ctx,
+            cargo: &fx.cargo,
+            toolchain: &fx.toolchain,
+            target_dir: &fx.ctx.target_directory,
+            invocation_cwd: &fx.root,
+            build_fp: "b-cwd",
+            link_fp: "l-cwd",
+            react_report: false,
+            verbose: false,
+        };
+        let id_sub = LeafReplayIdentity {
+            invocation_cwd: &sub_dir,
+            ..id_root
+        };
+
+        let (key_root, path_root) = compute_plan_key_and_path(&id_root).expect("root key");
+        let (key_sub, path_sub) = compute_plan_key_and_path(&id_sub).expect("sub key");
+        assert_ne!(
+            key_root, key_sub,
+            "distinct invocation directories must produce distinct leaf replay cache keys"
+        );
+        assert_ne!(path_root, path_sub);
+
+        // Missing/nonexistent invocation_cwd fails closed (`None`).
+        let missing_cwd = fx.root.join("does-not-exist-cwd");
+        let id_missing = LeafReplayIdentity {
+            invocation_cwd: &missing_cwd,
+            ..id_root
+        };
+        assert!(compute_plan_key_and_path(&id_missing).is_none());
+
+        // Recording from `subdir` stamps `subdir/.cargo/config.toml` and its `include` even though
+        // `capture.cwd` (rustc's cwd) is `fx.root`!
+        let live_env = BTreeMap::from([("APP_MODE".to_owned(), "dev".to_owned())]);
+        assert!(record_leaf_plan_with_env(
+            &id_sub,
+            &key_sub,
+            &path_sub,
+            &fx.capture_path,
+            &fx.uplifted,
+            Some(&fx.ctx.dep_files),
+            SystemTime::now(),
+            Some(&live_env),
+        ));
+        let plan_sub: LeafCompilePlan =
+            serde_json::from_slice(&fs::read(&path_sub).unwrap()).unwrap();
+        assert!(plan_sub.cargo_injected_outer_env.contains_key("SUB_ONLY"));
+
+        // Editing the included file under `subdir/.cargo/` invalidates `id_sub` immediately!
+        fs::write(&sub_inc, "[env]\nSUB_ONLY = \"v2\"\n").unwrap();
+        assert!(
+            matches!(
+                try_replay_at(
+                    &id_sub,
+                    &key_sub,
+                    &path_sub,
+                    None,
+                    SystemTime::now(),
+                    Some(&live_env),
+                ),
+                LeafReplayOutcome::Miss(_)
+            ),
+            "editing included config under invocation_cwd must invalidate replay"
+        );
     }
 }

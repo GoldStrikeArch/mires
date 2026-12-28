@@ -1,19 +1,25 @@
 #!/usr/bin/env bash
 # End-to-end regression suite for incremental edit-then-rebuild parity across
 # `release-fast`, `release-speed`, `release-size`, and `dev`:
+# - Enforces via `--verbose` logs that `leaf_replay` ACTUALLY records plans,
+#   hits zero-change skips, and executes direct `rustc` replays (failing if
+#   replay silently falls back to Cargo).
 # - Scoped `mires-link --daemon` + `leaf_replay` incremental rebuilds match
 #   clean (`MIRES_DAEMON_DISABLE=1 MIRES_CACHE_DISABLE=1 MIRES_NO_LEAF_FASTPATH=1`)
 #   builds in runtime behavior, exact `.mjs` bytes, and exact `.artifacts.json` bytes.
 # - Covers `thread_local! { ... = const { ... } }`, ABI-flattened `$n1` clones on
 #   edit-and-revert, `.cargo/config.toml` `include` + optional include + secret
-#   scrubbing, and concurrent leaf-replay vs Cargo builds sharing a target dir.
+#   scrubbing, concurrent leaf-replay vs Cargo builds sharing a target dir,
+#   nested path dependency edit invalidation, `env A -> replay env B -> revert
+#   env A + Cargo fallback` fingerprint coherence, and subdirectory
+#   `.cargo/config.toml` invocation-directory isolation.
 
 set -euo pipefail
 unset CARGO_INCREMENTAL MIRES_DAEMON_DISABLE MIRES_CACHE_DISABLE MIRES_CACHE_DIR MIRES_NO_LEAF_FASTPATH
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/.." && pwd)
-cargo_mires="$root/target/release/cargo-mires"
+cargo_mires="${CARGO_MIRES_BIN:-$root/target/release/cargo-mires}"
 mires_link="$root/target/release/mires-link"
 
 if [ ! -x "$cargo_mires" ] || [ ! -x "$mires_link" ]; then
@@ -234,12 +240,37 @@ run_js_check() {
 	' "$js_file"
 }
 
+assert_log_contains() {
+	local log_file="$1"
+	local needle="$2"
+	local label="$3"
+	if ! grep -Fq -- "$needle" "$log_file"; then
+		echo "FAIL [$label]: expected verbose log to contain '$needle'" >&2
+		echo "--- verbose stderr ($log_file) ---" >&2
+		cat "$log_file" >&2
+		exit 1
+	fi
+}
+
+assert_log_not_contains() {
+	local log_file="$1"
+	local needle="$2"
+	local label="$3"
+	if grep -Fq -- "$needle" "$log_file"; then
+		echo "FAIL [$label]: expected verbose log NOT to contain '$needle'" >&2
+		echo "--- verbose stderr ($log_file) ---" >&2
+		cat "$log_file" >&2
+		exit 1
+	fi
+}
+
 build_inc() {
 	local profile="$1"
 	local target_dir="$2"
 	local out_dir="$3"
-	rm -rf "$out_dir"
-	(
+	local log_file="$out_dir.stderr.log"
+	rm -rf "$out_dir" "$log_file"
+	if ! (
 		cd "$proj"
 		MIRES_DAEMON_SOCK="$daemon_sock" \
 			CARGO_REGISTRY_TOKEN="super-secret-ci-token" \
@@ -249,8 +280,12 @@ build_inc() {
 			--profile "$profile" \
 			--mires-root "$root" \
 			--target-dir "$target_dir" \
-			--out-dir "$out_dir" >/dev/null
-	)
+			--out-dir "$out_dir" \
+			--verbose >/dev/null 2>"$log_file"
+	); then
+		cat "$log_file" >&2
+		exit 1
+	fi
 }
 
 build_clean() {
@@ -316,7 +351,7 @@ assert_parity() {
 	echo "  PASS [$label]: output=$val_a (JS + artifacts.json byte-identical)"
 }
 
-echo "==> Mires incremental edit-then-rebuild & daemon parity E2E"
+echo "==> Mires incremental edit-then-rebuild, leaf-replay engagement & daemon parity E2E"
 
 for profile in release-fast release-speed release-size dev; do
 	t_inc="$tmp/target-inc-$profile"
@@ -324,16 +359,30 @@ for profile in release-fast release-speed release-size dev; do
 
 	write_app_v1
 	build_inc "$profile" "$t_inc" "$tmp/out-$profile-v1-inc"
+	assert_log_contains "$tmp/out-$profile-v1-inc.stderr.log" "recorded leaf compile plan" "$profile v1 record"
 	build_clean "$profile" "$t_cln" "$tmp/out-$profile-v1-cln"
 	assert_parity "$profile v1 base" "$tmp/out-$profile-v1-inc" "$tmp/out-$profile-v1-cln"
 
+	# Repeat with zero edits -> MUST hit zero-change skip (never invoke Cargo or rustc).
+	build_inc "$profile" "$t_inc" "$tmp/out-$profile-v1-zero"
+	assert_log_contains "$tmp/out-$profile-v1-zero.stderr.log" "zero-change hit for" "$profile v1 zero-change"
+	assert_log_not_contains "$tmp/out-$profile-v1-zero.stderr.log" "falling back to cargo rustc" "$profile v1 zero-change"
+	assert_log_not_contains "$tmp/out-$profile-v1-zero.stderr.log" "direct rustc replay for" "$profile v1 zero-change"
+	assert_parity "$profile v1 zero-change" "$tmp/out-$profile-v1-zero" "$tmp/out-$profile-v1-cln"
+
+	# Leaf source edit -> MUST execute direct `rustc` replay (never fall back to Cargo).
 	write_app_v2
 	build_inc "$profile" "$t_inc" "$tmp/out-$profile-v2-inc"
+	assert_log_contains "$tmp/out-$profile-v2-inc.stderr.log" "direct rustc replay for" "$profile v2 direct-replay"
+	assert_log_not_contains "$tmp/out-$profile-v2-inc.stderr.log" "falling back to cargo rustc" "$profile v2 direct-replay"
 	build_clean "$profile" "$t_cln" "$tmp/out-$profile-v2-cln"
 	assert_parity "$profile v2 edited" "$tmp/out-$profile-v2-inc" "$tmp/out-$profile-v2-cln"
 
+	# Leaf source revert -> MUST execute direct `rustc` replay and match v1 byte-for-byte.
 	write_app_v1
 	build_inc "$profile" "$t_inc" "$tmp/out-$profile-v3-revert"
+	assert_log_contains "$tmp/out-$profile-v3-revert.stderr.log" "direct rustc replay for" "$profile v3 direct-replay"
+	assert_log_not_contains "$tmp/out-$profile-v3-revert.stderr.log" "falling back to cargo rustc" "$profile v3 direct-replay"
 	assert_parity "$profile v3 reverted" "$tmp/out-$profile-v3-revert" "$tmp/out-$profile-v1-cln"
 done
 
@@ -348,6 +397,8 @@ cat >"$proj/.cargo/extra_env.toml" <<'EOF'
 INC_CFG_VAR = "cfg_v2"
 EOF
 build_inc release-fast "$t_cfg" "$tmp/out-cfg-v2-inc"
+assert_log_contains "$tmp/out-cfg-v2-inc.stderr.log" "falling back to cargo rustc" "included [env] edit"
+assert_log_contains "$tmp/out-cfg-v2-inc.stderr.log" "recorded leaf compile plan" "included [env] re-record"
 build_clean release-fast "$tmp/target-cln-cfg-v2" "$tmp/out-cfg-v2-cln"
 assert_parity "included [env] edit" "$tmp/out-cfg-v2-inc" "$tmp/out-cfg-v2-cln"
 val_after=$(run_js_check "$tmp/out-cfg-v2-inc/app.mjs")
@@ -362,6 +413,8 @@ cat >"$proj/.cargo/opt_env.toml" <<'EOF'
 OPT_CFG_VAR = "opt_on"
 EOF
 build_inc release-fast "$t_cfg" "$tmp/out-cfg-opt-inc"
+assert_log_contains "$tmp/out-cfg-opt-inc.stderr.log" "falling back to cargo rustc" "optional include created"
+assert_log_contains "$tmp/out-cfg-opt-inc.stderr.log" "recorded leaf compile plan" "optional include re-record"
 build_clean release-fast "$tmp/target-cln-cfg-opt" "$tmp/out-cfg-opt-cln"
 assert_parity "optional include created" "$tmp/out-cfg-opt-inc" "$tmp/out-cfg-opt-cln"
 val_opt=$(run_js_check "$tmp/out-cfg-opt-inc/app.mjs")
@@ -410,5 +463,333 @@ for round in 1 2 3 4; do
 	fi
 done
 echo "  PASS [concurrent builds]: 4/4 parallel leaf-replay vs Cargo rounds succeeded"
+
+echo "==> Checking nested path dependency edit invalidation"
+nested_proj="$tmp/proj-nested"
+mkdir -p "$nested_proj/app/src" "$nested_proj/app/nested_dep/src"
+cp "$root/Cargo.lock" "$nested_proj/app/Cargo.lock"
+
+cat >"$nested_proj/app/nested_dep/Cargo.toml" <<'EOF'
+[package]
+name = "nested_dep"
+version = "0.1.0"
+edition = "2021"
+EOF
+
+cat >"$nested_proj/app/nested_dep/src/lib.rs" <<'EOF'
+#[inline(never)]
+pub fn nested_val() -> u32 { 11 }
+EOF
+
+cat >"$nested_proj/app/Cargo.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+nested_dep = { path = "nested_dep" }
+mires = { path = "$root/mires" }
+
+[package.metadata.mires]
+format = "esm"
+runtime = "inline"
+dts = false
+EOF
+
+cat >"$nested_proj/app/src/lib.rs" <<'EOF'
+#[mires::js_export(name = "run_check")]
+pub fn run_check(bias: u32) -> u32 {
+    bias.wrapping_add(nested_dep::nested_val())
+}
+EOF
+
+t_nested="$tmp/target-nested"
+run_nested_build() {
+	local out_dir="$1"
+	local log_file="$out_dir.stderr.log"
+	rm -rf "$out_dir" "$log_file"
+	if ! (
+		cd "$nested_proj/app"
+		MIRES_DAEMON_SOCK="$daemon_sock" "$cargo_mires" build \
+			--manifest-path "$nested_proj/app/Cargo.toml" \
+			--profile release-fast \
+			--mires-root "$root" \
+			--target-dir "$t_nested" \
+			--out-dir "$out_dir" \
+			--verbose >/dev/null 2>"$log_file"
+	); then
+		cat "$log_file" >&2
+		exit 1
+	fi
+}
+
+run_nested_build "$tmp/out-nested-v1"
+assert_log_contains "$tmp/out-nested-v1.stderr.log" "recorded leaf compile plan" "nested dep v1 record"
+val_nested_v1=$(run_js_check "$tmp/out-nested-v1/app.mjs")
+if [ "$val_nested_v1" != "53" ]; then
+	echo "FAIL [nested dep v1]: expected 53, got $val_nested_v1" >&2
+	exit 1
+fi
+
+run_nested_build "$tmp/out-nested-v1-zero"
+assert_log_contains "$tmp/out-nested-v1-zero.stderr.log" "zero-change hit for" "nested dep zero-change"
+
+cat >"$nested_proj/app/nested_dep/src/lib.rs" <<'EOF'
+#[inline(never)]
+pub fn nested_val() -> u32 { 29 }
+EOF
+
+run_nested_build "$tmp/out-nested-v2"
+assert_log_contains "$tmp/out-nested-v2.stderr.log" "falling back to cargo rustc" "nested dep edit fallback"
+assert_log_not_contains "$tmp/out-nested-v2.stderr.log" "direct rustc replay for" "nested dep edit no direct replay"
+assert_log_contains "$tmp/out-nested-v2.stderr.log" "recorded leaf compile plan" "nested dep v2 re-record"
+(
+	cd "$nested_proj/app"
+	MIRES_DAEMON_DISABLE=1 MIRES_CACHE_DISABLE=1 MIRES_NO_LEAF_FASTPATH=1 \
+		"$cargo_mires" build \
+		--manifest-path "$nested_proj/app/Cargo.toml" \
+		--profile release-fast \
+		--mires-root "$root" \
+		--target-dir "$tmp/target-nested-cln" \
+		--out-dir "$tmp/out-nested-v2-cln" >/dev/null
+)
+assert_parity "nested path dep edited" "$tmp/out-nested-v2" "$tmp/out-nested-v2-cln"
+val_nested_v2=$(run_js_check "$tmp/out-nested-v2/app.mjs")
+if [ "$val_nested_v2" != "71" ]; then
+	echo "FAIL [nested dep v2]: expected 71, got $val_nested_v2" >&2
+	exit 1
+fi
+
+echo "==> Checking env A -> replay env B -> revert env A + Cargo fallback fingerprint coherence"
+env_proj="$tmp/proj-env-fp"
+mkdir -p "$env_proj/src"
+cp "$root/Cargo.lock" "$env_proj/Cargo.lock"
+
+cat >"$env_proj/Cargo.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mires = { path = "$root/mires" }
+
+[package.metadata.mires]
+format = "esm"
+runtime = "inline"
+dts = false
+EOF
+
+cat >"$env_proj/src/lib.rs" <<'EOF'
+#[mires::js_export(name = "run_check")]
+pub fn run_check(bias: u32) -> u32 {
+    let tag: u32 = match option_env!("API_URL") {
+        Some("one") => 101,
+        Some("two") => 202,
+        Some(_) => 999,
+        None => 0,
+    };
+    bias.wrapping_add(tag)
+}
+EOF
+
+t_env="$tmp/target-env-fp"
+run_env_build() {
+	local api_val="$1"
+	local extra_no_fp="$2"
+	local out_dir="$3"
+	local log_file="$out_dir.stderr.log"
+	rm -rf "$out_dir" "$log_file"
+	if ! (
+		cd "$env_proj"
+		API_URL="$api_val" \
+			MIRES_DAEMON_SOCK="$daemon_sock" \
+			MIRES_NO_LEAF_FASTPATH="$extra_no_fp" \
+			"$cargo_mires" build \
+			--manifest-path "$env_proj/Cargo.toml" \
+			--profile release-fast \
+			--mires-root "$root" \
+			--target-dir "$t_env" \
+			--out-dir "$out_dir" \
+			--verbose >/dev/null 2>"$log_file"
+	); then
+		cat "$log_file" >&2
+		exit 1
+	fi
+}
+
+# Clean reference builds for API_URL=one and API_URL=two.
+(
+	cd "$env_proj"
+	API_URL="one" MIRES_DAEMON_DISABLE=1 MIRES_CACHE_DISABLE=1 MIRES_NO_LEAF_FASTPATH=1 \
+		"$cargo_mires" build --manifest-path "$env_proj/Cargo.toml" --profile release-fast \
+		--mires-root "$root" --target-dir "$tmp/target-env-cln-1" --out-dir "$tmp/out-env-cln-1" >/dev/null
+	API_URL="two" MIRES_DAEMON_DISABLE=1 MIRES_CACHE_DISABLE=1 MIRES_NO_LEAF_FASTPATH=1 \
+		"$cargo_mires" build --manifest-path "$env_proj/Cargo.toml" --profile release-fast \
+		--mires-root "$root" --target-dir "$tmp/target-env-cln-2" --out-dir "$tmp/out-env-cln-2" >/dev/null
+)
+
+# 1. Cargo build with API_URL=one.
+run_env_build "one" "" "$tmp/out-env-step1"
+assert_log_contains "$tmp/out-env-step1.stderr.log" "recorded leaf compile plan" "env fp step1 record"
+assert_parity "env fp step1 (API_URL=one)" "$tmp/out-env-step1" "$tmp/out-env-cln-1"
+
+# 2. Direct replay with API_URL=two (isolated under mires-leaf-cache; must NOT overwrite Cargo's artifacts!).
+run_env_build "two" "" "$tmp/out-env-step2"
+assert_log_contains "$tmp/out-env-step2.stderr.log" "direct rustc replay for" "env fp step2 direct-replay"
+assert_log_not_contains "$tmp/out-env-step2.stderr.log" "falling back to cargo rustc" "env fp step2 direct-replay"
+assert_parity "env fp step2 (replay API_URL=two)" "$tmp/out-env-step2" "$tmp/out-env-cln-2"
+
+# 2b. Zero-change hit right after direct replay MUST return isolated `two` outputs.
+run_env_build "two" "" "$tmp/out-env-step2b"
+assert_log_contains "$tmp/out-env-step2b.stderr.log" "zero-change hit for" "env fp step2b zero-change"
+assert_parity "env fp step2b (zero-change API_URL=two)" "$tmp/out-env-step2b" "$tmp/out-env-cln-2"
+
+# 3a. Revert to API_URL=one + Cargo fallback via MIRES_NO_LEAF_FASTPATH=1 -> MUST ship `one`!
+run_env_build "one" "1" "$tmp/out-env-step3a"
+assert_parity "env fp step3a (revert one + MIRES_NO_LEAF_FASTPATH=1)" "$tmp/out-env-step3a" "$tmp/out-env-cln-1"
+
+# 3b. Replay API_URL=two again, then harmless Cargo.toml comment edit + revert API_URL=one -> Cargo fallback MUST ship `one`!
+run_env_build "two" "" "$tmp/out-env-step3b-two"
+assert_parity "env fp step3b-two" "$tmp/out-env-step3b-two" "$tmp/out-env-cln-2"
+printf '\n# harmless comment triggering Cargo fallback\n' >>"$env_proj/Cargo.toml"
+run_env_build "one" "" "$tmp/out-env-step3b-one"
+assert_log_contains "$tmp/out-env-step3b-one.stderr.log" "falling back to cargo rustc" "env fp step3b Cargo fallback"
+assert_parity "env fp step3b (revert one + Cargo.toml edit fallback)" "$tmp/out-env-step3b-one" "$tmp/out-env-cln-1"
+
+echo "==> Checking subdirectory .cargo/config.toml invocation-directory isolation"
+cwd_proj="$tmp/proj-cwd"
+mkdir -p "$cwd_proj/src" "$cwd_proj/.cargo" "$cwd_proj/sub/.cargo"
+cp "$root/Cargo.lock" "$cwd_proj/Cargo.lock"
+
+cat >"$cwd_proj/Cargo.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mires = { path = "$root/mires" }
+
+[package.metadata.mires]
+format = "esm"
+runtime = "inline"
+dts = false
+EOF
+
+cat >"$cwd_proj/src/lib.rs" <<'EOF'
+#[mires::js_export(name = "run_check")]
+pub fn run_check(bias: u32) -> u32 {
+    let tag: u32 = match option_env!("SUB_MODE") {
+        Some("root") => 10,
+        Some("sub_v1") => 20,
+        Some("sub_v2") => 30,
+        Some(_) => 90,
+        None => 0,
+    };
+    bias.wrapping_add(tag)
+}
+EOF
+
+cat >"$cwd_proj/.cargo/config.toml" <<'EOF'
+[env]
+SUB_MODE = "root"
+EOF
+
+cat >"$cwd_proj/sub/.cargo/config.toml" <<'EOF'
+include = ["sub_env.toml"]
+EOF
+
+cat >"$cwd_proj/sub/.cargo/sub_env.toml" <<'EOF'
+[env]
+SUB_MODE = "sub_v1"
+EOF
+
+t_cwd="$tmp/target-cwd"
+run_cwd_build() {
+	local work_dir="$1"
+	local out_dir="$2"
+	local log_file="$out_dir.stderr.log"
+	rm -rf "$out_dir" "$log_file"
+	if ! (
+		cd "$work_dir"
+		MIRES_DAEMON_SOCK="$daemon_sock" "$cargo_mires" build \
+			--manifest-path "$cwd_proj/Cargo.toml" \
+			--profile release-fast \
+			--mires-root "$root" \
+			--target-dir "$t_cwd" \
+			--out-dir "$out_dir" \
+			--verbose >/dev/null 2>"$log_file"
+	); then
+		cat "$log_file" >&2
+		exit 1
+	fi
+}
+
+# 1. Build from root dir -> SUB_MODE="root" (42 + 10 = 52).
+run_cwd_build "$cwd_proj" "$tmp/out-cwd-root-1"
+assert_log_contains "$tmp/out-cwd-root-1.stderr.log" "recorded leaf compile plan" "cwd root record"
+val_cwd_root=$(run_js_check "$tmp/out-cwd-root-1/app.mjs")
+if [ "$val_cwd_root" != "52" ]; then
+	echo "FAIL [cwd root]: expected 52, got $val_cwd_root" >&2
+	exit 1
+fi
+
+# 2. Build from sub dir sharing target dir -> distinct cache key, SUB_MODE="sub_v1" (42 + 20 = 62).
+run_cwd_build "$cwd_proj/sub" "$tmp/out-cwd-sub-1"
+assert_log_contains "$tmp/out-cwd-sub-1.stderr.log" "falling back to cargo rustc" "cwd sub distinct key"
+assert_log_contains "$tmp/out-cwd-sub-1.stderr.log" "recorded leaf compile plan" "cwd sub record"
+val_cwd_sub1=$(run_js_check "$tmp/out-cwd-sub-1/app.mjs")
+if [ "$val_cwd_sub1" != "62" ]; then
+	echo "FAIL [cwd sub v1]: expected 62, got $val_cwd_sub1" >&2
+	exit 1
+fi
+
+# 3. Repeat from sub dir -> zero-change hit with SUB_MODE="sub_v1".
+run_cwd_build "$cwd_proj/sub" "$tmp/out-cwd-sub-zero"
+assert_log_contains "$tmp/out-cwd-sub-zero.stderr.log" "zero-change hit for" "cwd sub zero-change"
+val_cwd_sub_zero=$(run_js_check "$tmp/out-cwd-sub-zero/app.mjs")
+if [ "$val_cwd_sub_zero" != "62" ]; then
+	echo "FAIL [cwd sub zero]: expected 62, got $val_cwd_sub_zero" >&2
+	exit 1
+fi
+
+# 3b. Returning to root dir MUST NOT serve sub's `62` (must still produce root's `52`).
+run_cwd_build "$cwd_proj" "$tmp/out-cwd-root-2"
+val_cwd_root2=$(run_js_check "$tmp/out-cwd-root-2/app.mjs")
+if [ "$val_cwd_root2" != "52" ]; then
+	echo "FAIL [cwd root return]: expected 52, got $val_cwd_root2" >&2
+	exit 1
+fi
+
+# 4. Edit included config inside sub/.cargo/sub_env.toml -> invalidates sub plan immediately!
+cat >"$cwd_proj/sub/.cargo/sub_env.toml" <<'EOF'
+[env]
+SUB_MODE = "sub_v2"
+EOF
+run_cwd_build "$cwd_proj/sub" "$tmp/out-cwd-sub-2"
+assert_log_contains "$tmp/out-cwd-sub-2.stderr.log" "falling back to cargo rustc" "cwd sub include edit"
+(
+	cd "$cwd_proj/sub"
+	MIRES_DAEMON_DISABLE=1 MIRES_CACHE_DISABLE=1 MIRES_NO_LEAF_FASTPATH=1 \
+		"$cargo_mires" build --manifest-path "$cwd_proj/Cargo.toml" --profile release-fast \
+		--mires-root "$root" --target-dir "$tmp/target-cwd-cln" --out-dir "$tmp/out-cwd-sub-2-cln" >/dev/null
+)
+assert_parity "cwd sub include edit (SUB_MODE=sub_v2)" "$tmp/out-cwd-sub-2" "$tmp/out-cwd-sub-2-cln"
+val_cwd_sub2=$(run_js_check "$tmp/out-cwd-sub-2/app.mjs")
+if [ "$val_cwd_sub2" != "72" ]; then
+	echo "FAIL [cwd sub v2]: expected 72, got $val_cwd_sub2" >&2
+	exit 1
+fi
 
 echo "==> incremental-rebuild-e2e.sh PASSED"

@@ -3,10 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mires_marker_abi::descriptor::{BindingRoot, JsOp};
+use mires_marker_abi::descriptor::{BindingRoot, JsOp, MemberRoot};
 use mires_marker_abi::host::HostIntrinsic;
 use mires_object::index_vec::IndexVec;
-use mires_object::jir::semantic::{CallSemantic, TypeId};
+use mires_object::jir::semantic::{CallSemantic, HostPayload, StandardOperation, TypeId};
 use mires_object::jir::types::TypeKind;
 
 use crate::analysis::heap::HeapPlan;
@@ -25,15 +25,16 @@ use super::super::analysis::{
 use super::super::callbacks::static_str_of;
 use super::super::common::{
     blocks_in_loops, build_defs_and_uses, collect_host_mutations, const_u32_val,
-    is_direct_react_hook_call, is_host_handle_like, is_jsx_element_creation_call,
+    decode_extern_desc, is_direct_react_hook_call, is_fresh_local_host_ctor_desc,
+    is_host_handle_like, is_jsx_element_creation_call, is_read_only_extern_desc,
     resolve_closure_fn_name, single_non_zst_field, DefsAndUses,
 };
 use super::super::mutable_box::MutableBoxAnalysis;
 use super::super::read_only::is_effectively_noop_drop_with_rcfree;
-use super::slice::{find_innermost_loop_containing, is_valid_map_key_ty};
+use super::slice::{find_innermost_loop_containing, is_valid_map_key_ty, is_zero_cost_leaf_val};
 use super::{
     AccumKind, CacheAllocLoc, FuncMutInfo, KeyedProgramEnv, KeyedSiteKind, KeyedWrapperInfo,
-    ListOwnerSite, NestedListPlan, NestedVecSrc, RawKeyedSite,
+    ListOwnerSite, NestedListKind, NestedListPlan, NestedVecSrc, RawKeyedSite, MAX_KEYED_DEPS,
 };
 
 pub(super) struct PeerSiteCalleeCtx<'a> {
@@ -83,6 +84,30 @@ pub(super) fn propagate_callers_of(env: &KeyedProgramEnv<'_>, set: &mut BTreeSet
             }
         }
     }
+}
+
+/// Computes every non-`c0` function that calls (directly or transitively) at least one function
+/// in `seeds`, excluding members of `seeds` unless they themselves call a member of `seeds`.
+pub(super) fn propagate_strict_callers_of(
+    env: &KeyedProgramEnv<'_>,
+    seeds: &BTreeSet<JsName>,
+) -> BTreeSet<JsName> {
+    let mut callers = BTreeSet::new();
+    if seeds.is_empty() {
+        return callers;
+    }
+    let rev = build_reverse_non_c0_callers(env, false);
+    let mut queue: Vec<JsName> = seeds.iter().cloned().collect();
+    while let Some(callee) = queue.pop() {
+        if let Some(cs) = rev.get(&callee) {
+            for caller in cs {
+                if callers.insert(caller.clone()) {
+                    queue.push(caller.clone());
+                }
+            }
+        }
+    }
+    callers
 }
 
 pub(super) fn propagate_slot_box_lens(
@@ -1249,18 +1274,12 @@ pub(super) fn discover_nested_list_components(
         if !is_host_handle_like(&interns.types, func.sig.result) {
             continue;
         }
-        // Only match components that do NOT directly have a loop-body keyed site themselves,
-        // instead delegating to exactly 1 inner list-producing callee (e.g. `Group` calling
-        // `map::fold` into a local `Vec<Element>` and then wrapping it in `<tbody>`).
-        if let Some(plan) = detect_nested_list_plan(
-            func,
-            interns,
-            env.items,
-            env.heap,
-            &env.facts.committed_rcfree,
-            keyed_wrappers,
-            reaches_keyed_site,
-        ) {
+        // Match pure Element-returning components that produce an inner keyed list either via
+        // exactly 1 non-loop list-producing callee (e.g. `map::fold`) OR via exactly 1 outermost
+        // inline natural loop (e.g. an inlined `items.iter().map(...).collect()` or `for` loop).
+        if let Some(plan) =
+            detect_nested_list_plan(env, func, interns, keyed_wrappers, reaches_keyed_site)
+        {
             plans.insert(fn_name.clone(), plan);
         }
     }
@@ -1269,16 +1288,18 @@ pub(super) fn discover_nested_list_components(
 }
 
 fn detect_nested_list_plan(
+    env: &KeyedProgramEnv<'_>,
     func: &Func,
     interns: &Interns,
-    items: &ItemIndex,
-    heap: &HeapPlan,
-    committed_rcfree: &BTreeSet<TypeId>,
     keyed_wrappers: &BTreeMap<JsName, KeyedWrapperInfo>,
     reaches_keyed_site: &BTreeSet<JsName>,
 ) -> Option<NestedListPlan> {
-    let doms = Dominators::of(func);
-    let in_loop = blocks_in_loops(func);
+    let items = env.items;
+    let heap = env.heap;
+    let committed_rcfree = &env.facts.committed_rcfree;
+    let cfg = Cfg::of(func);
+    let doms = &cfg.doms;
+    let in_loop = cfg.looping_blocks();
     let du = build_defs_and_uses(func);
 
     // Find non-loop calls to a callee in `reaches_keyed_site` (excluding keyed wrappers).
@@ -1307,6 +1328,21 @@ fn detect_nested_list_plan(
         }
     }
 
+    if list_calls.is_empty() {
+        return detect_nested_inline_loop_plan(
+            env,
+            func,
+            interns,
+            &cfg,
+            &in_loop,
+            &du,
+            NestedInlineLoopMode::PreR1 {
+                keyed_wrappers,
+                reaches_keyed_site,
+            },
+        );
+    }
+
     if list_calls.len() != 1 {
         return None;
     }
@@ -1326,7 +1362,7 @@ fn detect_nested_list_plan(
     // Locate the `Vec<Element>` produced by `lc_op`: either its direct return value, or a local
     // `Vec<Element>` value/cell/ref passed by `&mut` into `lc_op` (like `map::fold(..., [[d]])`).
     let (vec_src, vec_ty) =
-        find_list_call_vec_output(func, interns, heap, &du, &doms, lc_op, lc_bi)?;
+        find_list_call_vec_output(func, interns, heap, &du, doms, lc_op, lc_bi)?;
 
     // Find every entry parameter used AFTER `lc_op` (in blocks dominated by `lc_bi`, excluding
     // `lc_op`, ops before it in `lc_bi`, and pure `OpKind::Drop` ops). Every such param must be
@@ -1359,13 +1395,625 @@ fn detect_nested_list_plan(
     }
 
     Some(NestedListPlan {
-        list_call_block: lc_bi,
-        list_call_oi: lc_oi,
-        list_call_is_invoke: lc_inv,
+        kind: NestedListKind::CalleeCall {
+            block: lc_bi,
+            op_idx: lc_oi,
+            is_invoke: lc_inv,
+        },
         vec_src,
         vec_ty,
         extra_deps,
     })
+}
+
+enum NestedInlineLoopMode<'a> {
+    PreR1 {
+        keyed_wrappers: &'a BTreeMap<JsName, KeyedWrapperInfo>,
+        reaches_keyed_site: &'a BTreeSet<JsName>,
+    },
+    PostR1 {
+        self_instrumented: bool,
+        keyed_wrappers: &'a BTreeMap<JsName, KeyedWrapperInfo>,
+        reaches_after_r1: &'a BTreeSet<JsName>,
+    },
+}
+
+/// Re-discovers a `NestedListKind::InlineLoop` plan on `fn_name` after Round 1 has rewritten
+/// inner keyed sites inside its loop, refreshing `header`, `loop_blocks`, `exit_bb`, `vec_src`,
+/// and `extra_deps` on the post-Round-1 CFG.
+pub(super) fn detect_nested_inline_loop_plan_post_r1(
+    env: &KeyedProgramEnv<'_>,
+    fn_name: &JsName,
+    instrumented_site_fns: &BTreeSet<JsName>,
+    keyed_wrappers: &BTreeMap<JsName, KeyedWrapperInfo>,
+    reaches_after_r1: &BTreeSet<JsName>,
+) -> Option<NestedListPlan> {
+    let (Some(Ok(func)), Some(interns)) = (
+        env.funcs.get(fn_name),
+        env.table.get(fn_name).and_then(|it| it.jir.interns()),
+    ) else {
+        return None;
+    };
+    let cfg = Cfg::of(func);
+    let in_loop = cfg.looping_blocks();
+    let du = build_defs_and_uses(func);
+    detect_nested_inline_loop_plan(
+        env,
+        func,
+        interns,
+        &cfg,
+        &in_loop,
+        &du,
+        NestedInlineLoopMode::PostR1 {
+            self_instrumented: instrumented_site_fns.contains(fn_name),
+            keyed_wrappers,
+            reaches_after_r1,
+        },
+    )
+}
+
+fn block_has_keyed_stack_init(func: &Func, interns: &Interns, bi: RBlockId) -> bool {
+    func.blocks[bi].plain_ops.iter().any(|op| {
+        call_host_intrinsic(op, interns) == Some(HostIntrinsic::Init)
+            && matches!(
+                &op.kind,
+                OpKind::Call { args, .. } if args.first().is_some_and(|&a| {
+                    matches!(
+                        interns.types.get(interns.types.peeled(func.values[a].ty)).map(|d| &d.kind),
+                        Some(TypeKind::FnDef { instance: Some(inst), .. })
+                            if interns.str(inst.link_name) == Some("Array")
+                    )
+                })
+            )
+    })
+}
+
+fn find_unique_nested_inline_loop(
+    func: &Func,
+    interns: &Interns,
+    items: &ItemIndex,
+    cfg: &Cfg,
+    in_loop: &[bool],
+    mode: NestedInlineLoopMode<'_>,
+) -> Option<(RBlockId, BTreeSet<RBlockId>, RBlockId, BTreeSet<RBlockId>)> {
+    let doms = &cfg.doms;
+    let mut loop_by_header: BTreeMap<RBlockId, BTreeSet<RBlockId>> = BTreeMap::new();
+    match mode {
+        NestedInlineLoopMode::PreR1 {
+            keyed_wrappers,
+            reaches_keyed_site,
+        } => {
+            let all_raw_sites = discover_raw_keyed_sites(func, interns, keyed_wrappers, false);
+            for site in &all_raw_sites {
+                if !in_loop[site.block.0 as usize] {
+                    // Fail closed if a raw keyed site exists outside the loop (it would not run
+                    // inside the nested `$kc[0]` frame).
+                    return None;
+                }
+                let (hdr, lset) = find_outermost_loop_containing(cfg, RBlockId(0), site.block)?;
+                loop_by_header.entry(hdr).or_insert(lset);
+            }
+            for (bi, blk) in func.blocks.iter_enumerated() {
+                if !doms.is_reachable(bi) || !in_loop[bi.0 as usize] {
+                    continue;
+                }
+                if blk.all_ops().any(|op| {
+                    op_calls_reaches_keyed(
+                        op,
+                        func,
+                        interns,
+                        items,
+                        keyed_wrappers,
+                        reaches_keyed_site,
+                    )
+                }) {
+                    let (hdr, lset) = find_outermost_loop_containing(cfg, RBlockId(0), bi)?;
+                    loop_by_header.entry(hdr).or_insert(lset);
+                }
+            }
+        }
+        NestedInlineLoopMode::PostR1 {
+            self_instrumented,
+            keyed_wrappers,
+            reaches_after_r1,
+        } => {
+            let mut saw_inner_instrumented = false;
+            for (bi, blk) in func.blocks.iter_enumerated() {
+                if !doms.is_reachable(bi) {
+                    continue;
+                }
+                let has_kc = block_has_keyed_stack_init(func, interns, bi);
+                if has_kc && !in_loop[bi.0 as usize] {
+                    return None;
+                }
+                let calls_r1 = in_loop[bi.0 as usize]
+                    && blk.all_ops().any(|op| {
+                        op_calls_reaches_keyed(
+                            op,
+                            func,
+                            interns,
+                            items,
+                            keyed_wrappers,
+                            reaches_after_r1,
+                        )
+                    });
+                if (has_kc && self_instrumented) || calls_r1 {
+                    saw_inner_instrumented = true;
+                    let (hdr, lset) = find_outermost_loop_containing(cfg, RBlockId(0), bi)?;
+                    loop_by_header.entry(hdr).or_insert(lset);
+                }
+            }
+            if !saw_inner_instrumented {
+                return None;
+            }
+        }
+    }
+
+    if loop_by_header.len() != 1 {
+        return None;
+    }
+    let (header, loop_blocks) = loop_by_header.into_iter().next()?;
+    if header == RBlockId(0) {
+        return None;
+    }
+
+    // Verify SESE-like loop entry and single normal exit dominating all returns.
+    if !cfg
+        .reachable_preds(header)
+        .any(|p| !loop_blocks.contains(&p))
+    {
+        return None;
+    }
+    for &lb in &loop_blocks {
+        if !doms.dominates(header, lb) {
+            return None;
+        }
+        if lb != header && cfg.reachable_preds(lb).any(|p| !loop_blocks.contains(&p)) {
+            return None;
+        }
+    }
+
+    let mut normal_exits: BTreeSet<RBlockId> = BTreeSet::new();
+    for &lb in &loop_blocks {
+        match &func.blocks[lb].term {
+            RTerm::Invoke { normal, .. } => {
+                if !loop_blocks.contains(&normal.block) {
+                    normal_exits.insert(normal.block);
+                }
+            }
+            RTerm::Return(_) => return None,
+            term => {
+                term.for_each_target(|t| {
+                    if !loop_blocks.contains(&t.block) {
+                        normal_exits.insert(t.block);
+                    }
+                });
+            }
+        }
+    }
+    if normal_exits.len() != 1 {
+        return None;
+    }
+    let exit_bb = *normal_exits.iter().next()?;
+    if in_loop[exit_bb.0 as usize]
+        || !doms.is_reachable(exit_bb)
+        || !cfg
+            .reachable_preds(exit_bb)
+            .all(|p| loop_blocks.contains(&p))
+    {
+        return None;
+    }
+
+    let mut has_return = false;
+    for (bi, blk) in func.blocks.iter_enumerated() {
+        if !doms.is_reachable(bi) {
+            continue;
+        }
+        if let RTerm::Return(ret) = blk.term {
+            if ret.is_none() || !doms.dominates(exit_bb, bi) {
+                return None;
+            }
+            has_return = true;
+        }
+    }
+    if !has_return {
+        return None;
+    }
+
+    let post_blocks: BTreeSet<RBlockId> = func
+        .blocks
+        .indices()
+        .filter(|&bi| doms.is_reachable(bi) && doms.dominates(exit_bb, bi))
+        .collect();
+    Some((header, loop_blocks, exit_bb, post_blocks))
+}
+
+fn detect_nested_inline_loop_plan(
+    env: &KeyedProgramEnv<'_>,
+    func: &Func,
+    interns: &Interns,
+    cfg: &Cfg,
+    in_loop: &[bool],
+    du: &DefsAndUses,
+    mode: NestedInlineLoopMode<'_>,
+) -> Option<NestedListPlan> {
+    let doms = &cfg.doms;
+    let heap = env.heap;
+    let committed_rcfree = &env.facts.committed_rcfree;
+    let is_post_r1 = matches!(mode, NestedInlineLoopMode::PostR1 { .. });
+
+    // 1-2. Locate the unique SESE outermost keyed loop and its post-loop blocks.
+    let (header, loop_blocks, exit_bb, post_blocks) =
+        find_unique_nested_inline_loop(func, interns, env.items, cfg, in_loop, mode)?;
+
+    // 3. Reject if early-return in `fast_ret_bb` could skip a non-noop custom `Drop` or an
+    //    arbitrary non-read-only `HostPayload::Extern` call in `post_blocks`, or if `loop_blocks`
+    //    contains an arbitrary side-effecting `HostPayload::Extern` call (matching
+    //    `RegionPurityChecker`).
+    let is_pure_nested_extern = |op: &Op, allow_keyed_map_ops: bool| -> bool {
+        let OpKind::Call { args, semantic, .. } = &op.kind else {
+            return true;
+        };
+        if !matches!(semantic.host_payload(), Some(HostPayload::Extern(_))) {
+            return true;
+        }
+        if is_jsx_element_creation_call(op, interns) {
+            return true;
+        }
+        let Some(desc) = decode_extern_desc(op, interns) else {
+            return false;
+        };
+        if is_read_only_extern_desc(&desc) || is_fresh_local_host_ctor_desc(&desc, args.len()) {
+            return true;
+        }
+        matches!(
+            desc.op,
+            JsOp::Method {
+                root: MemberRoot::Argument,
+                ..
+            }
+        ) && (desc.name == "push"
+            || (allow_keyed_map_ops && matches!(desc.name.as_str(), "get" | "set")))
+    };
+    for &lb in &loop_blocks {
+        for op in func.blocks[lb].all_ops() {
+            if !is_pure_nested_extern(op, is_post_r1) {
+                return None;
+            }
+        }
+    }
+    for &pb in &post_blocks {
+        for op in func.blocks[pb].all_ops() {
+            if !is_pure_nested_extern(op, false) {
+                return None;
+            }
+            if let OpKind::Drop { root, path, glue } = &op.kind {
+                if !is_effectively_noop_drop_with_rcfree(
+                    func,
+                    interns,
+                    env.funcs,
+                    Some(heap),
+                    committed_rcfree,
+                    *root,
+                    path,
+                    glue,
+                ) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    // 4. Locate the accumulated `Vec<Element>` written by the loop and read after `exit_bb`.
+    let (vec_src, vec_ty) =
+        find_inline_loop_vec_output(func, interns, heap, cfg, du, header, &loop_blocks)?;
+
+    // Reject if `exit_bb` carries non-ZST block params (other than `vec_src` itself) whose values
+    // come from inside the loop and would not be captured by `(vec_src, extra_deps)`.
+    for &ep in &func.blocks[exit_bb].params {
+        if !interns.types.is_zst(func.values[ep].ty) {
+            return None;
+        }
+    }
+
+    let mut_info = build_func_mut_info(env, func, interns, doms);
+
+    // 5. Verify `vec_src` is read in `post_blocks` and NEVER mutated after `exit_bb`.
+    if !verify_vec_src_readonly_in_post(func, interns, du, &mut_info, &post_blocks, vec_src) {
+        return None;
+    }
+
+    // 6. Collect every external value live into `post_blocks` (excluding `vec_src`, ZSTs, and
+    //    zero-cost leaves). Every external value must dominate `exit_bb`, remain unmutated in
+    //    `loop_blocks`/`post_blocks`, and have a comparable type. Fail closed on external cells.
+    let mut post_defs: BTreeSet<ValueId> = BTreeSet::new();
+    let mut post_cells_alloc: BTreeSet<CellId> = BTreeSet::new();
+    for &pb in &post_blocks {
+        post_defs.extend(func.blocks[pb].params.iter().copied());
+        for op in func.blocks[pb].all_ops() {
+            if let Some(res) = op.result {
+                post_defs.insert(res);
+            }
+            if let OpKind::CellAlloc(c) = op.kind {
+                post_cells_alloc.insert(c);
+            }
+        }
+    }
+
+    let mut ext_vals: BTreeSet<ValueId> = BTreeSet::new();
+    for &pb in &post_blocks {
+        let blk = &func.blocks[pb];
+        for op in blk.all_ops() {
+            if matches!(op.kind, OpKind::Drop { .. }) {
+                continue;
+            }
+            // Audit cell accesses in `post_blocks`.
+            match &op.kind {
+                OpKind::CellLoad(c)
+                | OpKind::CellStore { cell: c, .. }
+                | OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                } => {
+                    let is_vec_cell = matches!(vec_src, NestedVecSrc::Cell(vc) if *c == vc)
+                        && !matches!(
+                            op.kind,
+                            OpKind::CellStore { .. }
+                                | OpKind::BorrowView { mutable: true, .. }
+                                | OpKind::RawView { mutable: true, .. }
+                        );
+                    let is_private_post_cell = post_cells_alloc.contains(c)
+                        && mut_info.cell_uses[*c]
+                            .iter()
+                            .all(|&(ub, _)| !doms.is_reachable(ub) || post_blocks.contains(&ub));
+                    if !is_vec_cell && !is_private_post_cell {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+            op.kind.for_each_use(|u| {
+                if !post_defs.contains(&u) {
+                    ext_vals.insert(u);
+                }
+            });
+        }
+        blk.term.for_each_use(|u| {
+            if !post_defs.contains(&u) {
+                ext_vals.insert(u);
+            }
+        });
+    }
+
+    let mut extra_deps: Vec<(ValueId, TypeId)> = Vec::new();
+    for u in ext_vals {
+        let uty = func.values[u].ty;
+        if interns.types.is_zst(uty) || is_zero_cost_leaf_val(func, interns, du, u) {
+            continue;
+        }
+        if matches!(vec_src, NestedVecSrc::Value(v) | NestedVecSrc::RefDeref(v) if u == v) {
+            continue;
+        }
+        let def_bb = du.defs[u]
+            .map(|(db, _)| db)
+            .or_else(|| mut_info.param_block.get(&u).map(|&(pb, _)| pb))?;
+        if !doms.dominates(def_bb, exit_bb) {
+            return None;
+        }
+        if mut_info.mutable_box.vals[u]
+            || mut_info.val_mut_locs[u]
+                .iter()
+                .any(|&(mb, _)| loop_blocks.contains(&mb) || post_blocks.contains(&mb))
+        {
+            return None;
+        }
+        if !eq_class_of_with_rcfree(interns, heap, committed_rcfree, uty).is_comparable() {
+            return None;
+        }
+        extra_deps.push((u, uty));
+    }
+    if extra_deps.len() > MAX_KEYED_DEPS {
+        return None;
+    }
+
+    Some(NestedListPlan {
+        kind: NestedListKind::InlineLoop {
+            header,
+            loop_blocks,
+            exit_bb,
+        },
+        vec_src,
+        vec_ty,
+        extra_deps,
+    })
+}
+
+fn find_inline_loop_vec_output(
+    func: &Func,
+    interns: &Interns,
+    heap: &HeapPlan,
+    cfg: &Cfg,
+    du: &DefsAndUses,
+    header: RBlockId,
+    loop_blocks: &BTreeSet<RBlockId>,
+) -> Option<(NestedVecSrc, TypeId)> {
+    let is_vec_el = |ty: TypeId| {
+        let empty = BTreeSet::new();
+        matches!(
+            eq_class_of_with_rcfree(interns, heap, &empty, ty),
+            EqClass::NativeVec(elem_ty) if is_host_handle_like(&interns.types, elem_ty)
+        )
+    };
+    let mut seeds: Vec<ValueId> = Vec::new();
+    for &lb in loop_blocks {
+        for op in func.blocks[lb].all_ops() {
+            if let OpKind::Call { args, semantic, .. } = &op.kind {
+                if matches!(
+                    semantic,
+                    CallSemantic::Standard(
+                        StandardOperation::NativeVecPush | StandardOperation::NativeVecReserve,
+                    )
+                ) {
+                    if let Some(&a0) = args.first() {
+                        seeds.push(a0);
+                    }
+                    continue;
+                }
+                for &a in args {
+                    let ty = func.values[a].ty;
+                    let is_vec_or_ref = is_vec_el(ty)
+                        || matches!(
+                            interns.types.get(interns.types.peeled(ty)).map(|d| &d.kind),
+                            Some(
+                                TypeKind::Reference { pointee, .. }
+                                | TypeKind::RawPointer { pointee, .. },
+                            ) if is_vec_el(*pointee)
+                        );
+                    if is_vec_or_ref {
+                        seeds.push(a);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(found) = find_vec_from_seed_vals(func, interns, heap, du, &cfg.doms, seeds, header)
+    {
+        return Some(found);
+    }
+    if let Some((accum_val, accum_ty, AccumKind::NativeVecElement)) =
+        detect_inline_loop_accum_any(func, interns, heap, cfg, header, loop_blocks)
+    {
+        return Some((NestedVecSrc::Value(accum_val), accum_ty));
+    }
+    None
+}
+
+fn verify_vec_src_readonly_in_post(
+    func: &Func,
+    interns: &Interns,
+    du: &DefsAndUses,
+    mut_info: &FuncMutInfo,
+    post_blocks: &BTreeSet<RBlockId>,
+    vec_src: NestedVecSrc,
+) -> bool {
+    let mut saw_post_use = false;
+    let mut alias_work: Vec<ValueId> = Vec::new();
+    match vec_src {
+        NestedVecSrc::Value(v) | NestedVecSrc::RefDeref(v) => {
+            alias_work.push(v);
+        }
+        NestedVecSrc::Cell(c) => {
+            for &(ub, uo) in &mut_info.cell_uses[c] {
+                if !post_blocks.contains(&ub) {
+                    continue;
+                }
+                let Some(op) = func.blocks[ub].op(uo) else {
+                    return false;
+                };
+                match &op.kind {
+                    OpKind::CellLoad(cc) if *cc == c => {
+                        saw_post_use = true;
+                        if let Some(res) = op.result {
+                            alias_work.push(res);
+                        }
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Cell(cc),
+                        mutable: false,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(cc),
+                        mutable: false,
+                        ..
+                    } if *cc == c => {
+                        saw_post_use = true;
+                    }
+                    OpKind::Drop { .. } => {}
+                    _ => return false,
+                }
+            }
+        }
+    }
+
+    let mut seen: BTreeSet<ValueId> = BTreeSet::new();
+    while let Some(v) = alias_work.pop() {
+        if !seen.insert(v) || seen.len() > 64 {
+            continue;
+        }
+        if mut_info.val_mut_locs[v]
+            .iter()
+            .any(|&(mb, _)| post_blocks.contains(&mb))
+        {
+            return false;
+        }
+        for &(ub, uo) in &du.uses[v] {
+            if !post_blocks.contains(&ub) {
+                continue;
+            }
+            let Some(op) = func.blocks[ub].op(uo) else {
+                return false;
+            };
+            if matches!(op.kind, OpKind::Drop { .. }) {
+                continue;
+            }
+            saw_post_use = true;
+            match &op.kind {
+                OpKind::Copy(s) | OpKind::Move(s) if *s == v => {
+                    if let Some(res) = op.result {
+                        alias_work.push(res);
+                    }
+                }
+                OpKind::Field { .. }
+                | OpKind::Deref(_)
+                | OpKind::BorrowView { mutable: false, .. }
+                | OpKind::RawView { mutable: false, .. }
+                | OpKind::SliceView { .. } => {}
+                OpKind::Aggregate { .. } => {
+                    if let Some(res) = op.result {
+                        alias_work.push(res);
+                    }
+                }
+                OpKind::Call { .. } => {
+                    let is_safe_call = matches!(
+                        call_host_intrinsic(op, interns),
+                        Some(
+                            HostIntrinsic::VecArr
+                                | HostIntrinsic::RawToJs
+                                | HostIntrinsic::Erase
+                                | HostIntrinsic::Read
+                                | HostIntrinsic::ObjLit
+                                | HostIntrinsic::ArrLit
+                        )
+                    ) || is_jsx_element_creation_call(op, interns);
+                    if !is_safe_call {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        if du.term_uses[v] {
+            for &pb in post_blocks {
+                func.blocks[pb].term.for_each_target(|t| {
+                    for (pos, &arg) in t.args.iter().enumerate() {
+                        if arg == v {
+                            saw_post_use = true;
+                            if let Some(&param) = func.blocks[t.block].params.get(pos) {
+                                alias_work.push(param);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    saw_post_use
 }
 
 fn find_list_call_vec_output(
@@ -1393,6 +2041,25 @@ fn find_list_call_vec_output(
     let OpKind::Call { args, .. } = &lc_op.kind else {
         return None;
     };
+    find_vec_from_seed_vals(func, interns, heap, du, doms, args.clone(), lc_bi)
+}
+
+fn find_vec_from_seed_vals(
+    func: &Func,
+    interns: &Interns,
+    heap: &HeapPlan,
+    du: &DefsAndUses,
+    doms: &Dominators,
+    mut work: Vec<ValueId>,
+    dom_target: RBlockId,
+) -> Option<(NestedVecSrc, TypeId)> {
+    let is_vec_el = |ty: TypeId| {
+        let empty = BTreeSet::new();
+        matches!(
+            eq_class_of_with_rcfree(interns, heap, &empty, ty),
+            EqClass::NativeVec(elem_ty) if is_host_handle_like(&interns.types, elem_ty)
+        )
+    };
     let mut param_loc: BTreeMap<ValueId, (RBlockId, usize)> = BTreeMap::new();
     let mut incoming: BTreeMap<(RBlockId, usize), Vec<ValueId>> = BTreeMap::new();
     for (bi, blk) in func.blocks.iter_enumerated() {
@@ -1409,11 +2076,10 @@ fn find_list_call_vec_output(
         });
     }
 
-    let mut work: Vec<ValueId> = args.clone();
     let mut seen: BTreeSet<ValueId> = BTreeSet::new();
     let mut found_ref: Option<(ValueId, TypeId)> = None;
     while let Some(v) = work.pop() {
-        if !seen.insert(v) || seen.len() > 96 {
+        if !seen.insert(v) || seen.len() > 256 {
             continue;
         }
         let v_ty = func.values[v].ty;
@@ -1421,7 +2087,7 @@ fn find_list_call_vec_output(
             let def_doms = du.defs[v]
                 .map(|(db, _)| db)
                 .or_else(|| param_loc.get(&v).map(|&(pb, _)| pb))
-                .is_some_and(|db| doms.dominates(db, lc_bi));
+                .is_some_and(|db| doms.dominates(db, dom_target));
             if def_doms {
                 return Some((NestedVecSrc::Value(v), v_ty));
             }
@@ -1436,7 +2102,7 @@ fn find_list_call_vec_output(
                     let def_doms = du.defs[v]
                         .map(|(db, _)| db)
                         .or_else(|| param_loc.get(&v).map(|&(pb, _)| pb))
-                        .is_some_and(|db| doms.dominates(db, lc_bi));
+                        .is_some_and(|db| doms.dominates(db, dom_target));
                     if def_doms {
                         found_ref = Some((v, *pointee));
                     }
@@ -1461,7 +2127,9 @@ fn find_list_call_vec_output(
             continue;
         };
         match &dop.kind {
-            OpKind::Copy(s) | OpKind::Move(s) | OpKind::Cast { v: s, .. } => work.push(*s),
+            OpKind::Copy(s) | OpKind::Move(s) | OpKind::Cast { v: s, .. } | OpKind::Deref(s) => {
+                work.push(*s);
+            }
             OpKind::Field { base, .. } => work.push(*base),
             OpKind::Aggregate { fields, .. } => work.extend(fields.iter().copied()),
             OpKind::BorrowView {

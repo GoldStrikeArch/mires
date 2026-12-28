@@ -7,7 +7,7 @@ use std::sync::Arc;
 use mires_jir_ssa::repr::{PreAbi, VerifiedFunc};
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::hash::{Hash128, Hasher128};
-use mires_object::jir::semantic::Body;
+use mires_object::jir::semantic::{Body, BodySemantic};
 use mires_object::jir::summary::{ItemClass, ItemSummary, ThinFlags};
 use mires_object::object::ItemKind;
 
@@ -94,6 +94,10 @@ pub(super) struct PartitionRecord {
     /// `PartitionMeta::uses_type_id`.
     thin_uses_type_id: Option<bool>,
     type_id_epoch: PartitionTypeIdEpoch,
+    /// Exact S2 transitive drop-glue TCO dependency epoch (`1..=MAX_DROP_WRAPPER_HOPS` wrapper
+    /// drop glues, their direct callees, and `has_custom_allocator`) for any partition containing
+    /// a drop-glue item. `None` for partitions containing no drop glues.
+    drop_glue_epoch: Option<Hash128>,
 }
 
 pub(super) struct PartitionedSession<'a> {
@@ -636,6 +640,7 @@ fn build_stage1_partition_records(
     metas: IndexVec<PartIdx, Option<PartitionMeta>>,
 ) -> (IndexVec<PartIdx, PartitionRecord>, bool) {
     let global_plan = GlobalPlan::Baseline(baseline_plan.clone());
+    let has_custom_allocator = crate::opt::tail_call::table_has_custom_allocator(table);
     let all_have_meta = metas.iter().all(Option::is_some);
     let use_exact_s2_type_id =
         thin_scan.all_have_abi() && (thin_scan.all_valid_thin() || all_have_meta);
@@ -689,7 +694,13 @@ fn build_stage1_partition_records(
                 } else {
                     None
                 };
-                let full_key = compute_full_key(content_key, &global_plan, epoch);
+                let drop_glue_epoch =
+                    compute_partition_drop_glue_epoch(table, &offered_items, has_custom_allocator);
+                let full_key = compute_full_key(
+                    content_key,
+                    &global_plan,
+                    combine_partition_epochs(epoch, drop_glue_epoch),
+                );
                 PartitionRecord {
                     slice: GlobalPlanSlice {
                         partition: pid,
@@ -700,6 +711,7 @@ fn build_stage1_partition_records(
                     meta,
                     thin_uses_type_id,
                     type_id_epoch: PartitionTypeIdEpoch::Exact(epoch),
+                    drop_glue_epoch,
                 }
             },
         ));
@@ -742,7 +754,13 @@ fn build_stage1_partition_records(
             let part_uses_type_id =
                 thin_uses_type_id.unwrap_or_else(|| meta.is_none_or(|m| m.uses_type_id));
             let part_epoch = part_uses_type_id.then_some(type_id_epoch).flatten();
-            let full_key = compute_full_key(content_key, &global_plan, part_epoch);
+            let drop_glue_epoch =
+                compute_partition_drop_glue_epoch(table, &offered_items, has_custom_allocator);
+            let full_key = compute_full_key(
+                content_key,
+                &global_plan,
+                combine_partition_epochs(part_epoch, drop_glue_epoch),
+            );
             PartitionRecord {
                 slice: GlobalPlanSlice {
                     partition: pid,
@@ -753,10 +771,137 @@ fn build_stage1_partition_records(
                 meta,
                 thin_uses_type_id,
                 type_id_epoch: PartitionTypeIdEpoch::LegacyGlobal,
+                drop_glue_epoch,
             }
         })
         .collect();
     (records, need_type_id_fold)
+}
+
+fn is_potential_drop_glue_item(item: &LinkItem) -> bool {
+    if item.kind != ItemKind::Fn {
+        return false;
+    }
+    if let Some(sem) = item.jir.semantic() {
+        return matches!(sem, BodySemantic::DropGlue { .. });
+    }
+    if let Some(thin) = item.jir.summary().and_then(ItemSummary::thin) {
+        return thin.drop_glue_ty().is_some();
+    }
+    item.name.as_str().starts_with("core$ptr$drop_glue$")
+        || item.debug_path.contains("drop_in_place")
+        || item.debug_path.contains("drop_glue")
+}
+
+fn combine_partition_epochs(
+    type_id_epoch: Option<Hash128>,
+    drop_glue_epoch: Option<Hash128>,
+) -> Option<Hash128> {
+    match (type_id_epoch, drop_glue_epoch) {
+        (None, None) => None,
+        (Some(tid), None) => Some(tid),
+        (tid_opt, Some(dg)) => {
+            let mut hasher = Hasher128::new();
+            hasher.write(b"mires.partition.combined_epoch.v1\0");
+            match tid_opt {
+                Some(tid) => {
+                    hasher.write(&[1]);
+                    hasher.write(&tid.to_bytes());
+                }
+                None => hasher.write(&[0]),
+            }
+            hasher.write(&dg.to_bytes());
+            Some(hasher.finish())
+        }
+    }
+}
+
+/// Computes an exact S2-only dependency epoch covering `has_custom_allocator` and every
+/// `1..=MAX_DROP_WRAPPER_HOPS` transitive drop-glue wrapper (plus its direct callees) reachable
+/// from any drop-glue item in `offered_items`.
+///
+/// Because `eliminate_recursive_drop_glue` splices up to `MAX_DROP_WRAPPER_HOPS` wrapper drop
+/// glues across partition/CGU/crate boundaries into `DropGlue(Box<T, Global>)`, any edit to a
+/// partner drop glue or to the global allocator must invalidate the `DropGlue(Box<T>)` partition.
+fn compute_partition_drop_glue_epoch(
+    table: &BTreeMap<JsName, LinkItem>,
+    offered_items: &[JsName],
+    has_custom_allocator: bool,
+) -> Option<Hash128> {
+    let mut frontier: VecDeque<(&JsName, usize)> = VecDeque::new();
+    let mut seen: BTreeSet<&JsName> = BTreeSet::new();
+    let mut wrapper_glues: BTreeSet<&JsName> = BTreeSet::new();
+
+    for name in offered_items {
+        let Some((key, item)) = table.get_key_value(name) else {
+            continue;
+        };
+        if is_potential_drop_glue_item(item) && seen.insert(key) {
+            frontier.push_back((key, 0));
+        }
+    }
+    if frontier.is_empty() {
+        return None;
+    }
+
+    while let Some((cur, depth)) = frontier.pop_front() {
+        if depth >= crate::opt::tail_call::MAX_DROP_WRAPPER_HOPS {
+            continue;
+        }
+        let Some(item) = table.get(cur) else {
+            continue;
+        };
+        for dep in &item.refs {
+            let Some((dep_key, dep_item)) = table.get_key_value(dep) else {
+                continue;
+            };
+            if !is_potential_drop_glue_item(dep_item) {
+                continue;
+            }
+            if seen.insert(dep_key) {
+                wrapper_glues.insert(dep_key);
+                if depth + 1 < crate::opt::tail_call::MAX_DROP_WRAPPER_HOPS {
+                    frontier.push_back((dep_key, depth + 1));
+                }
+            }
+        }
+    }
+
+    let mut spliced_callees: BTreeSet<&JsName> = BTreeSet::new();
+    for &w in &wrapper_glues {
+        if let Some(w_item) = table.get(w) {
+            for r in &w_item.refs {
+                if let Some((rk, _)) = table.get_key_value(r) {
+                    if !wrapper_glues.contains(rk) {
+                        spliced_callees.insert(rk);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut hasher = Hasher128::new();
+    hasher.write(b"mires.partition.drop_glue_tco.v1\0");
+    hasher.write(&[u8::from(has_custom_allocator)]);
+    hasher.write(&(wrapper_glues.len() as u64).to_le_bytes());
+    for dep_name in &wrapper_glues {
+        hash_str(&mut hasher, dep_name.as_str());
+        if let Some(dep) = table.get(*dep_name) {
+            hash_item_summary_and_sections(&mut hasher, dep, OriginHashMode::Skip, true);
+            hasher.write(&(dep.refs.len() as u64).to_le_bytes());
+            for r in &dep.refs {
+                hash_str(&mut hasher, r.as_str());
+            }
+        }
+    }
+    hasher.write(&(spliced_callees.len() as u64).to_le_bytes());
+    for dep_name in spliced_callees {
+        hash_str(&mut hasher, dep_name.as_str());
+        if let Some(dep) = table.get(dep_name) {
+            hash_item_summary_and_sections(&mut hasher, dep, OriginHashMode::Skip, false);
+        }
+    }
+    Some(hasher.finish())
 }
 
 fn compute_partition_type_id_deps_epoch(
@@ -1537,7 +1682,11 @@ fn persist_clean_miss_partitions(
                 part_uses_type_id.then_some(final_type_id_epoch).flatten()
             }
         };
-        let full_key = compute_full_key(record.slice.content_key, &global_plan, part_epoch);
+        let full_key = compute_full_key(
+            record.slice.content_key,
+            &global_plan,
+            combine_partition_epochs(part_epoch, record.drop_glue_epoch),
+        );
         let cached_part = CachedPartition {
             schema: PARTITION_CACHE_SCHEMA,
             key: full_key,
@@ -1596,5 +1745,86 @@ impl Stage2Executed<'_> {
             added_items: self.added_items,
             fat_str: self.plan.fat_str,
         }
+    }
+}
+
+#[cfg(test)]
+mod drop_glue_epoch_tests {
+    use super::*;
+    use crate::item::{ItemMap, LinkJir, Linkage};
+    use mires_object::item::AllocatorProvider;
+    use mires_object::jir::summary::ItemSummary;
+
+    fn mk_item(name: &str, refs: &[&str], hash_tag: &[u8]) -> LinkItem {
+        let js_name = JsName::new(name.to_owned());
+        let h = Hash128::of(hash_tag);
+        let summary = ItemSummary::synthetic_available(js_name.clone(), None).with_hashes(h, h);
+        LinkItem {
+            name: js_name,
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: refs.iter().map(|r| JsName::new((*r).to_owned())).collect(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: name.to_owned(),
+            crate_name: "app".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: AllocatorProvider::Default,
+            jir: LinkJir::from_summary(summary),
+        }
+    }
+
+    #[test]
+    fn drop_glue_epoch_invalidates_box_drop_partition_on_transitive_wrapper_edit_and_custom_allocator(
+    ) {
+        let d_box = JsName::new("core$ptr$drop_glue$box_n".to_owned());
+        let d_n = JsName::new("core$ptr$drop_glue$n".to_owned());
+        let d_inner = JsName::new("core$ptr$drop_glue$inner".to_owned());
+        let plain = JsName::new("app$ordinary_fn".to_owned());
+
+        let mut table = BTreeMap::new();
+        table.insert(
+            d_box.clone(),
+            mk_item(d_box.as_str(), &[d_n.as_str()], b"box_v1"),
+        );
+        table.insert(
+            d_n.clone(),
+            mk_item(d_n.as_str(), &[d_inner.as_str()], b"n_v1"),
+        );
+        table.insert(
+            d_inner.clone(),
+            mk_item(d_inner.as_str(), &[d_box.as_str()], b"inner_v1"),
+        );
+        table.insert(plain.clone(), mk_item(plain.as_str(), &[], b"plain_v1"));
+
+        // Non-drop-glue partitions incur zero drop-glue epoch overhead.
+        assert_eq!(
+            compute_partition_drop_glue_epoch(&table, std::slice::from_ref(&plain), false),
+            None
+        );
+
+        let e_v1 = compute_partition_drop_glue_epoch(&table, std::slice::from_ref(&d_box), false)
+            .expect("drop-glue partition must produce a drop_glue_epoch");
+
+        // Flipping `has_custom_allocator` MUST invalidate the drop-glue partition's epoch.
+        let e_custom_alloc =
+            compute_partition_drop_glue_epoch(&table, std::slice::from_ref(&d_box), true)
+                .expect("custom allocator epoch");
+        assert_ne!(e_v1, e_custom_alloc);
+
+        // Editing the 2-hop wrapper `d_inner` (not a direct ref of `d_box`) MUST invalidate `d_box`!
+        table.insert(
+            d_inner.clone(),
+            mk_item(d_inner.as_str(), &[d_box.as_str()], b"inner_v2"),
+        );
+        let e_v2 = compute_partition_drop_glue_epoch(&table, std::slice::from_ref(&d_box), false)
+            .expect("2-hop edit epoch");
+        assert_ne!(
+            e_v1, e_v2,
+            "2-hop wrapper drop-glue change must invalidate DropGlue(Box<T>) partition epoch"
+        );
     }
 }

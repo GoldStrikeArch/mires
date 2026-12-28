@@ -18,6 +18,7 @@ mod tests;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 
 use mires_jir_ssa::repr::{AbiRewritten, PreAbi, VerifiedFunc};
 use mires_object::index_vec::IndexVec;
@@ -1167,6 +1168,647 @@ impl<'a> ObjectEnumReprHashCache<'a> {
         }
         self.by_object.get(&ObjectContentKey::of(object)).copied()
     }
+}
+
+/// Owned, ABA-safe handle to a freshly decoded [`Interns`] universe in the current link.
+enum FreshInternsSource {
+    Arc(Arc<Interns>),
+    Object(Arc<Object>),
+}
+
+impl FreshInternsSource {
+    #[inline]
+    fn as_interns(&self) -> Option<&Interns> {
+        match self {
+            Self::Arc(arc) => Some(arc.as_ref()),
+            Self::Object(obj) => obj.interns().ok(),
+        }
+    }
+}
+
+/// Index of all [`TypeDescriptor`]s (plus `SpecializedEnumRepr` and `ExportSchema` entries) from
+/// freshly decoded (`LinkJir::Decoded`) items in the current link.
+///
+/// Guards daemon-RAM IR caches (`PreAbiFuncMemCache` and `PhaseOMemCache`) against serving stale
+/// CGU `Arc<Interns>` universes whose nominal `TypeId`s carry outdated `TypeDescriptor`s after a
+/// type-definition or `impl Drop` edit (which otherwise trigger cross-universe
+/// `InlineDecline::TypeConflict` or stale layout facts when mixed with freshly decoded items).
+#[derive(Default)]
+pub(super) struct FreshTypeIndex {
+    universes: Vec<FreshInternsSource>,
+    by_type_id: BTreeMap<TypeId, usize>,
+}
+
+impl FreshTypeIndex {
+    pub(super) fn from_decoded_table(
+        table: &BTreeMap<JsName, LinkItem>,
+        specialized_items: &BTreeSet<JsName>,
+        has_enum_plan: bool,
+    ) -> Self {
+        let mut index = Self::default();
+        for (name, item) in table {
+            if matches!(item.jir, crate::item::LinkJir::Decoded { .. })
+                && (!has_enum_plan || specialized_items.contains(name))
+            {
+                index.ingest_item(item);
+            }
+        }
+        index
+    }
+
+    pub(super) fn ingest_item(&mut self, item: &LinkItem) {
+        let src = match &item.jir {
+            crate::item::LinkJir::Decoded {
+                linked_interns: Some(arc),
+                ..
+            } => FreshInternsSource::Arc(Arc::clone(arc)),
+            crate::item::LinkJir::Decoded {
+                object: Some(obj),
+                linked_interns: None,
+                ..
+            } => FreshInternsSource::Object(Arc::clone(obj)),
+            _ => return,
+        };
+        let Some(ins) = src.as_interns() else {
+            return;
+        };
+        if self
+            .universes
+            .iter()
+            .any(|existing| existing.as_interns().is_some_and(|e| std::ptr::eq(e, ins)))
+        {
+            return;
+        }
+        let idx = self.universes.len();
+        for desc in ins.types.iter() {
+            match self.by_type_id.entry(desc.id) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(idx);
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    if ins.export_schema(desc.id).is_some()
+                        && self.universes[*slot.get()]
+                            .as_interns()
+                            .is_some_and(|prev| prev.export_schema(desc.id).is_none())
+                    {
+                        slot.insert(idx);
+                    }
+                }
+            }
+        }
+        self.universes.push(src);
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_type_id.is_empty()
+    }
+
+    /// Returns `true` if `cached` disagrees with any freshly decoded [`Interns`] universe in this
+    /// link on a shared [`TypeId`]'s [`TypeDescriptor`], [`SpecializedEnumRepr`],
+    /// `sentinel_none` / `err_box_ctor`, or [`ExportSchema`].
+    pub(super) fn conflicts_with(&self, cached: &Interns) -> bool {
+        if self.by_type_id.is_empty() {
+            return false;
+        }
+        if self
+            .universes
+            .iter()
+            .any(|u| u.as_interns().is_some_and(|ins| std::ptr::eq(ins, cached)))
+        {
+            return false;
+        }
+        for u in &self.universes {
+            let Some(fresh) = u.as_interns() else {
+                continue;
+            };
+            if matches!(
+                (cached.types.sentinel_none(), fresh.types.sentinel_none()),
+                (Some(a), Some(b)) if a != b
+            ) || matches!(
+                (cached.types.err_box_ctor(), fresh.types.err_box_ctor()),
+                (Some(a), Some(b)) if a != b
+            ) {
+                return true;
+            }
+        }
+        let check_pair = |tid: TypeId,
+                          cached_desc: &mires_object::jir::types::TypeDescriptor,
+                          fresh: &Interns|
+         -> bool {
+            let Some(fresh_desc) = fresh.types.get(tid) else {
+                return false;
+            };
+            if cached.types.specialized_enum_repr(tid) != fresh.types.specialized_enum_repr(tid) {
+                return true;
+            }
+            if !type_descriptors_semantically_equal(cached, cached_desc, fresh, fresh_desc) {
+                return true;
+            }
+            if let (Some(sa), Some(sb)) = (cached.export_schema(tid), fresh.export_schema(tid)) {
+                if !export_schemas_semantically_equal(cached, sa, fresh, sb) {
+                    return true;
+                }
+            }
+            false
+        };
+        if self.by_type_id.len() <= cached.types.len() {
+            for (&tid, &u_idx) in &self.by_type_id {
+                let Some(cached_desc) = cached.types.get(tid) else {
+                    continue;
+                };
+                let Some(fresh) = self.universes[u_idx].as_interns() else {
+                    continue;
+                };
+                if check_pair(tid, cached_desc, fresh) {
+                    return true;
+                }
+            }
+        } else {
+            for cached_desc in cached.types.iter() {
+                let Some(&u_idx) = self.by_type_id.get(&cached_desc.id) else {
+                    continue;
+                };
+                let Some(fresh) = self.universes[u_idx].as_interns() else {
+                    continue;
+                };
+                if check_pair(cached_desc.id, cached_desc, fresh) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+#[inline]
+fn interns_strs_equal(
+    a_ins: &Interns,
+    b_ins: &Interns,
+    a: mires_object::jir::interns::StrId,
+    b: mires_object::jir::interns::StrId,
+) -> bool {
+    matches!((a_ins.str(a), b_ins.str(b)), (Some(sa), Some(sb)) if sa == sb)
+}
+
+#[inline]
+fn interns_opt_strs_equal(
+    a_ins: &Interns,
+    b_ins: &Interns,
+    a: Option<mires_object::jir::interns::StrId>,
+    b: Option<mires_object::jir::interns::StrId>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(sa), Some(sb)) => interns_strs_equal(a_ins, b_ins, sa, sb),
+        _ => false,
+    }
+}
+
+#[inline]
+fn interns_direct_refs_equal(
+    a_ins: &Interns,
+    b_ins: &Interns,
+    a: &mires_object::jir::semantic::DirectItemRef,
+    b: &mires_object::jir::semantic::DirectItemRef,
+) -> bool {
+    a.item == b.item && interns_strs_equal(a_ins, b_ins, a.link_name, b.link_name)
+}
+
+#[inline]
+fn interns_opt_direct_refs_equal(
+    a_ins: &Interns,
+    b_ins: &Interns,
+    a: Option<&mires_object::jir::semantic::DirectItemRef>,
+    b: Option<&mires_object::jir::semantic::DirectItemRef>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(da), Some(db)) => interns_direct_refs_equal(a_ins, b_ins, da, db),
+        _ => false,
+    }
+}
+
+fn fields_semantically_equal(
+    a_ins: &Interns,
+    b_ins: &Interns,
+    a: &[mires_object::jir::types::FieldDescriptor],
+    b: &[mires_object::jir::types::FieldDescriptor],
+) -> bool {
+    use mires_object::jir::types::{FieldDescriptor, FieldKey};
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(fa, fb)| {
+            let FieldDescriptor { key, ty, offset } = fa;
+            *ty == fb.ty
+                && *offset == fb.offset
+                && match (*key, fb.key) {
+                    (FieldKey::Name(na), FieldKey::Name(nb)) => {
+                        interns_strs_equal(a_ins, b_ins, na, nb)
+                    }
+                    (FieldKey::Index(ia), FieldKey::Index(ib)) => ia == ib,
+                    (FieldKey::Transparent, FieldKey::Transparent) => true,
+                    _ => false,
+                }
+        })
+}
+
+fn variants_semantically_equal(
+    a_ins: &Interns,
+    b_ins: &Interns,
+    a: &[mires_object::jir::types::VariantDescriptor],
+    b: &[mires_object::jir::types::VariantDescriptor],
+) -> bool {
+    use mires_object::jir::types::VariantDescriptor;
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(va, vb)| {
+            let VariantDescriptor {
+                name,
+                fields,
+                logical_discr,
+            } = va;
+            *logical_discr == vb.logical_discr
+                && interns_strs_equal(a_ins, b_ins, *name, vb.name)
+                && fields_semantically_equal(a_ins, b_ins, fields.as_slice(), vb.fields.as_slice())
+        })
+}
+
+fn sigs_semantically_equal(
+    a_ins: &Interns,
+    b_ins: &Interns,
+    a: mires_object::jir::interns::SigId,
+    b: mires_object::jir::interns::SigId,
+) -> bool {
+    use mires_object::jir::types::{SigAbi, SigDescriptor};
+    let (Some(sa), Some(sb)) = (a_ins.sigs.get(a), b_ins.sigs.get(b)) else {
+        return false;
+    };
+    let SigDescriptor {
+        inputs,
+        output,
+        abi,
+        track_caller,
+        unwind,
+    } = sa;
+    inputs == &sb.inputs
+        && *output == sb.output
+        && *track_caller == sb.track_caller
+        && *unwind == sb.unwind
+        && match (*abi, sb.abi) {
+            (SigAbi::Rust, SigAbi::Rust) | (SigAbi::C, SigAbi::C) => true,
+            (SigAbi::RustCall { spread_arity: x }, SigAbi::RustCall { spread_arity: y }) => x == y,
+            (SigAbi::Other(x), SigAbi::Other(y)) => interns_strs_equal(a_ins, b_ins, x, y),
+            _ => false,
+        }
+}
+
+fn coroutines_semantically_equal(
+    a_ins: &Interns,
+    b_ins: &Interns,
+    a: &mires_object::jir::types::CoroutineDesc,
+    b: &mires_object::jir::types::CoroutineDesc,
+) -> bool {
+    use mires_object::jir::types::CoroutineDesc;
+    let CoroutineDesc {
+        def,
+        upvars,
+        saved_locals,
+        states,
+    } = a;
+    *def == b.def
+        && upvars == &b.upvars
+        && states == &b.states
+        && saved_locals.len() == b.saved_locals.len()
+        && saved_locals
+            .iter()
+            .zip(b.saved_locals.iter())
+            .all(|(sa, sb)| sa.ty == sb.ty && interns_strs_equal(a_ins, b_ins, sa.key, sb.key))
+}
+
+fn adt_kinds_semantically_equal(
+    a_ins: &Interns,
+    b_ins: &Interns,
+    a: &mires_object::jir::types::AdtKind,
+    b: &mires_object::jir::types::AdtKind,
+) -> bool {
+    use mires_object::jir::types::AdtKind;
+    match (a, b) {
+        (
+            AdtKind::Struct {
+                name: na,
+                fields: fa,
+                meta: ma,
+            },
+            AdtKind::Struct {
+                name: nb,
+                fields: fb,
+                meta: mb,
+            },
+        ) => {
+            ma == mb
+                && interns_strs_equal(a_ins, b_ins, *na, *nb)
+                && fields_semantically_equal(a_ins, b_ins, fa.as_slice(), fb.as_slice())
+        }
+        (
+            AdtKind::Union {
+                name: na,
+                fields: fa,
+                opaque: oa,
+            },
+            AdtKind::Union {
+                name: nb,
+                fields: fb,
+                opaque: ob,
+            },
+        ) => {
+            oa == ob
+                && interns_strs_equal(a_ins, b_ins, *na, *nb)
+                && fields_semantically_equal(a_ins, b_ins, fa.as_slice(), fb.as_slice())
+        }
+        (
+            AdtKind::Enum {
+                variants: va,
+                tag_layout: ta,
+                result_ok_variant: ra,
+                tag_key: ka,
+                meta: ma,
+            },
+            AdtKind::Enum {
+                variants: vb,
+                tag_layout: tb,
+                result_ok_variant: rb,
+                tag_key: kb,
+                meta: mb,
+            },
+        ) => {
+            ta == tb
+                && ra == rb
+                && ma == mb
+                && interns_opt_strs_equal(a_ins, b_ins, *ka, *kb)
+                && variants_semantically_equal(a_ins, b_ins, va.as_slice(), vb.as_slice())
+        }
+        (AdtKind::Opaque, AdtKind::Opaque) => true,
+        _ => false,
+    }
+}
+
+fn type_kinds_semantically_equal(
+    a_ins: &Interns,
+    b_ins: &Interns,
+    a: &mires_object::jir::types::TypeKind,
+    b: &mires_object::jir::types::TypeKind,
+) -> bool {
+    use mires_object::jir::types::TypeKind;
+    match (a, b) {
+        (TypeKind::Bool, TypeKind::Bool)
+        | (TypeKind::Char, TypeKind::Char)
+        | (TypeKind::Str, TypeKind::Str)
+        | (TypeKind::Never, TypeKind::Never) => true,
+        (
+            TypeKind::Integer {
+                signed: s1,
+                width: w1,
+            },
+            TypeKind::Integer {
+                signed: s2,
+                width: w2,
+            },
+        ) => s1 == s2 && w1 == w2,
+        (TypeKind::Float(f1), TypeKind::Float(f2)) => f1 == f2,
+        (TypeKind::Tuple(t1), TypeKind::Tuple(t2)) => t1 == t2,
+        (
+            TypeKind::Array {
+                element: e1,
+                length: l1,
+            },
+            TypeKind::Array {
+                element: e2,
+                length: l2,
+            },
+        ) => e1 == e2 && l1 == l2,
+        (TypeKind::Slice(e1), TypeKind::Slice(e2))
+        | (TypeKind::Pattern(e1), TypeKind::Pattern(e2)) => e1 == e2,
+        (
+            TypeKind::Reference {
+                pointee: p1,
+                mutable: m1,
+            },
+            TypeKind::Reference {
+                pointee: p2,
+                mutable: m2,
+            },
+        )
+        | (
+            TypeKind::RawPointer {
+                pointee: p1,
+                mutable: m1,
+            },
+            TypeKind::RawPointer {
+                pointee: p2,
+                mutable: m2,
+            },
+        ) => p1 == p2 && m1 == m2,
+        (
+            TypeKind::Adt {
+                def: d1,
+                args: a1,
+                abi: abi1,
+                boundary: b1,
+                kind: k1,
+            },
+            TypeKind::Adt {
+                def: d2,
+                args: a2,
+                abi: abi2,
+                boundary: b2,
+                kind: k2,
+            },
+        ) => {
+            d1 == d2
+                && a1 == a2
+                && abi1 == abi2
+                && b1 == b2
+                && adt_kinds_semantically_equal(a_ins, b_ins, k1, k2)
+        }
+        (TypeKind::Opaque, _) => false,
+        (
+            TypeKind::FnDef {
+                def: d1,
+                sig: s1,
+                instance: i1,
+            },
+            TypeKind::FnDef {
+                def: d2,
+                sig: s2,
+                instance: i2,
+            },
+        ) => {
+            d1 == d2
+                && sigs_semantically_equal(a_ins, b_ins, *s1, *s2)
+                && interns_opt_direct_refs_equal(a_ins, b_ins, i1.as_ref(), i2.as_ref())
+        }
+        (TypeKind::FnPtr { sig: s1 }, TypeKind::FnPtr { sig: s2 }) => {
+            sigs_semantically_equal(a_ins, b_ins, *s1, *s2)
+        }
+        (
+            TypeKind::Dynamic {
+                principal: p1,
+                auto: a1,
+            },
+            TypeKind::Dynamic {
+                principal: p2,
+                auto: a2,
+            },
+        ) => p1 == p2 && a1 == a2,
+        (
+            TypeKind::Closure {
+                def: d1,
+                upvars: u1,
+                fn_pointer_shim: f1,
+            },
+            TypeKind::Closure {
+                def: d2,
+                upvars: u2,
+                fn_pointer_shim: f2,
+            },
+        ) => {
+            d1 == d2
+                && u1 == u2
+                && interns_opt_direct_refs_equal(a_ins, b_ins, f1.as_ref(), f2.as_ref())
+        }
+        (TypeKind::Coroutine(c1), TypeKind::Coroutine(c2)) => {
+            coroutines_semantically_equal(a_ins, b_ins, c1, c2)
+        }
+        (
+            TypeKind::CoroutineClosure {
+                def: d1,
+                upvars: u1,
+            },
+            TypeKind::CoroutineClosure {
+                def: d2,
+                upvars: u2,
+            },
+        ) => d1 == d2 && u1 == u2,
+        (TypeKind::Foreign(d1), TypeKind::Foreign(d2)) => d1 == d2,
+        _ => false,
+    }
+}
+
+fn js_facts_semantically_equal(
+    a_ins: &Interns,
+    b_ins: &Interns,
+    a: &mires_object::jir::types::JsFacts,
+    b: &mires_object::jir::types::JsFacts,
+) -> bool {
+    use mires_object::jir::types::{JsFacts, JsShape};
+    let JsFacts {
+        is_indirect,
+        needs_clone,
+        crosses_transparent_union,
+        transparent,
+        peeled,
+        byte_element,
+        shape,
+    } = a;
+    *is_indirect == b.is_indirect
+        && *needs_clone == b.needs_clone
+        && *crosses_transparent_union == b.crosses_transparent_union
+        && *transparent == b.transparent
+        && *peeled == b.peeled
+        && *byte_element == b.byte_element
+        && match (shape, &b.shape) {
+            (JsShape::Plain, JsShape::Plain) => true,
+            (JsShape::Int(ia), JsShape::Int(ib)) => ia == ib,
+            (JsShape::Pointer(pa), JsShape::Pointer(pb)) => pa == pb,
+            (JsShape::Enum(ea), JsShape::Enum(eb)) => ea == eb,
+            (JsShape::UnsizedTail(ta), JsShape::UnsizedTail(tb)) => ta == tb,
+            (JsShape::PositionalFields(fa), JsShape::PositionalFields(fb))
+            | (JsShape::Coroutine { upvar_fields: fa }, JsShape::Coroutine { upvar_fields: fb }) => {
+                fields_semantically_equal(a_ins, b_ins, fa.as_slice(), fb.as_slice())
+            }
+            _ => false,
+        }
+}
+
+fn type_descriptors_semantically_equal(
+    a_ins: &Interns,
+    a: &mires_object::jir::types::TypeDescriptor,
+    b_ins: &Interns,
+    b: &mires_object::jir::types::TypeDescriptor,
+) -> bool {
+    use mires_object::jir::types::TypeDescriptor;
+    let TypeDescriptor {
+        id,
+        name,
+        kind,
+        layout,
+        js,
+    } = a;
+    *id == b.id
+        && *layout == b.layout
+        && name.is_none_or(|s| a_ins.str(s).is_some())
+        && b.name.is_none_or(|s| b_ins.str(s).is_some())
+        && js_facts_semantically_equal(a_ins, b_ins, js, &b.js)
+        && type_kinds_semantically_equal(a_ins, b_ins, kind, &b.kind)
+}
+
+fn export_schemas_semantically_equal(
+    a_ins: &Interns,
+    a: &mires_object::jir::types::ExportSchema,
+    b_ins: &Interns,
+    b: &mires_object::jir::types::ExportSchema,
+) -> bool {
+    use mires_object::jir::types::{ExportFieldDefault, ExportFieldPolicy};
+    a.variant_names().len() == b.variant_names().len()
+        && a.variant_names()
+            .iter()
+            .zip(b.variant_names().iter())
+            .all(|(&(va, na), &(vb, nb))| va == vb && interns_strs_equal(a_ins, b_ins, na, nb))
+        && a.fields().len() == b.fields().len()
+        && a.fields()
+            .iter()
+            .zip(b.fields().iter())
+            .all(|(&(va, fa, pa), &(vb, fb, pb))| {
+                va == vb
+                    && fa == fb
+                    && match (pa, pb) {
+                        (
+                            ExportFieldPolicy::Omit { default_fn: da },
+                            ExportFieldPolicy::Omit { default_fn: db },
+                        ) => interns_opt_direct_refs_equal(a_ins, b_ins, da.as_ref(), db.as_ref()),
+                        (
+                            ExportFieldPolicy::Wire {
+                                rename: ra,
+                                default: da,
+                                skip_if_none: sa,
+                            },
+                            ExportFieldPolicy::Wire {
+                                rename: rb,
+                                default: db,
+                                skip_if_none: sb,
+                            },
+                        ) => {
+                            sa == sb
+                                && interns_opt_strs_equal(a_ins, b_ins, ra, rb)
+                                && match (da, db) {
+                                    (
+                                        ExportFieldDefault::Required,
+                                        ExportFieldDefault::Required,
+                                    ) => true,
+                                    (
+                                        ExportFieldDefault::Default(fa),
+                                        ExportFieldDefault::Default(fb),
+                                    ) => interns_opt_direct_refs_equal(
+                                        a_ins,
+                                        b_ins,
+                                        fa.as_ref(),
+                                        fb.as_ref(),
+                                    ),
+                                    _ => false,
+                                }
+                        }
+                        _ => false,
+                    }
+            })
 }
 
 pub(super) fn hash_enum_repr_slice_for_types(

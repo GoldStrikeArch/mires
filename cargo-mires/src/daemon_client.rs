@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 #[cfg(unix)]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::OnceLock;
+#[cfg(unix)]
 use std::thread;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
@@ -38,9 +42,9 @@ pub(crate) const DAEMON_RESP_PONG_TAG: u8 = 0;
 #[cfg(unix)]
 const DAEMON_CONTROL_TIMEOUT: Duration = Duration::from_millis(250);
 #[cfg(unix)]
-const AUTO_DAEMON_IDLE_TIMEOUT_SECS: u64 = 300;
+const AUTO_DAEMON_IDLE_TIMEOUT_SECS: u64 = 180;
 #[cfg(unix)]
-const AUTO_DAEMON_READY_TIMEOUT: Duration = Duration::from_millis(150);
+const AUTO_DAEMON_READY_TIMEOUT: Duration = Duration::from_millis(500);
 #[cfg(unix)]
 const AUTO_DAEMON_POLL_STEP: Duration = Duration::from_millis(5);
 
@@ -59,41 +63,137 @@ fn is_daemon_disabled_value(raw: Option<&str>) -> bool {
     })
 }
 
-/// Derive a deterministic short Unix socket path under `std::env::temp_dir()` keyed by a
-/// fixed-key SHA-256 hash of `(canonical_target_dir, mires_link_sha256)`.
+/// Determine the current effective Unix UID safely without `unsafe` by creating a private
+/// `0600` probe file with `O_CREAT | O_EXCL` and reading `fstat` (`file.metadata().uid()`).
+#[cfg(unix)]
+fn current_unix_uid() -> Option<u32> {
+    static CACHED_UID: OnceLock<u32> = OnceLock::new();
+    if let Some(&uid) = CACHED_UID.get() {
+        return Some(uid);
+    }
+    let uid = discover_current_unix_uid()?;
+    if CACHED_UID.set(uid).is_err() {
+        // Another thread initialized `CACHED_UID` concurrently with the same process UID.
+    }
+    Some(uid)
+}
+
+#[cfg(unix)]
+fn discover_current_unix_uid() -> Option<u32> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut dirs = Vec::with_capacity(3);
+    if let Some(xdg) = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(xdg));
+    }
+    dirs.push(env::temp_dir());
+    let tmp = PathBuf::from("/tmp");
+    if !dirs.contains(&tmp) {
+        dirs.push(tmp);
+    }
+
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let probe_path = dir.join(format!(".mires-uid-probe-{}-{seq}", std::process::id()));
+        let Ok(file) = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&probe_path)
+        else {
+            continue;
+        };
+        let _guard = crate::util::TempFileGuard::new(probe_path);
+        if let Ok(meta) = file.metadata() {
+            return Some(meta.uid());
+        }
+    }
+    None
+}
+
+/// Create (with mode `0700`) and verify a private per-user directory for auto-managed daemon
+/// sockets, failing closed (`false`) if the path is a symlink, not a real directory, owned by
+/// another UID, or accessible to group/other (`(mode & 0o077) != 0`).
+#[cfg(unix)]
+fn ensure_private_socket_dir(dir: &Path, expected_uid: u32) -> bool {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+        Err(_) => return false,
+    }
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    !meta.file_type().is_symlink()
+        && meta.file_type().is_dir()
+        && meta.uid() == expected_uid
+        && (meta.permissions().mode() & 0o077) == 0
+}
+
+#[cfg(unix)]
+fn persistent_daemon_socket_path_with(
+    target_dir: &Path,
+    mires_link_sha256: &Sha256Hex,
+    xdg_runtime_dir: Option<&Path>,
+    temp_dir: &Path,
+    uid: u32,
+) -> PathBuf {
+    let canon_target = crate::cargo_config::canonicalize_cargo_config_path(target_dir);
+    let hash =
+        crate::util::fingerprint(&[&canon_target.to_string_lossy(), mires_link_sha256.as_str()]);
+    let file_name = format!("mires-d-{hash}.sock");
+    if let Some(xdg) = xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty()) {
+        let xdg_candidate = xdg.join("mires").join(&file_name);
+        if xdg_candidate.as_os_str().len() <= MAX_UNIX_SOCK_PATH_LEN {
+            return xdg_candidate;
+        }
+    }
+    let user_dir = format!("mires-{uid}");
+    let temp_candidate = temp_dir.join(&user_dir).join(&file_name);
+    if temp_candidate.as_os_str().len() <= MAX_UNIX_SOCK_PATH_LEN {
+        temp_candidate
+    } else {
+        PathBuf::from("/tmp").join(user_dir).join(file_name)
+    }
+}
+
+/// Derive a deterministic short Unix socket path inside a private `0700` per-user directory
+/// keyed by a fixed-key SHA-256 hash of `(canonical_target_dir, mires_link_sha256)`.
 ///
 /// Rebuilding `mires-link` changes `mires_link_sha256`, automatically switching builds to a
-/// fresh daemon socket.
+/// fresh daemon socket. Returns `None` if the current UID cannot be verified safely.
+#[cfg(unix)]
 #[must_use]
 pub(crate) fn persistent_daemon_socket_path(
     target_dir: &Path,
     mires_link_sha256: &Sha256Hex,
-) -> PathBuf {
-    let canon_target = crate::util::canonicalize_clean(target_dir);
-    let hash =
-        crate::util::fingerprint(&[&canon_target.to_string_lossy(), mires_link_sha256.as_str()]);
-    let file_name = format!("mires-d-{hash}.sock");
-    let temp_candidate = env::temp_dir().join(&file_name);
-    if temp_candidate.as_os_str().len() <= MAX_UNIX_SOCK_PATH_LEN {
-        temp_candidate
-    } else {
-        #[cfg(unix)]
-        {
-            PathBuf::from("/tmp").join(file_name)
-        }
-        #[cfg(not(unix))]
-        {
-            temp_candidate
-        }
-    }
+) -> Option<PathBuf> {
+    let uid = current_unix_uid()?;
+    let xdg = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    Some(persistent_daemon_socket_path_with(
+        target_dir,
+        mires_link_sha256,
+        xdg.as_deref(),
+        &env::temp_dir(),
+        uid,
+    ))
 }
 
 /// Ensure a detached, idle-timed persistent `mires-link --daemon` is listening for
 /// `(target_dir, mires_link_sha256)` on Unix.
 ///
 /// Returns `Some(socket_path)` when a daemon is confirmed alive via `Ping`, or `None` when
-/// disabled, already configured via `MIRES_DAEMON_SOCK`, on non-Unix platforms, or if startup
-/// fails (never fails the build).
+/// disabled, already configured via `MIRES_DAEMON_SOCK`, on non-Unix platforms, or if private
+/// directory validation / startup fails (never fails the build).
 #[cfg(unix)]
 pub(crate) fn ensure_persistent_daemon(
     target_dir: &Path,
@@ -107,11 +207,13 @@ pub(crate) fn ensure_persistent_daemon(
     if env::var_os(ENV_DAEMON_SOCK).is_some_and(|v| !v.is_empty()) {
         return None;
     }
-    let sock_path = persistent_daemon_socket_path(target_dir, mires_link_sha256);
+    let uid = current_unix_uid()?;
+    let sock_path = persistent_daemon_socket_path(target_dir, mires_link_sha256)?;
     ensure_persistent_daemon_at(
         &sock_path,
         mires_link_bin,
         AUTO_DAEMON_READY_TIMEOUT,
+        uid,
         verbose,
     )
 }
@@ -143,9 +245,21 @@ fn ensure_persistent_daemon_at(
     sock_path: &Path,
     mires_link_bin: &Path,
     ready_timeout: Duration,
+    expected_uid: u32,
     verbose: bool,
 ) -> Option<PathBuf> {
     use std::os::unix::process::CommandExt;
+
+    let parent = sock_path.parent().filter(|p| !p.as_os_str().is_empty())?;
+    if !ensure_private_socket_dir(parent, expected_uid) {
+        if verbose {
+            eprintln!(
+                "cargo-mires: refusing insecure daemon socket directory `{}`; falling back to local linking",
+                parent.display()
+            );
+        }
+        return None;
+    }
 
     match probe_daemon_status(sock_path) {
         DaemonProbe::Alive | DaemonProbe::Busy => return Some(sock_path.to_path_buf()),
@@ -160,12 +274,6 @@ fn ensure_persistent_daemon_at(
                     sock_path.display()
                 );
             }
-            return None;
-        }
-    }
-
-    if let Some(parent) = sock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if fs::create_dir_all(parent).is_err() {
             return None;
         }
     }
@@ -335,22 +443,22 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn persistent_socket_path_is_short_deterministic_and_keys_on_target_and_linker_sha() {
+    fn persistent_socket_path_is_short_deterministic_and_uses_private_user_dir() {
         let sha_a = mires_config::sha256_bytes(b"mires-link-v1");
         let sha_b = mires_config::sha256_bytes(b"mires-link-v2");
         let target_a = PathBuf::from("proj-a").join("target");
         let target_b = PathBuf::from("proj-b").join("target");
 
-        let sock_a1 = persistent_daemon_socket_path(&target_a, &sha_a);
-        let sock_a2 = persistent_daemon_socket_path(&target_a, &sha_a);
-        let sock_b_sha = persistent_daemon_socket_path(&target_a, &sha_b);
-        let sock_b_dir = persistent_daemon_socket_path(&target_b, &sha_a);
+        let sock_a1 = persistent_daemon_socket_path(&target_a, &sha_a).expect("socket path");
+        let sock_a2 = persistent_daemon_socket_path(&target_a, &sha_a).expect("socket path");
+        let sock_b_sha = persistent_daemon_socket_path(&target_a, &sha_b).expect("socket path");
+        let sock_b_dir = persistent_daemon_socket_path(&target_b, &sha_a).expect("socket path");
 
         assert_eq!(sock_a1, sock_a2);
         assert_ne!(sock_a1, sock_b_sha);
         assert_ne!(sock_a1, sock_b_dir);
-        #[cfg(unix)]
         assert!(
             sock_a1.as_os_str().len() <= MAX_UNIX_SOCK_PATH_LEN,
             "socket path too long ({} bytes): {}",
@@ -361,33 +469,120 @@ mod tests {
         assert!(file_name.starts_with("mires-d-"), "{file_name}");
         assert!(file_name.ends_with(".sock"), "{file_name}");
         assert_eq!(file_name.len(), "mires-d-".len() + 16 + ".sock".len());
+
+        // Prefers `$XDG_RUNTIME_DIR/mires` when short enough, else `temp_dir/mires-<uid>`,
+        // else `/tmp/mires-<uid>`.
+        let xdg_short = Path::new("/run/user/1000");
+        let via_xdg = persistent_daemon_socket_path_with(
+            &target_a,
+            &sha_a,
+            Some(xdg_short),
+            Path::new("/var/tmp"),
+            1000,
+        );
+        assert_eq!(via_xdg.parent(), Some(xdg_short.join("mires").as_path()));
+        assert!(via_xdg.as_os_str().len() <= MAX_UNIX_SOCK_PATH_LEN);
+
+        let very_long_dir = PathBuf::from(
+            "/a/very/long/runtime/directory/exceeding/sun/path/limit/for/unix/sockets",
+        );
+        let via_temp = persistent_daemon_socket_path_with(
+            &target_a,
+            &sha_a,
+            Some(&very_long_dir),
+            Path::new("/var/tmp"),
+            1000,
+        );
+        assert_eq!(
+            via_temp.parent(),
+            Some(Path::new("/var/tmp").join("mires-1000").as_path())
+        );
+
+        let via_tmp_fallback = persistent_daemon_socket_path_with(
+            &target_a,
+            &sha_a,
+            Some(&very_long_dir),
+            &very_long_dir,
+            1000,
+        );
+        assert_eq!(
+            via_tmp_fallback.parent(),
+            Some(Path::new("/tmp").join("mires-1000").as_path())
+        );
+        assert!(via_tmp_fallback.as_os_str().len() <= MAX_UNIX_SOCK_PATH_LEN);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_socket_dir_enforces_0700_owner_and_rejects_symlinks_and_permissive_modes() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let uid = current_unix_uid().expect("discover current unix uid");
+        let base =
+            crate::util::TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-priv-dir")
+                .unwrap();
+
+        // 1. Newly created directory receives mode `0700` and passes validation.
+        let fresh = base.path().join("mires-private");
+        assert!(ensure_private_socket_dir(&fresh, uid));
+        let mode = fs::symlink_metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        // 2. Wrong expected UID fails closed!
+        assert!(!ensure_private_socket_dir(&fresh, uid.wrapping_add(1)));
+
+        // 3. Permissive mode (`0755` / `0777`) fails closed!
+        fs::set_permissions(&fresh, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!ensure_private_socket_dir(&fresh, uid));
+        fs::set_permissions(&fresh, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!ensure_private_socket_dir(&fresh, uid));
+        let sock_in_bad_dir = fresh.join("mires-d-test.sock");
+        assert_eq!(
+            ensure_persistent_daemon_at(
+                &sock_in_bad_dir,
+                Path::new("/nonexistent/mires-link"),
+                Duration::from_millis(50),
+                uid,
+                false,
+            ),
+            None
+        );
+
+        // 4. Symlink pointing to a `0700` directory STILL fails closed!
+        fs::set_permissions(&fresh, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = base.path().join("mires-symlink");
+        symlink(&fresh, &link).unwrap();
+        assert!(!ensure_private_socket_dir(&link, uid));
     }
 
     #[cfg(unix)]
     #[test]
     fn ensure_persistent_daemon_reuses_live_socket_and_exits_early_on_spawn_failure() {
         use std::io::{Read, Write};
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         use std::os::unix::net::UnixListener;
         use std::time::{SystemTime, UNIX_EPOCH};
 
+        let uid = current_unix_uid().expect("current unix uid");
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let make_sock = |label: &str| {
-            let name = format!(
-                "mires-dc-{label}-{}-{}.sock",
-                std::process::id(),
-                nanos % 100_000
-            );
-            let candidate = env::temp_dir().join(&name);
-            if candidate.as_os_str().len() <= MAX_UNIX_SOCK_PATH_LEN {
+        let priv_dir_name = format!("mires-dc-{}-{}", std::process::id(), nanos % 100_000);
+        let priv_dir = {
+            let candidate = env::temp_dir().join(&priv_dir_name);
+            if candidate.join("busy.sock").as_os_str().len() <= MAX_UNIX_SOCK_PATH_LEN {
                 candidate
             } else {
-                PathBuf::from("/tmp").join(name)
+                PathBuf::from("/tmp").join(priv_dir_name)
             }
         };
+        if priv_dir.exists() {
+            fs::remove_dir_all(&priv_dir).unwrap();
+        }
+        fs::DirBuilder::new().mode(0o700).create(&priv_dir).unwrap();
+        let _priv_dir_guard = crate::util::TempDirGuard::new(priv_dir.clone());
+        let make_sock = |label: &str| priv_dir.join(format!("{label}.sock"));
 
         // 1. Live mock daemon is reused immediately via Ping without spawning anything.
         let live_sock = make_sock("live");
@@ -413,6 +608,7 @@ mod tests {
             &live_sock,
             nonexistent_bin,
             Duration::from_millis(150),
+            uid,
             false,
         );
         assert_eq!(reused.as_deref(), Some(live_sock.as_path()));
@@ -440,8 +636,13 @@ mod tests {
 
         let stale_sock = make_sock("stale");
         fs::write(&stale_sock, b"stale").unwrap();
-        let res =
-            ensure_persistent_daemon_at(&stale_sock, &failing_bin, Duration::from_secs(5), false);
+        let res = ensure_persistent_daemon_at(
+            &stale_sock,
+            &failing_bin,
+            Duration::from_secs(5),
+            uid,
+            false,
+        );
         assert_eq!(res, None);
         assert!(
             !stale_sock.exists(),
@@ -473,6 +674,7 @@ mod tests {
             &busy_sock,
             nonexistent_bin,
             Duration::from_millis(150),
+            uid,
             false,
         );
         assert_eq!(busy_res.as_deref(), Some(busy_sock.as_path()));

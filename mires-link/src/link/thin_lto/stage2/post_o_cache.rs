@@ -76,12 +76,14 @@ use crate::ptr_key::InternsKey;
 /// failing closed to a snapshot miss (and falling through to per-function incremental caches).
 const MAX_EQUIV_DIFF_FUNCS: usize = 32;
 
-const SNAPSHOT_HEAP_MAX_BYTES: usize = 128 * 1024 * 1024;
-const SNAPSHOT_MEDIUM_MAX_BYTES: usize = 64 * 1024 * 1024;
-const SNAPSHOT_SMALL_MAX_BYTES: usize = 32 * 1024 * 1024;
-const FN_SCAN_LARGE_MAX_BYTES: usize = 128 * 1024 * 1024;
-const FN_SCAN_MEDIUM_MAX_BYTES: usize = 64 * 1024 * 1024;
-const FN_SCAN_SMALL_MAX_BYTES: usize = 32 * 1024 * 1024;
+const SNAPSHOT_HEAP_MAX_BYTES: usize = 8 * 1024 * 1024;
+const SNAPSHOT_MEDIUM_MAX_BYTES: usize = 4 * 1024 * 1024;
+const SNAPSHOT_SMALL_MAX_BYTES: usize = 2 * 1024 * 1024;
+const FN_SCAN_LARGE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const FN_SCAN_MEDIUM_MAX_BYTES: usize = 4 * 1024 * 1024;
+const FN_SCAN_SMALL_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum number of whole-program snapshots retained per `SnapshotCache` (latest edit + undo).
+const MAX_SNAPSHOT_ENTRIES: usize = 2;
 
 // -------------------------------------------------------------------------------------------
 // Deterministic byte-bounded LRU caches (Hash128 identity-hashed O(1) lookup, BTreeMap order)
@@ -202,8 +204,34 @@ impl<K: Ord + std::hash::Hash + Clone, V> BoundedLru<K, V> {
         );
     }
 
+    fn evict_oldest(&mut self) -> bool {
+        let Some((&oldest_tick, oldest_key)) = self.order.iter().next() else {
+            return false;
+        };
+        let oldest_key = oldest_key.clone();
+        self.order.remove(&oldest_tick);
+        if let Some(evicted) = self.map.remove(&oldest_key) {
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.weight);
+        }
+        true
+    }
+
+    fn evict_to_bytes(&mut self, target_bytes: usize) -> usize {
+        let before = self.total_bytes;
+        while self.total_bytes > target_bytes {
+            if !self.evict_oldest() {
+                break;
+            }
+        }
+        if self.map.is_empty() || self.map.capacity() > self.map.len().saturating_mul(4) + 64 {
+            self.map.shrink_to_fit();
+        }
+        before.saturating_sub(self.total_bytes)
+    }
+
     fn clear(&mut self) {
         self.map.clear();
+        self.map.shrink_to_fit();
         self.order.clear();
         self.total_bytes = 0;
         self.clock = 0;
@@ -213,12 +241,10 @@ impl<K: Ord + std::hash::Hash + Clone, V> BoundedLru<K, V> {
         self.map.is_empty()
     }
 
-    #[cfg(test)]
     fn len(&self) -> usize {
         self.map.len()
     }
 
-    #[cfg(test)]
     fn total_bytes(&self) -> usize {
         self.total_bytes
     }
@@ -298,20 +324,26 @@ impl<V: Clone> SyncFnCache<V> {
             .clear();
     }
 
+    fn total_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total_bytes()
+    }
+
+    fn trim_to_bytes(&self, target_bytes: usize) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .evict_to_bytes(target_bytes)
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
-    }
-
-    #[cfg(test)]
-    fn total_bytes(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .total_bytes()
     }
 }
 
@@ -344,7 +376,7 @@ struct CachedArcUniverse {
     tick: u64,
 }
 
-const UNIVERSE_ARC_MAX_ENTRIES: usize = 4096;
+const UNIVERSE_ARC_MAX_ENTRIES: usize = 256;
 
 #[derive(Debug, Default)]
 struct UniverseArcCache {
@@ -417,6 +449,60 @@ impl UniverseArcCache {
                 self.buckets.remove(&bk);
             }
         }
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for entries in self.buckets.values() {
+            for e in entries {
+                total = total
+                    .saturating_add(4096)
+                    .saturating_add(e.universe.entries.len().saturating_mul(32));
+            }
+        }
+        total
+    }
+
+    fn evict_oldest(&mut self) -> usize {
+        let oldest = self
+            .buckets
+            .iter()
+            .flat_map(|(&bk, entries)| {
+                entries
+                    .iter()
+                    .enumerate()
+                    .map(move |(idx, e)| (e.tick, bk, idx))
+            })
+            .min_by_key(|&(t, _, _)| t);
+        let Some((_, bk, idx)) = oldest else {
+            return 0;
+        };
+        let mut freed = 0usize;
+        let remove_bucket = if let Some(entries) = self.buckets.get_mut(&bk) {
+            let evicted = entries.swap_remove(idx);
+            freed = 4096usize.saturating_add(evicted.universe.entries.len().saturating_mul(32));
+            self.total_entries = self.total_entries.saturating_sub(1);
+            entries.is_empty()
+        } else {
+            false
+        };
+        if remove_bucket {
+            self.buckets.remove(&bk);
+        }
+        freed
+    }
+
+    fn trim_to_bytes(&mut self, target_bytes: usize) -> usize {
+        let mut cur = self.estimated_bytes();
+        let before = cur;
+        while cur > target_bytes {
+            let freed = self.evict_oldest();
+            if freed == 0 {
+                break;
+            }
+            cur = cur.saturating_sub(freed);
+        }
+        before.saturating_sub(cur)
     }
 
     fn clear(&mut self) {
@@ -584,18 +670,38 @@ impl<T: Clone> SnapshotCache<T> {
         weight: usize,
     ) {
         let entry_weight = weight.saturating_add(fn_exact_hashes.len().saturating_mul(64));
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(
+            env_digest,
+            SnapshotEntry {
+                fn_exact_hashes,
+                fn_equiv_hashes,
+                value,
+            },
+            entry_weight,
+        );
+        while guard.len() > MAX_SNAPSHOT_ENTRIES {
+            if !guard.evict_oldest() {
+                break;
+            }
+        }
+    }
+
+    fn total_bytes(&self) -> usize {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                env_digest,
-                SnapshotEntry {
-                    fn_exact_hashes,
-                    fn_equiv_hashes,
-                    value,
-                },
-                entry_weight,
-            );
+            .total_bytes()
+    }
+
+    fn trim_to_bytes(&self, target_bytes: usize) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .evict_to_bytes(target_bytes)
     }
 
     fn clear(&self) {
@@ -1319,10 +1425,6 @@ impl PostOB1MemCache {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
-    )]
     pub(crate) fn clear(&self) {
         self.dead_static_once.clear();
         self.promote_symbol_once.clear();
@@ -1377,6 +1479,254 @@ impl PostOB1MemCache {
         self.native_types_fn_scans.clear();
         self.react_purity_fn_scans.clear();
         self.react_host_ro_fn_scans.clear();
+    }
+
+    /// Returns the total estimated resident bytes across all 48 post-Phase-O sub-caches so
+    /// `LinkCaches::enforce_global_memory_budget` tracks and bounds `post_o_b1` accurately.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let mut total = 0usize;
+        let add = |acc: &mut usize, w: usize| {
+            *acc = acc.saturating_add(w);
+        };
+        add(&mut total, self.dead_static_once.total_bytes());
+        add(&mut total, self.promote_symbol_once.total_bytes());
+        add(&mut total, self.post_o_heap.total_bytes());
+        add(&mut total, self.native_types.total_bytes());
+        add(&mut total, self.soa_plan.total_bytes());
+        add(&mut total, self.fat_region.total_bytes());
+        add(&mut total, self.install_fat_region.total_bytes());
+        add(&mut total, self.host_str_region.total_bytes());
+        add(&mut total, self.utf16_str.total_bytes());
+        add(&mut total, self.array_identity.total_bytes());
+        add(&mut total, self.flat_i64.total_bytes());
+        add(&mut total, self.flat_fields.total_bytes());
+        add(&mut total, self.field_effects.total_bytes());
+        add(
+            &mut total,
+            self.field_effects_opt_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_bytes(),
+        );
+        add(&mut total, self.prune_drops.total_bytes());
+        add(&mut total, self.react_memo.total_bytes());
+        add(&mut total, self.pre_o_fn_digests.total_bytes());
+        add(&mut total, self.universe_by_obj.total_bytes());
+        add(
+            &mut total,
+            self.universe_by_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .estimated_bytes(),
+        );
+        add(&mut total, self.non_fn_closure_digests.total_bytes());
+        add(&mut total, self.part_post_o_digests.total_bytes());
+        add(&mut total, self.part_post_abi_digests.total_bytes());
+        add(&mut total, self.fn_equiv_by_exact.total_bytes());
+        add(&mut total, self.react_fn_equiv_by_exact.total_bytes());
+        add(&mut total, self.react_memo_equiv.total_bytes());
+        add(&mut total, self.react_hookless_targets.total_bytes());
+        add(&mut total, self.react_program_facts.total_bytes());
+        add(&mut total, self.react_zero_copy.total_bytes());
+        add(&mut total, self.react_unbox_plan.total_bytes());
+        add(&mut total, self.react_unbox_fn.total_bytes());
+        add(&mut total, self.react_scopes_fn.total_bytes());
+        add(&mut total, self.react_callbacks_fn.total_bytes());
+        add(&mut total, self.react_keyed.total_bytes());
+        add(&mut total, self.field_effects_opt.total_bytes());
+        add(&mut total, self.field_effects_local_scans.total_bytes());
+        add(&mut total, self.field_effects_immut_scans.total_bytes());
+        add(&mut total, self.prune_drops_fn_meta.total_bytes());
+        add(&mut total, self.byte_views_fn_scans.total_bytes());
+        add(&mut total, self.heap_fixpoint_fn_scans.total_bytes());
+        add(&mut total, self.heap_post_conv_fn_scans.total_bytes());
+        add(&mut total, self.host_str_fn_scans.total_bytes());
+        add(&mut total, self.flat_i64_fn_scans.total_bytes());
+        add(&mut total, self.flat_fields_fn_scans.total_bytes());
+        add(&mut total, self.soa_fn_scans.total_bytes());
+        add(&mut total, self.native_types_fn_scans.total_bytes());
+        add(&mut total, self.react_purity_fn_scans.total_bytes());
+        add(&mut total, self.react_host_ro_fn_scans.total_bytes());
+        total
+    }
+
+    /// Deterministically trims sub-caches in LRU order until `self.estimated_bytes() <= target_bytes`,
+    /// returning the estimated bytes freed.
+    pub(crate) fn trim_to_bytes(&self, target_bytes: usize) -> usize {
+        let before = self.estimated_bytes();
+        let mut excess = before.saturating_sub(target_bytes);
+        if excess == 0 {
+            return 0;
+        }
+        let mut freed_total = 0usize;
+        let mut step = |cur: usize, trim: &dyn Fn(usize) -> usize| {
+            if excess == 0 || cur == 0 {
+                return;
+            }
+            let freed = trim(cur.saturating_sub(excess));
+            excess = excess.saturating_sub(freed);
+            freed_total = freed_total.saturating_add(freed);
+        };
+
+        // Heavy whole-program body/heap snapshots first, then React/per-fn scans, then digest indices.
+        step(self.install_fat_region.total_bytes(), &|t| {
+            self.install_fat_region.trim_to_bytes(t)
+        });
+        step(self.native_types.total_bytes(), &|t| {
+            self.native_types.trim_to_bytes(t)
+        });
+        step(self.post_o_heap.total_bytes(), &|t| {
+            self.post_o_heap.trim_to_bytes(t)
+        });
+        let fe_opt_cur = self
+            .field_effects_opt_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total_bytes();
+        step(fe_opt_cur, &|t| {
+            self.field_effects_opt_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .evict_to_bytes(t)
+        });
+        step(self.field_effects.total_bytes(), &|t| {
+            self.field_effects.trim_to_bytes(t)
+        });
+        step(self.react_memo.total_bytes(), &|t| {
+            self.react_memo.trim_to_bytes(t)
+        });
+        step(self.react_memo_equiv.total_bytes(), &|t| {
+            self.react_memo_equiv.trim_to_bytes(t)
+        });
+        step(self.react_program_facts.total_bytes(), &|t| {
+            self.react_program_facts.trim_to_bytes(t)
+        });
+        step(self.react_scopes_fn.total_bytes(), &|t| {
+            self.react_scopes_fn.trim_to_bytes(t)
+        });
+        step(self.react_callbacks_fn.total_bytes(), &|t| {
+            self.react_callbacks_fn.trim_to_bytes(t)
+        });
+        step(self.react_keyed.total_bytes(), &|t| {
+            self.react_keyed.trim_to_bytes(t)
+        });
+        step(self.react_zero_copy.total_bytes(), &|t| {
+            self.react_zero_copy.trim_to_bytes(t)
+        });
+        step(self.react_unbox_fn.total_bytes(), &|t| {
+            self.react_unbox_fn.trim_to_bytes(t)
+        });
+        step(self.react_unbox_plan.total_bytes(), &|t| {
+            self.react_unbox_plan.trim_to_bytes(t)
+        });
+        step(self.react_hookless_targets.total_bytes(), &|t| {
+            self.react_hookless_targets.trim_to_bytes(t)
+        });
+        step(self.react_purity_fn_scans.total_bytes(), &|t| {
+            self.react_purity_fn_scans.trim_to_bytes(t)
+        });
+        step(self.react_host_ro_fn_scans.total_bytes(), &|t| {
+            self.react_host_ro_fn_scans.trim_to_bytes(t)
+        });
+        step(self.heap_post_conv_fn_scans.total_bytes(), &|t| {
+            self.heap_post_conv_fn_scans.trim_to_bytes(t)
+        });
+        step(self.heap_fixpoint_fn_scans.total_bytes(), &|t| {
+            self.heap_fixpoint_fn_scans.trim_to_bytes(t)
+        });
+        step(self.byte_views_fn_scans.total_bytes(), &|t| {
+            self.byte_views_fn_scans.trim_to_bytes(t)
+        });
+        step(self.field_effects_opt.total_bytes(), &|t| {
+            self.field_effects_opt.trim_to_bytes(t)
+        });
+        step(self.field_effects_local_scans.total_bytes(), &|t| {
+            self.field_effects_local_scans.trim_to_bytes(t)
+        });
+        step(self.field_effects_immut_scans.total_bytes(), &|t| {
+            self.field_effects_immut_scans.trim_to_bytes(t)
+        });
+        step(self.native_types_fn_scans.total_bytes(), &|t| {
+            self.native_types_fn_scans.trim_to_bytes(t)
+        });
+        step(self.soa_fn_scans.total_bytes(), &|t| {
+            self.soa_fn_scans.trim_to_bytes(t)
+        });
+        step(self.flat_fields_fn_scans.total_bytes(), &|t| {
+            self.flat_fields_fn_scans.trim_to_bytes(t)
+        });
+        step(self.flat_i64_fn_scans.total_bytes(), &|t| {
+            self.flat_i64_fn_scans.trim_to_bytes(t)
+        });
+        step(self.host_str_fn_scans.total_bytes(), &|t| {
+            self.host_str_fn_scans.trim_to_bytes(t)
+        });
+        step(self.prune_drops_fn_meta.total_bytes(), &|t| {
+            self.prune_drops_fn_meta.trim_to_bytes(t)
+        });
+        step(self.dead_static_once.total_bytes(), &|t| {
+            self.dead_static_once.trim_to_bytes(t)
+        });
+        step(self.promote_symbol_once.total_bytes(), &|t| {
+            self.promote_symbol_once.trim_to_bytes(t)
+        });
+        step(self.soa_plan.total_bytes(), &|t| {
+            self.soa_plan.trim_to_bytes(t)
+        });
+        step(self.fat_region.total_bytes(), &|t| {
+            self.fat_region.trim_to_bytes(t)
+        });
+        step(self.host_str_region.total_bytes(), &|t| {
+            self.host_str_region.trim_to_bytes(t)
+        });
+        step(self.utf16_str.total_bytes(), &|t| {
+            self.utf16_str.trim_to_bytes(t)
+        });
+        step(self.array_identity.total_bytes(), &|t| {
+            self.array_identity.trim_to_bytes(t)
+        });
+        step(self.flat_i64.total_bytes(), &|t| {
+            self.flat_i64.trim_to_bytes(t)
+        });
+        step(self.flat_fields.total_bytes(), &|t| {
+            self.flat_fields.trim_to_bytes(t)
+        });
+        step(self.prune_drops.total_bytes(), &|t| {
+            self.prune_drops.trim_to_bytes(t)
+        });
+        step(self.part_post_abi_digests.total_bytes(), &|t| {
+            self.part_post_abi_digests.trim_to_bytes(t)
+        });
+        step(self.part_post_o_digests.total_bytes(), &|t| {
+            self.part_post_o_digests.trim_to_bytes(t)
+        });
+        step(self.pre_o_fn_digests.total_bytes(), &|t| {
+            self.pre_o_fn_digests.trim_to_bytes(t)
+        });
+        step(self.fn_equiv_by_exact.total_bytes(), &|t| {
+            self.fn_equiv_by_exact.trim_to_bytes(t)
+        });
+        step(self.react_fn_equiv_by_exact.total_bytes(), &|t| {
+            self.react_fn_equiv_by_exact.trim_to_bytes(t)
+        });
+        step(self.non_fn_closure_digests.total_bytes(), &|t| {
+            self.non_fn_closure_digests.trim_to_bytes(t)
+        });
+        step(self.universe_by_obj.total_bytes(), &|t| {
+            self.universe_by_obj.trim_to_bytes(t)
+        });
+        let uarc_cur = self
+            .universe_by_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .estimated_bytes();
+        step(uarc_cur, &|t| {
+            self.universe_by_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .trim_to_bytes(t)
+        });
+        freed_total
     }
 
     // --- Snapshot probes & inserts ---
@@ -23098,5 +23448,43 @@ mod tests {
             ),
             "strings containing __miresRefreshRegister must be preserved in React equiv"
         );
+    }
+
+    #[test]
+    fn post_o_cache_trim_to_bytes_drains_all_subcaches_including_mutex_fields_without_deadlock() {
+        let cache = PostOB1MemCache::new();
+        cache
+            .field_effects_opt_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                Hash128::of(b"fe-opt-snap"),
+                Arc::new(CachedFieldEffectsOptSnapshot {
+                    fn_local_raw_hashes: Arc::new(BTreeMap::new()),
+                    modified_funcs: BTreeMap::new(),
+                    modified_fn_digests: BTreeMap::new(),
+                    unchanged_nonzero_stats: Vec::new(),
+                }),
+                4096,
+            );
+        cache.insert_universe_by_arc(
+            Arc::new(Interns::default()),
+            UniverseTypeTable {
+                header_hash: Hash128::of(b"hdr"),
+                entries: Arc::from([]),
+                full_canon: Hash128::of(b"canon"),
+            },
+            None,
+        );
+        cache.insert_non_fn_closure_digests_batch([(Hash128::of(b"nf"), Hash128::of(b"v"))]);
+
+        let before = cache.estimated_bytes();
+        assert!(
+            before >= 8192,
+            "expected field_effects_opt_snapshot + universe_by_arc weight, got {before}"
+        );
+        let freed = cache.trim_to_bytes(0);
+        assert_eq!(freed, before);
+        assert_eq!(cache.estimated_bytes(), 0);
     }
 }

@@ -5,7 +5,7 @@
 //! stat stamps for the workspace manifest, lockfile, `.cargo/config(.toml)` chain, every
 //! workspace member's `Cargo.toml`, and member package/target auto-discovery directories.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -16,10 +16,14 @@ use mires_config::Sha256Hex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::cargo_config::{
+    collect_cargo_config_ancestor_candidates, resolve_cargo_config_stamp_path,
+    walk_cargo_config_includes_fail_closed, ConfigPresence,
+};
 use crate::error::Result;
 use crate::util::{canonicalize_clean, update_hasher_os_str, write_file_atomic};
 
-const META_CACHE_SCHEMA: u32 = 3;
+const META_CACHE_SCHEMA: u32 = 4;
 const META_CACHE_DIR_NAME: &str = "mires-meta-cache";
 const RACY_MTIME_WINDOW: Duration = Duration::from_secs(2);
 
@@ -416,7 +420,7 @@ fn compute_cache_key(
     env_map: &BTreeMap<OsString, OsString>,
 ) -> Sha256Hex {
     let mut hasher = Sha256::new();
-    hasher.update(b"mires-cargo-meta-cache-v4\0");
+    hasher.update(b"mires-cargo-meta-cache-v5\0");
     update_hasher_os_str(&mut hasher, manifest_canon.as_os_str());
     hasher.update([0u8]);
     if let Some(cwd) = cwd_canon {
@@ -529,25 +533,34 @@ fn insert_expectation(
 
 fn watch_cargo_config_ancestors(
     watched: &mut BTreeMap<PathBuf, StampExpectation>,
-    start_dir: &Path,
-) {
-    let mut dir = start_dir.to_path_buf();
-    loop {
-        let cargo_dir = dir.join(".cargo");
-        insert_expectation(
-            watched,
-            cargo_dir.join("config.toml"),
-            StampExpectation::FileOrAbsent,
-        );
-        insert_expectation(
-            watched,
-            cargo_dir.join("config"),
-            StampExpectation::FileOrAbsent,
-        );
-        if !dir.pop() {
-            break;
-        }
+    start_dirs: &[&Path],
+    cargo_home: Option<&Path>,
+) -> Option<()> {
+    let mut root_configs: BTreeSet<PathBuf> = BTreeSet::new();
+    for dir in start_dirs {
+        collect_cargo_config_ancestor_candidates(dir, &mut root_configs);
     }
+    if let Some(home_path) = cargo_home {
+        root_configs.insert(resolve_cargo_config_stamp_path(
+            &home_path.join("config.toml"),
+        ));
+        root_configs.insert(resolve_cargo_config_stamp_path(&home_path.join("config")));
+    }
+
+    walk_cargo_config_includes_fail_closed(&root_configs, |path, optional| {
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {
+                insert_expectation(watched, path.to_path_buf(), StampExpectation::File);
+                Some(ConfigPresence::File)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && optional => {
+                insert_expectation(watched, path.to_path_buf(), StampExpectation::FileOrAbsent);
+                Some(ConfigPresence::Absent)
+            }
+            _ => None,
+        }
+    })?;
+    Some(())
 }
 
 fn watch_auto_target_dir_and_subdirs(
@@ -595,26 +608,17 @@ fn collect_stamps(
         StampExpectation::FileOrAbsent,
     );
 
-    // Track `.cargo/config.toml` and `.cargo/config` along both `manifest_canon` and `cwd`
-    // ancestor chains, plus `$CARGO_HOME` (or default `$HOME/.cargo`).
+    // Track `.cargo/config.toml` and `.cargo/config` (plus all recursive `include` directives)
+    // along `manifest_canon`, `ws_root`, and `cwd` ancestor chains as well as `$CARGO_HOME`.
+    let mut config_start_dirs: Vec<&Path> = Vec::with_capacity(3);
     if let Some(dir) = manifest_canon.parent() {
-        watch_cargo_config_ancestors(&mut watched, dir);
+        config_start_dirs.push(dir);
     }
+    config_start_dirs.push(&ws_root);
     if let Some(cwd_dir) = cwd_canon {
-        watch_cargo_config_ancestors(&mut watched, cwd_dir);
+        config_start_dirs.push(cwd_dir);
     }
-    if let Some(home_path) = cargo_home {
-        insert_expectation(
-            &mut watched,
-            home_path.join("config.toml"),
-            StampExpectation::FileOrAbsent,
-        );
-        insert_expectation(
-            &mut watched,
-            home_path.join("config"),
-            StampExpectation::FileOrAbsent,
-        );
-    }
+    watch_cargo_config_ancestors(&mut watched, &config_start_dirs, cargo_home)?;
 
     for pkg in &summary.packages {
         if need_dep_graph && pkg.source.is_some() {

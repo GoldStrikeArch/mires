@@ -36,8 +36,8 @@ use super::slice::{
     op_is_keyed_absorbable, try_absorb_fresh_objlit_with_propsets, SliceFuncCtx, SliceWindowChecks,
 };
 use super::{
-    FuncMutInfo, KeyedDep, KeyedProgramEnv, KeyedSubScope, KeyedSubScopeKind, NestedListPlan,
-    MAX_KEYED_DEPS,
+    FuncMutInfo, KeyedDep, KeyedProgramEnv, KeyedSubScope, KeyedSubScopeKind, NestedListKind,
+    NestedListPlan, MAX_KEYED_DEPS,
 };
 
 pub(super) struct RegionPurityInput<'a> {
@@ -732,7 +732,14 @@ pub(super) fn discover_callee_sub_scopes(
     let mut claimed_ops: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
     let mut claimed_blocks: BTreeSet<RBlockId> = BTreeSet::new();
     if let Some(np) = nested_plan {
-        claimed_ops.insert((np.list_call_block, np.list_call_oi));
+        match &np.kind {
+            NestedListKind::CalleeCall { block, op_idx, .. } => {
+                claimed_ops.insert((*block, *op_idx));
+            }
+            NestedListKind::InlineLoop { loop_blocks, .. } => {
+                claimed_blocks.extend(loop_blocks.iter().copied());
+            }
+        }
     }
 
     let rpo_blocks: Vec<RBlockId> = doms.rpo.clone();
@@ -778,10 +785,14 @@ fn discover_form1_scopes(
     let precedes_nested_loc = |b: RBlockId, oi: usize| -> bool {
         match nested_plan {
             None => true,
-            Some(np) => {
-                doms.dominates(b, np.list_call_block)
-                    && (b != np.list_call_block || oi < np.list_call_oi)
-            }
+            Some(np) => match &np.kind {
+                NestedListKind::CalleeCall { block, op_idx, .. } => {
+                    doms.dominates(b, *block) && (b != *block || oi < *op_idx)
+                }
+                NestedListKind::InlineLoop { header, .. } => {
+                    b != *header && doms.dominates(b, *header)
+                }
+            },
         }
     };
 
@@ -942,7 +953,13 @@ fn discover_form2_scopes(
                 continue;
             }
             if let Some(np) = nested_plan {
-                if !doms.dominates(exit_bb, np.list_call_block) {
+                let precedes = match &np.kind {
+                    NestedListKind::CalleeCall { block, .. } => doms.dominates(exit_bb, *block),
+                    NestedListKind::InlineLoop { header, .. } => {
+                        exit_bb != *header && doms.dominates(exit_bb, *header)
+                    }
+                };
+                if !precedes {
                     continue;
                 }
             }
@@ -1807,7 +1824,15 @@ impl<'a> Form2SesePlanner<'a> {
                 return false;
             }
             if let Some(np) = self.nested_plan {
-                if b == np.list_call_block {
+                let overlaps_nested = match &np.kind {
+                    NestedListKind::CalleeCall { block, .. } => b == *block,
+                    NestedListKind::InlineLoop {
+                        header,
+                        loop_blocks,
+                        ..
+                    } => b == *header || loop_blocks.contains(&b),
+                };
+                if overlaps_nested {
                     return false;
                 }
             }

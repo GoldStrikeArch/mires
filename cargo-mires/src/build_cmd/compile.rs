@@ -97,25 +97,28 @@ pub(super) fn run_cargo_rustc(
     let leaf_enabled = !is_leaf_fastpath_disabled()
         && !ctx.package.has_build_script
         && !ctx.package.manifest_dir.join("build.rs").is_file();
-    let leaf_identity = LeafReplayIdentity {
+    let invocation_cwd = env::current_dir().ok();
+    let leaf_identity = invocation_cwd.as_deref().map(|cwd| LeafReplayIdentity {
         ctx,
         cargo: &plan.cargo,
         toolchain,
         target_dir,
+        invocation_cwd: cwd,
         build_fp: &build_fp,
         link_fp: &link_fp,
         react_report: plan.react_report,
         verbose: plan.verbose,
+    });
+    let leaf_plan_slot = if leaf_enabled {
+        leaf_identity
+            .as_ref()
+            .and_then(|id| compute_plan_key_and_path(id).map(|(k, p)| (id, k, p)))
+    } else {
+        None
     };
-    let leaf_plan_slot = leaf_enabled.then(|| compute_plan_key_and_path(&leaf_identity));
 
-    if let Some((ref leaf_key, ref leaf_plan_path)) = leaf_plan_slot {
-        match try_replay(
-            &leaf_identity,
-            leaf_key,
-            leaf_plan_path,
-            daemon_sock.as_deref(),
-        ) {
+    if let Some((leaf_id, ref leaf_key, ref leaf_plan_path)) = leaf_plan_slot {
+        match try_replay(leaf_id, leaf_key, leaf_plan_path, daemon_sock.as_deref()) {
             LeafReplayOutcome::Hit {
                 artifact_path,
                 raw_output_path,
@@ -226,8 +229,8 @@ pub(super) fn run_cargo_rustc(
 
     // Capture pre-build timestamps and input file stamps BEFORE spawning `cargo rustc` so any
     // mid-build edit refuses recording (fail-closed TOCTOU protection).
-    let pre_build_snapshot = leaf_plan_slot.as_ref().map(|(_, plan_path)| {
-        PreBuildInputSnapshot::capture_before_cargo(&leaf_identity, plan_path)
+    let pre_build_snapshot = leaf_plan_slot.as_ref().map(|(leaf_id, _, plan_path)| {
+        PreBuildInputSnapshot::capture_before_cargo(leaf_id, plan_path)
     });
 
     let output = cmd
@@ -256,11 +259,11 @@ pub(super) fn run_cargo_rustc(
         .map(|s| PathBuf::from(s.trim()))
         .filter(|p| !p.as_os_str().is_empty());
 
-    if let (Some((ref leaf_key, ref leaf_plan_path)), Some((ref capture_guard, _))) =
+    if let (Some((leaf_id, ref leaf_key, ref leaf_plan_path)), Some((ref capture_guard, _))) =
         (&leaf_plan_slot, &leaf_capture_guards)
     {
         let recorded = record_leaf_plan(
-            &leaf_identity,
+            leaf_id,
             leaf_key,
             leaf_plan_path,
             capture_guard.path(),

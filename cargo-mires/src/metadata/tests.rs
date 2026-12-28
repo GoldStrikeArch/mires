@@ -1957,3 +1957,261 @@ fn metadata_cache_handles_non_utf8_env_vars_without_panicking() {
     assert_eq!(calls, 2);
     assert!(String::from_utf8(third).unwrap().contains("v2"));
 }
+
+#[test]
+fn metadata_cache_tracks_recursive_cargo_config_includes_and_fails_closed() {
+    use std::time::SystemTime;
+
+    use crate::cargo_config::MAX_CARGO_CONFIG_INCLUDE_DEPTH;
+
+    use super::cache::{load_or_run_cargo_metadata_with, MetadataCacheRequest};
+
+    let guard = crate::util::TempDirGuard::create_unique(
+        &std::env::temp_dir(),
+        "cargo-mires-meta-cfg-includes",
+    )
+    .unwrap();
+    let ws = guard.path();
+    let app_dir = ws.join("app");
+    let cargo_dir = ws.join(".cargo");
+    let nested_dir = cargo_dir.join("sub");
+    fs::create_dir_all(app_dir.join("src")).unwrap();
+    fs::create_dir_all(&nested_dir).unwrap();
+
+    let app_toml = app_dir.join("Cargo.toml");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        &app_toml,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(app_dir.join("src").join("lib.rs"), "pub fn hi() {}\n").unwrap();
+
+    let root_cfg = cargo_dir.join("config.toml");
+    let mid_cfg = nested_dir.join("mid.toml");
+    let leaf_cfg = nested_dir.join("leaf.toml");
+    let opt_cfg = ws.join("optional-extra.toml");
+
+    fs::write(
+        &root_cfg,
+        "include = [\n  \"sub/mid.toml\",\n  { path = \"../optional-extra.toml\", optional = true },\n]\n",
+    )
+    .unwrap();
+    fs::write(&mid_cfg, "[[include]]\npath = \"leaf.toml\"\n").unwrap();
+    fs::write(&leaf_cfg, "[net]\noffline = false\n").unwrap();
+
+    let target_dir = ws.join("target");
+    let make_json = |tag: &str| {
+        serde_json::json!({
+            "packages": [{
+                "id": format!("app 0.1.0 ({tag})"),
+                "name": "app",
+                "version": "0.1.0",
+                "edition": "2021",
+                "manifest_path": app_toml,
+                "targets": [{ "name": "app", "kind": ["lib"], "crate_types": ["lib"] }],
+                "metadata": {}
+            }],
+            "workspace_members": [format!("app 0.1.0 ({tag})")],
+            "workspace_default_members": [format!("app 0.1.0 ({tag})")],
+            "target_directory": target_dir,
+            "workspace_root": ws
+        })
+        .to_string()
+        .into_bytes()
+    };
+
+    let no_env = std::collections::BTreeMap::new();
+    let default_home = guard.path().join("cargo-home");
+    let flags = vec!["--no-deps".to_owned()];
+    let req = MetadataCacheRequest {
+        manifest_path: Some(&app_toml),
+        target_dir_override: None,
+        flags: &flags,
+        need_dep_graph: false,
+        allow_create_target_dir: true,
+    };
+
+    let mut calls = 0usize;
+    let v1 = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v1"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 1);
+
+    // Unchanged hits cache.
+    let v1_hit = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("should-not-run"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(v1_hit, v1);
+
+    // 1. Editing deeply nested included file invalidates cache immediately.
+    fs::write(&leaf_cfg, "[net]\noffline = true\n").unwrap();
+    let v2 = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v2-leaf-edit"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 2);
+    assert!(String::from_utf8(v2).unwrap().contains("v2-leaf-edit"));
+
+    // 2. Creating previously absent `optional = true` include target invalidates cache.
+    fs::write(&opt_cfg, "[env]\nEXTRA = \"1\"\n").unwrap();
+    let v3 = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v3-opt-created"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 3);
+    assert!(String::from_utf8(v3).unwrap().contains("v3-opt-created"));
+
+    // 3. Deleting the optional include target invalidates cache again.
+    fs::remove_file(&opt_cfg).unwrap();
+    let v4 = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v4-opt-removed"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 4);
+    assert!(String::from_utf8(v4).unwrap().contains("v4-opt-removed"));
+
+    // Clear existing cache entry before testing fail-closed refusal cases.
+    let cache_dir = target_dir.join("mires-meta-cache");
+    let clear_cache = || {
+        if cache_dir.is_dir() {
+            for entry in fs::read_dir(&cache_dir).unwrap().flatten() {
+                fs::remove_file(entry.path()).unwrap();
+            }
+        }
+    };
+
+    // 4. Malformed config refuses to cache (two consecutive runs both invoke `run_fn`).
+    clear_cache();
+    fs::write(&root_cfg, "include = [\"unclosed\n").unwrap();
+    let before_bad = calls;
+    for _ in 0..2 {
+        let _ = load_or_run_cargo_metadata_with(
+            &req,
+            Some(ws),
+            &no_env,
+            Some(&default_home),
+            SystemTime::now(),
+            || {
+                calls += 1;
+                Ok(make_json("bad-toml"))
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        calls,
+        before_bad + 2,
+        "malformed .cargo/config.toml must refuse caching (fail closed)"
+    );
+
+    // 5. Cyclic includes refuse to cache.
+    clear_cache();
+    fs::write(&root_cfg, "include = \"sub/mid.toml\"\n").unwrap();
+    fs::write(&mid_cfg, "include = \"../config.toml\"\n").unwrap();
+    let before_cycle = calls;
+    for _ in 0..2 {
+        let _ = load_or_run_cargo_metadata_with(
+            &req,
+            Some(ws),
+            &no_env,
+            Some(&default_home),
+            SystemTime::now(),
+            || {
+                calls += 1;
+                Ok(make_json("cyclic"))
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        calls,
+        before_cycle + 2,
+        "cyclic .cargo/config.toml includes must refuse caching (fail closed)"
+    );
+
+    // 6. Excessive include nesting depth refuses to cache.
+    clear_cache();
+    let chain_dir = cargo_dir.join("chain");
+    fs::create_dir_all(&chain_dir).unwrap();
+    fs::write(&root_cfg, "include = \"chain/c1.toml\"\n").unwrap();
+    for lvl in 1..=MAX_CARGO_CONFIG_INCLUDE_DEPTH {
+        fs::write(
+            chain_dir.join(format!("c{lvl}.toml")),
+            format!("include = \"c{}.toml\"\n", lvl + 1),
+        )
+        .unwrap();
+    }
+    fs::write(
+        chain_dir.join(format!("c{}.toml", MAX_CARGO_CONFIG_INCLUDE_DEPTH + 1)),
+        "[net]\noffline = false\n",
+    )
+    .unwrap();
+    let before_deep = calls;
+    for _ in 0..2 {
+        let _ = load_or_run_cargo_metadata_with(
+            &req,
+            Some(ws),
+            &no_env,
+            Some(&default_home),
+            SystemTime::now(),
+            || {
+                calls += 1;
+                Ok(make_json("too-deep"))
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        calls,
+        before_deep + 2,
+        "overly deep .cargo/config.toml include chain must refuse caching (fail closed)"
+    );
+}

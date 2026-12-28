@@ -47,7 +47,8 @@ use crate::rt_helper::ShimHelper;
 use super::super::stage1::{ThinLtoPartitionSlice, ThinLtoPlan};
 use super::{
     hash_bytes_lp, hash_func_canonical, hash_opt_hash, hash_str_lp, object_section_checksum,
-    ObjectEnumReprHashCache, PartitionWork, PreAbiFuncMap, ThinLtoLowerEnv, ZERO_HASH,
+    FreshTypeIndex, ObjectEnumReprHashCache, PartitionWork, PreAbiFuncMap, ThinLtoLowerEnv,
+    ZERO_HASH,
 };
 
 pub(super) struct PartitionPreAbi {
@@ -94,6 +95,7 @@ pub(super) struct PhaseOCacheCtx<'a> {
         reason = "retained for stage2/misses.rs PhaseOCacheCtx construction compatibility"
     )]
     pub(super) item_to_part: &'a BTreeMap<JsName, PartIdx>,
+    pub(super) fresh_type_index: &'a FreshTypeIndex,
 }
 
 pub(super) struct PhaseOConfig<'a> {
@@ -6578,8 +6580,15 @@ fn run_one_partition_phase_o(
 
     if let (Some(cache_ctx), Some(keys)) = (cfg.cache.as_ref(), keys.as_ref()) {
         if let Some(cached) = cache_ctx.cache.get(keys.full_key) {
-            let _prof = crate::profile::scope("phase_o.hit_restore");
-            return output_from_cached_phase_o(part_idx, &cached);
+            if !cached
+                .interns_pool
+                .iter()
+                .any(|u| cache_ctx.fresh_type_index.conflicts_with(u))
+            {
+                let _prof = crate::profile::scope("phase_o.hit_restore");
+                return output_from_cached_phase_o(part_idx, &cached);
+            }
+            crate::daemon::record_daemon_profile_hit("daemon.phase_o_bail.type_conflict");
         }
     }
 
@@ -6634,7 +6643,13 @@ fn run_one_partition_phase_o(
 
     if let (Some(cache_ctx), Some(keys)) = (cfg.cache.as_ref(), keys.as_ref()) {
         if let Some(prev) = cache_ctx.cache.get_latest_for_partition(&slice.partition) {
-            if let Some((merged_out, next_cached)) = try_run_dirty_closure_phase_o(
+            if prev
+                .interns_pool
+                .iter()
+                .any(|u| cache_ctx.fresh_type_index.conflicts_with(u))
+            {
+                crate::daemon::record_daemon_profile_hit("daemon.phase_o_bail.type_conflict");
+            } else if let Some((merged_out, next_cached)) = try_run_dirty_closure_phase_o(
                 part_idx,
                 work,
                 cfg,
@@ -12538,6 +12553,7 @@ mod tests {
                     fat_str: false,
                     track_panic_unwind: false,
                 };
+                let fresh_type_index = super::FreshTypeIndex::default();
                 let cfg = PhaseOConfig {
                     table: &table,
                     built_funcs: &built_funcs,
@@ -12555,6 +12571,7 @@ mod tests {
                         table_has_vtables: false,
                         table_fn_count: 10,
                         item_to_part: &item_to_part,
+                        fresh_type_index: &fresh_type_index,
                     }),
                 };
                 compute_phase_o_keys(PartIdx::new(0), &work, &cfg, cfg.cache.as_ref().unwrap())
@@ -12950,6 +12967,340 @@ mod tests {
                 caches.phase_o_parts.stats().partial_hits > 0,
                 "expected dirty-closure partial hit for MAY_READ_ORIGIN_SPANS CGU shift, got {:?}",
                 caches.phase_o_parts.stats()
+            );
+
+            fs::remove_dir_all(&dir).expect("clean dir");
+        }
+
+        /// Regression test for Review 2 #5 (`stale2.sh`): when a nominal type `Q` in an edited
+        /// CGU changes its `LayoutFacts::drop` (`DropKind::None` -> `DropKind::Own`) while an
+        /// unchanged exported caller `go$rs` in the same CGU does not mention `Q` in its own body,
+        /// `go$rs` keeps the exact same `PreAbiFnKey`. `FreshTypeIndex` MUST detect that the
+        /// cached `Arc<Interns>` carries a stale `TypeDescriptor` for `Q`, evict/re-decode `go$rs`
+        /// from the fresh CGU, and allow Phase O to inline `app$go` into `go$rs` without
+        /// `InlineDecline::TypeConflict` — matching clean uncached output bit-for-bit, and still
+        /// hitting `PreAbiFuncMemCache` cleanly on subsequent body-only edits.
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "end-to-end 3-step daemon RAM cache regression test for stale TypeDescriptor conflict"
+        )]
+        fn pre_abi_and_phase_o_caches_invalidate_stale_interns_on_type_drop_kind_edit_without_inline_type_conflict(
+        ) {
+            use crate::link::thin_lto::stage2::{
+                compute_pre_abi_fn_key, FreshTypeIndex, ObjectEnumReprHashCache,
+            };
+            use mires_object::item::read_object;
+            use mires_object::jir::types::{
+                AdtKind, FieldDescriptor, FieldKey, LayoutShape, NominalAbi, PinnedBoundary,
+                StructMeta,
+            };
+            use mires_object::jir::DropKind;
+
+            const Q_TY: TypeId = TypeId(77);
+
+            let dir = temp_dir("stale_drop_kind_type_conflict");
+            let obj_v1_path = dir.join("app_v1.o");
+            let obj_v2_path = dir.join("app_v2.o");
+            let obj_v3_path = dir.join("app_v3.o");
+            let cache_dir = dir.join("cache");
+            let opts = make_profile_opts(Profile::ReleaseSpeed, Some(cache_dir));
+            let uncached_opts = make_profile_opts(Profile::ReleaseSpeed, None);
+
+            let build_obj = |q_has_drop: bool, go_addend: u32| -> Vec<u8> {
+                let mut ins = Interns::new();
+                ins.intern_type(u32_desc());
+                let q_name = ins.intern_str("Q");
+                let f0 = ins.intern_str("a");
+                let f1 = ins.intern_str("b");
+                // 2-field struct so `EnumReprPlan::newtype_erasures` never touches `Q_TY` and
+                // `PreAbiFnKey(go$rs)` stays 100% identical across `DropKind::None -> Own`.
+                ins.intern_type(TypeDescriptor {
+                    id: Q_TY,
+                    name: Some(q_name),
+                    kind: TypeKind::Adt {
+                        def: DefinitionId {
+                            crate_id: 91,
+                            local_hash: 700,
+                        },
+                        args: Vec::new(),
+                        abi: NominalAbi::Rust,
+                        boundary: PinnedBoundary::None,
+                        kind: AdtKind::Struct {
+                            name: q_name,
+                            fields: IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(f0),
+                                    ty: U32,
+                                    offset: 0,
+                                },
+                                FieldDescriptor {
+                                    key: FieldKey::Name(f1),
+                                    ty: U32,
+                                    offset: 4,
+                                },
+                            ]),
+                            meta: StructMeta::default(),
+                        },
+                    },
+                    layout: LayoutFacts {
+                        shape: LayoutShape::Sized {
+                            size: 8,
+                            align: NonZeroU64::new(4).expect("non-zero align"),
+                        },
+                        drop: if q_has_drop {
+                            DropKind::Own
+                        } else {
+                            DropKind::None
+                        },
+                    },
+                    js: JsFacts::plain(Q_TY),
+                });
+
+                // `app$go$h1(x: u32) -> u32`: touches `Q_TY` via a local so its `thin.types_hash`
+                // changes when `Q` gains `DropKind::Own`.
+                let go_path = "app::go".to_owned();
+                let go_path_id = ins.intern_str(&go_path);
+                let go_body = Body::Function(FnBody {
+                    item: fn_id(91, 1),
+                    locals: IndexVec::from(vec![
+                        Local {
+                            role: LocalRole::Return,
+                            ty: U32,
+                        },
+                        Local {
+                            role: LocalRole::Argument,
+                            ty: U32,
+                        },
+                        Local {
+                            role: LocalRole::Temporary,
+                            ty: Q_TY,
+                        },
+                    ]),
+                    blocks: IndexVec::from(vec![BasicBlock {
+                        cleanup: false,
+                        statements: vec![
+                            Statement {
+                                kind: StatementKind::Assign {
+                                    destination: Place {
+                                        local: LocalId(2),
+                                        projection: Vec::new(),
+                                        ty: Q_TY,
+                                    },
+                                    value: Rvalue::Aggregate {
+                                        kind: mires_object::jir::semantic::AggregateKind::Adt {
+                                            definition: DefinitionId {
+                                                crate_id: 91,
+                                                local_hash: 700,
+                                            },
+                                            variant: mires_object::jir::types::VariantIdx(0),
+                                            active_field: None,
+                                        },
+                                        result: Q_TY,
+                                        operands: vec![copy_local(1), copy_local(1)],
+                                    },
+                                },
+                            },
+                            Statement {
+                                kind: StatementKind::Assign {
+                                    destination: Place {
+                                        local: LocalId(0),
+                                        projection: Vec::new(),
+                                        ty: U32,
+                                    },
+                                    value: Rvalue::Binary {
+                                        op: BinaryOp::Add,
+                                        left: copy_local(1),
+                                        right: const_u32(go_addend),
+                                    },
+                                },
+                            },
+                        ],
+                        terminator: Terminator::Return,
+                    }]),
+                    semantic: BodySemantic::Ordinary,
+                    signature: Signature {
+                        arguments: vec![U32],
+                        result: U32,
+                        abi: AbiSignature {
+                            parameters: 1,
+                            spread: None,
+                            caller_location: false,
+                            inline: InlineHint::None,
+                        },
+                    },
+                });
+                let go_origins = mk_origins(go_path_id, &go_body);
+                let app_go = JsItem::new_jir(
+                    JsName::new("app$go$h1".to_owned()),
+                    ItemKind::Fn,
+                    BTreeSet::new(),
+                    Vec::new(),
+                    Linkage::internal(),
+                    go_path,
+                    JsItemPayload::encoded(JirItem {
+                        body: go_body,
+                        origins: go_origins,
+                    }),
+                );
+
+                // `go$rs(x: u32) -> u32`: exported wrapper calling `app$go$h1`; mentions ONLY
+                // `U32` so its `PreAbiFnKey` stays identical across `q_has_drop` edits.
+                let mut go_rs = mk_caller_fn(
+                    91,
+                    2,
+                    "go$rs",
+                    &[(1, "app$go$h1")],
+                    InlineHint::None,
+                    Linkage::exported(JsName::new("go$rs".to_owned())),
+                    &mut ins,
+                );
+                go_rs.debug_path = "app::go$rs".to_owned();
+
+                // Add 8 unchanged exported sibling items so the partition reaches
+                // `REPR_MICRO_SHARD_MIN_ITEMS` (8) and Stage 1b micro-shards `go$rs` as a shard
+                // HIT — leaving `go$rs` `LinkJir::Encoded` so Stage 1c/Stage 2 hydrates it from
+                // `PreAbiFuncMemCache` (reproducing `stale2.sh` faithfully!).
+                let mut items = vec![app_go, go_rs];
+                for i in 0..8u32 {
+                    let sym = format!("pad_fn_{i}");
+                    let mut pad = mk_add_chain_fn(
+                        91,
+                        10 + u64::from(i),
+                        &sym,
+                        1,
+                        i + 3,
+                        InlineHint::None,
+                        Linkage::exported(JsName::new(sym.clone())),
+                        &mut ins,
+                    );
+                    pad.debug_path = format!("app::{sym}");
+                    items.push(pad);
+                }
+
+                write_object(
+                    &items,
+                    "app",
+                    &ObjectIdentity::default(),
+                    ins,
+                    &BTreeMap::new(),
+                )
+            };
+
+            let bytes_v1 = build_obj(false, 1);
+            let bytes_v2 = build_obj(true, 2);
+            let bytes_v3 = build_obj(true, 100_000);
+
+            // Confirm `go$rs` has the exact same `PreAbiFnKey` in v1 and v2 while `FreshTypeIndex`
+            // detects the `TypeDescriptor` conflict on `Q_TY` across the two universes.
+            let ro_v1 = read_object(&bytes_v1).expect("read v1").expect("obj");
+            let ro_v2 = read_object(&bytes_v2).expect("read v2").expect("obj");
+            let go_rs_v1 = ro_v1
+                .items
+                .iter()
+                .find(|it| it.name.as_str() == "go$rs")
+                .expect("go$rs v1");
+            let go_rs_v2 = ro_v2
+                .items
+                .iter()
+                .find(|it| it.name.as_str() == "go$rs")
+                .expect("go$rs v2");
+            let enum_repr = crate::plan::enum_repr::EnumReprPlan::default();
+            let mut enum_cache = ObjectEnumReprHashCache::new(&enum_repr);
+            assert_eq!(
+                compute_pre_abi_fn_key(go_rs_v1, &opts, &mut enum_cache),
+                compute_pre_abi_fn_key(go_rs_v2, &opts, &mut enum_cache),
+                "test requires identical PreAbiFnKey on unchanged go$rs across DropKind edit"
+            );
+            let mut decoded_v2_table: BTreeMap<JsName, crate::item::LinkItem> = ro_v2
+                .items
+                .into_iter()
+                .map(|mut it| {
+                    it.jir.decode().expect("decode v2");
+                    (it.name.clone(), it)
+                })
+                .collect();
+            let fti =
+                FreshTypeIndex::from_decoded_table(&decoded_v2_table, &BTreeSet::new(), false);
+            assert!(
+                fti.conflicts_with(go_rs_v1.jir.interns().expect("v1 interns")),
+                "FreshTypeIndex must flag stale Q DropKind::None vs fresh DropKind::Own"
+            );
+            let ro_v3 = read_object(&bytes_v3).expect("read v3").expect("obj");
+            assert!(
+                !fti.conflicts_with(ro_v3.items[0].jir.interns().expect("v3 interns")),
+                "FreshTypeIndex must NOT flag matching TypeDescriptors across v2 and v3"
+            );
+            decoded_v2_table.clear();
+
+            fs::write(&obj_v1_path, &bytes_v1).expect("write v1");
+            fs::write(&obj_v2_path, &bytes_v2).expect("write v2");
+            fs::write(&obj_v3_path, &bytes_v3).expect("write v3");
+
+            let link_with =
+                |out_name: &str, obj: &PathBuf, o: &Opts, caches: Option<&LinkCaches>| -> String {
+                    let out_js = dir.join(out_name);
+                    let manifest = Manifest {
+                        version: MANIFEST_VERSION,
+                        crate_name: "app".to_owned(),
+                        objects: vec![obj.clone()],
+                        sources: Vec::new(),
+                        crate_type: "cdylib".to_owned(),
+                        output: Some(out_js.clone()),
+                        rlibs: Vec::new(),
+                        opts: o.clone(),
+                    };
+                    assert_eq!(crate::link::run_with_caches(&manifest, None, caches), 0);
+                    fs::read_to_string(&out_js).expect("read js")
+                };
+
+            let caches = LinkCaches::new();
+
+            // Step 1: v1 (no Drop on Q) populates `PreAbiFuncMemCache` + `PhaseOMemCache`.
+            let cold_v1 = link_with("cold_v1.js", &obj_v1_path, &opts, Some(&caches));
+            let uncached_v1 = link_with("uncached_v1.js", &obj_v1_path, &uncached_opts, None);
+            assert_eq!(cold_v1, uncached_v1);
+            assert!(
+                !cold_v1.contains("app$go$h1"),
+                "v1 clean must inline app$go$h1 into go$rs:\n{cold_v1}"
+            );
+            assert!(
+                caches.pre_abi_fns.len() > 0,
+                "v1 cold must populate PreAbiFuncMemCache, stats={:?}",
+                caches.pre_abi_fns.stats()
+            );
+
+            // Step 2: v2 (Q gains `DropKind::Own`) MUST match uncached bit-for-bit and still
+            // inline `app$go$h1` into `go$rs` (no `InlineDecline::TypeConflict`!).
+            let warm_v2 = link_with("warm_v2.js", &obj_v2_path, &opts, Some(&caches));
+            let uncached_v2 = link_with("uncached_v2.js", &obj_v2_path, &uncached_opts, None);
+            assert_eq!(
+                warm_v2, uncached_v2,
+                "warm daemon output after Q gains DropKind::Own must match uncached bit-for-bit"
+            );
+            assert_ne!(cold_v1, warm_v2, "v2 edit must change emitted JS");
+            assert!(
+                !warm_v2.contains("app$go$h1"),
+                "warm v2 must inline app$go$h1 into go$rs without TypeConflict:\n{warm_v2}"
+            );
+
+            // Step 3: v3 (body-only edit to `app$go$h1`, `Q` keeps `DropKind::Own`) MUST match
+            // uncached bit-for-bit AND hit `PreAbiFuncMemCache` for `go$rs` without false eviction!
+            let hits_before_v3 = caches.pre_abi_fns.stats().hits;
+            let warm_v3 = link_with("warm_v3.js", &obj_v3_path, &opts, Some(&caches));
+            let uncached_v3 = link_with("uncached_v3.js", &obj_v3_path, &uncached_opts, None);
+            assert_eq!(
+                warm_v3, uncached_v3,
+                "warm daemon output on step 3 body edit must match uncached bit-for-bit"
+            );
+            assert_ne!(
+                warm_v2, warm_v3,
+                "step 3 edit must actually change the emitted JS"
+            );
+            assert!(
+                caches.pre_abi_fns.stats().hits > hits_before_v3,
+                "step 3 body-only edit must hit refreshed PreAbiFuncMemCache for go$rs, stats={:?}",
+                caches.pre_abi_fns.stats()
             );
 
             fs::remove_dir_all(&dir).expect("clean dir");

@@ -285,6 +285,7 @@ fn sample_context(out_dir: PathBuf) -> PackageContext {
         },
         js_dir: None,
         dep_files: Vec::new(),
+        workspace_package_dirs: Vec::new(),
     }
 }
 

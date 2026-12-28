@@ -39,6 +39,8 @@ struct CargoPackage {
     id: String,
     name: String,
     version: String,
+    #[serde(default)]
+    source: Option<String>,
     description: Option<String>,
     license: Option<String>,
     #[serde(default)]
@@ -247,6 +249,7 @@ struct SelectedPackageMeta {
     package: PackageInfo,
     target: SelectedTarget,
     mires_meta: MiresMetadata,
+    workspace_package_dirs: Vec<PathBuf>,
 }
 
 fn parse_selected_package(
@@ -301,12 +304,22 @@ fn parse_selected_package(
         has_build_script,
     };
 
+    let mut workspace_package_dirs: Vec<PathBuf> = meta
+        .packages
+        .iter()
+        .filter(|p| p.source.is_none())
+        .filter_map(|p| p.manifest_path.parent().map(Path::to_path_buf))
+        .collect();
+    workspace_package_dirs.sort();
+    workspace_package_dirs.dedup();
+
     Ok(SelectedPackageMeta {
         workspace_root: meta.workspace_root,
         target_directory: effective_target_dir,
         package,
         target,
         mires_meta,
+        workspace_package_dirs,
     })
 }
 
@@ -369,6 +382,7 @@ pub(super) fn parse_metadata_json(
         config,
         js_dir,
         dep_files,
+        workspace_package_dirs: selected.workspace_package_dirs,
     })
 }
 

@@ -26,6 +26,8 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(unix)]
+use std::time::Duration;
 
 use rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder;
 use rustc_codegen_ssa::back::link::{each_linked_rlib, link_binary};
@@ -68,9 +70,24 @@ const ENV_TEST_CRATE_NAME: &str = "MIRES_TEST_CRATE_NAME";
 #[cfg(any(unix, test))]
 const DAEMON_PROTOCOL_VERSION: u32 = 2;
 
-/// Postcard enum discriminant for `WireDaemonRequest::RunManifest` (variant index 2).
+/// Postcard enum discriminants for `WireDaemonRequest` (`Ping = 0`, `RunManifest = 2`).
+#[cfg(any(unix, test))]
+const WIRE_REQ_PING: u32 = 0;
 #[cfg(any(unix, test))]
 const WIRE_REQ_RUN_MANIFEST: u32 = 2;
+
+/// Short liveness-probe timeout matching `cargo-mires`'s `DAEMON_CONTROL_TIMEOUT` so a stopped
+/// (`SIGSTOP`) or wedged daemon fails over to local linking promptly instead of hanging.
+#[cfg(unix)]
+const DAEMON_PING_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Finite write timeout for forwarding a `RunManifest` frame to the daemon.
+#[cfg(unix)]
+const DAEMON_LINK_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Finite read timeout while waiting for a daemon `LinkResult` response.
+#[cfg(unix)]
+const DAEMON_LINK_READ_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Postcard enum discriminants for `WireDaemonResponse` (variant indices 0..=3).
 #[cfg(any(unix, test))]
@@ -300,6 +317,10 @@ enum DaemonAttempt {
         stderr: String,
         stdout: String,
     },
+    /// Direct daemon RPC was not attempted (disabled, unset, or custom `MIRES_LINK_BIN` wrapper).
+    Bypassed,
+    /// Direct daemon RPC was attempted and failed over (unreachable, timed out, or rejected);
+    /// the local `mires-link` fallback must not re-contact the same daemon socket.
     Fallback,
 }
 
@@ -397,6 +418,13 @@ fn collect_forwarded_env_from(
         env.insert(key, value);
     }
     env
+}
+
+/// Encodes a protocol-v2 `WireDaemonRequest::Ping` frame payload (`[0x02, 0x00]`).
+#[cfg(any(unix, test))]
+fn encode_ping_request() -> io::Result<Vec<u8>> {
+    postcard::to_allocvec(&(DAEMON_PROTOCOL_VERSION, WIRE_REQ_PING))
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("encode ping: {err}")))
 }
 
 /// Encodes a protocol-v2 `WireDaemonRequest::RunManifest` frame payload bit-for-bit identically to
@@ -538,6 +566,38 @@ fn read_frame<R: io::Read>(reader: &mut R) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(unix)]
+fn probe_daemon_alive(socket_path: &Path, timeout: Duration) -> bool {
+    use std::os::unix::net::UnixStream;
+
+    let Ok(ping_payload) = encode_ping_request() else {
+        return false;
+    };
+    let Ok(mut stream) = UnixStream::connect(socket_path) else {
+        return false;
+    };
+    if stream.set_write_timeout(Some(timeout)).is_err()
+        || stream.set_read_timeout(Some(timeout)).is_err()
+    {
+        return false;
+    }
+    if write_frame(&mut stream, &ping_payload).is_err() {
+        return false;
+    }
+    let Ok(reply) = read_frame(&mut stream) else {
+        return false;
+    };
+    matches!(decode_response(&reply), Ok(DaemonResponse::Pong { .. }))
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct DaemonTimeouts {
+    ping: Duration,
+    write: Duration,
+    read: Duration,
+}
+
+#[cfg(unix)]
 fn send_run_manifest_over_socket(
     socket_path: &Path,
     manifest_path: &Path,
@@ -545,7 +605,34 @@ fn send_run_manifest_over_socket(
     test_main: Option<&str>,
     env: &BTreeMap<String, String>,
 ) -> DaemonAttempt {
+    send_run_manifest_over_socket_with_timeouts(
+        socket_path,
+        manifest_path,
+        cwd,
+        test_main,
+        env,
+        DaemonTimeouts {
+            ping: DAEMON_PING_TIMEOUT,
+            write: DAEMON_LINK_WRITE_TIMEOUT,
+            read: DAEMON_LINK_READ_TIMEOUT,
+        },
+    )
+}
+
+#[cfg(unix)]
+fn send_run_manifest_over_socket_with_timeouts(
+    socket_path: &Path,
+    manifest_path: &Path,
+    cwd: Option<&Path>,
+    test_main: Option<&str>,
+    env: &BTreeMap<String, String>,
+    timeouts: DaemonTimeouts,
+) -> DaemonAttempt {
     use std::os::unix::net::UnixStream;
+
+    if !probe_daemon_alive(socket_path, timeouts.ping) {
+        return DaemonAttempt::Fallback;
+    }
 
     let resolved_manifest = if manifest_path.is_relative() {
         cwd.map(|dir| dir.join(manifest_path))
@@ -560,6 +647,11 @@ fn send_run_manifest_over_socket(
     let Ok(mut stream) = UnixStream::connect(socket_path) else {
         return DaemonAttempt::Fallback;
     };
+    if stream.set_write_timeout(Some(timeouts.write)).is_err()
+        || stream.set_read_timeout(Some(timeouts.read)).is_err()
+    {
+        return DaemonAttempt::Fallback;
+    }
     if write_frame(&mut stream, &payload).is_err() {
         return DaemonAttempt::Fallback;
     }
@@ -588,13 +680,13 @@ fn send_run_manifest_over_socket(
 #[cfg(unix)]
 fn try_run_via_daemon(manifest_path: &Path) -> DaemonAttempt {
     if is_daemon_disabled_value(std::env::var(ENV_DAEMON_DISABLE).ok().as_deref()) {
-        return DaemonAttempt::Fallback;
+        return DaemonAttempt::Bypassed;
     }
     let Some(socket_path) = std::env::var_os(ENV_DAEMON_SOCK)
         .filter(|val| !val.is_empty())
         .map(PathBuf::from)
     else {
-        return DaemonAttempt::Fallback;
+        return DaemonAttempt::Bypassed;
     };
     let link_bin = std::env::var_os(BIN_ENV).map(PathBuf::from);
     let link_wrapper = std::env::var_os(ENV_LINK_WRAPPER);
@@ -606,7 +698,7 @@ fn try_run_via_daemon(manifest_path: &Path) -> DaemonAttempt {
         real_link_bin.as_deref(),
         test_crate_name.as_deref(),
     ) else {
-        return DaemonAttempt::Fallback;
+        return DaemonAttempt::Bypassed;
     };
 
     let cwd = std::env::current_dir().ok();
@@ -622,8 +714,18 @@ fn try_run_via_daemon(manifest_path: &Path) -> DaemonAttempt {
 
 #[cfg(not(unix))]
 fn try_run_via_daemon(_manifest_path: &Path) -> DaemonAttempt {
-    DaemonAttempt::Fallback
+    DaemonAttempt::Bypassed
 }
+
+#[cfg(unix)]
+fn suppress_daemon_on_fallback(cmd: &mut Command, suppress: bool) {
+    if suppress {
+        cmd.env_remove(ENV_DAEMON_SOCK).env(ENV_DAEMON_DISABLE, "1");
+    }
+}
+
+#[cfg(not(unix))]
+fn suppress_daemon_on_fallback(_cmd: &mut Command, _suppress: bool) {}
 
 /// Writes the manifest and runs `mires-link` over it, preferring a direct Unix-socket RPC to
 /// `MIRES_DAEMON_SOCK` when active and failing closed to spawning the `mires-link` CLI otherwise.
@@ -645,37 +747,43 @@ fn run(sess: &Session, outputs: &OutputFilenames, manifest: Manifest) {
     }
     let _manifest_guard = TempFileGuard { path: path.clone() };
 
+    let mut suppress_daemon_env = false;
     if !stdout_output {
-        if let DaemonAttempt::Handled {
-            exit_code,
-            stderr,
-            stdout,
-        } = try_run_via_daemon(&path)
-        {
-            if !stderr.is_empty() {
-                let mut err_out = io::stderr().lock();
-                if let Err(err) = err_out
-                    .write_all(stderr.as_bytes())
-                    .and_then(|()| err_out.flush())
-                {
-                    sess.dcx()
-                        .err(format!("mires: cannot write linker stderr: {err}"));
+        match try_run_via_daemon(&path) {
+            DaemonAttempt::Handled {
+                exit_code,
+                stderr,
+                stdout,
+            } => {
+                if !stderr.is_empty() {
+                    let mut err_out = io::stderr().lock();
+                    if let Err(err) = err_out
+                        .write_all(stderr.as_bytes())
+                        .and_then(|()| err_out.flush())
+                    {
+                        sess.dcx()
+                            .err(format!("mires: cannot write linker stderr: {err}"));
+                    }
                 }
-            }
-            if !stdout.is_empty() {
-                let mut std_out = io::stdout().lock();
-                if let Err(err) = std_out
-                    .write_all(stdout.as_bytes())
-                    .and_then(|()| std_out.flush())
-                {
-                    sess.dcx()
-                        .err(format!("mires: cannot write linker stdout: {err}"));
+                if !stdout.is_empty() {
+                    let mut std_out = io::stdout().lock();
+                    if let Err(err) = std_out
+                        .write_all(stdout.as_bytes())
+                        .and_then(|()| std_out.flush())
+                    {
+                        sess.dcx()
+                            .err(format!("mires: cannot write linker stdout: {err}"));
+                    }
                 }
+                if exit_code != 0 {
+                    sess.dcx().err("mires: the link step reported errors");
+                }
+                return;
             }
-            if exit_code != 0 {
-                sess.dcx().err("mires: the link step reported errors");
+            DaemonAttempt::Fallback => {
+                suppress_daemon_env = true;
             }
-            return;
+            DaemonAttempt::Bypassed => {}
         }
     }
 
@@ -689,7 +797,10 @@ fn run(sess: &Session, outputs: &OutputFilenames, manifest: Manifest) {
     // Stderr is inherited, so `mires-link`'s diagnostics land on this process's stderr as it writes
     // them, in one piece and in order. Nothing is re-rendered here: the messages a user reads are
     // the ones `mires-link` printed, and the error below only says that the link failed.
-    let status = Command::new(&binary).arg("--manifest").arg(&path).status();
+    let mut cmd = Command::new(&binary);
+    cmd.arg("--manifest").arg(&path);
+    suppress_daemon_on_fallback(&mut cmd, suppress_daemon_env);
+    let status = cmd.status();
     match status {
         Ok(status) if status.success() => {}
         Ok(_) => {
@@ -728,6 +839,12 @@ mod tests {
 
     #[test]
     fn wire_request_and_response_encoding_matches_protocol_v2_layout() {
+        // Pin exact raw postcard bytes for `WireDaemonRequestFrame { version: 2, payload: Ping }`.
+        assert_eq!(
+            encode_ping_request().expect("encode ping"),
+            vec![0x02, 0x00]
+        );
+
         // Pin exact raw postcard bytes for `WireDaemonRequestFrame { version: 2, payload: RunManifest }`.
         let small_env = BTreeMap::from([("K".to_owned(), "V".to_owned())]);
         let exact_req = encode_run_manifest_request(
@@ -1053,7 +1170,22 @@ mod tests {
                     .expect("encode bad version"),
             ];
 
+            let pong_payload = postcard::to_allocvec(&(
+                DAEMON_PROTOCOL_VERSION,
+                WIRE_RESP_PONG,
+                std::process::id(),
+                0u64,
+                0u64,
+            ))
+            .expect("encode pong");
+
             for (idx, resp_payload) in responses.into_iter().enumerate() {
+                // Handle the pre-link Ping liveness probe first.
+                let (mut ping_stream, _) = listener.accept().expect("accept ping");
+                let ping_bytes = read_frame(&mut ping_stream).expect("read ping frame");
+                assert_eq!(ping_bytes, encode_ping_request().expect("ping bytes"));
+                write_frame(&mut ping_stream, &pong_payload).expect("write pong");
+
                 let (mut stream, _) = listener.accept().expect("accept");
                 let req_bytes = read_frame(&mut stream).expect("read request frame");
                 let (ver, rest) = postcard::take_from_bytes::<u32>(&req_bytes).expect("ver");
@@ -1132,5 +1264,117 @@ mod tests {
         assert_eq!(res_bad_ver, DaemonAttempt::Fallback);
 
         server.join().expect("server thread finished cleanly");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_rpc_fails_over_promptly_on_stopped_or_wedged_daemon() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Instant;
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let make_sock = |label: &str| {
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let name = format!("mires-be-hang-{label}-{}-{id}.sock", std::process::id());
+            let candidate = std::env::temp_dir().join(&name);
+            if candidate.as_os_str().len() <= 96 {
+                candidate
+            } else {
+                PathBuf::from("/tmp").join(name)
+            }
+        };
+
+        // 1. Stopped / wedged daemon that never replies to `Ping` fails over within the short
+        //    ping timeout instead of hanging indefinitely.
+        let wedged_sock = make_sock("ping");
+        let _wedged_guard = TempFileGuard {
+            path: wedged_sock.clone(),
+        };
+        let wedged_listener = UnixListener::bind(&wedged_sock).expect("bind wedged socket");
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let wedged_server = thread::spawn(move || {
+            let _accepted = wedged_listener.accept();
+            if done_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                // Main test thread already completed and dropped sender.
+            }
+        });
+
+        let started = Instant::now();
+        let res = send_run_manifest_over_socket_with_timeouts(
+            &wedged_sock,
+            Path::new("app.manifest"),
+            Some(Path::new("/work")),
+            None,
+            &BTreeMap::new(),
+            DaemonTimeouts {
+                ping: Duration::from_millis(150),
+                write: Duration::from_secs(1),
+                read: Duration::from_secs(5),
+            },
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(res, DaemonAttempt::Fallback);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "stopped/wedged daemon took too long to fail over: {elapsed:?}"
+        );
+        if done_tx.send(()).is_err() {
+            // Mock server thread already exited.
+        }
+        wedged_server.join().expect("wedged server finished");
+
+        // 2. Daemon that passes `Ping` but hangs mid-link fails over on `read_timeout`.
+        let mid_sock = make_sock("mid");
+        let _mid_guard = TempFileGuard {
+            path: mid_sock.clone(),
+        };
+        let mid_listener = UnixListener::bind(&mid_sock).expect("bind mid-hang socket");
+        let (mid_tx, mid_rx) = mpsc::channel::<()>();
+        let mid_server = thread::spawn(move || {
+            let pong = postcard::to_allocvec(&(
+                DAEMON_PROTOCOL_VERSION,
+                WIRE_RESP_PONG,
+                std::process::id(),
+                0u64,
+                0u64,
+            ))
+            .expect("encode pong");
+            if let Ok((mut s, _)) = mid_listener.accept() {
+                if read_frame(&mut s).is_ok() && write_frame(&mut s, &pong).is_err() {
+                    // Client closed early after Ping.
+                }
+            }
+            let _held = mid_listener.accept();
+            if mid_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                // Main test thread already completed.
+            }
+        });
+
+        let started_mid = Instant::now();
+        let res_mid = send_run_manifest_over_socket_with_timeouts(
+            &mid_sock,
+            Path::new("app.manifest"),
+            Some(Path::new("/work")),
+            None,
+            &BTreeMap::new(),
+            DaemonTimeouts {
+                ping: Duration::from_millis(250),
+                write: Duration::from_secs(1),
+                read: Duration::from_millis(150),
+            },
+        );
+        let elapsed_mid = started_mid.elapsed();
+        assert_eq!(res_mid, DaemonAttempt::Fallback);
+        assert!(
+            elapsed_mid < Duration::from_secs(2),
+            "mid-link hung daemon took too long to fail over: {elapsed_mid:?}"
+        );
+        if mid_tx.send(()).is_err() {
+            // Mock server thread already exited.
+        }
+        mid_server.join().expect("mid-hang server finished");
     }
 }

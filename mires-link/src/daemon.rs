@@ -69,36 +69,49 @@ pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
 /// Maximum accepted frame payload size (64 MiB) to reject corrupt streams before allocating.
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
+/// Default process-wide total memory budget (96 MiB estimated cache bytes, corresponding to
+/// ~200-350 MB real live heap / ~400-800 MB OS footprint including allocator overhead) enforced
+/// across all in-RAM daemon caches inside [`LinkCaches`] so concurrent daemons stay well within
+/// CI and workstation RAM limits while keeping warm single-target rebuilds hot.
+pub(crate) const DEFAULT_MAX_DAEMON_TOTAL_MEM_BYTES: usize = 96 * 1024 * 1024;
+
 /// Default maximum number of cached `.o` / `.rlib` files held in [`ObjectFileCache`].
 pub(crate) const DEFAULT_MAX_OBJECT_FILES: usize = 1024;
 
-/// Default total memory budget (512 MiB) for lowered partitions held in [`PartitionMemCache`].
-pub(crate) const DEFAULT_MAX_PARTITION_MEM_BYTES: usize = 512 * 1024 * 1024;
+/// Default total memory budget (48 MiB) for parsed `.o` / `.rlib` files in [`ObjectFileCache`].
+pub(crate) const DEFAULT_MAX_OBJECT_FILE_MEM_BYTES: usize = 48 * 1024 * 1024;
 
-/// Default total memory budget (512 MiB) for pre-ABI SSA functions held in [`PreAbiFuncMemCache`].
-pub(crate) const DEFAULT_MAX_PRE_ABI_FN_MEM_BYTES: usize = 512 * 1024 * 1024;
+/// Default total memory budget (32 MiB) for lowered partitions held in [`PartitionMemCache`].
+pub(crate) const DEFAULT_MAX_PARTITION_MEM_BYTES: usize = 32 * 1024 * 1024;
 
-/// Default total memory budget (1 GiB) for post-Phase-O partitions held in [`PhaseOMemCache`].
-pub(crate) const DEFAULT_MAX_PHASE_O_MEM_BYTES: usize = 1024 * 1024 * 1024;
+/// Default total memory budget (16 MiB) for pre-ABI SSA functions held in [`PreAbiFuncMemCache`].
+pub(crate) const DEFAULT_MAX_PRE_ABI_FN_MEM_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default total memory budget (32 MiB) for post-Phase-O partitions held in [`PhaseOMemCache`].
+pub(crate) const DEFAULT_MAX_PHASE_O_MEM_BYTES: usize = 32 * 1024 * 1024;
 
 /// Maximum number of per-partition [`AbiPlan`] entries retained in [`PartitionAbiMemCache`].
 pub(crate) const DEFAULT_MAX_PART_ABI_ENTRIES: usize = 4_096;
 
-/// Default total memory budget (256 MiB) for per-partition [`AbiPlan`]s in [`PartitionAbiMemCache`].
-pub(crate) const DEFAULT_MAX_PART_ABI_MEM_BYTES: usize = 256 * 1024 * 1024;
+/// Default per-table memory budget (8 MiB each for `entries` and `latest_by_pid`, 16 MiB total)
+/// for per-partition [`AbiPlan`]s in [`PartitionAbiMemCache`].
+pub(crate) const DEFAULT_MAX_PART_ABI_MEM_BYTES: usize = 8 * 1024 * 1024;
 
-/// Default total memory budget (512 MiB) for post-opt SSA functions in [`OptFuncMemCache`].
-pub(crate) const DEFAULT_MAX_OPT_FN_MEM_BYTES: usize = 512 * 1024 * 1024;
+/// Default total memory budget (16 MiB) for post-opt SSA functions in [`OptFuncMemCache`].
+pub(crate) const DEFAULT_MAX_OPT_FN_MEM_BYTES: usize = 16 * 1024 * 1024;
 
-/// Default total memory budget (768 MiB) for lowered functions in [`FnLowerMemCache`].
-pub(crate) const DEFAULT_MAX_FN_LOWER_MEM_BYTES: usize = 768 * 1024 * 1024;
+/// Default total memory budget (20 MiB) for lowered functions in [`FnLowerMemCache`].
+pub(crate) const DEFAULT_MAX_FN_LOWER_MEM_BYTES: usize = 20 * 1024 * 1024;
 
-/// Default total memory budget (384 MiB) for rendered `prepare_apply` payloads in
+/// Default total memory budget (12 MiB) for rendered `prepare_apply` payloads in
 /// [`PrepareApplyMemCache`].
-pub(crate) const DEFAULT_MAX_PREPARE_APPLY_MEM_BYTES: usize = 384 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_PREPARE_APPLY_MEM_BYTES: usize = 12 * 1024 * 1024;
 
 /// Maximum number of pre-deduped `.rlib` base snapshots held in [`RlibBaseCache`].
 const MAX_RLIB_BASE_ENTRIES: usize = 2;
+
+/// Default total memory budget (24 MiB) for pre-deduped `.rlib` snapshots in [`RlibBaseCache`].
+const DEFAULT_MAX_RLIB_BASE_MEM_BYTES: usize = 24 * 1024 * 1024;
 
 /// Maximum number of compact [`PartitionMeta`] sidecars retained in [`PartitionMemCache`].
 const MAX_PARTITION_META_ENTRIES: usize = 4096;
@@ -496,6 +509,22 @@ impl CachedObject {
     pub(crate) fn sources(&self) -> &Result<BTreeMap<String, String>, String> {
         self.sources.get_or_init(|| self.read.sources())
     }
+
+    /// Estimated heap bytes of decoded S7 source texts already loaded in `self.sources` (does not
+    /// trigger lazy decoding when `sources` has not been requested).
+    fn loaded_sources_bytes(&self) -> usize {
+        let Some(Ok(map)) = self.sources.get() else {
+            return 0;
+        };
+        let mut total = 0usize;
+        for (k, v) in map {
+            total = total
+                .saturating_add(k.len())
+                .saturating_add(v.len())
+                .saturating_add(96);
+        }
+        total
+    }
 }
 
 /// One parsed `MIRES` object member extracted from an `.rlib` archive, preserving member order.
@@ -665,6 +694,18 @@ impl<K: Ord + Clone, V> BoundedLru<K, V> {
         Some(oldest_key)
     }
 
+    /// Evicts least-recently-used entries until `self.total_weight <= target_weight`, returning
+    /// the weight units freed.
+    pub(crate) fn evict_to_weight(&mut self, target_weight: usize) -> usize {
+        let before = self.total_weight;
+        while self.total_weight > target_weight {
+            if self.evict_oldest().is_none() {
+                break;
+            }
+        }
+        before.saturating_sub(self.total_weight)
+    }
+
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.lru.clear();
@@ -679,12 +720,10 @@ impl<K: Ord + Clone, V> BoundedLru<K, V> {
         self.max_weight
     }
 
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    #[cfg(test)]
     pub(crate) fn total_weight(&self) -> usize {
         self.total_weight
     }
@@ -712,10 +751,62 @@ struct StampedFile {
     value: CachedFileKind,
 }
 
-/// Thread-safe, stamp-validated, bounded in-RAM cache for parsed `.o` files and `.rlib` archives.
+fn estimate_stamped_file_bytes(stamp: FileStamp, value: &CachedFileKind) -> usize {
+    let raw_len = usize::try_from(stamp.len).unwrap_or(usize::MAX / 8);
+    match value {
+        CachedFileKind::Object(Some(obj)) => raw_len
+            .saturating_mul(3)
+            .saturating_add(obj.items().len().saturating_mul(1024))
+            .saturating_add(obj.loaded_sources_bytes())
+            .saturating_add(4096)
+            .max(1),
+        CachedFileKind::Object(None) => 256,
+        CachedFileKind::Rlib(rlib) => {
+            let member_items: usize = rlib.members.iter().map(|m| m.object.items().len()).sum();
+            let member_sources: usize = rlib
+                .members
+                .iter()
+                .map(|m| m.object.loaded_sources_bytes())
+                .sum();
+            raw_len
+                .saturating_mul(5)
+                .saturating_add(member_items.saturating_mul(1024))
+                .saturating_add(member_sources)
+                .saturating_add(rlib.members.len().saturating_mul(16_384))
+                .max(256)
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ObjectFileCacheInner {
+    max_entries: usize,
+    entries: BoundedLru<PathBuf, StampedFile>,
+}
+
+impl ObjectFileCacheInner {
+    fn insert_bounded(&mut self, key: PathBuf, file: StampedFile) {
+        if self.max_entries == 0 {
+            drop(self.entries.remove(&key));
+            return;
+        }
+        let bytes = estimate_stamped_file_bytes(file.stamp, &file.value);
+        if self.entries.touch_peek(&key).is_none() {
+            while self.entries.len() >= self.max_entries {
+                if self.entries.evict_oldest().is_none() {
+                    break;
+                }
+            }
+        }
+        self.entries.insert(key, file, bytes);
+    }
+}
+
+/// Thread-safe, stamp-validated, entry- and byte-bounded in-RAM cache for parsed `.o` files and
+/// `.rlib` archives.
 #[derive(Debug)]
 pub(crate) struct ObjectFileCache {
-    inner: Mutex<BoundedLru<PathBuf, StampedFile>>,
+    inner: Mutex<ObjectFileCacheInner>,
 }
 
 impl Default for ObjectFileCache {
@@ -726,20 +817,45 @@ impl Default for ObjectFileCache {
 
 impl ObjectFileCache {
     pub(crate) fn new() -> Self {
-        Self::with_max_entries(DEFAULT_MAX_OBJECT_FILES)
+        Self::with_limits(DEFAULT_MAX_OBJECT_FILES, DEFAULT_MAX_OBJECT_FILE_MEM_BYTES)
     }
 
-    pub(crate) fn with_max_entries(max_entries: usize) -> Self {
+    pub(crate) fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            inner: Mutex::new(BoundedLru::new(max_entries)),
+            inner: Mutex::new(ObjectFileCacheInner {
+                max_entries,
+                entries: BoundedLru::new(max_bytes),
+            }),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_entries(max_entries: usize) -> Self {
+        Self::with_limits(max_entries, usize::MAX)
     }
 
     pub(crate) fn len(&self) -> usize {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
             .len()
+    }
+
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .total_weight()
+    }
+
+    pub(crate) fn trim_to_bytes(&self, target_bytes: usize) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .evict_to_weight(target_bytes)
     }
 
     #[cfg(test)]
@@ -754,9 +870,9 @@ impl ObjectFileCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         CacheStats {
-            entries: guard.len(),
-            hits: guard.hits(),
-            misses: guard.misses(),
+            entries: guard.entries.len(),
+            hits: guard.entries.hits(),
+            misses: guard.entries.misses(),
         }
     }
 
@@ -768,6 +884,7 @@ impl ObjectFileCache {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
             .clear();
     }
 
@@ -784,11 +901,13 @@ impl ObjectFileCache {
         let stamp = match FileStamp::from_path(path) {
             Ok(stamp) => stamp,
             Err(err) => {
-                let _ = self
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&key);
+                drop(
+                    self.inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .entries
+                        .remove(&key),
+                );
                 return Err(format!("error reading `{}`: {err}", path.display()));
             }
         };
@@ -798,7 +917,7 @@ impl ObjectFileCache {
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = guard.get_if(&key, |slot| {
+            if let Some(entry) = guard.entries.get_if(&key, |slot| {
                 slot.stamp == stamp && matches!(slot.value, CachedFileKind::Object(_))
             }) {
                 let CachedFileKind::Object(cached) = &entry.value else {
@@ -835,7 +954,7 @@ impl ObjectFileCache {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert_unit(
+        guard.insert_bounded(
             key,
             StampedFile {
                 stamp,
@@ -859,11 +978,13 @@ impl ObjectFileCache {
         let stamp = match FileStamp::from_path(path) {
             Ok(stamp) => stamp,
             Err(err) => {
-                let _ = self
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&key);
+                drop(
+                    self.inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .entries
+                        .remove(&key),
+                );
                 return Err(format!("error reading `{}`: {err}", path.display()));
             }
         };
@@ -873,7 +994,7 @@ impl ObjectFileCache {
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = guard.get_if(&key, |slot| {
+            if let Some(entry) = guard.entries.get_if(&key, |slot| {
                 slot.stamp == stamp && matches!(slot.value, CachedFileKind::Rlib(_))
             }) {
                 let CachedFileKind::Rlib(cached) = &entry.value else {
@@ -895,7 +1016,7 @@ impl ObjectFileCache {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert_unit(
+        guard.insert_bounded(
             key,
             StampedFile {
                 stamp,
@@ -1185,13 +1306,26 @@ impl PartitionMemCache {
         self.len() == 0
     }
 
-    #[cfg(test)]
     pub(crate) fn total_bytes(&self) -> usize {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .parts
             .total_weight()
+    }
+
+    pub(crate) fn trim_to_bytes(&self, target_bytes: usize) -> usize {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let freed = guard.parts.evict_to_weight(target_bytes);
+        if target_bytes == 0 {
+            guard.metas.clear();
+            guard.strprov_hints.clear();
+            guard.b1_metas.clear();
+        }
+        freed
     }
 
     #[cfg(test)]
@@ -1362,10 +1496,30 @@ pub(crate) struct CachedRlibBase {
     pub(crate) has_any_export: bool,
 }
 
-/// Bounded in-RAM LRU cache holding the most recent pre-deduped `.rlib` base snapshots.
+fn estimate_rlib_base_bytes(base: &CachedRlibBase) -> usize {
+    let mut total = std::mem::size_of::<CachedRlibBase>()
+        .saturating_add(base.items.len().saturating_mul(1024))
+        .saturating_add(4096);
+    for (k, v) in &base.sources {
+        total = total
+            .saturating_add(k.len())
+            .saturating_add(v.len())
+            .saturating_add(96);
+    }
+    total.max(1)
+}
+
+#[derive(Debug)]
+struct RlibBaseCacheInner {
+    max_entries: usize,
+    entries: BoundedLru<RlibBaseKey, Arc<CachedRlibBase>>,
+}
+
+/// Entry- and byte-bounded in-RAM LRU cache holding the most recent pre-deduped `.rlib` base
+/// snapshot.
 #[derive(Debug)]
 pub(crate) struct RlibBaseCache {
-    inner: Mutex<BoundedLru<RlibBaseKey, Arc<CachedRlibBase>>>,
+    inner: Mutex<RlibBaseCacheInner>,
 }
 
 impl Default for RlibBaseCache {
@@ -1376,8 +1530,15 @@ impl Default for RlibBaseCache {
 
 impl RlibBaseCache {
     pub(crate) fn new() -> Self {
+        Self::with_limits(MAX_RLIB_BASE_ENTRIES, DEFAULT_MAX_RLIB_BASE_MEM_BYTES)
+    }
+
+    pub(crate) fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            inner: Mutex::new(BoundedLru::new(MAX_RLIB_BASE_ENTRIES)),
+            inner: Mutex::new(RlibBaseCacheInner {
+                max_entries,
+                entries: BoundedLru::new(max_bytes),
+            }),
         }
     }
 
@@ -1385,25 +1546,52 @@ impl RlibBaseCache {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
             .get(key)
             .map(Arc::clone)
     }
 
     pub(crate) fn insert(&self, key: RlibBaseKey, base: Arc<CachedRlibBase>) {
+        let bytes = estimate_rlib_base_bytes(&base);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.max_entries == 0 {
+            drop(guard.entries.remove(&key));
+            return;
+        }
+        if guard.entries.touch_peek(&key).is_none() {
+            while guard.entries.len() >= guard.max_entries {
+                if guard.entries.evict_oldest().is_none() {
+                    break;
+                }
+            }
+        }
+        guard.entries.insert(key, base, bytes);
+    }
+
+    pub(crate) fn total_bytes(&self) -> usize {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert_unit(key, base);
+            .entries
+            .total_weight()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
-    )]
+    pub(crate) fn trim_to_bytes(&self, target_bytes: usize) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .evict_to_weight(target_bytes)
+    }
+
     pub(crate) fn clear(&self) {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
             .clear();
     }
 
@@ -1414,9 +1602,9 @@ impl RlibBaseCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         CacheStats {
-            entries: guard.len(),
-            hits: guard.hits(),
-            misses: guard.misses(),
+            entries: guard.entries.len(),
+            hits: guard.entries.hits(),
+            misses: guard.entries.misses(),
         }
     }
 }
@@ -1470,11 +1658,11 @@ fn estimate_func_bytes(func: &Func) -> usize {
     for block in &func.blocks {
         total = total
             .saturating_add(std::mem::size_of::<mires_jir_ssa::repr::RBlock>())
-            .saturating_add(block.params.len().saturating_mul(4))
+            .saturating_add(block.params.len().saturating_mul(8))
             .saturating_add(
                 block
                     .op_count()
-                    .saturating_mul(std::mem::size_of::<mires_jir_ssa::repr::Op>()),
+                    .saturating_mul(std::mem::size_of::<mires_jir_ssa::repr::Op>() * 2),
             );
     }
     total
@@ -1574,6 +1762,12 @@ pub(crate) struct CachedPreAbiFn {
 fn estimate_pre_abi_fn_bytes(entry: &CachedPreAbiFn) -> usize {
     let mut total = std::mem::size_of::<CachedPreAbiFn>()
         .saturating_add(estimate_func_bytes(entry.func.as_func()))
+        .saturating_add(
+            entry
+                .origins
+                .as_ref()
+                .map_or(0, |o| estimate_origins_bytes(o)),
+        )
         .saturating_add(std::mem::size_of::<FnBodyHeader>())
         .saturating_add(
             entry
@@ -1676,12 +1870,18 @@ impl PreAbiFuncMemCache {
             .len()
     }
 
-    #[cfg(test)]
     pub(crate) fn total_bytes(&self) -> usize {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .total_weight()
+    }
+
+    pub(crate) fn trim_to_bytes(&self, target_bytes: usize) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .evict_to_weight(target_bytes)
     }
 
     #[cfg(test)]
@@ -1697,10 +1897,6 @@ impl PreAbiFuncMemCache {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
-    )]
     pub(crate) fn clear(&self) {
         self.inner
             .lock()
@@ -2095,13 +2291,24 @@ impl PhaseOMemCache {
             .len()
     }
 
-    #[cfg(test)]
     pub(crate) fn total_bytes(&self) -> usize {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entries
             .total_weight()
+    }
+
+    pub(crate) fn trim_to_bytes(&self, target_bytes: usize) -> usize {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let freed = guard.entries.evict_to_weight(target_bytes);
+        if guard.entries.is_empty() {
+            guard.latest_by_pid.clear();
+        }
+        freed
     }
 
     #[cfg(test)]
@@ -2118,10 +2325,6 @@ impl PhaseOMemCache {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
-    )]
     pub(crate) fn clear(&self) {
         let mut guard = self
             .inner
@@ -2552,6 +2755,57 @@ impl PartitionAbiMemCache {
             .total_weight()
     }
 
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .entries
+            .total_weight()
+            .saturating_add(guard.latest_by_pid.total_weight())
+            .saturating_add(guard.ty_closures.len().saturating_mul(4096))
+    }
+
+    pub(crate) fn trim_to_bytes(&self, target_bytes: usize) -> usize {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = guard
+            .entries
+            .total_weight()
+            .saturating_add(guard.latest_by_pid.total_weight())
+            .saturating_add(guard.ty_closures.len().saturating_mul(4096));
+        let mut excess = current.saturating_sub(target_bytes);
+        if excess == 0 {
+            return 0;
+        }
+        let mut freed_total = 0usize;
+        if excess > 0 && !guard.ty_closures.is_empty() {
+            let tc_bytes = guard.ty_closures.len().saturating_mul(4096);
+            guard.ty_closures.clear();
+            excess = excess.saturating_sub(tc_bytes);
+            freed_total = freed_total.saturating_add(tc_bytes);
+        }
+        if excess > 0 {
+            let cur_snap = guard.latest_by_pid.total_weight();
+            let freed = guard
+                .latest_by_pid
+                .evict_to_weight(cur_snap.saturating_sub(excess));
+            excess = excess.saturating_sub(freed);
+            freed_total = freed_total.saturating_add(freed);
+        }
+        if excess > 0 {
+            let cur_ent = guard.entries.total_weight();
+            let freed = guard
+                .entries
+                .evict_to_weight(cur_ent.saturating_sub(excess));
+            freed_total = freed_total.saturating_add(freed);
+        }
+        freed_total
+    }
+
     #[cfg(test)]
     pub(crate) fn stats(&self) -> CacheStats {
         let guard = self
@@ -2565,10 +2819,6 @@ impl PartitionAbiMemCache {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
-    )]
     pub(crate) fn clear(&self) {
         let mut guard = self
             .inner
@@ -2667,12 +2917,18 @@ impl OptFuncMemCache {
             .len()
     }
 
-    #[cfg(test)]
     pub(crate) fn total_bytes(&self) -> usize {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .total_weight()
+    }
+
+    pub(crate) fn trim_to_bytes(&self, target_bytes: usize) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .evict_to_weight(target_bytes)
     }
 
     #[cfg(test)]
@@ -2688,10 +2944,6 @@ impl OptFuncMemCache {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
-    )]
     pub(crate) fn clear(&self) {
         self.inner
             .lock()
@@ -2873,13 +3125,20 @@ impl PrepareApplyMemCache {
             .len()
     }
 
-    #[cfg(test)]
     pub(crate) fn total_bytes(&self) -> usize {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entries
             .total_weight()
+    }
+
+    pub(crate) fn trim_to_bytes(&self, target_bytes: usize) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .evict_to_weight(target_bytes)
     }
 
     #[cfg(test)]
@@ -2895,10 +3154,6 @@ impl PrepareApplyMemCache {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
-    )]
     pub(crate) fn clear(&self) {
         self.inner
             .lock()
@@ -3299,13 +3554,20 @@ impl FnLowerMemCache {
             .len()
     }
 
-    #[cfg(test)]
     pub(crate) fn total_bytes(&self) -> usize {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entries
             .total_weight()
+    }
+
+    pub(crate) fn trim_to_bytes(&self, target_bytes: usize) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .evict_to_weight(target_bytes)
     }
 
     #[cfg(test)]
@@ -3323,10 +3585,6 @@ impl FnLowerMemCache {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
-    )]
     pub(crate) fn clear(&self) {
         self.inner
             .lock()
@@ -3336,12 +3594,12 @@ impl FnLowerMemCache {
     }
 }
 
-/// Default in-RAM budget for deserialized Stage 1 `repr`/`heap`/`ecast` partition facts (256 MiB).
-const DEFAULT_MAX_STAGE1_FACTS_MEM_BYTES: usize = 256 * 1024 * 1024;
-/// Default in-RAM budget for per-item Stage 1c heap scan facts (256 MiB).
-const DEFAULT_MAX_ITEM_HEAP_FACTS_MEM_BYTES: usize = 256 * 1024 * 1024;
-/// Default in-RAM budget for incremental Stage 1b `&str` provenance snapshots (128 MiB).
-const DEFAULT_MAX_STR_PROV_SNAPSHOT_MEM_BYTES: usize = 128 * 1024 * 1024;
+/// Default in-RAM budget for deserialized Stage 1 `repr`/`heap`/`ecast` partition facts (16 MiB).
+const DEFAULT_MAX_STAGE1_FACTS_MEM_BYTES: usize = 16 * 1024 * 1024;
+/// Default in-RAM budget for per-item Stage 1c heap scan facts (12 MiB).
+const DEFAULT_MAX_ITEM_HEAP_FACTS_MEM_BYTES: usize = 12 * 1024 * 1024;
+/// Default in-RAM budget for incremental Stage 1b `&str` provenance snapshots (8 MiB).
+const DEFAULT_MAX_STR_PROV_SNAPSHOT_MEM_BYTES: usize = 8 * 1024 * 1024;
 
 /// Thread-safe, byte-bounded in-RAM cache of deserialized Stage 1 per-partition facts
 /// (`PartitionReprFacts`, `PartitionHeapFacts`, `PartitionErasedCastFacts`) so warm daemon links
@@ -3449,10 +3707,64 @@ impl Stage1FactsMemCache {
             .insert(key, facts, weight_bytes.max(1));
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
-    )]
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let repr = self
+            .repr_facts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total_weight();
+        let heap = self
+            .heap_facts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total_weight();
+        let ecast = self
+            .ecast_facts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total_weight();
+        repr.saturating_add(heap).saturating_add(ecast)
+    }
+
+    pub(crate) fn trim_to_bytes(&self, target_bytes: usize) -> usize {
+        let before = self.estimated_bytes();
+        let mut excess = before.saturating_sub(target_bytes);
+        if excess == 0 {
+            return 0;
+        }
+        let mut freed_total = 0usize;
+        if excess > 0 {
+            let mut guard = self
+                .ecast_facts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cur = guard.total_weight();
+            let freed = guard.evict_to_weight(cur.saturating_sub(excess));
+            excess = excess.saturating_sub(freed);
+            freed_total = freed_total.saturating_add(freed);
+        }
+        if excess > 0 {
+            let mut guard = self
+                .repr_facts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cur = guard.total_weight();
+            let freed = guard.evict_to_weight(cur.saturating_sub(excess));
+            excess = excess.saturating_sub(freed);
+            freed_total = freed_total.saturating_add(freed);
+        }
+        if excess > 0 {
+            let mut guard = self
+                .heap_facts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cur = guard.total_weight();
+            let freed = guard.evict_to_weight(cur.saturating_sub(excess));
+            freed_total = freed_total.saturating_add(freed);
+        }
+        freed_total
+    }
+
     pub(crate) fn clear(&self) {
         self.repr_facts
             .lock()
@@ -3525,6 +3837,20 @@ impl ItemHeapFactsMemCache {
             .insert(key, fact, weight);
     }
 
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total_weight()
+    }
+
+    pub(crate) fn trim_to_bytes(&self, target_bytes: usize) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .evict_to_weight(target_bytes)
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.inner
@@ -3533,10 +3859,6 @@ impl ItemHeapFactsMemCache {
             .len()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
-    )]
     pub(crate) fn clear(&self) {
         self.inner
             .lock()
@@ -3601,6 +3923,20 @@ impl StrProvSnapshotMemCache {
             .insert(key, snapshot, weight);
     }
 
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total_weight()
+    }
+
+    pub(crate) fn trim_to_bytes(&self, target_bytes: usize) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .evict_to_weight(target_bytes)
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.inner
@@ -3609,16 +3945,25 @@ impl StrProvSnapshotMemCache {
             .len()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
-    )]
     pub(crate) fn clear(&self) {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
     }
+}
+
+/// Logical target identity used by [`LinkCaches::begin_daemon_link`] to detect when a daemon
+/// switches to linking a different binary/test target (e.g., across crates in `cargo mires test`
+/// or `oracle/run-upstream-crates.mjs`) while preserving 100% of caches across edit-rebuild cycles
+/// of the same target — including transitions from Cargo's output path to isolated leaf-replay
+/// output paths.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DaemonLinkTarget {
+    pub(crate) crate_name: String,
+    pub(crate) crate_type: String,
+    pub(crate) test_main: Option<String>,
+    pub(crate) profile: Option<mires_object::opts::Profile>,
 }
 
 /// Combined in-RAM caches threaded explicitly into link invocations (owned by a running daemon).
@@ -3639,6 +3984,8 @@ pub(crate) struct LinkCaches {
     pub(crate) str_prov_snapshots: StrProvSnapshotMemCache,
     pub(crate) post_o_b1: crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache,
     pub(crate) phase_c_analyses: crate::link::compile::phase_c_cache::PhaseCAnalysesMemCache,
+    total_mem_budget_bytes: usize,
+    last_link_target: Mutex<Option<DaemonLinkTarget>>,
 }
 
 impl Default for LinkCaches {
@@ -3649,6 +3996,10 @@ impl Default for LinkCaches {
 
 impl LinkCaches {
     pub(crate) fn new() -> Self {
+        Self::with_total_mem_budget(DEFAULT_MAX_DAEMON_TOTAL_MEM_BYTES)
+    }
+
+    pub(crate) fn with_total_mem_budget(total_mem_budget_bytes: usize) -> Self {
         Self {
             objects: ObjectFileCache::new(),
             partitions: Arc::new(PartitionMemCache::new()),
@@ -3665,11 +4016,145 @@ impl LinkCaches {
             str_prov_snapshots: StrProvSnapshotMemCache::new(),
             post_o_b1: crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache::new(),
             phase_c_analyses: crate::link::compile::phase_c_cache::PhaseCAnalysesMemCache::new(),
+            total_mem_budget_bytes,
+            last_link_target: Mutex::new(None),
         }
     }
 
     pub(crate) fn partitions_arc(&self) -> Arc<PartitionMemCache> {
         Arc::clone(&self.partitions)
+    }
+
+    /// Returns the total estimated resident bytes across all byte-tracked caches in this
+    /// [`LinkCaches`] instance (including [`PostOB1MemCache`]).
+    pub(crate) fn estimated_total_bytes(&self) -> usize {
+        self.objects
+            .total_bytes()
+            .saturating_add(self.rlib_bases.total_bytes())
+            .saturating_add(self.partitions.total_bytes())
+            .saturating_add(self.pre_abi_fns.total_bytes())
+            .saturating_add(self.phase_o_parts.total_bytes())
+            .saturating_add(self.part_abis.estimated_bytes())
+            .saturating_add(self.opt_fns.total_bytes())
+            .saturating_add(self.fn_lowers.total_bytes())
+            .saturating_add(self.prepare_applies.total_bytes())
+            .saturating_add(self.stage1_facts.estimated_bytes())
+            .saturating_add(self.item_heap_facts.total_bytes())
+            .saturating_add(self.str_prov_snapshots.total_bytes())
+            .saturating_add(self.post_o_b1.estimated_bytes())
+            .saturating_add(self.phase_c_analyses.estimated_bytes())
+    }
+
+    /// Releases target-specific mid/late pipeline caches before starting a link for a different
+    /// `(crate_name, crate_type, test_main, profile)` target so multi-crate workers do not keep
+    /// the previous crate's whole-program SSA/AST caches alive while the next crate links, while
+    /// preserving shared `objects`/`partitions` (e.g. `core`/`alloc`/`std`) and keeping 100% of
+    /// caches warm across repeated edit-rebuild cycles of the same target.
+    pub(crate) fn begin_daemon_link(&self, target: DaemonLinkTarget) {
+        let switched_target = {
+            let mut guard = self
+                .last_link_target
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let changed = guard.as_ref().is_some_and(|prev| prev != &target);
+            *guard = Some(target);
+            changed
+        };
+        if switched_target {
+            self.post_o_b1.clear();
+            self.phase_c_analyses.clear();
+            self.prepare_applies.clear();
+            self.fn_lowers.clear();
+            self.opt_fns.clear();
+            self.pre_abi_fns.clear();
+            self.phase_o_parts.clear();
+            self.part_abis.clear();
+            self.rlib_bases.clear();
+            self.str_prov_snapshots.clear();
+            self.item_heap_facts.clear();
+            self.stage1_facts.clear();
+            let keep_half = self.total_mem_budget_bytes / 2;
+            let _ = self.partitions.trim_to_bytes(keep_half / 2);
+            let _ = self.objects.trim_to_bytes(keep_half / 2);
+        }
+    }
+
+    /// Enforces the process-wide daemon memory budget (`self.total_mem_budget_bytes`) across all
+    /// caches (including [`PostOB1MemCache`]) by deterministically evicting least-recently-used
+    /// entries in rebuildable priority order until [`Self::estimated_total_bytes`] is at most
+    /// `self.total_mem_budget_bytes`.
+    ///
+    /// Returns the total estimated bytes freed.
+    pub(crate) fn enforce_global_memory_budget(&self) -> usize {
+        self.trim_all_to_budget(self.total_mem_budget_bytes)
+    }
+
+    /// Deterministically trims all caches in rebuildable priority order until
+    /// [`Self::estimated_total_bytes`] is at most `budget_bytes`.
+    pub(crate) fn trim_all_to_budget(&self, budget_bytes: usize) -> usize {
+        let total = self.estimated_total_bytes();
+        let mut excess = total.saturating_sub(budget_bytes);
+        if excess == 0 {
+            return 0;
+        }
+
+        let mut freed_total = 0usize;
+        let mut trim_step = |cur: usize, trim: &dyn Fn(usize) -> usize| {
+            if excess == 0 || cur == 0 {
+                return;
+            }
+            let target = cur.saturating_sub(excess);
+            let freed = trim(target);
+            excess = excess.saturating_sub(freed);
+            freed_total = freed_total.saturating_add(freed);
+        };
+
+        // Deterministic eviction order: rebuildable downstream/mid-pipeline caches first; hot
+        // Stage-1 summaries, `.rlib` bases, and parsed input objects last.
+        trim_step(self.prepare_applies.total_bytes(), &|t| {
+            self.prepare_applies.trim_to_bytes(t)
+        });
+        trim_step(self.fn_lowers.total_bytes(), &|t| {
+            self.fn_lowers.trim_to_bytes(t)
+        });
+        trim_step(self.opt_fns.total_bytes(), &|t| {
+            self.opt_fns.trim_to_bytes(t)
+        });
+        trim_step(self.post_o_b1.estimated_bytes(), &|t| {
+            self.post_o_b1.trim_to_bytes(t)
+        });
+        trim_step(self.phase_c_analyses.estimated_bytes(), &|t| {
+            self.phase_c_analyses.trim_to_bytes(t)
+        });
+        trim_step(self.part_abis.estimated_bytes(), &|t| {
+            self.part_abis.trim_to_bytes(t)
+        });
+        trim_step(self.pre_abi_fns.total_bytes(), &|t| {
+            self.pre_abi_fns.trim_to_bytes(t)
+        });
+        trim_step(self.phase_o_parts.total_bytes(), &|t| {
+            self.phase_o_parts.trim_to_bytes(t)
+        });
+        trim_step(self.partitions.total_bytes(), &|t| {
+            self.partitions.trim_to_bytes(t)
+        });
+        trim_step(self.item_heap_facts.total_bytes(), &|t| {
+            self.item_heap_facts.trim_to_bytes(t)
+        });
+        trim_step(self.str_prov_snapshots.total_bytes(), &|t| {
+            self.str_prov_snapshots.trim_to_bytes(t)
+        });
+        trim_step(self.stage1_facts.estimated_bytes(), &|t| {
+            self.stage1_facts.trim_to_bytes(t)
+        });
+        trim_step(self.rlib_bases.total_bytes(), &|t| {
+            self.rlib_bases.trim_to_bytes(t)
+        });
+        trim_step(self.objects.total_bytes(), &|t| {
+            self.objects.trim_to_bytes(t)
+        });
+
+        freed_total
     }
 
     /// Clears every in-RAM cache held by this [`LinkCaches`] instance.
@@ -3696,6 +4181,10 @@ impl LinkCaches {
         self.str_prov_snapshots.clear();
         self.post_o_b1.clear();
         self.phase_c_analyses.clear();
+        *self
+            .last_link_target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 
@@ -4062,8 +4551,15 @@ impl DaemonProcessor {
 
         let _env_guard = ScopedEnvGuard::apply(env);
         let _strict_guard = crate::StrictZeroFailuresGuard::scoped(effective_strict);
+        self.caches.begin_daemon_link(DaemonLinkTarget {
+            crate_name: manifest.crate_name.clone(),
+            crate_type: manifest.crate_type.clone(),
+            test_main: test_main_sym.clone(),
+            profile: manifest.opts.profile(),
+        });
         let (errors, captured_stderr) =
             crate::link::run_for_daemon(&manifest, test_main_sym.as_deref(), &self.caches);
+        let _freed = self.caches.enforce_global_memory_budget();
 
         DaemonResponse::LinkResult {
             exit_code: u8::from(errors > 0),
@@ -4071,6 +4567,54 @@ impl DaemonProcessor {
             stdout: String::new(),
         }
     }
+
+    /// Post-link OS RSS safeguard (Linux `/proc/self/status` `VmRSS`) invoked after the client has
+    /// already received its `LinkResult` frame.
+    ///
+    /// Under glibc multi-threaded malloc arenas, linking a large crate can leave >1.5 GiB of
+    /// fragmented arena pages retained in RSS even after caches trim cleanly. Returning `true`
+    /// tells the accept loop to exit gracefully so the OS immediately reclaims 100% of arena pages
+    /// while the next build transparently auto-spawns a clean daemon if needed.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn check_post_link_rss_pressure(&self) -> bool {
+        const LINUX_RSS_SOFT_TRIM_BYTES: usize = 1024 * 1024 * 1024;
+        const LINUX_RSS_HARD_RECYCLE_BYTES: usize = 1536 * 1024 * 1024;
+
+        let Some(rss) = read_linux_self_vm_rss_bytes() else {
+            return false;
+        };
+        if rss <= LINUX_RSS_SOFT_TRIM_BYTES {
+            return false;
+        }
+        let _freed = self
+            .caches
+            .trim_all_to_budget(self.caches.total_mem_budget_bytes / 2);
+        read_linux_self_vm_rss_bytes().is_some_and(|after| after > LINUX_RSS_HARD_RECYCLE_BYTES)
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    pub(crate) fn check_post_link_rss_pressure(&self) -> bool {
+        false
+    }
+}
+
+/// Parses the `VmRSS:` line (in KiB) from Linux `/proc/self/status` into exact bytes.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_status_vm_rss_bytes(status: &str) -> Option<usize> {
+    for line in status.lines() {
+        let Some(rest) = line.strip_prefix("VmRSS:") else {
+            continue;
+        };
+        let kib: usize = rest.split_whitespace().next()?.parse().ok()?;
+        return kib.checked_mul(1024);
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_self_vm_rss_bytes() -> Option<usize> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    parse_proc_status_vm_rss_bytes(&status)
 }
 
 // -------------------------------------------------------------------------------------------
@@ -4094,6 +4638,9 @@ mod transport {
     };
 
     const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(2);
+    const PING_LIVENESS_TIMEOUT: Duration = Duration::from_millis(250);
+    const LINK_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+    const LINK_READ_TIMEOUT: Duration = Duration::from_secs(180);
     const DEFAULT_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
     fn socket_dev_ino(path: &Path) -> Option<(u64, u64)> {
@@ -4366,11 +4913,16 @@ mod transport {
                         continue;
                     }
                 };
-                let (response, shutdown) = self.processor.handle(request);
+                let (response, mut shutdown) = self.processor.handle(request);
+                let was_link = matches!(response, DaemonResponse::LinkResult { .. });
                 if let Ok(encoded) = encode_response(&response) {
                     if write_frame(&mut stream, &encoded).is_err() {
                         // Client disconnected before reading response.
                     }
+                }
+                drop(stream);
+                if !shutdown && was_link && self.processor.check_post_link_rss_pressure() {
+                    shutdown = true;
                 }
                 last_activity = std::time::Instant::now();
                 if shutdown {
@@ -4381,14 +4933,15 @@ mod transport {
         }
     }
 
-    pub(super) fn send_request_with_timeout(
+    pub(super) fn send_request_with_timeouts(
         socket_path: &Path,
         request: &DaemonRequest,
-        timeout: Option<Duration>,
+        write_timeout: Option<Duration>,
+        read_timeout: Option<Duration>,
     ) -> io::Result<DaemonResponse> {
         let mut stream = UnixStream::connect(socket_path)?;
-        stream.set_read_timeout(timeout)?;
-        stream.set_write_timeout(timeout)?;
+        stream.set_write_timeout(write_timeout)?;
+        stream.set_read_timeout(read_timeout)?;
         let encoded = encode_request(request)?;
         write_frame(&mut stream, &encoded)?;
         let reply = read_frame(&mut stream)?;
@@ -4399,15 +4952,57 @@ mod transport {
         socket_path: &Path,
         request: &DaemonRequest,
     ) -> io::Result<DaemonResponse> {
-        send_request_with_timeout(socket_path, request, Some(CONTROL_IO_TIMEOUT))
+        send_request_with_timeouts(
+            socket_path,
+            request,
+            Some(CONTROL_IO_TIMEOUT),
+            Some(CONTROL_IO_TIMEOUT),
+        )
+    }
+
+    pub(super) fn send_link_request_with_timeouts(
+        socket_path: &Path,
+        request: &DaemonRequest,
+        ping_timeout: Duration,
+        write_timeout: Duration,
+        read_timeout: Duration,
+    ) -> io::Result<DaemonResponse> {
+        // Probe liveness first with a short timeout so a stopped (`SIGSTOP`) or wedged daemon
+        // fails over promptly to local linking instead of hanging for the full link read budget.
+        match send_request_with_timeouts(
+            socket_path,
+            &DaemonRequest::Ping,
+            Some(ping_timeout),
+            Some(ping_timeout),
+        ) {
+            Ok(DaemonResponse::Pong { .. }) => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "daemon returned unexpected response to liveness ping",
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+        send_request_with_timeouts(
+            socket_path,
+            request,
+            Some(write_timeout),
+            Some(read_timeout),
+        )
     }
 
     pub(super) fn send_link_request(
         socket_path: &Path,
         request: &DaemonRequest,
     ) -> io::Result<DaemonResponse> {
-        // Real whole-program links may legitimately take tens of seconds, so leave read unbounded.
-        send_request_with_timeout(socket_path, request, None)
+        send_link_request_with_timeouts(
+            socket_path,
+            request,
+            PING_LIVENESS_TIMEOUT,
+            LINK_WRITE_TIMEOUT,
+            LINK_READ_TIMEOUT,
+        )
     }
 
     pub(super) fn serve_daemon(
@@ -6390,5 +6985,296 @@ mod tests {
             !sock_eof.exists(),
             "socket must be cleaned up after stdin-EOF shutdown"
         );
+    }
+
+    #[test]
+    fn daemon_global_memory_budget_evicts_deterministically_across_caches() {
+        let dir = temp_dir("global_mem_budget");
+        let obj_path = dir.join("unit.o");
+        let obj_bytes = build_object_bytes(
+            "demo",
+            &[fn_item(
+                "demo_fn",
+                7,
+                Linkage::exported(JsName::new("demo_fn".to_owned())),
+                "demo.rs",
+            )],
+            &BTreeMap::new(),
+        );
+        fs::write(&obj_path, &obj_bytes).expect("write test object");
+
+        // Populate `objects`, `partitions`, and `prepare_applies`, then enforce a tight global
+        // memory budget that forces downstream caches (`prepare_applies`, then `partitions`) to
+        // evict first while preserving the warmer/higher-priority `objects` entry.
+        let probe = LinkCaches::new();
+        let _ = probe
+            .objects
+            .get_or_load_object(&obj_path, false)
+            .expect("load object");
+        let obj_weight = probe.objects.total_bytes();
+        assert!(
+            obj_weight > 0,
+            "ObjectFileCache must account resident bytes"
+        );
+
+        let part1 = Arc::new(sample_cached_partition(
+            FullKey::from_hash(Hash128::of(b"part1")),
+            16 * 1024,
+        ));
+        let part2 = Arc::new(sample_cached_partition(
+            FullKey::from_hash(Hash128::of(b"part2")),
+            16 * 1024,
+        ));
+        let pa_entry = Arc::new(CachedPrepareApply {
+            js: "a".repeat(24 * 1024),
+            refs: BTreeSet::new(),
+            map: ItemMap::default(),
+            dts: None,
+            zombies: Vec::new(),
+            lex_facts: ItemLexFacts::default(),
+            defined_deps: Vec::new(),
+            spill_deps: Vec::new(),
+            uses_sentinel_err: false,
+        });
+        let part_weight = estimate_partition_bytes(&part1);
+        let pa_weight = estimate_prepare_apply_bytes(&pa_entry);
+
+        // Allow `objects` + 1 partition, forcing `prepare_applies` and the older partition to be
+        // evicted deterministically when `enforce_global_memory_budget()` runs.
+        let budget = obj_weight + part_weight + 64;
+        let caches = LinkCaches::with_total_mem_budget(budget);
+        let _ = caches
+            .objects
+            .get_or_load_object(&obj_path, false)
+            .expect("load object");
+        caches.partitions.insert_partition(Arc::clone(&part1));
+        caches.partitions.insert_partition(Arc::clone(&part2));
+        caches
+            .prepare_applies
+            .insert(PrepareApplyKey::from_hash(Hash128::of(b"pa1")), pa_entry);
+
+        let before = caches.estimated_total_bytes();
+        assert!(
+            before >= obj_weight + part_weight * 2 + pa_weight,
+            "estimated_total_bytes ({before}) must sum all populated caches"
+        );
+        let freed = caches.enforce_global_memory_budget();
+        assert!(freed > 0, "over-budget caches must evict entries");
+        let after = caches.estimated_total_bytes();
+        assert!(
+            after <= budget,
+            "estimated_total_bytes after trim ({after}) must be <= budget ({budget})"
+        );
+        assert_eq!(
+            caches.prepare_applies.len(),
+            0,
+            "downstream prepare_applies must evict before partitions/objects"
+        );
+        assert_eq!(
+            caches.partitions.len(),
+            1,
+            "older partition must evict while most-recently-used partition survives"
+        );
+        assert!(
+            caches
+                .partitions
+                .get_partition(FullKey::from_hash(Hash128::of(b"part1")))
+                .is_none(),
+            "LRU part1 must be evicted first"
+        );
+        assert!(
+            caches
+                .partitions
+                .get_partition(FullKey::from_hash(Hash128::of(b"part2")))
+                .is_some(),
+            "MRU part2 must remain cached"
+        );
+        assert_eq!(
+            caches.objects.len(),
+            1,
+            "parsed input object must survive while downstream caches absorb pressure"
+        );
+
+        // Tightening to a zero budget deterministically drains all caches including `objects`.
+        let zero_caches = LinkCaches::with_total_mem_budget(0);
+        let _ = zero_caches
+            .objects
+            .get_or_load_object(&obj_path, false)
+            .expect("load object");
+        zero_caches.partitions.insert_partition(part2);
+        assert!(zero_caches.estimated_total_bytes() > 0);
+        let drained = zero_caches.enforce_global_memory_budget();
+        assert!(drained > 0);
+        assert_eq!(zero_caches.estimated_total_bytes(), 0);
+        assert_eq!(zero_caches.objects.len(), 0);
+        assert_eq!(zero_caches.partitions.len(), 0);
+
+        // Same-target `begin_daemon_link` preserves pipeline caches; switching targets drops them
+        // while keeping shared `objects` warm for `core`/`alloc`/`std` reuse across targets.
+        let target_a = DaemonLinkTarget {
+            crate_name: "app_a".to_owned(),
+            crate_type: "cdylib".to_owned(),
+            test_main: None,
+            profile: Some(mires_object::opts::Profile::ReleaseSpeed),
+        };
+        let target_b = DaemonLinkTarget {
+            crate_name: "app_b".to_owned(),
+            ..target_a.clone()
+        };
+        let switch_caches = LinkCaches::new();
+        let _ = switch_caches
+            .objects
+            .get_or_load_object(&obj_path, false)
+            .expect("load object");
+        switch_caches.prepare_applies.insert(
+            PrepareApplyKey::from_hash(Hash128::of(b"pa-switch")),
+            Arc::new(CachedPrepareApply {
+                js: "b".repeat(16 * 1024),
+                refs: BTreeSet::new(),
+                map: ItemMap::default(),
+                dts: None,
+                zombies: Vec::new(),
+                lex_facts: ItemLexFacts::default(),
+                defined_deps: Vec::new(),
+                spill_deps: Vec::new(),
+                uses_sentinel_err: false,
+            }),
+        );
+        switch_caches.begin_daemon_link(target_a.clone());
+        switch_caches.begin_daemon_link(target_a);
+        assert_eq!(
+            switch_caches.prepare_applies.len(),
+            1,
+            "same target must preserve pipeline caches"
+        );
+        switch_caches.begin_daemon_link(target_b);
+        assert_eq!(
+            switch_caches.prepare_applies.len(),
+            0,
+            "switching target must clear previous target's pipeline caches"
+        );
+        assert_eq!(
+            switch_caches.objects.len(),
+            1,
+            "switching target must keep shared input objects warm"
+        );
+
+        fs::remove_dir_all(&dir).expect("clean temp dir");
+    }
+
+    #[test]
+    fn parse_proc_status_vm_rss_parses_kib_and_handles_missing_field() {
+        let sample = "Name:\tmires-link\nVmPeak:\t2048000 kB\nVmRSS:\t 524288 kB\nThreads:\t8\n";
+        assert_eq!(parse_proc_status_vm_rss_bytes(sample), Some(524_288 * 1024));
+        assert_eq!(parse_proc_status_vm_rss_bytes("Name:\tmires-link\n"), None);
+        assert_eq!(
+            parse_proc_status_vm_rss_bytes("VmRSS:\tnotanumber kB\n"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_link_request_fails_over_promptly_on_stopped_or_wedged_daemon() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Instant;
+
+        let req = DaemonRequest::RunManifest {
+            manifest_path: PathBuf::from("app.manifest"),
+            cwd: None,
+            test_main: None,
+            assert_zero_witness_failures: None,
+            env: BTreeMap::new(),
+        };
+
+        // 1. Stopped/wedged daemon that never replies to `Ping` fails over within ping timeout.
+        let wedged_sock = short_socket_path("wedged-ping");
+        if wedged_sock.exists() {
+            fs::remove_file(&wedged_sock).expect("remove stale socket");
+        }
+        let wedged_listener = UnixListener::bind(&wedged_sock).expect("bind wedged socket");
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let wedged_server = thread::spawn(move || {
+            let _accepted = wedged_listener.accept();
+            if done_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                // Main test thread finished first.
+            }
+        });
+
+        let started = Instant::now();
+        let res = transport::send_link_request_with_timeouts(
+            &wedged_sock,
+            &req,
+            Duration::from_millis(150),
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        );
+        let elapsed = started.elapsed();
+        assert!(res.is_err(), "wedged daemon must fail over with an error");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "wedged daemon ping took too long: {elapsed:?}"
+        );
+        if done_tx.send(()).is_err() {
+            // Mock thread already exited.
+        }
+        wedged_server.join().expect("wedged server finished");
+        if fs::remove_file(&wedged_sock).is_err() {
+            // Best-effort socket cleanup.
+        }
+
+        // 2. Daemon that replies to `Ping` then stalls on `RunManifest` fails over on read timeout.
+        let mid_sock = short_socket_path("wedged-mid");
+        if mid_sock.exists() {
+            fs::remove_file(&mid_sock).expect("remove stale socket");
+        }
+        let mid_listener = UnixListener::bind(&mid_sock).expect("bind mid socket");
+        let (mid_tx, mid_rx) = mpsc::channel::<()>();
+        let mid_server = thread::spawn(move || {
+            if let Ok((mut s, _)) = mid_listener.accept() {
+                if read_frame(&mut s).is_ok() {
+                    let pong = encode_response(&DaemonResponse::Pong {
+                        pid: std::process::id(),
+                        cached_files: 0,
+                        cached_partitions: 0,
+                    })
+                    .expect("encode pong");
+                    if write_frame(&mut s, &pong).is_err() {
+                        // Client closed early.
+                    }
+                }
+            }
+            let _held = mid_listener.accept();
+            if mid_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                // Main test thread finished first.
+            }
+        });
+
+        let started_mid = Instant::now();
+        let res_mid = transport::send_link_request_with_timeouts(
+            &mid_sock,
+            &req,
+            Duration::from_millis(250),
+            Duration::from_secs(1),
+            Duration::from_millis(150),
+        );
+        let elapsed_mid = started_mid.elapsed();
+        assert!(
+            res_mid.is_err(),
+            "mid-link hung daemon must fail over with an error"
+        );
+        assert!(
+            elapsed_mid < Duration::from_secs(2),
+            "mid-link hung daemon took too long: {elapsed_mid:?}"
+        );
+        if mid_tx.send(()).is_err() {
+            // Mock thread already exited.
+        }
+        mid_server.join().expect("mid server finished");
+        if fs::remove_file(&mid_sock).is_err() {
+            // Best-effort socket cleanup.
+        }
     }
 }

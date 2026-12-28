@@ -47,12 +47,13 @@ use super::mutable_box::MutableBoxAnalysis;
 
 use callee_scopes::discover_callee_sub_scopes;
 use discover::{
-    collect_keyed_site_callees, collect_reachable_from_set, direct_and_boxref_callees,
-    discover_component_list_owners, discover_component_list_owners_post_site_rewrite,
-    discover_keyed_wrappers, discover_nested_list_components, discover_raw_keyed_sites,
-    find_cache_alloc_in_func, op_calls_reaches_keyed, op_direct_or_boxref_callee,
-    peer_keyed_site_callees, propagate_callers_of, propagate_reaches_keyed_site,
-    propagate_slot_box_lens, PeerSiteCalleeCtx,
+    collect_keyed_site_callees, collect_reachable_from_set, detect_nested_inline_loop_plan_post_r1,
+    direct_and_boxref_callees, discover_component_list_owners,
+    discover_component_list_owners_post_site_rewrite, discover_keyed_wrappers,
+    discover_nested_list_components, discover_raw_keyed_sites, find_cache_alloc_in_func,
+    op_calls_reaches_keyed, op_direct_or_boxref_callee, peer_keyed_site_callees,
+    propagate_callers_of, propagate_reaches_keyed_site, propagate_slot_box_lens,
+    propagate_strict_callers_of, PeerSiteCalleeCtx,
 };
 use plan::{plan_keyed_site, SitePlanInputs};
 use rewrite::{
@@ -192,10 +193,25 @@ enum NestedVecSrc {
     RefDeref(ValueId),
 }
 
+enum NestedListKind {
+    /// A single non-loop call (`map::fold`, `Vec::from_iter`, etc.) reaching an inner keyed site.
+    CalleeCall {
+        block: RBlockId,
+        op_idx: usize,
+        is_invoke: bool,
+    },
+    /// A single outermost natural loop directly inside the component (`for` in `rsx!`, imperative
+    /// `Vec::push`, or an inlined `items.iter().map(...).collect()` loop) containing a keyed site
+    /// or calling a helper that reaches a keyed site.
+    InlineLoop {
+        header: RBlockId,
+        loop_blocks: BTreeSet<RBlockId>,
+        exit_bb: RBlockId,
+    },
+}
+
 struct NestedListPlan {
-    list_call_block: RBlockId,
-    list_call_oi: usize,
-    list_call_is_invoke: bool,
+    kind: NestedListKind,
     vec_src: NestedVecSrc,
     vec_ty: TypeId,
     extra_deps: Vec<(ValueId, TypeId)>,
@@ -366,17 +382,22 @@ impl<'a> KeyedPassState<'a> {
             collect_keyed_site_callees(&self.env(), &keyed_wrappers, &all_site_targets);
         self.cleanup_non_c0_fns(&reachable_site_callees, Some(&raw_site_fns));
 
-        // Re-discover `cand_nested_plans` after callee cleanup so `list_call_block`/`oi` are exact.
+        // Re-discover `cand_nested_plans` after callee cleanup so `NestedListPlan` locations are exact.
         let cand_callee_plans = self.build_cand_callee_plans(
             &reachable_site_callees,
             &keyed_wrappers,
             &reaches_keyed_site,
         );
-        let calls_cand_nested_after = self.propagate_nested_callers(
-            cand_callee_plans
+        // Defer strictly outer callers of candidate nested components to Round 2 so Round 1
+        // instruments inner sites first — including `InlineLoop` nested components themselves
+        // when they do not call another candidate nested component.
+        let strict_calls_cand_nested_after = propagate_strict_callers_of(
+            &self.env(),
+            &cand_callee_plans
                 .iter()
                 .filter(|(_, p)| p.nested.is_some())
-                .map(|(k, _)| k),
+                .map(|(k, _)| k.clone())
+                .collect(),
         );
 
         // Callees with ONLY `sub_scopes` (no `nested` inner list) already have final `slot_box_len`
@@ -388,13 +409,42 @@ impl<'a> KeyedPassState<'a> {
             }
         }
 
-        // 6A. Round 1: Instrument inner/leaf keyed site functions (those NOT calling any candidate
-        //     `NestedListPlan`) FIRST so we know which nested list targets actually succeeded.
+        // Snapshot pre-Round-1 IR for candidate `InlineLoop` nested components attempted in Round 1
+        // so that if post-Round-1 nested re-discovery ever fails closed, we roll back the inner
+        // `$kc[0]` instrumentation cleanly (preventing outer/inner `$kc[0]` frame collisions).
+        let mut r1_inline_nested_snapshots: BTreeMap<
+            JsName,
+            (VerifiedFunc<PreAbi>, Interns, bool),
+        > = BTreeMap::new();
+        for (fname, plan) in &cand_callee_plans {
+            if matches!(
+                plan.nested,
+                Some(NestedListPlan {
+                    kind: NestedListKind::InlineLoop { .. },
+                    ..
+                })
+            ) && all_site_targets.contains(fname)
+                && !strict_calls_cand_nested_after.contains(fname)
+            {
+                if let (Some(Ok(vf)), Some(interns)) = (
+                    self.funcs.get(fname),
+                    self.table.get(fname).and_then(|it| it.jir.interns()),
+                ) {
+                    r1_inline_nested_snapshots.insert(
+                        fname.clone(),
+                        (vf.clone(), interns.clone(), self.touched.contains(fname)),
+                    );
+                }
+            }
+        }
+
+        // 6A. Round 1: Instrument inner/leaf keyed site functions (those NOT strictly calling any
+        //     candidate `NestedListPlan`) FIRST so we know which nested list targets succeeded.
         let mut instrumented_site_fns = BTreeSet::new();
         let mut attempted_site_fns = BTreeSet::new();
         let mut committed_outer_with_box = BTreeSet::new();
         for fn_name in &all_site_targets {
-            if calls_cand_nested_after.contains(fn_name) {
+            if strict_calls_cand_nested_after.contains(fn_name) {
                 continue;
             }
             attempted_site_fns.insert(fn_name.clone());
@@ -408,14 +458,14 @@ impl<'a> KeyedPassState<'a> {
         }
 
         // Compute `reaches_instrumented` bottom-up from Round 1 sites and PRUNE any candidate
-        // `NestedListPlan` whose `list_call` target did NOT reach an instrumented inner site so we
-        // never emit empty nested-Map frames!
-        let reaches_after_r1 = propagate_reaches_keyed_site(&self.env(), &instrumented_site_fns);
+        // `NestedListPlan` whose inner list did NOT reach an instrumented inner site so we never
+        // emit empty nested-Map frames! Also refresh post-Round-1 `InlineLoop` block sets.
         let callee_cache_plans = self.prune_and_layout_callee_plans(
             cand_callee_plans,
             &reachable_site_callees,
             &keyed_wrappers,
-            &reaches_after_r1,
+            &mut instrumented_site_fns,
+            &mut r1_inline_nested_snapshots,
         );
 
         // Propagate exact `slot_box_len` bottom-up from surviving `callee_cache_plans` to wrappers
@@ -614,10 +664,41 @@ impl<'a> KeyedPassState<'a> {
             ) else {
                 continue;
             };
-            if let Some(op) = func.blocks[plan.list_call_block].op(plan.list_call_oi) {
-                if let Some(cname) = op_direct_or_boxref_callee(op, func, interns, self.items) {
-                    if !self.facts.c0_anchors.contains_key(&cname) && seen.insert(cname.clone()) {
-                        work.push(cname);
+            match &plan.kind {
+                NestedListKind::CalleeCall { block, op_idx, .. } => {
+                    if let Some(op) = func.blocks[*block].op(*op_idx) {
+                        if let Some(cname) =
+                            op_direct_or_boxref_callee(op, func, interns, self.items)
+                        {
+                            if !self.facts.c0_anchors.contains_key(&cname)
+                                && seen.insert(cname.clone())
+                            {
+                                work.push(cname);
+                            }
+                        }
+                    }
+                }
+                NestedListKind::InlineLoop { loop_blocks, .. } => {
+                    if raw_site_fns.contains(nested_fn)
+                        && !self.facts.c0_anchors.contains_key(nested_fn)
+                        && seen.insert(nested_fn.clone())
+                    {
+                        work.push(nested_fn.clone());
+                    }
+                    for &lb in loop_blocks {
+                        for op in func.blocks[lb].all_ops() {
+                            if let Some(cname) =
+                                op_direct_or_boxref_callee(op, func, interns, self.items)
+                            {
+                                if !self.facts.c0_anchors.contains_key(&cname)
+                                    && !peer_ctx.keyed_wrappers.contains_key(&cname)
+                                    && peer_ctx.reaches_keyed_site.contains(&cname)
+                                    && seen.insert(cname.clone())
+                                {
+                                    work.push(cname);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -706,30 +787,101 @@ impl<'a> KeyedPassState<'a> {
     }
 
     fn prune_and_layout_callee_plans(
-        &self,
-        cand_callee_plans: BTreeMap<JsName, KeyedCalleeCachePlan>,
+        &mut self,
+        mut cand_callee_plans: BTreeMap<JsName, KeyedCalleeCachePlan>,
         reachable_site_callees: &BTreeSet<JsName>,
         keyed_wrappers: &BTreeMap<JsName, KeyedWrapperInfo>,
-        reaches_after_r1: &BTreeSet<JsName>,
+        instrumented_site_fns: &mut BTreeSet<JsName>,
+        r1_inline_nested_snapshots: &mut BTreeMap<JsName, (VerifiedFunc<PreAbi>, Interns, bool)>,
     ) -> BTreeMap<JsName, KeyedCalleeCachePlan> {
+        let mut reaches_after_r1 = propagate_reaches_keyed_site(&self.env(), instrumented_site_fns);
+
+        // First validate & refresh `InlineLoop` nested plans on post-Round-1 IR, rolling back any
+        // failed inline-loop instrumentation before propagating `reaches_after_r1` to `CalleeCall`
+        // nested plans.
+        let inline_names: Vec<JsName> = cand_callee_plans
+            .iter()
+            .filter(|(_, plan)| {
+                matches!(
+                    plan.nested,
+                    Some(NestedListPlan {
+                        kind: NestedListKind::InlineLoop { .. },
+                        ..
+                    })
+                )
+            })
+            .map(|(fname, _)| fname.clone())
+            .collect();
+        let mut any_rolled_back = false;
+        for fname in inline_names {
+            let refreshed = detect_nested_inline_loop_plan_post_r1(
+                &self.env(),
+                &fname,
+                instrumented_site_fns,
+                keyed_wrappers,
+                &reaches_after_r1,
+            );
+            if let Some(fresh_np) = refreshed {
+                if let Some(plan) = cand_callee_plans.get_mut(&fname) {
+                    plan.nested = Some(fresh_np);
+                    if reachable_site_callees.contains(&fname) {
+                        let env = self.env();
+                        plan.sub_scopes =
+                            discover_callee_sub_scopes(&env, &fname, plan.nested.as_ref());
+                    }
+                }
+            } else {
+                if let Some((orig_func, orig_interns, was_touched)) =
+                    r1_inline_nested_snapshots.remove(&fname)
+                {
+                    if let Some(slot) = self.funcs.get_mut(&fname) {
+                        *slot = Ok(orig_func);
+                    }
+                    if let Some(item) = self.table.get_mut(&fname) {
+                        item.jir.use_interns(orig_interns);
+                    }
+                    if instrumented_site_fns.remove(&fname) {
+                        any_rolled_back = true;
+                    }
+                    if !was_touched {
+                        self.touched.remove(&fname);
+                    }
+                }
+                if let Some(plan) = cand_callee_plans.get_mut(&fname) {
+                    plan.nested = None;
+                    if reachable_site_callees.contains(&fname) {
+                        let env = self.env();
+                        plan.sub_scopes = discover_callee_sub_scopes(&env, &fname, None);
+                    }
+                }
+            }
+        }
+        if any_rolled_back {
+            reaches_after_r1 = propagate_reaches_keyed_site(&self.env(), instrumented_site_fns);
+        }
+
         let env = self.env();
         let mut callee_cache_plans = BTreeMap::new();
         for (fname, mut plan) in cand_callee_plans {
-            if let Some(ref np) = plan.nested {
+            if let Some(NestedListPlan {
+                kind: NestedListKind::CalleeCall { block, op_idx, .. },
+                ..
+            }) = plan.nested
+            {
                 let inner_ok = self
                     .funcs
                     .get(&fname)
                     .and_then(|r| r.as_ref().ok())
                     .zip(self.table.get(&fname).and_then(|it| it.jir.interns()))
                     .and_then(|(func, interns)| {
-                        let op = func.blocks[np.list_call_block].op(np.list_call_oi)?;
+                        let op = func.blocks[block].op(op_idx)?;
                         Some(op_calls_reaches_keyed(
                             op,
                             func,
                             interns,
                             self.items,
                             keyed_wrappers,
-                            reaches_after_r1,
+                            &reaches_after_r1,
                         ))
                     })
                     .unwrap_or(false);

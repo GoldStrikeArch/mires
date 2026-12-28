@@ -338,6 +338,9 @@ pub struct PackageContext {
     /// Transitive local dependency files captured when metadata was loaded with full graph
     /// (`--message-format=json`), avoiding a duplicate `cargo metadata` invocation.
     pub dep_files: Vec<PathBuf>,
+    /// Manifest directories of all local packages reported by `cargo metadata`, used to detect
+    /// nested Cargo packages residing inside another crate's directory.
+    pub workspace_package_dirs: Vec<PathBuf>,
 }
 
 /// Validated `[package.metadata.mires]` table parsed from `cargo metadata` JSON.

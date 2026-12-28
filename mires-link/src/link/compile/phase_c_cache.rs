@@ -37,90 +37,90 @@ use crate::plan::physical_cost::LocalDelta;
 use crate::plan::pod_flat::PodFlatPlan;
 use mires_jir_ssa::repr::CarrierPolicy;
 
-/// Default memory budget (256 MiB) for cached post-opt `Func` scan + type-closure metadata.
-pub(crate) const DEFAULT_MAX_OPT_POST_META_BYTES: usize = 256 * 1024 * 1024;
+/// Default memory budget (5 MiB) for cached post-opt `Func` scan + type-closure metadata.
+pub(crate) const DEFAULT_MAX_OPT_POST_META_BYTES: usize = 5 * 1024 * 1024;
 
-/// Default memory budget (128 MiB) for cached per-function local effect summaries.
-pub(crate) const DEFAULT_MAX_EFFECTS_LOCAL_BYTES: usize = 128 * 1024 * 1024;
+/// Default memory budget (3 MiB) for cached per-function local effect summaries.
+pub(crate) const DEFAULT_MAX_EFFECTS_LOCAL_BYTES: usize = 3 * 1024 * 1024;
 
-/// Default memory budget (128 MiB) for cached per-function local bounds summaries.
-pub(crate) const DEFAULT_MAX_BOUNDS_LOCAL_BYTES: usize = 128 * 1024 * 1024;
+/// Default memory budget (3 MiB) for cached per-function local bounds summaries.
+pub(crate) const DEFAULT_MAX_BOUNDS_LOCAL_BYTES: usize = 3 * 1024 * 1024;
 
-/// Default memory budget (64 MiB) for whole-program bounds snapshots (also capped at 2 entries).
-pub(crate) const DEFAULT_MAX_BOUNDS_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+/// Default memory budget (2 MiB) for whole-program bounds snapshots (also capped at 2 entries).
+pub(crate) const DEFAULT_MAX_BOUNDS_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
 
-/// Default memory budget (128 MiB) for cached per-function local ASCII provenance summaries.
-pub(crate) const DEFAULT_MAX_ASCII_LOCAL_BYTES: usize = 128 * 1024 * 1024;
+/// Default memory budget (3 MiB) for cached per-function local ASCII provenance summaries.
+pub(crate) const DEFAULT_MAX_ASCII_LOCAL_BYTES: usize = 3 * 1024 * 1024;
 
-/// Default memory budget (64 MiB) for whole-program ASCII snapshots (also capped at 2 entries).
-pub(crate) const DEFAULT_MAX_ASCII_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+/// Default memory budget (2 MiB) for whole-program ASCII snapshots (also capped at 2 entries).
+pub(crate) const DEFAULT_MAX_ASCII_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
 
-/// Default memory budget (128 MiB) for cached per-function `post_dce` scan summaries.
-pub(crate) const DEFAULT_MAX_POST_DCE_LOCAL_BYTES: usize = 128 * 1024 * 1024;
+/// Default memory budget (3 MiB) for cached per-function `post_dce` scan summaries.
+pub(crate) const DEFAULT_MAX_POST_DCE_LOCAL_BYTES: usize = 3 * 1024 * 1024;
 
-/// Default memory budget (96 MiB) for whole-program `post_dce` snapshots (also capped at 2 entries).
-pub(crate) const DEFAULT_MAX_POST_DCE_SNAPSHOT_BYTES: usize = 96 * 1024 * 1024;
+/// Default memory budget (3 MiB) for whole-program `post_dce` snapshots (also capped at 2 entries).
+pub(crate) const DEFAULT_MAX_POST_DCE_SNAPSHOT_BYTES: usize = 3 * 1024 * 1024;
 
-/// Default memory budget (64 MiB across 16 shards) for per-function `PtrWorldPlan::resolve_func`
+/// Default memory budget (3 MiB across 16 shards) for per-function `PtrWorldPlan::resolve_func`
 /// output digests in `compute_fn_lower_key`.
-pub(crate) const DEFAULT_MAX_PTR_WORLD_RESOLVE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_PTR_WORLD_RESOLVE_BYTES: usize = 3 * 1024 * 1024;
 
 const PTR_WORLD_RESOLVE_SHARDS: usize = 16;
 
-/// Default memory budget (512 MiB) for shared CoW retained ASTs and hoist pre-scans.
-pub(crate) const DEFAULT_MAX_RETAINED_AST_BYTES: usize = 512 * 1024 * 1024;
+/// Default memory budget (10 MiB) for shared CoW retained ASTs and hoist pre-scans.
+pub(crate) const DEFAULT_MAX_RETAINED_AST_BYTES: usize = 10 * 1024 * 1024;
 
-/// Default memory budget (64 MiB) for Stage-1 whole-program `EnumReprPlan` + `PodFlatPlan` solve cache.
-pub(crate) const DEFAULT_MAX_STAGE1_REPR_SOLVE_BYTES: usize = 64 * 1024 * 1024;
+/// Default memory budget (3 MiB) for Stage-1 whole-program `EnumReprPlan` + `PodFlatPlan` solve cache.
+pub(crate) const DEFAULT_MAX_STAGE1_REPR_SOLVE_BYTES: usize = 3 * 1024 * 1024;
 
-/// Default memory budget (128 MiB) for Stage-1 whole-program `PartitionHeapSolveResult` solve cache.
-pub(crate) const DEFAULT_MAX_STAGE1_HEAP_SOLVE_BYTES: usize = 128 * 1024 * 1024;
+/// Default memory budget (4 MiB) for Stage-1 whole-program `PartitionHeapSolveResult` solve cache.
+pub(crate) const DEFAULT_MAX_STAGE1_HEAP_SOLVE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Default memory budget (64 MiB) for Stage-1 whole-program `ErasedCastSolveResult` solve cache.
-pub(crate) const DEFAULT_MAX_STAGE1_ECAST_SOLVE_BYTES: usize = 64 * 1024 * 1024;
+/// Default memory budget (2 MiB) for Stage-1 whole-program `ErasedCastSolveResult` solve cache.
+pub(crate) const DEFAULT_MAX_STAGE1_ECAST_SOLVE_BYTES: usize = 2 * 1024 * 1024;
 
-/// Default memory budget (16 MiB each) for memoized Stage-1 `Key -> content_hash` tables.
-pub(crate) const DEFAULT_MAX_STAGE1_CONTENT_HASH_BYTES: usize = 16 * 1024 * 1024;
+/// Default memory budget (1 MiB each) for memoized Stage-1 `Key -> content_hash` tables.
+pub(crate) const DEFAULT_MAX_STAGE1_CONTENT_HASH_BYTES: usize = 1024 * 1024;
 
-/// Default memory budget (256 MiB) for edit-stable Stage-1b `PartitionReprFacts` micro-shards.
-pub(crate) const DEFAULT_MAX_REPR_MICRO_SHARDS_BYTES: usize = 256 * 1024 * 1024;
+/// Default memory budget (5 MiB) for edit-stable Stage-1b `PartitionReprFacts` micro-shards.
+pub(crate) const DEFAULT_MAX_REPR_MICRO_SHARDS_BYTES: usize = 5 * 1024 * 1024;
 
-/// Default memory budget (256 MiB) for cached post-DCE `CachedOptPostMeta` entries.
-pub(crate) const DEFAULT_MAX_POST_DCE_POST_META_BYTES: usize = 256 * 1024 * 1024;
+/// Default memory budget (5 MiB) for cached post-DCE `CachedOptPostMeta` entries.
+pub(crate) const DEFAULT_MAX_POST_DCE_POST_META_BYTES: usize = 5 * 1024 * 1024;
 
-/// Default memory budget (192 MiB) for ABA-safe cached [`super::fn_cache::PrehashedInterns`] tables
+/// Default memory budget (5 MiB) for ABA-safe cached [`super::fn_cache::PrehashedInterns`] tables
 /// retaining strong [`mires_object::item::InternsSnapshot`] provenance handles.
-pub(crate) const DEFAULT_MAX_PREHASHED_INTERNS_BYTES: usize = 192 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_PREHASHED_INTERNS_BYTES: usize = 5 * 1024 * 1024;
 
-/// Default memory budget (16 MiB) for cached `(enum_repr_digest, obj_content_key) -> enum_repr_hash`.
-pub(crate) const DEFAULT_MAX_OBJECT_ENUM_REPR_HASH_BYTES: usize = 16 * 1024 * 1024;
+/// Default memory budget (1 MiB) for cached `(enum_repr_digest, obj_content_key) -> enum_repr_hash`.
+pub(crate) const DEFAULT_MAX_OBJECT_ENUM_REPR_HASH_BYTES: usize = 1024 * 1024;
 
-/// Default memory budget (128 MiB) for edit-stable Stage-1c `PartitionErasedCastFacts` micro-shards.
-pub(crate) const DEFAULT_MAX_ECAST_MICRO_SHARDS_BYTES: usize = 128 * 1024 * 1024;
+/// Default memory budget (4 MiB) for edit-stable Stage-1c `PartitionErasedCastFacts` micro-shards.
+pub(crate) const DEFAULT_MAX_ECAST_MICRO_SHARDS_BYTES: usize = 4 * 1024 * 1024;
 
-/// Default memory budget (128 MiB) for cached pre-opt `Func` scan + type-closure summaries.
-pub(crate) const DEFAULT_MAX_PRE_OPT_SCANS_BYTES: usize = 128 * 1024 * 1024;
+/// Default memory budget (4 MiB) for cached pre-opt `Func` scan + type-closure summaries.
+pub(crate) const DEFAULT_MAX_PRE_OPT_SCANS_BYTES: usize = 4 * 1024 * 1024;
 
-/// Default memory budget (96 MiB) for ABA-safe per-`Interns` `hoist_consts` boundary walks.
-pub(crate) const DEFAULT_MAX_BOUNDARY_EXCLUSIONS_BYTES: usize = 96 * 1024 * 1024;
+/// Default memory budget (3 MiB) for ABA-safe per-`Interns` `hoist_consts` boundary walks.
+pub(crate) const DEFAULT_MAX_BOUNDARY_EXCLUSIONS_BYTES: usize = 3 * 1024 * 1024;
 
-/// Default memory budget (64 MiB) for incremental per-economic-group ABI cost screening cache.
-pub(crate) const DEFAULT_MAX_ABI_SCREEN_GROUPS_BYTES: usize = 64 * 1024 * 1024;
+/// Default memory budget (2 MiB) for incremental per-economic-group ABI cost screening cache.
+pub(crate) const DEFAULT_MAX_ABI_SCREEN_GROUPS_BYTES: usize = 2 * 1024 * 1024;
 
-/// Default memory budget (192 MiB) for canonical-keyed post-opt outcomes across renumbered CGU IDs.
-pub(crate) const DEFAULT_MAX_CANON_OPT_OUTCOMES_BYTES: usize = 192 * 1024 * 1024;
+/// Default memory budget (5 MiB) for canonical-keyed post-opt outcomes across renumbered CGU IDs.
+pub(crate) const DEFAULT_MAX_CANON_OPT_OUTCOMES_BYTES: usize = 5 * 1024 * 1024;
 
-/// Default memory budget (16 MiB) for per-static immutable `ConstTree` ASCII digest memoization.
-pub(crate) const DEFAULT_MAX_ASCII_STATIC_DIGESTS_BYTES: usize = 16 * 1024 * 1024;
+/// Default memory budget (1 MiB) for per-static immutable `ConstTree` ASCII digest memoization.
+pub(crate) const DEFAULT_MAX_ASCII_STATIC_DIGESTS_BYTES: usize = 1024 * 1024;
 
-/// Default memory budget (64 MiB) for per-function `FnLowerKey` memoization.
-pub(crate) const DEFAULT_MAX_FN_LOWER_KEY_MEMO_BYTES: usize = 64 * 1024 * 1024;
+/// Default memory budget (2 MiB) for per-function `FnLowerKey` memoization.
+pub(crate) const DEFAULT_MAX_FN_LOWER_KEY_MEMO_BYTES: usize = 2 * 1024 * 1024;
 
-/// Default memory budget (256 MiB) for per-row `hoist_consts` AST rewrite reuse.
-pub(crate) const DEFAULT_MAX_HOIST_REWRITES_BYTES: usize = 256 * 1024 * 1024;
+/// Default memory budget (5 MiB) for per-row `hoist_consts` AST rewrite reuse.
+pub(crate) const DEFAULT_MAX_HOIST_REWRITES_BYTES: usize = 5 * 1024 * 1024;
 
-/// Default memory budget (128 MiB) for previous-link `PartitionHeapFacts` equality fast paths.
-pub(crate) const DEFAULT_MAX_STAGE1_PREV_HEAP_BYTES: usize = 128 * 1024 * 1024;
+/// Default memory budget (4 MiB) for previous-link `PartitionHeapFacts` equality fast paths.
+pub(crate) const DEFAULT_MAX_STAGE1_PREV_HEAP_BYTES: usize = 4 * 1024 * 1024;
 
 /// Per-function additive contribution inside [`CachedAbiGroupScreen`].
 #[derive(Clone, Copy, Debug)]
@@ -598,10 +598,6 @@ impl PhaseCAnalysesMemCache {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by LinkCaches::clear and unit tests")
-    )]
     pub(crate) fn clear(&self) {
         self.opt_post_meta
             .lock()
@@ -727,6 +723,285 @@ impl PhaseCAnalysesMemCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+    }
+
+    /// Returns the total estimated resident byte footprint across all Phase C and Stage 1
+    /// analysis sub-caches.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let mut total = 0usize;
+        let add = |acc: &mut usize, w: usize| {
+            *acc = acc.saturating_add(w);
+        };
+        add(
+            &mut total,
+            self.opt_post_meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.effects_local
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.bounds_local
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.bounds_snapshots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.ascii_local
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.ascii_snapshots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.post_dce_local
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.post_dce_snapshots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        for shard in &self.ptr_world_resolve {
+            add(
+                &mut total,
+                shard
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .total_weight(),
+            );
+        }
+        add(
+            &mut total,
+            self.retained_ast
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.stage1_repr_solve
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.stage1_heap_solve
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.stage1_ecast_solve
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.repr_content_hashes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.heap_content_hashes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.ecast_content_hashes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.repr_micro_shards
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.ecast_micro_shards
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.object_enum_repr_hashes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.pre_opt_scans
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.boundary_exclusions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.post_dce_post_meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.prehashed_interns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.abi_screen_groups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.canon_opt_outcomes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.ascii_static_digests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.fn_lower_key_memo
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.hoist_rewrites
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        add(
+            &mut total,
+            self.stage1_prev_heap_facts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_weight(),
+        );
+        total
+    }
+
+    /// Deterministically evicts least-recently-used entries across sub-caches in rebuildable
+    /// priority order until [`Self::estimated_bytes`] is at most `target_bytes`, returning the
+    /// total estimated bytes freed.
+    pub(crate) fn trim_to_bytes(&self, target_bytes: usize) -> usize {
+        let before = self.estimated_bytes();
+        let mut excess = before.saturating_sub(target_bytes);
+        if excess == 0 {
+            return 0;
+        }
+        fn trim_lru<K: Ord + Clone, V>(
+            lock: &Mutex<BoundedLru<K, V>>,
+            excess: &mut usize,
+            freed_total: &mut usize,
+        ) {
+            if *excess == 0 {
+                return;
+            }
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cur = guard.total_weight();
+            if cur > 0 {
+                let freed = guard.evict_to_weight(cur.saturating_sub(*excess));
+                *excess = excess.saturating_sub(freed);
+                *freed_total = freed_total.saturating_add(freed);
+            }
+        }
+        let mut freed_total = 0usize;
+        // Evict downstream AST/hoist/metadata caches first, retaining small Stage-1 hash/solve
+        // caches longest.
+        trim_lru(&self.retained_ast, &mut excess, &mut freed_total);
+        trim_lru(&self.hoist_rewrites, &mut excess, &mut freed_total);
+        trim_lru(&self.canon_opt_outcomes, &mut excess, &mut freed_total);
+        trim_lru(&self.post_dce_post_meta, &mut excess, &mut freed_total);
+        trim_lru(&self.opt_post_meta, &mut excess, &mut freed_total);
+        trim_lru(&self.pre_opt_scans, &mut excess, &mut freed_total);
+        trim_lru(&self.prehashed_interns, &mut excess, &mut freed_total);
+        trim_lru(&self.boundary_exclusions, &mut excess, &mut freed_total);
+        trim_lru(&self.post_dce_snapshots, &mut excess, &mut freed_total);
+        trim_lru(&self.post_dce_local, &mut excess, &mut freed_total);
+        trim_lru(&self.bounds_snapshots, &mut excess, &mut freed_total);
+        trim_lru(&self.bounds_local, &mut excess, &mut freed_total);
+        trim_lru(&self.ascii_snapshots, &mut excess, &mut freed_total);
+        trim_lru(&self.ascii_local, &mut excess, &mut freed_total);
+        trim_lru(&self.effects_local, &mut excess, &mut freed_total);
+        trim_lru(&self.abi_screen_groups, &mut excess, &mut freed_total);
+        trim_lru(&self.fn_lower_key_memo, &mut excess, &mut freed_total);
+        for shard in &self.ptr_world_resolve {
+            trim_lru(shard, &mut excess, &mut freed_total);
+        }
+        trim_lru(&self.stage1_prev_heap_facts, &mut excess, &mut freed_total);
+        trim_lru(&self.repr_micro_shards, &mut excess, &mut freed_total);
+        trim_lru(&self.ecast_micro_shards, &mut excess, &mut freed_total);
+        trim_lru(&self.stage1_heap_solve, &mut excess, &mut freed_total);
+        trim_lru(&self.stage1_repr_solve, &mut excess, &mut freed_total);
+        trim_lru(&self.stage1_ecast_solve, &mut excess, &mut freed_total);
+        trim_lru(&self.repr_content_hashes, &mut excess, &mut freed_total);
+        trim_lru(&self.heap_content_hashes, &mut excess, &mut freed_total);
+        trim_lru(&self.ecast_content_hashes, &mut excess, &mut freed_total);
+        trim_lru(&self.object_enum_repr_hashes, &mut excess, &mut freed_total);
+        trim_lru(&self.ascii_static_digests, &mut excess, &mut freed_total);
+        freed_total
     }
 
     #[cfg_attr(
