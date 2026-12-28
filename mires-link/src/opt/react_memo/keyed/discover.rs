@@ -1525,6 +1525,8 @@ fn detect_nested_list_plan(
     if !verify_vec_src_readonly_in_post(
         func,
         interns,
+        heap,
+        committed_rcfree,
         &du,
         &mut_info,
         &post_blocks,
@@ -1946,7 +1948,17 @@ fn detect_nested_inline_loop_plan(
     let mut_info = build_func_mut_info(env, func, interns, doms);
 
     // 5. Verify `vec_src` is read in `post_blocks` and NEVER mutated after `exit_bb`.
-    if !verify_vec_src_readonly_in_post(func, interns, du, &mut_info, &post_blocks, None, vec_src) {
+    if !verify_vec_src_readonly_in_post(
+        func,
+        interns,
+        heap,
+        committed_rcfree,
+        du,
+        &mut_info,
+        &post_blocks,
+        None,
+        vec_src,
+    ) {
         return None;
     }
 
@@ -2137,9 +2149,15 @@ fn find_inline_loop_vec_output(
     None
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared post-region read-only verifier for CalleeCall and InlineLoop vec_src"
+)]
 fn verify_vec_src_readonly_in_post(
     func: &Func,
     interns: &Interns,
+    heap: &HeapPlan,
+    committed_rcfree: &BTreeSet<TypeId>,
     du: &DefsAndUses,
     mut_info: &FuncMutInfo,
     post_blocks: &BTreeSet<RBlockId>,
@@ -2225,9 +2243,26 @@ fn verify_vec_src_readonly_in_post(
                         alias_work.push(res);
                     }
                 }
-                OpKind::Field { .. }
-                | OpKind::Deref(_)
-                | OpKind::BorrowView { mutable: false, .. }
+                OpKind::Field { .. } | OpKind::Deref(_) => {
+                    if let Some(res) = op.result {
+                        let res_cls = eq_class_of_with_rcfree(
+                            interns,
+                            heap,
+                            committed_rcfree,
+                            func.values[res].ty,
+                        );
+                        if matches!(
+                            res_cls,
+                            EqClass::NativeString
+                                | EqClass::NativeVec(_)
+                                | EqClass::Structural
+                                | EqClass::Opaque
+                        ) {
+                            alias_work.push(res);
+                        }
+                    }
+                }
+                OpKind::BorrowView { mutable: false, .. }
                 | OpKind::RawView { mutable: false, .. }
                 | OpKind::SliceView { .. } => {}
                 OpKind::Aggregate { .. } => {
@@ -2235,20 +2270,35 @@ fn verify_vec_src_readonly_in_post(
                         alias_work.push(res);
                     }
                 }
-                OpKind::Call { .. } => {
-                    let is_safe_call = matches!(
-                        call_host_intrinsic(op, interns),
+                OpKind::Call { args, .. } => {
+                    let intrinsic = call_host_intrinsic(op, interns);
+                    let is_direct_js_alias = matches!(
+                        intrinsic,
                         Some(
                             HostIntrinsic::VecArr
                                 | HostIntrinsic::RawToJs
                                 | HostIntrinsic::Erase
                                 | HostIntrinsic::Read
-                                | HostIntrinsic::ObjLit
-                                | HostIntrinsic::ArrLit
                         )
-                    ) || is_jsx_element_creation_call(op, interns);
+                    );
+                    let is_non_receiver_prop_val = matches!(
+                        intrinsic,
+                        Some(HostIntrinsic::PropSet | HostIntrinsic::SlotSet)
+                    ) && args.first() != Some(&v);
+                    let is_safe_call = is_direct_js_alias
+                        || is_non_receiver_prop_val
+                        || matches!(
+                            intrinsic,
+                            Some(HostIntrinsic::ObjLit | HostIntrinsic::ArrLit)
+                        )
+                        || is_jsx_element_creation_call(op, interns);
                     if !is_safe_call {
                         return false;
+                    }
+                    if is_direct_js_alias {
+                        if let Some(res) = op.result {
+                            alias_work.push(res);
+                        }
                     }
                 }
                 _ => return false,
@@ -2379,22 +2429,37 @@ fn verify_indirect_dep_readonly_in_post(
                 | OpKind::BorrowView { mutable: false, .. }
                 | OpKind::RawView { mutable: false, .. }
                 | OpKind::SliceView { .. } => {}
-                OpKind::Call { .. } => {
-                    let is_safe_call = matches!(
-                        call_host_intrinsic(op, interns),
+                OpKind::Call { args, .. } => {
+                    let intrinsic = call_host_intrinsic(op, interns);
+                    let is_direct_js_alias = matches!(
+                        intrinsic,
                         Some(
                             HostIntrinsic::VecArr
                                 | HostIntrinsic::RawToJs
                                 | HostIntrinsic::Erase
                                 | HostIntrinsic::Read
-                                | HostIntrinsic::ObjLit
-                                | HostIntrinsic::ArrLit
                         )
-                    ) || is_jsx_element_creation_call(op, interns)
+                    );
+                    let is_non_receiver_prop_val = matches!(
+                        intrinsic,
+                        Some(HostIntrinsic::PropSet | HostIntrinsic::SlotSet)
+                    ) && args.first() != Some(&v);
+                    let is_safe_call = is_direct_js_alias
+                        || is_non_receiver_prop_val
+                        || matches!(
+                            intrinsic,
+                            Some(HostIntrinsic::ObjLit | HostIntrinsic::ArrLit)
+                        )
+                        || is_jsx_element_creation_call(op, interns)
                         || decode_extern_desc(op, interns)
                             .is_some_and(|d| is_read_only_extern_desc(&d));
                     if !is_safe_call {
                         return false;
+                    }
+                    if is_direct_js_alias {
+                        if let Some(res) = op.result {
+                            alias_work.push(res);
+                        }
                     }
                 }
                 _ => return false,

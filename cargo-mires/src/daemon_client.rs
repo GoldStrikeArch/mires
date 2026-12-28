@@ -389,14 +389,14 @@ fn prune_idle_sibling_daemons(parent: &Path, current_sock: &Path, max_other_idle
         }
         match probe_daemon_status_with_timeout(&sibling, DAEMON_SIBLING_PROBE_TIMEOUT) {
             DaemonProbe::DeadRefused => {
-                // Re-verify `(dev, ino)` and `ConnectionRefused` before unlinking so a concurrent
-                // build replacing a stale socket with a brand-new live listener cannot be unlinked.
-                let same_inode = fs::symlink_metadata(&sibling).is_ok_and(|m| {
-                    m.file_type().is_socket() && m.dev() == orig_dev && m.ino() == orig_ino
-                });
-                if same_inode
-                    && probe_daemon_status_with_timeout(&sibling, DAEMON_SIBLING_PROBE_TIMEOUT)
-                        == DaemonProbe::DeadRefused
+                // Re-verify `ConnectionRefused` and then `(dev, ino)` immediately before unlinking
+                // so a concurrent build replacing a stale socket with a brand-new live listener
+                // cannot be unlinked.
+                if probe_daemon_status_with_timeout(&sibling, DAEMON_SIBLING_PROBE_TIMEOUT)
+                    == DaemonProbe::DeadRefused
+                    && fs::symlink_metadata(&sibling).is_ok_and(|m| {
+                        m.file_type().is_socket() && m.dev() == orig_dev && m.ino() == orig_ino
+                    })
                     && fs::remove_file(&sibling).is_err()
                 {
                     // Best-effort cleanup of stale socket file.
