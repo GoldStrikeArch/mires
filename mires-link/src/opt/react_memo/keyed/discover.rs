@@ -1408,8 +1408,16 @@ fn detect_nested_list_plan(
     };
     let mut post_defs: BTreeSet<ValueId> = BTreeSet::new();
     let mut post_cells_alloc: BTreeSet<CellId> = BTreeSet::new();
+    // Only exclude `lc_op.result` from post-call dependency tracking when it IS `vec_src` itself
+    // (or a ZST). If `lc_op` writes an `&mut Vec<Element>` argument and also returns a non-ZST
+    // value used post-call, leaving it out of `post_defs` ensures `ext_vals` captures it and
+    // fails closed rather than silently skipping changes to the return value.
     if let Some(res) = lc_op.result {
-        post_defs.insert(res);
+        if matches!(vec_src, NestedVecSrc::Value(v) if v == res)
+            || interns.types.is_zst(func.values[res].ty)
+        {
+            post_defs.insert(res);
+        }
     }
     let lc_blk = &func.blocks[lc_bi];
     let lc_max_oi = lc_blk.plain_ops.len() + usize::from(lc_blk.invoke_op().is_some());
@@ -1437,8 +1445,17 @@ fn detect_nested_list_plan(
 
     let mut ext_vals: BTreeSet<ValueId> = BTreeSet::new();
     let check_post_op = |op: &Op, ext_vals: &mut BTreeSet<ValueId>| -> bool {
-        if matches!(op.kind, OpKind::Drop { .. }) {
-            return true;
+        if let OpKind::Drop { root, path, glue } = &op.kind {
+            return is_effectively_noop_drop_with_rcfree(
+                func,
+                interns,
+                env.funcs,
+                Some(heap),
+                committed_rcfree,
+                *root,
+                path,
+                glue,
+            );
         }
         match &op.kind {
             OpKind::CellLoad(c)
@@ -1503,10 +1520,68 @@ fn detect_nested_list_plan(
         });
     }
 
+    // Verify `vec_src` is read after `lc_op` and NEVER mutated in-place in the post-call region
+    // (otherwise `cont_bb` would mutate `slot_box[1]` in place and cause false cache hits).
+    if !verify_vec_src_readonly_in_post(
+        func,
+        interns,
+        &du,
+        &mut_info,
+        &post_blocks,
+        Some((lc_bi, lc_oi, lc_inv)),
+        vec_src,
+    ) {
+        return None;
+    }
+
+    let extra_deps = collect_callee_call_extra_deps(
+        env,
+        func,
+        interns,
+        doms,
+        &du,
+        &mut_info,
+        &post_blocks,
+        (lc_bi, lc_oi, lc_inv),
+        vec_src,
+        ext_vals,
+    )?;
+
+    Some(NestedListPlan {
+        kind: NestedListKind::CalleeCall {
+            block: lc_bi,
+            op_idx: lc_oi,
+            is_invoke: lc_inv,
+        },
+        vec_src,
+        vec_ty,
+        extra_deps,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "post-call dependency validation helper split out of detect_nested_list_plan"
+)]
+fn collect_callee_call_extra_deps(
+    env: &KeyedProgramEnv<'_>,
+    func: &Func,
+    interns: &Interns,
+    doms: &Dominators,
+    du: &DefsAndUses,
+    mut_info: &FuncMutInfo,
+    post_blocks: &BTreeSet<RBlockId>,
+    lc_loc: (RBlockId, usize, bool),
+    vec_src: NestedVecSrc,
+    ext_vals: BTreeSet<ValueId>,
+) -> Option<Vec<(ValueId, TypeId)>> {
+    let (lc_bi, lc_oi, lc_inv) = lc_loc;
+    let heap = env.heap;
+    let committed_rcfree = &env.facts.committed_rcfree;
     let mut extra_deps: Vec<(ValueId, TypeId)> = Vec::new();
     for u in ext_vals {
         let uty = func.values[u].ty;
-        if interns.types.is_zst(uty) || is_zero_cost_leaf_val(func, interns, &du, u) {
+        if interns.types.is_zst(uty) || is_zero_cost_leaf_val(func, interns, du, u) {
             continue;
         }
         if matches!(vec_src, NestedVecSrc::Value(v) | NestedVecSrc::RefDeref(v) if u == v) {
@@ -1529,7 +1604,25 @@ fn detect_nested_list_plan(
         {
             return None;
         }
-        if !eq_class_of_with_rcfree(interns, heap, committed_rcfree, uty).is_comparable() {
+        let eq_cls = eq_class_of_with_rcfree(interns, heap, committed_rcfree, uty);
+        if !eq_cls.is_comparable() {
+            return None;
+        }
+        if matches!(
+            eq_cls,
+            EqClass::NativeString | EqClass::NativeVec(_) | EqClass::Structural
+        ) && !verify_indirect_dep_readonly_in_post(
+            func,
+            interns,
+            heap,
+            committed_rcfree,
+            du,
+            mut_info,
+            post_blocks,
+            None,
+            Some((lc_bi, lc_oi, lc_inv)),
+            u,
+        ) {
             return None;
         }
         extra_deps.push((u, uty));
@@ -1537,17 +1630,7 @@ fn detect_nested_list_plan(
     if extra_deps.len() > MAX_KEYED_DEPS {
         return None;
     }
-
-    Some(NestedListPlan {
-        kind: NestedListKind::CalleeCall {
-            block: lc_bi,
-            op_idx: lc_oi,
-            is_invoke: lc_inv,
-        },
-        vec_src,
-        vec_ty,
-        extra_deps,
-    })
+    Some(extra_deps)
 }
 
 enum NestedInlineLoopMode<'a> {
@@ -1863,7 +1946,7 @@ fn detect_nested_inline_loop_plan(
     let mut_info = build_func_mut_info(env, func, interns, doms);
 
     // 5. Verify `vec_src` is read in `post_blocks` and NEVER mutated after `exit_bb`.
-    if !verify_vec_src_readonly_in_post(func, interns, du, &mut_info, &post_blocks, vec_src) {
+    if !verify_vec_src_readonly_in_post(func, interns, du, &mut_info, &post_blocks, None, vec_src) {
         return None;
     }
 
@@ -1955,7 +2038,25 @@ fn detect_nested_inline_loop_plan(
         {
             return None;
         }
-        if !eq_class_of_with_rcfree(interns, heap, committed_rcfree, uty).is_comparable() {
+        let eq_cls = eq_class_of_with_rcfree(interns, heap, committed_rcfree, uty);
+        if !eq_cls.is_comparable() {
+            return None;
+        }
+        if matches!(
+            eq_cls,
+            EqClass::NativeString | EqClass::NativeVec(_) | EqClass::Structural
+        ) && !verify_indirect_dep_readonly_in_post(
+            func,
+            interns,
+            heap,
+            committed_rcfree,
+            du,
+            &mut_info,
+            &post_blocks,
+            Some(&loop_blocks),
+            None,
+            u,
+        ) {
             return None;
         }
         extra_deps.push((u, uty));
@@ -2042,8 +2143,17 @@ fn verify_vec_src_readonly_in_post(
     du: &DefsAndUses,
     mut_info: &FuncMutInfo,
     post_blocks: &BTreeSet<RBlockId>,
+    entry_split: Option<(RBlockId, usize, bool)>,
     vec_src: NestedVecSrc,
 ) -> bool {
+    let is_post_loc = |b: RBlockId, o: usize| {
+        if let Some((sb, so, _)) = entry_split {
+            if b == sb {
+                return o > so;
+            }
+        }
+        post_blocks.contains(&b)
+    };
     let mut saw_post_use = false;
     let mut alias_work: Vec<ValueId> = Vec::new();
     match vec_src {
@@ -2052,7 +2162,7 @@ fn verify_vec_src_readonly_in_post(
         }
         NestedVecSrc::Cell(c) => {
             for &(ub, uo) in &mut_info.cell_uses[c] {
-                if !post_blocks.contains(&ub) {
+                if !is_post_loc(ub, uo) {
                     continue;
                 }
                 let Some(op) = func.blocks[ub].op(uo) else {
@@ -2086,17 +2196,20 @@ fn verify_vec_src_readonly_in_post(
 
     let mut seen: BTreeSet<ValueId> = BTreeSet::new();
     while let Some(v) = alias_work.pop() {
-        if !seen.insert(v) || seen.len() > 64 {
+        if !seen.insert(v) {
             continue;
+        }
+        if seen.len() > 64 {
+            return false;
         }
         if mut_info.val_mut_locs[v]
             .iter()
-            .any(|&(mb, _)| post_blocks.contains(&mb))
+            .any(|&(mb, mo)| is_post_loc(mb, mo))
         {
             return false;
         }
         for &(ub, uo) in &du.uses[v] {
-            if !post_blocks.contains(&ub) {
+            if !is_post_loc(ub, uo) {
                 continue;
             }
             let Some(op) = func.blocks[ub].op(uo) else {
@@ -2142,7 +2255,7 @@ fn verify_vec_src_readonly_in_post(
             }
         }
         if du.term_uses[v] {
-            for &pb in post_blocks {
+            let mut visit_term = |pb: RBlockId| {
                 func.blocks[pb].term.for_each_target(|t| {
                     for (pos, &arg) in t.args.iter().enumerate() {
                         if arg == v {
@@ -2153,11 +2266,162 @@ fn verify_vec_src_readonly_in_post(
                         }
                     }
                 });
+            };
+            if let Some((sb, _, false)) = entry_split {
+                visit_term(sb);
+            }
+            for &pb in post_blocks {
+                visit_term(pb);
             }
         }
     }
 
     saw_post_use
+}
+
+/// Verifies that an indirect/mutable-wrapper `extra_dep` (`NativeString`, `NativeVec`, or
+/// `Structural`) stored by JS reference into `slot_box[3 + j]` is never mutated in place through
+/// `Copy`/`Move`/`Field`/`Aggregate` aliases or by-value calls in the post-call / post-loop
+/// region (or inside `loop_blocks` when present).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared read-only post-region verifier for CalleeCall and InlineLoop extra deps"
+)]
+fn verify_indirect_dep_readonly_in_post(
+    func: &Func,
+    interns: &Interns,
+    heap: &HeapPlan,
+    committed_rcfree: &BTreeSet<TypeId>,
+    du: &DefsAndUses,
+    mut_info: &FuncMutInfo,
+    post_blocks: &BTreeSet<RBlockId>,
+    loop_blocks: Option<&BTreeSet<RBlockId>>,
+    entry_split: Option<(RBlockId, usize, bool)>,
+    root_val: ValueId,
+) -> bool {
+    let is_post_loc = |b: RBlockId, o: usize| {
+        if let Some((sb, so, _)) = entry_split {
+            if b == sb {
+                return o > so;
+            }
+        }
+        post_blocks.contains(&b)
+    };
+    let is_forbidden_mut = |b: RBlockId, o: usize| {
+        if loop_blocks.is_some_and(|lb| lb.contains(&b)) {
+            return true;
+        }
+        if let Some((sb, so, _)) = entry_split {
+            if b == sb && o >= so {
+                return true;
+            }
+        }
+        post_blocks.contains(&b)
+    };
+
+    let mut alias_work: Vec<ValueId> = vec![root_val];
+    let mut seen: BTreeSet<ValueId> = BTreeSet::new();
+    while let Some(v) = alias_work.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        if seen.len() > 64 {
+            return false;
+        }
+        if mut_info.mutable_box.vals[v]
+            || mut_info.val_mut_locs[v]
+                .iter()
+                .any(|&(mb, mo)| is_forbidden_mut(mb, mo))
+        {
+            return false;
+        }
+        for &(ub, uo) in &du.uses[v] {
+            if !is_post_loc(ub, uo) {
+                continue;
+            }
+            let Some(op) = func.blocks[ub].op(uo) else {
+                return false;
+            };
+            if matches!(op.kind, OpKind::Drop { .. }) {
+                continue;
+            }
+            match &op.kind {
+                OpKind::Copy(s) | OpKind::Move(s) if *s == v => {
+                    if let Some(res) = op.result {
+                        alias_work.push(res);
+                    }
+                }
+                OpKind::Aggregate { .. } => {
+                    if let Some(res) = op.result {
+                        alias_work.push(res);
+                    }
+                }
+                OpKind::Field { .. } | OpKind::Deref(_) => {
+                    if let Some(res) = op.result {
+                        let res_cls = eq_class_of_with_rcfree(
+                            interns,
+                            heap,
+                            committed_rcfree,
+                            func.values[res].ty,
+                        );
+                        if matches!(
+                            res_cls,
+                            EqClass::NativeString
+                                | EqClass::NativeVec(_)
+                                | EqClass::Structural
+                                | EqClass::Opaque
+                        ) {
+                            alias_work.push(res);
+                        }
+                    }
+                }
+                OpKind::Discriminant(_)
+                | OpKind::BorrowView { mutable: false, .. }
+                | OpKind::RawView { mutable: false, .. }
+                | OpKind::SliceView { .. } => {}
+                OpKind::Call { .. } => {
+                    let is_safe_call = matches!(
+                        call_host_intrinsic(op, interns),
+                        Some(
+                            HostIntrinsic::VecArr
+                                | HostIntrinsic::RawToJs
+                                | HostIntrinsic::Erase
+                                | HostIntrinsic::Read
+                                | HostIntrinsic::ObjLit
+                                | HostIntrinsic::ArrLit
+                        )
+                    ) || is_jsx_element_creation_call(op, interns)
+                        || decode_extern_desc(op, interns)
+                            .is_some_and(|d| is_read_only_extern_desc(&d));
+                    if !is_safe_call {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        if du.term_uses[v] {
+            let mut visit_term = |pb: RBlockId| {
+                func.blocks[pb].term.for_each_target(|t| {
+                    for (pos, &arg) in t.args.iter().enumerate() {
+                        if arg == v {
+                            if let Some(&param) = func.blocks[t.block].params.get(pos) {
+                                alias_work.push(param);
+                            }
+                        }
+                    }
+                });
+            };
+            if let Some((sb, _, false)) = entry_split {
+                visit_term(sb);
+            }
+            for &pb in post_blocks {
+                visit_term(pb);
+            }
+        }
+    }
+
+    true
 }
 
 fn find_list_call_vec_output(

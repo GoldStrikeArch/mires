@@ -244,7 +244,9 @@ enum DaemonProbe {
     /// Socket accepted our connection (or timed out while queued), meaning a live daemon is
     /// currently busy handling another link request and MUST NOT be unlinked.
     Busy,
-    /// Socket is absent, refused connections (stale), or closed before responding.
+    /// Socket refused connections (`ECONNREFUSED`), indicating an orphaned/stale listener.
+    DeadRefused,
+    /// Socket is absent or closed unexpectedly before responding.
     Dead,
 }
 
@@ -271,7 +273,7 @@ fn ensure_persistent_daemon_at(
 
     match probe_daemon_status(sock_path) {
         DaemonProbe::Alive | DaemonProbe::Busy => return Some(sock_path.to_path_buf()),
-        DaemonProbe::Dead => {}
+        DaemonProbe::DeadRefused | DaemonProbe::Dead => {}
     }
 
     if let Err(err) = fs::remove_file(sock_path) {
@@ -348,13 +350,16 @@ fn ensure_persistent_daemon_at(
 /// interrupted, and up to `max_other_idle` newest idle siblings stay warm.
 #[cfg(unix)]
 fn prune_idle_sibling_daemons(parent: &Path, current_sock: &Path, max_other_idle: usize) {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let current_name = current_sock.file_name();
     let Ok(entries) = fs::read_dir(parent) else {
         return;
     };
-    let mut siblings: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let mut siblings: Vec<(std::time::SystemTime, PathBuf, u64, u64, bool)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path == current_sock {
+        if current_name.is_some() && path.file_name() == current_name {
             continue;
         }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -369,19 +374,36 @@ fn prune_idle_sibling_daemons(parent: &Path, current_sock: &Path, max_other_idle
         if meta.file_type().is_symlink() {
             continue;
         }
+        let is_sock = meta.file_type().is_socket();
         let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-        siblings.push((mtime, path));
+        siblings.push((mtime, path, meta.dev(), meta.ino(), is_sock));
     }
     // Sort newest first, with deterministic path tie-breaker.
     siblings.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
     let mut kept_idle = 0usize;
-    for (_, sibling) in siblings {
+    for (_, sibling, orig_dev, orig_ino, is_sock) in siblings {
+        if !is_sock {
+            // Never unlink arbitrary non-socket files.
+            continue;
+        }
         match probe_daemon_status_with_timeout(&sibling, DAEMON_SIBLING_PROBE_TIMEOUT) {
-            DaemonProbe::Dead => {
-                if fs::remove_file(&sibling).is_err() {
+            DaemonProbe::DeadRefused => {
+                // Re-verify `(dev, ino)` and `ConnectionRefused` before unlinking so a concurrent
+                // build replacing a stale socket with a brand-new live listener cannot be unlinked.
+                let same_inode = fs::symlink_metadata(&sibling).is_ok_and(|m| {
+                    m.file_type().is_socket() && m.dev() == orig_dev && m.ino() == orig_ino
+                });
+                if same_inode
+                    && probe_daemon_status_with_timeout(&sibling, DAEMON_SIBLING_PROBE_TIMEOUT)
+                        == DaemonProbe::DeadRefused
+                    && fs::remove_file(&sibling).is_err()
+                {
                     // Best-effort cleanup of stale socket file.
                 }
+            }
+            DaemonProbe::Dead => {
+                // Transient disconnect or race — do not unlink another worker's socket.
             }
             DaemonProbe::Busy => {
                 // Actively serving a concurrent link — never interrupt.
@@ -410,13 +432,12 @@ fn probe_daemon_status_with_timeout(socket_path: &Path, timeout: Duration) -> Da
     let mut stream = match UnixStream::connect(socket_path) {
         Ok(stream) => stream,
         Err(err) => {
-            return if matches!(
-                err.kind(),
-                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-            ) {
-                DaemonProbe::Busy
-            } else {
-                DaemonProbe::Dead
+            return match err.kind() {
+                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted => {
+                    DaemonProbe::Busy
+                }
+                ErrorKind::ConnectionRefused => DaemonProbe::DeadRefused,
+                _ => DaemonProbe::Dead,
             };
         }
     };
@@ -784,8 +805,12 @@ mod tests {
         let new_idle = priv_dir.join("mires-d-b-new.sock");
         let busy_sock = priv_dir.join("mires-d-c-busy.sock");
         let stale_sock = priv_dir.join("mires-d-d-stale.sock");
+        let non_sock_file = priv_dir.join("mires-d-f-nonsock.sock");
         let current_sock = priv_dir.join("mires-d-e-current.sock");
-        fs::write(&stale_sock, b"dead").unwrap();
+        // Bind and immediately drop a real Unix domain socket to produce a stale `ECONNREFUSED`
+        // socket inode, plus a regular file that must never be unlinked.
+        drop(UnixListener::bind(&stale_sock).unwrap());
+        fs::write(&non_sock_file, b"not-a-socket").unwrap();
 
         // Spawn two responding mock daemons (`old_idle` created slightly before `new_idle`).
         let spawn_mock_idle = |sock: PathBuf| {
@@ -838,6 +863,10 @@ mod tests {
         prune_idle_sibling_daemons(&priv_dir, &current_sock, 1);
 
         assert!(!stale_sock.exists(), "dead stale socket must be reaped");
+        assert!(
+            non_sock_file.exists(),
+            "non-socket regular file must never be unlinked"
+        );
         assert!(busy_sock.exists(), "busy sibling socket must stay intact");
         assert!(
             !new_shutdown.load(Ordering::SeqCst),

@@ -622,6 +622,7 @@ where
                     | ENV_WRAPPER_ACTIVE
                     | ENV_WRAPPER_CONFIG
                     | ENV_LEAF_PLAN_OUT
+                    | ENV_LEAF_FASTPATH
                     | ENV_NO_LEAF_FASTPATH
                     | ENV_DAEMON_SOCK
                     | wrapper::ENV_LINK_WRAPPER

@@ -45,19 +45,19 @@ pub(crate) const DEFAULT_MAX_EFFECTS_LOCAL_BYTES: usize = 24 * 1024 * 1024;
 /// Default memory budget (24 MiB) for cached per-function local bounds summaries.
 pub(crate) const DEFAULT_MAX_BOUNDS_LOCAL_BYTES: usize = 24 * 1024 * 1024;
 
-/// Default memory budget (16 MiB) for whole-program bounds snapshots (also capped at 2 entries).
+/// Default memory budget (16 MiB) for whole-program bounds snapshots (also capped at 1 entry).
 pub(crate) const DEFAULT_MAX_BOUNDS_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Default memory budget (24 MiB) for cached per-function local ASCII provenance summaries.
 pub(crate) const DEFAULT_MAX_ASCII_LOCAL_BYTES: usize = 24 * 1024 * 1024;
 
-/// Default memory budget (16 MiB) for whole-program ASCII snapshots (also capped at 2 entries).
+/// Default memory budget (16 MiB) for whole-program ASCII snapshots (also capped at 1 entry).
 pub(crate) const DEFAULT_MAX_ASCII_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Default memory budget (24 MiB) for cached per-function `post_dce` scan summaries.
 pub(crate) const DEFAULT_MAX_POST_DCE_LOCAL_BYTES: usize = 24 * 1024 * 1024;
 
-/// Default memory budget (24 MiB) for whole-program `post_dce` snapshots (also capped at 2 entries).
+/// Default memory budget (24 MiB) for whole-program `post_dce` snapshots (also capped at 1 entry).
 pub(crate) const DEFAULT_MAX_POST_DCE_SNAPSHOT_BYTES: usize = 24 * 1024 * 1024;
 
 /// Default memory budget (16 MiB across 16 shards) for per-function `PtrWorldPlan::resolve_func`
