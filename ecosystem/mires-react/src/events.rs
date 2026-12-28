@@ -1,16 +1,60 @@
 //! Typed React 19 synthetic events, reusable [`Callback`] handles, and [`IntoEventHandler`].
 
-#[cfg(mires)]
-use alloc::boxed::Box;
 #[cfg(not(mires))]
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use core::fmt;
 use core::marker::PhantomData;
 
-#[cfg(mires)]
-use mires::HostBox;
 use mires::{js_bindings, js_opaque, HostHandle, HostValue, JsCallback, JsFn, JsValue};
+
+/// Whether `T` is passed straight through as a raw JS argument without boundary marshaling
+/// (`()`, `JsValue`, `HostHandle`, or any React synthetic event handle).
+///
+/// For these types, `Callback<T>::new`'s underlying JS function already accepts raw JS values
+/// directly (`opaque_from_js` is identity, and `()` ignores its argument), so `to_js_fn_value`
+/// and `IntoEventHandler::into_event_handler` return `self.0.as_value()` directly with zero
+/// wrapper allocation and zero hidden-class-transitioning property writes on the JS `Function`.
+#[cfg(any(mires, test))]
+#[inline(always)]
+pub(crate) fn is_passthrough_js_callback_arg<T: 'static>() -> bool {
+    let id = core::any::TypeId::of::<T>();
+    id == core::any::TypeId::of::<()>()
+        || id == core::any::TypeId::of::<JsValue>()
+        || id == core::any::TypeId::of::<HostHandle>()
+        || id == core::any::TypeId::of::<SyntheticEvent>()
+        || id == core::any::TypeId::of::<MouseEvent>()
+        || id == core::any::TypeId::of::<ChangeEvent>()
+        || id == core::any::TypeId::of::<TextAreaChangeEvent>()
+        || id == core::any::TypeId::of::<SelectChangeEvent>()
+        || id == core::any::TypeId::of::<FormEvent>()
+        || id == core::any::TypeId::of::<KeyboardEvent>()
+        || id == core::any::TypeId::of::<FocusEvent>()
+}
+
+#[cfg(mires)]
+js_bindings! {
+    #[js(new = "WeakMap", global)]
+    fn cb_weakmap_new() -> JsValue;
+
+    #[js(method = "get")]
+    fn cb_weakmap_get(map: JsValue, key: JsValue) -> JsValue;
+
+    #[js(method = "set")]
+    fn cb_weakmap_set(map: JsValue, key: JsValue, val: JsValue) -> JsValue;
+}
+
+#[cfg(mires)]
+#[inline(always)]
+fn js_fn_wrapper_cache() -> JsValue {
+    mires::js_once(cb_weakmap_new)
+}
+
+#[cfg(mires)]
+#[inline(always)]
+fn event_handler_wrapper_cache() -> JsValue {
+    mires::js_once(cb_weakmap_new)
+}
 
 /// Base React synthetic event handle (`React.SyntheticEvent`).
 #[js_opaque(ts = "React.SyntheticEvent", ts_import = "* as React from \"react\"")]
@@ -365,13 +409,21 @@ impl<T> fmt::Debug for Callback<T> {
 
 impl<T: 'static> Callback<T> {
     /// Creates a new [`Callback`] wrapping a `'static` closure.
+    ///
+    /// On the `mires` JS target (`cfg(mires)`), wraps the concrete closure `F` directly via
+    /// [`mires::callback`] instead of erasing into `HostBox<Box<dyn Fn(T)>>`, so closures without
+    /// observable `Drop` emit a bare JS arrow with zero `FinalizationRegistry` registration while
+    /// droppable closures retain automatic `FinalizationRegistry` cleanup.
     #[inline(always)]
     #[must_use]
     pub fn new(f: impl Fn(T) + 'static) -> Self {
         #[cfg(mires)]
         {
-            let boxed: HostBox<Box<dyn Fn(T)>> = HostBox::new(Box::new(f));
-            Self(HostHandle::from_value(boxed.as_value()), PhantomData)
+            let fn_val = mires::callback(move |raw: JsValue| {
+                let value: T = core::mem::ManuallyDrop::into_inner(mires::opaque_from_js::<T>(raw));
+                f(value);
+            });
+            Self(HostHandle::from_value(fn_val), PhantomData)
         }
         #[cfg(not(mires))]
         {
@@ -385,8 +437,8 @@ impl<T: 'static> Callback<T> {
     pub fn emit(&self, value: T) {
         #[cfg(mires)]
         {
-            HostBox::<Box<dyn Fn(T)>>::from_value_unchecked(self.0.as_value())
-                .with_ref(|f| f(value));
+            let raw = mires::opaque_into_js(value);
+            let _ = mires::invoke(self.0.as_value(), JsValue::undefined(), &[raw]);
         }
         #[cfg(not(mires))]
         {
@@ -420,7 +472,11 @@ impl<T: 'static> Callback<T> {
         #[cfg(mires)]
         {
             let raw = self.0.as_value();
-            let cached = mires::js_prop_get(raw, "__js");
+            if is_passthrough_js_callback_arg::<T>() {
+                return raw;
+            }
+            let cache = js_fn_wrapper_cache();
+            let cached = cb_weakmap_get(cache, raw);
             if !cached.is_undefined() {
                 return cached;
             }
@@ -429,7 +485,7 @@ impl<T: 'static> Callback<T> {
                 self.emit(value);
             })
             .as_value();
-            mires::js_prop_set(raw, "__js", fn_val);
+            let _ = cb_weakmap_set(cache, raw, fn_val);
             fn_val
         }
         #[cfg(not(mires))]
@@ -449,29 +505,37 @@ impl<T: 'static> Callback<T> {
     where
         T: HostValue + Copy + 'static,
     {
-        let cb = Self::new(move |value: T| {
-            let _ = mires::invoke(raw_fn, JsValue::undefined(), &[JsValue::erase(value)]);
-        });
         #[cfg(mires)]
         {
-            let box_raw = cb.0.as_value();
-            mires::js_prop_set(box_raw, "__js", raw_fn);
-            mires::js_prop_set(box_raw, "__ev", raw_fn);
+            if !is_passthrough_js_callback_arg::<T>() {
+                let _ = cb_weakmap_set(js_fn_wrapper_cache(), raw_fn, raw_fn);
+                let _ = cb_weakmap_set(event_handler_wrapper_cache(), raw_fn, raw_fn);
+            }
+            Self::from_raw_value(raw_fn)
         }
-        cb
+        #[cfg(not(mires))]
+        {
+            Self::new(move |value: T| {
+                let _ = mires::invoke(raw_fn, JsValue::undefined(), &[JsValue::erase(value)]);
+            })
+        }
     }
 
     pub(crate) fn from_raw_js_fn_0(raw_fn: JsValue) -> Self {
-        let cb = Self::new(move |_: T| {
-            let _ = mires::invoke(raw_fn, JsValue::undefined(), &[]);
-        });
         #[cfg(mires)]
         {
-            let box_raw = cb.0.as_value();
-            mires::js_prop_set(box_raw, "__js", raw_fn);
-            mires::js_prop_set(box_raw, "__ev", raw_fn);
+            if !is_passthrough_js_callback_arg::<T>() {
+                let _ = cb_weakmap_set(js_fn_wrapper_cache(), raw_fn, raw_fn);
+                let _ = cb_weakmap_set(event_handler_wrapper_cache(), raw_fn, raw_fn);
+            }
+            Self::from_raw_value(raw_fn)
         }
-        cb
+        #[cfg(not(mires))]
+        {
+            Self::new(move |_: T| {
+                let _ = mires::invoke(raw_fn, JsValue::undefined(), &[]);
+            })
+        }
     }
 }
 
@@ -675,17 +739,22 @@ impl<E: HostValue + Copy + 'static, F: Fn(E) + 'static> IntoEventHandler<E> for 
 }
 
 impl<E: HostValue + Copy + 'static> IntoEventHandler<E> for Callback<E> {
+    #[inline(always)]
     fn into_event_handler(self) -> JsValue {
         #[cfg(mires)]
         {
             let raw = self.0.as_value();
-            let cached = mires::js_prop_get(raw, "__ev");
+            if is_passthrough_js_callback_arg::<E>() {
+                return raw;
+            }
+            let cache = event_handler_wrapper_cache();
+            let cached = cb_weakmap_get(cache, raw);
             if !cached.is_undefined() {
                 return cached;
             }
             let cb = self;
             let fn_val: JsValue = JsFn::new(move |e: E| cb.emit(e)).into();
-            mires::js_prop_set(raw, "__ev", fn_val);
+            let _ = cb_weakmap_set(cache, raw, fn_val);
             fn_val
         }
         #[cfg(not(mires))]
@@ -818,4 +887,30 @@ js_bindings! {
 
     #[js(get = "shiftKey")]
     fn ev_shift_key(ev: JsValue) -> bool;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passthrough_js_callback_args_cover_events_and_reject_marshaled_types() {
+        assert!(is_passthrough_js_callback_arg::<()>());
+        assert!(is_passthrough_js_callback_arg::<JsValue>());
+        assert!(is_passthrough_js_callback_arg::<HostHandle>());
+        assert!(is_passthrough_js_callback_arg::<SyntheticEvent>());
+        assert!(is_passthrough_js_callback_arg::<MouseEvent>());
+        assert!(is_passthrough_js_callback_arg::<ChangeEvent>());
+        assert!(is_passthrough_js_callback_arg::<TextAreaChangeEvent>());
+        assert!(is_passthrough_js_callback_arg::<SelectChangeEvent>());
+        assert!(is_passthrough_js_callback_arg::<FormEvent>());
+        assert!(is_passthrough_js_callback_arg::<KeyboardEvent>());
+        assert!(is_passthrough_js_callback_arg::<FocusEvent>());
+
+        // Non-transparent Rust types require boundary unmarshaling and must NOT pass through.
+        assert!(!is_passthrough_js_callback_arg::<String>());
+        assert!(!is_passthrough_js_callback_arg::<i32>());
+        assert!(!is_passthrough_js_callback_arg::<bool>());
+        assert!(!is_passthrough_js_callback_arg::<Option<String>>());
+    }
 }

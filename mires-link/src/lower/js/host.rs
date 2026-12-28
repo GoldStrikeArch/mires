@@ -36,13 +36,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::{Carrier, Op, OpKind, RCallee, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr};
-use mires_jsast::ptr;
+use mires_jsast::ptr::{self, PtrProp};
 use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 pub use mires_marker_abi::host::{HOST_PREFIX, MAP_PREFIX};
+use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
     CallSemantic, CastKind, ConstTree, DefinitionId, HostPayload, ItemId, StandardOperation, TypeId,
 };
-use mires_object::jir::types::{PointerForm, TypeKind, TypeTable};
+use mires_object::jir::types::{
+    AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, PointerForm,
+    RepresentationCandidate, SpecializedEnumRepr, TypeKind, TypeTable, WireEnumRepr,
+};
 
 use crate::block::{self, Block};
 use crate::descriptor::{Descriptor, JsOp, ReturnKind, Root};
@@ -114,8 +118,77 @@ pub fn intercepts(cx: &JsCx<'_>, op: &Op) -> bool {
         Some(Family::Host(HostIntrinsic::BoxVal)) => super::host_box::can_intercept_boxval(cx, op),
         Some(Family::Host(HostIntrinsic::VecArr)) => can_intercept_native_vec_arr(cx, op),
         Some(_) => true,
-        None => false,
+        None => is_identity_marshal_from_js_call(cx, op),
     }
+}
+
+/// Whether `BodySemantic::JsMarshalFromJs` for `ret_ty` passes boundary validation and lowers to
+/// the pure identity `function ($p0) { return $p0; }` under `boundary` and `boundary_checks`.
+pub(crate) fn is_identity_marshal_from_js_body(
+    boundary: &super::export_boundary::BoundaryCx<'_>,
+    ret_ty: TypeId,
+    boundary_checks: bool,
+) -> bool {
+    if super::export_boundary::check_marshal_input_ty(boundary, ret_ty).is_some() {
+        return false;
+    }
+    let stmts = super::export_boundary::lower_marshal_from_js_body_with_checks(
+        boundary,
+        "$p0",
+        ret_ty,
+        boundary_checks,
+    );
+    matches!(
+        stmts.as_slice(),
+        [jsast::Stmt::Return(Some(Expr::Ident(id)))] if id == "$p0"
+    )
+}
+
+/// Whether `op` is a direct 1-arg call to a `BodySemantic::JsMarshalFromJs` intrinsic proven to
+/// lower to the pure identity `function ($p0) { return $p0; }`.
+fn is_identity_marshal_from_js_call(cx: &JsCx<'_>, op: &Op) -> bool {
+    if !cx.opts.is_optimized() {
+        return false;
+    }
+    let Some(ro) = cx.plans.readonly_callees else {
+        return false;
+    };
+    if !super::host_box::HostBoxStreamlineKey::has_any_encoded(ro) {
+        return false;
+    }
+    let OpKind::Call {
+        callee: RCallee::Direct { item, link_name },
+        args,
+        semantic: CallSemantic::Ordinary,
+        ..
+    } = &op.kind
+    else {
+        return false;
+    };
+    let [arg0] = args.as_slice() else {
+        return false;
+    };
+    if cx.call_retargets.contains_key(item) {
+        return false;
+    }
+    let Ok(arg0_ty) = cx.ty_of(*arg0) else {
+        return false;
+    };
+    if cx.table.is_zst(arg0_ty)
+        || !cx
+            .table
+            .get(arg0_ty)
+            .is_some_and(|d| d.boundary_kind() == BoundaryKind::HostAny)
+    {
+        return false;
+    }
+    if op.result.is_some_and(|r| cx.is_zst_value(r)) {
+        return false;
+    }
+    let Some(name) = cx.interns.str(*link_name) else {
+        return false;
+    };
+    super::host_box::HostBoxStreamlineKey::IdentityMarshal.contains(ro, name)
 }
 
 /// Whether `mires.host.vecarr` can lower directly to `__rt.nv_to_arr` on a JS-Array-backed
@@ -149,12 +222,770 @@ fn can_intercept_native_vec_arr(cx: &JsCx<'_>, op: &Op) -> bool {
         && !crate::lower::bstr::reaches_str(cx.table, elem_ty)
 }
 
-/// Lowers a host call, returning direct throwing statements (`Lowered::Done`) for non-returning
-/// `BadRead` / `Throw` markers when not inlined into an expression position.
+/// Resolves `(HostIntrinsic, args)` from either `OpKind::Call` (via `family`) or `OpKind::Host`.
+fn host_intrinsic_of_op<'op>(
+    cx: &JsCx<'_>,
+    op: &'op Op,
+) -> Option<(HostIntrinsic, &'op [ValueId])> {
+    match &op.kind {
+        OpKind::Call { args, .. } => match family(cx, op) {
+            Some(Family::Host(intrinsic)) => Some((intrinsic, args.as_slice())),
+            _ => None,
+        },
+        OpKind::Host {
+            payload: HostPayload::Marker { section, .. },
+            args,
+        } => {
+            let marker = cx.interns.str(*section)?.strip_prefix(HOST_PREFIX)?;
+            Some((HostIntrinsic::from_host_marker(marker)?, args.as_slice()))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `op` is a pure 1-arg JS-identity host transfer (`RawToJs`, `RawFromJs`, `OpaqueToJs`,
+/// `OpaqueFromJs`, or non-converting `Erase` / `Read`) with no representation rewrite and non-ZST
+/// operand/result.
+fn pure_identity_host_transfer_src(cx: &JsCx<'_>, op: &Op) -> Option<ValueId> {
+    let (intrinsic, [src]) = host_intrinsic_of_op(cx, op)? else {
+        return None;
+    };
+    let src_ty = cx.ty_of(*src).ok()?;
+    if cx.table.is_zst(src_ty) {
+        return None;
+    }
+    let res_ty = match op.result {
+        Some(r) => {
+            let t = cx.ty_of(r).ok()?;
+            if cx.table.is_zst(t) {
+                return None;
+            }
+            Some(t)
+        }
+        None => None,
+    };
+    match intrinsic {
+        HostIntrinsic::RawToJs
+        | HostIntrinsic::RawFromJs
+        | HostIntrinsic::OpaqueToJs
+        | HostIntrinsic::OpaqueFromJs => {
+            (super::host_box::UnboxBoxMarker::from_op(op).is_none()).then_some(*src)
+        }
+        HostIntrinsic::Erase | HostIntrinsic::Read => {
+            if cx
+                .func
+                .values
+                .get(*src)
+                .is_some_and(|v| v.carrier == mires_jir_ssa::repr::Carrier::FmtKernel)
+                || option_param_info(cx, src_ty).is_some()
+                || crate::lower::bstr::reaches_str(cx.table, src_ty)
+            {
+                return None;
+            }
+            if intrinsic == HostIntrinsic::Read {
+                if let Some(rt) = res_ty {
+                    if crate::lower::bstr::reaches_str(cx.table, rt)
+                        || value::float_bits(cx.table, rt) == Some(32)
+                    {
+                        return None;
+                    }
+                }
+            }
+            Some(*src)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `entry` is proven non-reentrant with respect to `HostBox` (cannot invoke `box_mut`,
+/// `box_take`, `box_drop`, `box_replace`, or arbitrary user/host callbacks that could observe
+/// `cell.$b` or mutate/dispose `cell`).
+fn is_streamlined_box_ref_callee(cx: &JsCx<'_>, entry: &ItemEntry) -> bool {
+    if cx.plans.readonly_callees.is_some_and(|ro| {
+        ro.contains(entry.name.as_str())
+            || super::host_box::HostBoxStreamlineKey::SharedSafe.contains(ro, entry.name.as_str())
+            || super::host_box::HostBoxStreamlineKey::MutSafe.contains(ro, entry.name.as_str())
+    }) {
+        return true;
+    }
+    if cx
+        .plans
+        .repr
+        .rc_cell_ops
+        .and_then(|ops| ops.get(entry.name.as_str()))
+        .is_some_and(|inline| {
+            matches!(
+                inline.op,
+                StandardOperation::RefCellBorrow
+                    | StandardOperation::RefCellRefDeref
+                    | StandardOperation::RefCellBorrowMut
+                    | StandardOperation::RefCellRefMutDeref
+                    | StandardOperation::RefCellRefMutDerefMut
+                    | StandardOperation::RefCellReplace
+                    | StandardOperation::RefCellGetMut
+                    | StandardOperation::RefCellNew
+                    | StandardOperation::RefCellIntoInner
+                    | StandardOperation::RcDeref
+                    | StandardOperation::RcClone
+                    | StandardOperation::RcNew
+            )
+        })
+    {
+        return true;
+    }
+    entry.standard.is_some_and(|std_op| {
+        matches!(
+            std_op,
+            StandardOperation::VecLen
+                | StandardOperation::VecIsEmpty
+                | StandardOperation::VecCapacity
+                | StandardOperation::VecAsSlice
+                | StandardOperation::NativeVecAsSlice
+                | StandardOperation::NativeVecCapacity
+                | StandardOperation::StringLen
+                | StandardOperation::NativeStrLen
+                | StandardOperation::NativeStrCapacity
+                | StandardOperation::StringAsStr
+                | StandardOperation::NativeStrAsStr
+                | StandardOperation::StrLen
+                | StandardOperation::StrIsAscii
+                | StandardOperation::StrEq
+                | StandardOperation::StrCmp
+                | StandardOperation::StrPartialCmp
+                | StandardOperation::StrStartsWith
+                | StandardOperation::StrEndsWith
+                | StandardOperation::StrContains
+                | StandardOperation::BstrEq
+                | StandardOperation::BstrCmp
+                | StandardOperation::BstrStartsWith
+                | StandardOperation::BstrEndsWith
+                | StandardOperation::BstrContains
+                | StandardOperation::RcDeref
+                | StandardOperation::RcClone
+                | StandardOperation::RcNew
+                | StandardOperation::RcStrongCount
+                | StandardOperation::NativeRcDeref
+                | StandardOperation::NativeRcClone
+                | StandardOperation::NativeRcNew
+                | StandardOperation::NativeRcStrongCount
+                | StandardOperation::NativeRcWeakCount
+                | StandardOperation::RefCellBorrow
+                | StandardOperation::RefCellRefDeref
+                | StandardOperation::RefCellBorrowMut
+                | StandardOperation::RefCellRefMutDeref
+                | StandardOperation::RefCellRefMutDerefMut
+                | StandardOperation::RefCellReplace
+                | StandardOperation::RefCellGetMut
+                | StandardOperation::RefCellNew
+                | StandardOperation::RefCellIntoInner
+                | StandardOperation::BTreeMapLen
+                | StandardOperation::BTreeMapIsEmpty
+        )
+    })
+}
+
+/// Resolves the boxed pointee `T` for `HostIntrinsic::BoxRef(cell, closure)`.
+fn box_ref_inner_ty(
+    cx: &JsCx<'_>,
+    cell: ValueId,
+    entry: &ItemEntry,
+    is_closure: bool,
+) -> Option<TypeId> {
+    let cell_ty = cx.ty_of(cell).ok()?;
+    let unwrapped_cell_ty = match cx.table.get(cell_ty).map(|d| &d.kind) {
+        Some(TypeKind::Reference { pointee, .. }) => *pointee,
+        _ => cell_ty,
+    };
+    if let Some(TypeKind::Adt { args, .. }) = cx.table.get(unwrapped_cell_ty).map(|d| &d.kind) {
+        if let Some(&inner) = args.first() {
+            return Some(inner);
+        }
+    }
+    let user_end = entry
+        .arguments
+        .len()
+        .saturating_sub(usize::from(entry.caller_location));
+    let user_args = if is_closure {
+        entry.arguments.get(1..user_end)?
+    } else {
+        entry.arguments.get(..user_end)?
+    };
+    let ref_ty = if user_args.len() == 1 {
+        match value::kind(cx.table, cx.table.peeled(user_args[0])) {
+            Some(TypeKind::Tuple(elems)) if elems.len() == 1 => elems[0],
+            _ => user_args[0],
+        }
+    } else {
+        return None;
+    };
+    match value::kind(cx.table, cx.table.peeled(ref_ty))? {
+        TypeKind::Reference { pointee, .. } => Some(*pointee),
+        _ => None,
+    }
+}
+
+/// Streamlines `HostIntrinsic::BoxRef(cell, closure)` when the closure capture value has no
+/// observable drop (`needs_observable_drop_val` or known no-op drop glue) and the callee is
+/// proven non-reentrant/read-only (`readonly_callees`, read-only `rc_cell_ops`, or read-only
+/// `StandardOperation`). Emits the exact `cell.$b` validity check with `__rt.box_val(cell)` error
+/// fallback and zero `try/catch` or `$b++`/`$b--` borrow counter traffic.
+fn try_lower_streamlined_box_ref(
+    cx: &mut JsCx<'_>,
+    op: &Op,
+    args: &[ValueId],
+) -> Res<Option<super::call::Lowered>> {
+    let [cell, closure] = args else {
+        return Ok(None);
+    };
+    let closure_ty = cx.ty_of(*closure)?;
+    let closure_peeled = cx.table.peeled(closure_ty);
+    let (def, is_closure) = match value::kind(cx.table, closure_peeled) {
+        Some(TypeKind::Closure { def, .. }) => (*def, true),
+        Some(TypeKind::FnDef { def, .. }) => (*def, false),
+        _ => return Ok(None),
+    };
+    let item_id = ItemId {
+        definition: def,
+        instantiation: closure_peeled.0,
+    };
+    let Some(entry) = cx.plans.items.get(&item_id) else {
+        return Ok(None);
+    };
+    if !is_streamlined_box_ref_callee(cx, entry) {
+        return Ok(None);
+    }
+    if needs_observable_drop_val(cx, closure_ty, Some(*closure)) {
+        let noop_glue = cx
+            .plans
+            .drop_glue
+            .get(&closure_ty)
+            .or_else(|| cx.plans.drop_glue.get(&closure_peeled))
+            .is_some_and(|glue| is_known_noop_drop_glue(cx, glue));
+        if !noop_glue {
+            return Ok(None);
+        }
+    }
+    let Some(inner_ty) = box_ref_inner_ty(cx, *cell, entry, is_closure) else {
+        return Ok(None);
+    };
+    let cell_expr = cx.expr_of(*cell)?;
+    let parts = closure_thunk_parts(
+        cx,
+        Some(op),
+        *closure,
+        ClosureThunkOpts {
+            convert_params_in: false,
+            convert_result_out: false,
+            may_escape: false,
+            share_env_with_drop: false,
+            need_direct_call: true,
+        },
+    )?;
+    let Expr::Call(callee, mut call_args) = parts.call else {
+        return Ok(None);
+    };
+    let expected_args = if is_closure { 2 } else { 1 };
+    let valid_param = matches!(
+        call_args.last(),
+        Some(jsast::ArgOrElem::Value(Expr::Ident(name))) if name == "$a0"
+    );
+    if call_args.len() != expected_args || !valid_param {
+        return Ok(None);
+    }
+
+    let mut seq_steps: Vec<Expr> = Vec::new();
+    if let Some(setup_expr) = parts.setup {
+        seq_steps.push(setup_expr);
+    }
+    let c_expr = match cell_expr {
+        Expr::Ident(_) => cell_expr,
+        other => {
+            let c_tmp = cx.alloc_temp();
+            seq_steps.push(jsast::assign(jsast::AssignTarget::ident(&c_tmp), other));
+            jsast::id(c_tmp)
+        }
+    };
+    let borrow_prop = ptr::prop(c_expr.clone(), PtrProp::Buf);
+    let valid_cell = jsast::binary(
+        BinOp::And,
+        c_expr.clone(),
+        jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(jsast::UnOp::TypeOf, borrow_prop.clone()),
+                jsast::string("number"),
+            ),
+            jsast::binary(BinOp::Ge, borrow_prop, jsast::num(0.0)),
+        ),
+    );
+    let err_call = jsast::rt_call(ShimHelper::BoxVal.js_name(), vec![c_expr.clone()]);
+    let validated_ref = if cx.table.is_zst(inner_ty) {
+        jsast::cond(
+            valid_cell,
+            jsast::undefined(),
+            jsast::seq(vec![err_call, jsast::undefined()]),
+        )
+    } else if cx.table.is_indirect(inner_ty) {
+        jsast::cond(valid_cell, ptr::prop(c_expr, PtrProp::BoxVal), err_call)
+    } else {
+        jsast::cond(
+            valid_cell,
+            ptr::slot(c_expr, jsast::string(PtrProp::BoxVal.as_str())),
+            err_call,
+        )
+    };
+    if let Some(last) = call_args.last_mut() {
+        *last = jsast::ArgOrElem::Value(validated_ref);
+    }
+    let expr = super::ptr::sequenced_vec(seq_steps, Expr::Call(callee, call_args));
+    let is_inline = op.result.is_some_and(|r| cx.is_inline(r));
+    let is_zst_result = op.result.is_some_and(|r| cx.is_zst_value(r));
+    if is_zst_result {
+        let stmts = vec![jsast::expr_stmt(expr)];
+        return Ok(Some(if is_inline {
+            super::call::Lowered::Value(stmts, jsast::undefined())
+        } else {
+            super::call::Lowered::Done(stmts)
+        }));
+    }
+    Ok(Some(super::call::Lowered::value(expr)))
+}
+
+fn value_is_used_in_func(func: &mires_jir_ssa::repr::Func, target: ValueId) -> bool {
+    let mut used = false;
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            op.kind.for_each_use(|v| {
+                if v == target {
+                    used = true;
+                }
+            });
+            if used {
+                return true;
+            }
+        }
+        block.term.for_each_use(|v| {
+            if v == target {
+                used = true;
+            }
+        });
+        if used {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `target` is consumed exclusively by `OpKind::Discriminant` (following
+/// `Copy`/`Move`/`Cast(Subtype)` and ignoring no-op drops), never reading either `Ok` or `Err`
+/// payload, escaping, or taking references/pointers to the `Result`.
+fn result_used_only_for_discriminant(func: &mires_jir_ssa::repr::Func, target: ValueId) -> bool {
+    let mut stack = vec![target];
+    let mut seen = BTreeSet::from([target]);
+    let mut saw_discriminant = false;
+    while let Some(cur) = stack.pop() {
+        for block in &func.blocks {
+            let mut term_uses_cur = false;
+            block.term.for_each_use(|v| {
+                if v == cur {
+                    term_uses_cur = true;
+                }
+            });
+            if term_uses_cur {
+                return false;
+            }
+            for op in block.all_ops() {
+                let mut op_uses_cur = false;
+                op.kind.for_each_use(|v| {
+                    if v == cur {
+                        op_uses_cur = true;
+                    }
+                });
+                if !op_uses_cur {
+                    continue;
+                }
+                match &op.kind {
+                    OpKind::Copy(u)
+                    | OpKind::Move(u)
+                    | OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: u,
+                        ..
+                    } if *u == cur => {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        if seen.insert(res) {
+                            stack.push(res);
+                        }
+                    }
+                    OpKind::Drop {
+                        glue: mires_object::jir::semantic::DropGlue::None,
+                        ..
+                    } => {}
+                    OpKind::Discriminant(u) if *u == cur => {
+                        saw_discriminant = true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+    saw_discriminant
+}
+
+/// Canonical cache key for a pure constant enum object `{ TAG: ..., _0: void 0 }` hoisted into
+/// `hoisted_consts`, returning `None` if the expression is not a pure constant object literal.
+fn hoisted_try_const_key(expr: &Expr) -> Option<String> {
+    let Expr::Object(entries) = expr else {
+        return None;
+    };
+    let mut key = String::new();
+    for (k, v) in entries {
+        key.push_str(k.as_str());
+        key.push('=');
+        match v {
+            Expr::Str(s) => {
+                key.push_str("s:");
+                key.push_str(s);
+            }
+            Expr::Num(n) if n.is_finite() => {
+                key.push_str(&format!("n:{:016x}", n.to_bits()));
+            }
+            Expr::Bool(b) => {
+                key.push_str(if *b { "b:1" } else { "b:0" });
+            }
+            Expr::Null => key.push_str("null"),
+            Expr::Undefined => key.push_str("undef"),
+            _ => return None,
+        }
+        key.push(';');
+    }
+    Some(key)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum HostTryOkMode {
+    /// Store `body_expr`'s value as the `Ok` payload when `Ok` has a non-ZST payload field.
+    Value,
+    /// Evaluate `body_expr` for side effects only and produce `Ok(void 0)` (used for
+    /// `try_host(|| { setter(...); JsValue::undefined() })` inlined from `JsOp::Set`/`IndexSet`).
+    Void,
+}
+
+/// Emits a structured JS `try { ... } catch ($te) { ... }` matching `__rt.host_try(f, drop)`
+/// bit-for-bit without allocating a throwaway `() => ...` arrow or calling `__rt.host_try`.
+///
+/// Because `catch ($te)` only stores `Err($te)` and cannot throw, emitting `drop_stmt` right
+/// after the `TryCatch` preserves `__rt.host_try`'s `finally { drop(); }` behavior on both normal
+/// completion and caught throws. When `op.result` is unused, omits constructing the `Ok`/`Err`
+/// objects completely; when `op.result` is consumed solely by `OpKind::Discriminant` (e.g.
+/// `.is_ok()` / `.is_err()`) and both payloads are drop-free, hoists immutable `$ht$h...`
+/// sentinel objects so neither path allocates on the heap.
+fn emit_inline_host_try(
+    cx: &mut JsCx<'_>,
+    op: &Op,
+    setup: &mut Vec<jsast::Stmt>,
+    body_expr: Expr,
+    drop_stmt: Option<jsast::Stmt>,
+) -> Res<Option<super::call::Lowered>> {
+    emit_inline_host_try_with_mode(cx, op, setup, body_expr, drop_stmt, HostTryOkMode::Value)
+}
+
+fn emit_inline_host_try_with_mode(
+    cx: &mut JsCx<'_>,
+    op: &Op,
+    setup: &mut Vec<jsast::Stmt>,
+    body_expr: Expr,
+    drop_stmt: Option<jsast::Stmt>,
+    ok_mode: HostTryOkMode,
+) -> Res<Option<super::call::Lowered>> {
+    let result_unused = match op.result {
+        None => true,
+        Some(r) => {
+            !cx.is_inline(r) && cx.name_of(r).is_none() && !value_is_used_in_func(cx.func, r)
+        }
+    };
+    if result_unused {
+        let mut stmts = std::mem::take(setup);
+        stmts.push(jsast::Stmt::TryCatch {
+            body: vec![jsast::expr_stmt(body_expr)],
+            binding: "$te".to_owned(),
+            handler: Vec::new(),
+        });
+        if let Some(drop_stmt) = drop_stmt {
+            stmts.push(drop_stmt);
+        }
+        return Ok(Some(super::call::Lowered::Done(stmts)));
+    }
+    let Some(result) = op.result else {
+        return Ok(None);
+    };
+    let result_ty = cx.ty_of(result)?;
+    let peeled = cx.table.peeled(result_ty);
+    let Some(repr) = cx.table.enum_repr(peeled) else {
+        return Ok(None);
+    };
+    let variants = cx.table.variants(peeled);
+    let variant_index = |name: &str| -> Option<u32> {
+        variants
+            .iter()
+            .position(|variant| value::variant_name(cx.interns, variant) == name)
+            .map(|idx| idx as u32)
+    };
+    let (Some(ok_idx), Some(err_idx)) = (variant_index("Ok"), variant_index("Err")) else {
+        return Ok(None);
+    };
+    let is_niche = repr.is_null_or_sentinel_niche();
+    let is_fieldless_repr = matches!(
+        repr,
+        EnumRepr::Wire(WireEnumRepr::Number { .. } | WireEnumRepr::Tag { fieldless: true })
+            | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true })
+    );
+    let field_key_of =
+        |interns: &Interns, field: &mires_object::jir::types::FieldDescriptor| -> Res<String> {
+            Ok(match field.key {
+                FieldKey::Name(id) => interns
+                    .str(id)
+                    .ok_or_else(|| {
+                        decline(
+                            OpClass::Host,
+                            "Result payload field name is not in the intern table",
+                        )
+                    })?
+                    .to_owned(),
+                FieldKey::Index(idx) => format!("_{idx}"),
+                FieldKey::Transparent => "_0".to_owned(),
+            })
+        };
+
+    let payloads_drop_free = variants[ok_idx as usize]
+        .fields
+        .iter()
+        .chain(variants[err_idx as usize].fields.iter())
+        .all(|f| cx.table.get(f.ty).is_some_and(|d| !d.layout.needs_drop()));
+    if cx.opts.is_optimized()
+        && !cx.plans.items.is_empty()
+        && !is_niche
+        && !is_fieldless_repr
+        && payloads_drop_free
+        && result_used_only_for_discriminant(cx.func, result)
+    {
+        let undef_fields = |cx: &JsCx<'_>, idx: u32| -> Res<Vec<(String, Expr)>> {
+            match variants[idx as usize].fields.first() {
+                Some(field) if !matches!(field.key, FieldKey::Transparent) => {
+                    Ok(vec![(field_key_of(cx.interns, field)?, jsast::undefined())])
+                }
+                _ => Ok(Vec::new()),
+            }
+        };
+        let ok_const_fields = undef_fields(cx, ok_idx)?;
+        let err_const_fields = undef_fields(cx, err_idx)?;
+        if let (Some(ok_const), Some(err_const)) = (
+            value::enum_value(cx.table, cx.interns, peeled, ok_idx, ok_const_fields),
+            value::enum_value(cx.table, cx.interns, peeled, err_idx, err_const_fields),
+        ) {
+            if let (Some(ok_key), Some(err_key)) = (
+                hoisted_try_const_key(&ok_const),
+                hoisted_try_const_key(&err_const),
+            ) {
+                let ok_name = super::constant::hoisted_name("$ht", &ok_key);
+                let err_name = super::constant::hoisted_name("$ht", &err_key);
+                cx.state
+                    .hoisted_consts
+                    .entry(mires_object::item::JsName::new(ok_name.clone()))
+                    .or_insert(ok_const);
+                cx.state
+                    .hoisted_consts
+                    .entry(mires_object::item::JsName::new(err_name.clone()))
+                    .or_insert(err_const);
+                let res_tmp = cx.alloc_temp();
+                let mut stmts = std::mem::take(setup);
+                stmts.push(jsast::Stmt::TryCatch {
+                    body: vec![
+                        jsast::expr_stmt(body_expr),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident(&res_tmp),
+                            jsast::id(ok_name),
+                        ),
+                    ],
+                    binding: "$te".to_owned(),
+                    handler: vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident(&res_tmp),
+                        jsast::id(err_name),
+                    )],
+                });
+                if let Some(drop_stmt) = drop_stmt {
+                    stmts.push(drop_stmt);
+                }
+                return Ok(Some(super::call::Lowered::Value(stmts, jsast::id(res_tmp))));
+            }
+        }
+    }
+
+    let catch_binding = "$te".to_owned();
+    let err_fields = match variants[err_idx as usize].fields.first() {
+        Some(field) if !matches!(field.key, FieldKey::Transparent) || is_niche => {
+            let key = field_key_of(cx.interns, field)?;
+            let payload = if cx.table.is_zst(field.ty) {
+                jsast::undefined()
+            } else {
+                jsast::id(catch_binding.clone())
+            };
+            vec![(key, payload)]
+        }
+        _ => Vec::new(),
+    };
+    let Some(err_val) = value::enum_value(cx.table, cx.interns, peeled, err_idx, err_fields) else {
+        return Ok(None);
+    };
+
+    let ok_field = variants[ok_idx as usize].fields.first();
+    let ok_takes_value = ok_mode == HostTryOkMode::Value
+        && ok_field.is_some_and(|field| {
+            !is_fieldless_repr
+                && !cx.table.is_zst(field.ty)
+                && (!matches!(field.key, FieldKey::Transparent) || is_niche)
+        });
+    let res_tmp = cx.alloc_temp();
+    let try_body = if ok_takes_value {
+        let field = ok_field.expect("checked is_some");
+        let ok_key = field_key_of(cx.interns, field)?;
+        let Some(ok_val) = value::enum_value(
+            cx.table,
+            cx.interns,
+            peeled,
+            ok_idx,
+            vec![(ok_key, body_expr)],
+        ) else {
+            return Ok(None);
+        };
+        vec![jsast::assign_stmt(
+            jsast::AssignTarget::ident(&res_tmp),
+            ok_val,
+        )]
+    } else {
+        let ok_fields = match ok_field {
+            Some(field) if !matches!(field.key, FieldKey::Transparent) || is_niche => {
+                vec![(field_key_of(cx.interns, field)?, jsast::undefined())]
+            }
+            _ => Vec::new(),
+        };
+        let Some(ok_val) = value::enum_value(cx.table, cx.interns, peeled, ok_idx, ok_fields)
+        else {
+            return Ok(None);
+        };
+        vec![
+            jsast::expr_stmt(body_expr),
+            jsast::assign_stmt(jsast::AssignTarget::ident(&res_tmp), ok_val),
+        ]
+    };
+    let mut stmts = std::mem::take(setup);
+    stmts.push(jsast::Stmt::TryCatch {
+        body: try_body,
+        binding: catch_binding,
+        handler: vec![jsast::assign_stmt(
+            jsast::AssignTarget::ident(&res_tmp),
+            err_val,
+        )],
+    });
+    if let Some(drop_stmt) = drop_stmt {
+        stmts.push(drop_stmt);
+    }
+    Ok(Some(super::call::Lowered::Value(stmts, jsast::id(res_tmp))))
+}
+
+/// Inlines `HostIntrinsic::Try` (`mires::try_host`) into structured JS `try { ... } catch ($te)`
+/// when the closure/fn-item callee is a known 0-arity direct target, eliminating the outer
+/// `() => ...` arrow allocation and `__rt.host_try` wrapper call.
+fn try_lower_host_try(
+    cx: &mut JsCx<'_>,
+    op: &Op,
+    args: &[ValueId],
+) -> Res<Option<super::call::Lowered>> {
+    let [closure] = args else {
+        return Ok(None);
+    };
+    let closure_ty = cx.ty_of(*closure)?;
+    let (_, arity, _, _, _) = closure_item(cx, closure_ty, true, true)?;
+    if arity != 0 {
+        return Ok(None);
+    }
+    let glue = glue_of_val(cx, closure_ty, Some(*closure))?;
+    let has_drop = glue.is_some();
+    let parts = closure_thunk_parts(
+        cx,
+        Some(op),
+        *closure,
+        ClosureThunkOpts {
+            convert_params_in: true,
+            convert_result_out: true,
+            may_escape: false,
+            share_env_with_drop: has_drop,
+            need_direct_call: true,
+        },
+    )?;
+    let mut setup: Vec<jsast::Stmt> = parts.setup.into_iter().map(jsast::expr_stmt).collect();
+    let drop_stmt = match glue {
+        Some(glue_name) => {
+            let target = match parts.environment {
+                Some(expr) => expr,
+                None => cx.expr_of(*closure)?,
+            };
+            Some(jsast::expr_stmt(jsast::call(
+                jsast::id(glue_name),
+                vec![target],
+            )))
+        }
+        None => None,
+    };
+    emit_inline_host_try(cx, op, &mut setup, parts.call, drop_stmt)
+}
+
+/// Lowers a host call, returning direct inline statements for `BoxRef`/`BoxMut`/`Try`/fallible
+/// `#[js_extern]` (including single-use inlined calls, whose prelude is emitted at definition site
+/// and result cached) and direct throwing statements (`Lowered::Done`) for non-inlined
+/// `BadRead`/`Throw`/`NoMemo`.
 pub fn lower_call_lowered(cx: &mut JsCx<'_>, op: &Op) -> Res<super::call::Lowered> {
     let OpKind::Call { args, .. } = &op.kind else {
         return Err(decline(OpClass::Host, "not a call"));
     };
+    if is_identity_marshal_from_js_call(cx, op) {
+        return Ok(super::call::Lowered::value(cx.expr_of(args[0])?));
+    }
+    if cx.opts.is_optimized() {
+        match family(cx, op) {
+            Some(Family::Host(HostIntrinsic::BoxRef)) => {
+                if let Some(streamlined) = try_lower_streamlined_box_ref(cx, op, args)? {
+                    return Ok(streamlined);
+                }
+                return super::host_box::lower_borrow_stmt(
+                    cx,
+                    op,
+                    super::host_box::BoxBorrowKind::Shared,
+                    args,
+                );
+            }
+            Some(Family::Host(HostIntrinsic::BoxMut)) => {
+                return super::host_box::lower_borrow_stmt(
+                    cx,
+                    op,
+                    super::host_box::BoxBorrowKind::Mutable,
+                    args,
+                );
+            }
+            Some(Family::Host(HostIntrinsic::Try)) => {
+                if let Some(inlined) = try_lower_host_try(cx, op, args)? {
+                    return Ok(inlined);
+                }
+            }
+            Some(Family::Extern(bytes)) => {
+                return js_extern_lowered(cx, op, bytes, args);
+            }
+            _ => {}
+        }
+    }
     if !op.result.is_some_and(|r| cx.is_inline(r)) {
         match family(cx, op) {
             Some(Family::Host(HostIntrinsic::BadRead)) => {
@@ -164,10 +995,11 @@ pub fn lower_call_lowered(cx: &mut JsCx<'_>, op: &Op) -> Res<super::call::Lowere
                         format!("`{}` takes at most two arguments", HostIntrinsic::BadRead),
                     ));
                 }
+                let mut seen_cse = BTreeSet::new();
                 let mut call_args = Vec::with_capacity(args.len());
                 for &arg in args {
                     let expr = cx.expr_of(arg)?;
-                    call_args.push(host_argument(cx, arg, expr)?);
+                    call_args.push(host_argument_with_cse(cx, op, arg, expr, &mut seen_cse)?);
                 }
                 return Ok(super::call::Lowered::Done(vec![jsast::throw(
                     jsast::rt_call(ShimHelper::HostBadRead.js_name(), call_args),
@@ -190,7 +1022,8 @@ pub fn lower_call_lowered(cx: &mut JsCx<'_>, op: &Op) -> Res<super::call::Lowere
                     ));
                 };
                 let expr = cx.expr_of(*arg)?;
-                let val = host_argument(cx, *arg, expr)?;
+                let mut seen_cse = BTreeSet::new();
+                let val = host_argument_with_cse(cx, op, *arg, expr, &mut seen_cse)?;
                 return Ok(super::call::Lowered::Done(vec![jsast::throw(val)]));
             }
             _ => {}
@@ -206,6 +1039,9 @@ pub fn lower_call(cx: &mut JsCx<'_>, op: &Op) -> Res<Expr> {
     let OpKind::Call { args, .. } = &op.kind else {
         return Err(decline(OpClass::Host, "not a call"));
     };
+    if is_identity_marshal_from_js_call(cx, op) {
+        return cx.expr_of(args[0]);
+    }
     let Some(family) = family(cx, op) else {
         return Err(decline(
             OpClass::Host,
@@ -533,11 +1369,12 @@ pub fn lower_host(cx: &mut JsCx<'_>, op: &Op) -> Res<Expr> {
 
 /// Lowers `HostIntrinsic::Invoke` marker calls, folding `undefined`-receiver calls with empty or
 /// small fixed-arity (`0..=4`) argument slices directly to `callee(a0, ...)` without `Reflect.apply`.
-fn lower_invoke_marker(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+fn lower_invoke_marker(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
+    let mut seen_cse = BTreeSet::new();
     let callee_raw = cx.expr_of(args[0])?;
-    let callee = host_argument(cx, args[0], callee_raw)?;
+    let callee = host_argument_with_cse(cx, op, args[0], callee_raw, &mut seen_cse)?;
     let receiver_raw = cx.expr_of(args[1])?;
-    let receiver = host_argument(cx, args[1], receiver_raw)?;
+    let receiver = host_argument_with_cse(cx, op, args[1], receiver_raw, &mut seen_cse)?;
     if is_provably_undefined_host_val(cx, args[1], &receiver) {
         if is_pure_empty_slice_val(cx, args[2]) {
             return Ok(direct_invoke_expr(callee, Vec::new()));
@@ -612,10 +1449,11 @@ fn host_marker(
 
     let wrong = |what: &str| Err(decline(OpClass::Host, format!("`{intrinsic}` {what}")));
     let values = |cx: &mut JsCx<'_>| -> Res<Vec<Expr>> {
+        let mut seen_cse = BTreeSet::new();
         args.iter()
             .map(|arg| {
                 let expr = cx.expr_of(*arg)?;
-                host_argument(cx, *arg, expr)
+                host_argument_with_cse(cx, op, *arg, expr, &mut seen_cse)
             })
             .collect()
     };
@@ -628,13 +1466,22 @@ fn host_marker(
         | HostIntrinsic::Callback2
         | HostIntrinsic::Callback3
         | HostIntrinsic::Callback4 => {
-            let [closure] = args else {
-                return wrong("takes one closure");
+            let (closure, prev) = match args {
+                [closure] => (*closure, None),
+                [closure, prev] => (*closure, Some(*prev)),
+                _ => return wrong("takes one closure and optional previous stabilized callback"),
             };
-            let (setup, arrow, drop) = closure_thunk_and_drop_for_op(cx, Some(op), *closure, true)?;
+            let (setup, arrow, drop) = closure_thunk_and_drop_for_op(cx, Some(op), closure, true)?;
             let value = match drop {
                 Some(drop_fn) => super::shim_call(ShimHelper::CbFn, vec![arrow, drop_fn]),
                 None => arrow,
+            };
+            let value = match prev {
+                Some(prev_val) => {
+                    let prev_expr = cx.expr_of(prev_val)?;
+                    super::shim_call(ShimHelper::CbReplace, vec![value, prev_expr])
+                }
+                None => value,
             };
             return Ok(super::ptr::sequenced(setup, value));
         }
@@ -675,11 +1522,34 @@ fn host_marker(
             let [closure, scope] = args else {
                 return wrong("takes a closure and a scope closure");
             };
-            let (setup_f, f_arrow, _) = closure_thunk_for_op(cx, Some(op), *closure)?;
+            // `cb_scoped*` runs synchronously and revokes `wrapped` in `finally` before returning,
+            // so neither `closure` nor `scope` can execute on a subsequent loop iteration.
+            let (setup_f, f_arrow, _) = closure_thunk_with_opts(
+                cx,
+                Some(op),
+                *closure,
+                ClosureThunkOpts {
+                    convert_params_in: true,
+                    convert_result_out: true,
+                    may_escape: false,
+                    share_env_with_drop: false,
+                    need_direct_call: false,
+                },
+            )?;
             // `scope` receives the wrapped JS callback and returns `Out` straight back to Rust
             // (`return scope(wrapped)`), so its result never crosses the JS host boundary.
-            let (setup_scope, scope_arrow, _) =
-                closure_thunk_with_for_op(cx, Some(op), *scope, false, false)?;
+            let (setup_scope, scope_arrow, _) = closure_thunk_with_opts(
+                cx,
+                Some(op),
+                *scope,
+                ClosureThunkOpts {
+                    convert_params_in: false,
+                    convert_result_out: false,
+                    may_escape: false,
+                    share_env_with_drop: false,
+                    need_direct_call: false,
+                },
+            )?;
             let rt_helper = match intrinsic {
                 HostIntrinsic::CallbackScoped => ShimHelper::CbScoped,
                 HostIntrinsic::CallbackScopedMut => ShimHelper::CbScopedMut,
@@ -726,12 +1596,12 @@ fn host_marker(
             }
             return Ok(jsast::undefined());
         }
-        HostIntrinsic::ObjLit => return lower_obj_lit(cx, args),
-        HostIntrinsic::ArrLit => return lower_arr_lit(cx, args),
-        HostIntrinsic::SlotGet => return lower_slot_get(cx, args),
-        HostIntrinsic::SlotSet => return lower_slot_set(cx, args),
-        HostIntrinsic::PropGet => return lower_prop_get(cx, args),
-        HostIntrinsic::PropSet => return lower_prop_set(cx, args),
+        HostIntrinsic::ObjLit => return lower_obj_lit(cx, op, args),
+        HostIntrinsic::ArrLit => return lower_arr_lit(cx, op, args),
+        HostIntrinsic::SlotGet => return lower_slot_get(cx, op, args),
+        HostIntrinsic::SlotSet => return lower_slot_set(cx, op, args),
+        HostIntrinsic::PropGet => return lower_prop_get(cx, op, args),
+        HostIntrinsic::PropSet => return lower_prop_set(cx, op, args),
         HostIntrinsic::VecArr => {
             let [vec_id] = args else {
                 return wrong("takes one Vec argument");
@@ -744,16 +1614,35 @@ fn host_marker(
         _ => {}
     }
 
-    if cx.opts.is_optimized()
-        && intrinsic == HostIntrinsic::IsNull
-        && args.len() == 1
-        && is_dominated_host_object(cx, op, args[0])
-    {
-        return Ok(jsast::boolean(false));
+    if cx.opts.is_optimized() && args.len() == 1 {
+        match intrinsic {
+            HostIntrinsic::IsString => {
+                if let Some(known) = dominated_host_string_state(cx, op, args[0]) {
+                    return Ok(jsast::boolean(known));
+                }
+            }
+            HostIntrinsic::IsNull | HostIntrinsic::IsUndefined => {
+                if is_dominated_host_object(cx, op, args[0])
+                    || dominated_host_string_state(cx, op, args[0]) == Some(true)
+                {
+                    return Ok(jsast::boolean(false));
+                }
+            }
+            HostIntrinsic::IsObject
+            | HostIntrinsic::IsBoolean
+            | HostIntrinsic::IsNumber
+            | HostIntrinsic::IsBigInt
+            | HostIntrinsic::IsFunction
+                if dominated_host_string_state(cx, op, args[0]) == Some(true) =>
+            {
+                return Ok(jsast::boolean(false));
+            }
+            _ => {}
+        }
     }
 
     if intrinsic == HostIntrinsic::Invoke && args.len() == 3 {
-        return lower_invoke_marker(cx, args);
+        return lower_invoke_marker(cx, op, args);
     }
 
     let values = values(cx)?;
@@ -788,7 +1677,10 @@ fn host_marker(
             let Some(result) = op.result else {
                 return Ok(value);
             };
-            boundary_value(cx, cx.ty_of(result)?, value)
+            let guarantee = args
+                .first()
+                .map_or(StrGuarantee::None, |&src| value_str_guarantee(cx, src));
+            boundary_value_with_guarantee(cx, cx.ty_of(result)?, value, guarantee)
         }
         HostIntrinsic::Throw => Ok(throw_expr(one()?)),
         other => Err(decline(
@@ -807,14 +1699,1005 @@ fn throw_expr(value: Expr) -> Expr {
     )
 }
 
+/// Returns `true` iff `op` is a 2-arg `Object.assign(target, src)` extern call.
+fn is_object_assign_2arg(cx: &JsCx<'_>, op: &Op) -> Option<(ValueId, ValueId)> {
+    let OpKind::Call { args, .. } = &op.kind else {
+        return None;
+    };
+    let [target, src] = args.as_slice() else {
+        return None;
+    };
+    let Family::Extern(bytes) = family(cx, op)? else {
+        return None;
+    };
+    let text = std::str::from_utf8(bytes).ok()?;
+    let descriptor = Descriptor::decode(text).ok()?;
+    if descriptor.acts_on_argument() || descriptor.is_variadic() {
+        return None;
+    }
+    if !matches!(descriptor.op, JsOp::Call { .. }) {
+        return None;
+    }
+    let Expr::Ident(root) = js_binding(&descriptor) else {
+        return None;
+    };
+    let segments = descriptor.segments();
+    let steps = segments.get(1..).unwrap_or_default();
+    if root == "Object" && steps == ["assign"] {
+        Some((*target, *src))
+    } else {
+        None
+    }
+}
+
+/// If `op` is a pure transparent single-non-ZST-field wrapper / copy / move / same-peeled
+/// transmute alias hop whose JS runtime value is strictly identical to its single non-ZST input
+/// (never crossing a transparent union), returns `Some(input_v)`.
+fn transparent_obj_alias_src_strict(cx: &JsCx<'_>, op: &Op) -> Option<ValueId> {
+    match &op.kind {
+        OpKind::Copy(s)
+        | OpKind::Move(s)
+        | OpKind::Cast {
+            kind: CastKind::Subtype,
+            v: s,
+            ..
+        } => Some(*s),
+        OpKind::Cast {
+            kind: CastKind::Transmute,
+            v: s,
+            from,
+            to,
+        } if cx.table.peeled(*from) == cx.table.peeled(*to)
+            && !cx.table.crosses_transparent_union(*from)
+            && !cx.table.crosses_transparent_union(*to) =>
+        {
+            Some(*s)
+        }
+        OpKind::Aggregate {
+            ty,
+            variant: 0,
+            active_field: None,
+            fields,
+        } if !cx.table.crosses_transparent_union(*ty) => {
+            let tf = cx.table.transparent_field(*ty)?;
+            let inner_idx = tf.field.as_usize();
+            let inner_v = *fields.get(inner_idx)?;
+            let siblings_zst = fields
+                .iter()
+                .enumerate()
+                .all(|(i, &fv)| i == inner_idx || cx.ty_of(fv).is_ok_and(|t| cx.table.is_zst(t)));
+            siblings_zst.then_some(inner_v)
+        }
+        OpKind::Field {
+            base,
+            variant: None,
+            field,
+        } => {
+            let bty = cx.ty_of(*base).ok()?;
+            (!cx.table.crosses_transparent_union(bty)
+                && cx
+                    .table
+                    .transparent_field(bty)
+                    .is_some_and(|tf| tf.field.as_u32() == *field))
+            .then_some(*base)
+        }
+        OpKind::Deref(ptr) => {
+            if let Some(OpKind::BorrowView {
+                root: mires_jir_ssa::repr::Root::Value(v),
+                path,
+                mutable: false,
+            }) = cx.def_of(*ptr).map(|d| &d.kind)
+            {
+                if path.is_empty() {
+                    return Some(*v);
+                }
+            }
+            None
+        }
+        OpKind::Call { .. } | OpKind::Host { .. } => pure_identity_host_transfer_src(cx, op),
+        _ => None,
+    }
+}
+
+/// Peels `Copy`/`Move`/`Cast(Subtype)` and transparent single-non-ZST-field wrapper `Aggregate`/
+/// `Field`/`Transmute` hops (such as `RestProps` <-> `JsObject` <-> `JsValue` <-> `HostHandle`)
+/// back to the canonical root SSA value.
+fn canonical_transparent_obj_root(cx: &JsCx<'_>, mut v: ValueId) -> ValueId {
+    for _ in 0..16 {
+        let Some(def) = cx.def_of(v) else {
+            break;
+        };
+        let Some(src) = transparent_obj_alias_src_strict(cx, def) else {
+            break;
+        };
+        if src == v {
+            break;
+        }
+        v = src;
+    }
+    v
+}
+
+/// Returns `true` iff `op` is guaranteed not to throw and not to observe or mutate `target`.
+fn is_pure_non_throwing_between_assign(
+    cx: &JsCx<'_>,
+    op: &Op,
+    target_aliases: &BTreeSet<ValueId>,
+    src_aliases: &BTreeSet<ValueId>,
+) -> bool {
+    let mut touches_target = false;
+    op.kind.for_each_use(|u| {
+        if target_aliases.contains(&u) {
+            touches_target = true;
+        }
+    });
+    if touches_target {
+        return transparent_obj_alias_src_strict(cx, op).is_some()
+            || matches!(
+                &op.kind,
+                OpKind::Drop {
+                    glue: mires_object::jir::semantic::DropGlue::None,
+                    ..
+                }
+            );
+    }
+    match &op.kind {
+        OpKind::Copy(_)
+        | OpKind::Move(_)
+        | OpKind::Const(_)
+        | OpKind::Aggregate { .. }
+        | OpKind::BorrowView { .. }
+        | OpKind::Field { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::CellLoad(_)
+        | OpKind::Cast {
+            kind: CastKind::Subtype,
+            ..
+        }
+        | OpKind::Drop {
+            glue: mires_object::jir::semantic::DropGlue::None,
+            ..
+        } => true,
+        OpKind::Unary {
+            op:
+                mires_object::jir::semantic::UnaryOp::Not
+                | mires_object::jir::semantic::UnaryOp::PtrMetadata,
+            ..
+        } => true,
+        OpKind::Binary {
+            op:
+                mires_object::jir::semantic::BinaryOp::Eq
+                | mires_object::jir::semantic::BinaryOp::Ne
+                | mires_object::jir::semantic::BinaryOp::Lt
+                | mires_object::jir::semantic::BinaryOp::Le
+                | mires_object::jir::semantic::BinaryOp::Gt
+                | mires_object::jir::semantic::BinaryOp::Ge
+                | mires_object::jir::semantic::BinaryOp::BitAnd
+                | mires_object::jir::semantic::BinaryOp::BitOr
+                | mires_object::jir::semantic::BinaryOp::BitXor,
+            ..
+        } => true,
+        OpKind::Cast {
+            kind: CastKind::Transmute,
+            from,
+            to,
+            ..
+        } => cx.table.peeled(*from) == cx.table.peeled(*to),
+        OpKind::Deref(ptr) => cx.ty_of(*ptr).ok().is_some_and(|t| {
+            matches!(
+                cx.table.get(cx.table.peeled(t)).map(|d| &d.kind),
+                Some(TypeKind::Reference { mutable: false, .. })
+            )
+        }),
+        OpKind::Host { .. } => pure_identity_host_transfer_src(cx, op).is_some(),
+        OpKind::Call { args, semantic, .. } => {
+            if pure_identity_host_transfer_src(cx, op).is_some() {
+                return true;
+            }
+            match family(cx, op) {
+                Some(Family::Host(
+                    HostIntrinsic::Undefined
+                    | HostIntrinsic::Null
+                    | HostIntrinsic::Erase
+                    | HostIntrinsic::IsNull
+                    | HostIntrinsic::IsUndefined
+                    | HostIntrinsic::IsBoolean
+                    | HostIntrinsic::IsNumber
+                    | HostIntrinsic::IsString
+                    | HostIntrinsic::IsObject
+                    | HostIntrinsic::IsFunction
+                    | HostIntrinsic::Truthy
+                    | HostIntrinsic::StrictEq
+                    | HostIntrinsic::Callback0
+                    | HostIntrinsic::Callback1
+                    | HostIntrinsic::Callback2
+                    | HostIntrinsic::Callback3
+                    | HostIntrinsic::Callback4
+                    | HostIntrinsic::CallbackOnce
+                    | HostIntrinsic::CallbackDisposable,
+                )) => true,
+                Some(Family::Host(HostIntrinsic::PropSet)) => {
+                    args.first().is_some_and(|a| src_aliases.contains(a))
+                }
+                None => matches!(
+                    semantic,
+                    CallSemantic::Standard(
+                        StandardOperation::NativeStrAsStr
+                            | StandardOperation::StringAsStr
+                            | StandardOperation::StrLen
+                            | StandardOperation::NativeStrLen
+                            | StandardOperation::StringLen
+                            | StandardOperation::VecLen
+                            | StandardOperation::VecIsEmpty
+                            | StandardOperation::VecAsSlice
+                            | StandardOperation::NativeVecAsSlice
+                    )
+                ),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Checks whether `src_root` is a dead temporary `HostIntrinsic::ObjLit` whose sole uses in the
+/// entire function are static non-`"__proto__"` `PropSet` writes merged into a fresh unescaped
+/// dominating `ObjLit` via `Object.assign(target, src)`.
+struct DeadTempSrcAudit {
+    obj_bb: mires_jir_ssa::repr::RBlockId,
+    obj_oi: usize,
+    assign_bb: mires_jir_ssa::repr::RBlockId,
+    assign_oi: usize,
+    target_v: ValueId,
+    src_aliases: BTreeSet<ValueId>,
+    prop_sets: Vec<(mires_jir_ssa::repr::RBlockId, usize)>,
+    region_blocks: BTreeSet<mires_jir_ssa::repr::RBlockId>,
+    obj_pair_count: usize,
+}
+
+/// Collects the single-entry, single-exit acyclic DAG region from `obj_bb` to `assign_bb`
+/// (inclusive). Fails closed (`None`) if any path starting from `obj_bb` can exit, unwind
+/// (`Invoke`), or loop before reaching `assign_bb`, or if any external/backedge enters a block
+/// inside the region.
+fn collect_acyclic_dag_region(
+    func: &mires_jir_ssa::repr::Func,
+    cfg: &crate::opt::cfg::Cfg,
+    obj_bb: mires_jir_ssa::repr::RBlockId,
+    assign_bb: mires_jir_ssa::repr::RBlockId,
+) -> Option<BTreeSet<mires_jir_ssa::repr::RBlockId>> {
+    if obj_bb == assign_bb {
+        return Some(BTreeSet::from([obj_bb]));
+    }
+    if !cfg.doms.dominates(obj_bb, assign_bb) {
+        return None;
+    }
+    // Iterative 3-color DFS from `obj_bb` stopping at `assign_bb`:
+    // 0 = unvisited, 1 = on stack (gray), 2 = finished (black).
+    let n = func.blocks.len();
+    let mut color = vec![0u8; n];
+    let mut region = BTreeSet::new();
+    let mut stack: Vec<(mires_jir_ssa::repr::RBlockId, usize)> = Vec::new();
+    color[obj_bb.0 as usize] = 1;
+    region.insert(obj_bb);
+    stack.push((obj_bb, 0));
+
+    while let Some((cur, idx)) = stack.last_mut() {
+        let b = *cur;
+        if b == assign_bb {
+            color[b.0 as usize] = 2;
+            stack.pop();
+            continue;
+        }
+        let term = &func.blocks[b].term;
+        if !matches!(
+            term,
+            mires_jir_ssa::repr::RTerm::Goto(_) | mires_jir_ssa::repr::RTerm::Switch { .. }
+        ) {
+            return None;
+        }
+        let succs = term.successors();
+        if succs.is_empty() {
+            return None;
+        }
+        if *idx < succs.len() {
+            let next = succs[*idx];
+            *idx += 1;
+            match color[next.0 as usize] {
+                0 => {
+                    color[next.0 as usize] = 1;
+                    region.insert(next);
+                    stack.push((next, 0));
+                }
+                1 => return None, // Cycle inside the region.
+                _ => {}
+            }
+        } else {
+            color[b.0 as usize] = 2;
+            stack.pop();
+        }
+    }
+
+    if !region.contains(&assign_bb) {
+        return None;
+    }
+    for &b in &region {
+        if b == obj_bb {
+            continue;
+        }
+        if !cfg.doms.dominates(obj_bb, b) {
+            return None;
+        }
+        if cfg.preds[b]
+            .iter()
+            .any(|p| *p == assign_bb || !region.contains(p))
+        {
+            return None;
+        }
+    }
+    Some(region)
+}
+
+/// Collects blocks in `region_blocks` strictly reachable forward (stopping at `assign_bb`) from
+/// any block that contains a forwarded write (`write_blocks`). Every op in a returned block executes
+/// after at least one forwarded write on some path.
+fn collect_post_write_blocks(
+    func: &mires_jir_ssa::repr::Func,
+    region_blocks: &BTreeSet<mires_jir_ssa::repr::RBlockId>,
+    write_blocks: &BTreeSet<mires_jir_ssa::repr::RBlockId>,
+    assign_bb: mires_jir_ssa::repr::RBlockId,
+) -> BTreeSet<mires_jir_ssa::repr::RBlockId> {
+    let mut post_write = BTreeSet::new();
+    let mut work: Vec<mires_jir_ssa::repr::RBlockId> = write_blocks.iter().copied().collect();
+    while let Some(b) = work.pop() {
+        if b == assign_bb {
+            continue;
+        }
+        for succ in func.blocks[b].term.successors() {
+            if region_blocks.contains(&succ) && post_write.insert(succ) {
+                work.push(succ);
+            }
+        }
+    }
+    post_write
+}
+
+/// Phase 1 of dead-temp `Object.assign(target, src)` forwarding: verifies `src_root` is a
+/// static-key, non-`"__proto__"`, distinct-key `ObjLit` whose sole uses in the entire function
+/// (modulo pure transparent wrapper aliases such as `RestProps` / `JsObject` / `JsValue`) are
+/// static non-`"__proto__"` `PropSet`s inside a single-entry, single-exit acyclic DAG region
+/// between `obj_bb` and `assign_bb`, followed by one `Object.assign(target, src)` in `assign_bb`.
+fn audit_dead_temp_assign_src(cx: &JsCx<'_>, src_root: ValueId) -> Option<DeadTempSrcAudit> {
+    let def = cx.def_of(src_root)?;
+    let OpKind::Call { args: obj_args, .. } = &def.kind else {
+        return None;
+    };
+    if !matches!(family(cx, def), Some(Family::Host(HostIntrinsic::ObjLit)))
+        || !obj_args.len().is_multiple_of(2)
+    {
+        return None;
+    }
+    let mut seen_keys = BTreeSet::new();
+    let (obj_pairs, _) = obj_args.as_chunks::<2>();
+    for &[key_id, _] in obj_pairs {
+        let static_key = super::module_ops::const_str_arg(cx, key_id)?;
+        if static_key == "__proto__" || !seen_keys.insert(static_key) {
+            return None;
+        }
+    }
+
+    let (obj_bb, obj_oi) = cx.func.blocks.iter_enumerated().find_map(|(b, blk)| {
+        blk.plain_ops
+            .iter()
+            .position(|o| o.result == Some(src_root))
+            .map(|oi| (b, oi))
+    })?;
+
+    if !cx.func.blocks.iter().any(|blk| {
+        blk.plain_ops
+            .iter()
+            .any(|o| is_object_assign_2arg(cx, o).is_some())
+    }) {
+        return None;
+    }
+
+    let mut src_aliases = BTreeSet::from([src_root]);
+    loop {
+        let mut grew = false;
+        for blk in &cx.func.blocks {
+            for op in &blk.plain_ops {
+                if let Some(s) = transparent_obj_alias_src_strict(cx, op) {
+                    if src_aliases.contains(&s) {
+                        if let Some(res) = op.result {
+                            grew |= src_aliases.insert(res);
+                        }
+                    }
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    let mut prop_sets: Vec<(mires_jir_ssa::repr::RBlockId, usize)> = Vec::new();
+    let mut assign_match: Option<(mires_jir_ssa::repr::RBlockId, usize, ValueId)> = None;
+
+    for (cur_bb, cur_blk) in cx.func.blocks.iter_enumerated() {
+        let mut term_uses_src = false;
+        cur_blk.term.for_each_use(|u| {
+            if src_aliases.contains(&u) {
+                term_uses_src = true;
+            }
+        });
+        if term_uses_src {
+            return None;
+        }
+        if let Some(inv_op) = cur_blk.invoke_op() {
+            let mut inv_uses_src = false;
+            inv_op.kind.for_each_use(|u| {
+                if src_aliases.contains(&u) {
+                    inv_uses_src = true;
+                }
+            });
+            if inv_uses_src {
+                return None;
+            }
+        }
+        for (oi, op) in cur_blk.plain_ops.iter().enumerate() {
+            let mut uses_src = false;
+            op.kind.for_each_use(|u| {
+                if src_aliases.contains(&u) {
+                    uses_src = true;
+                }
+            });
+            if !uses_src {
+                continue;
+            }
+            if cur_bb == obj_bb && oi <= obj_oi {
+                return None;
+            }
+            if transparent_obj_alias_src_strict(cx, op).is_some()
+                && op.result.is_some_and(|r| src_aliases.contains(&r))
+            {
+                continue;
+            }
+            match &op.kind {
+                OpKind::Drop {
+                    glue: mires_object::jir::semantic::DropGlue::None,
+                    ..
+                } => {}
+                OpKind::Call { args, .. }
+                    if matches!(family(cx, op), Some(Family::Host(HostIntrinsic::PropSet))) =>
+                {
+                    let [obj_a, key_v, val_v] = args.as_slice() else {
+                        return None;
+                    };
+                    if !src_aliases.contains(obj_a)
+                        || src_aliases.contains(key_v)
+                        || src_aliases.contains(val_v)
+                    {
+                        return None;
+                    }
+                    let static_key = super::module_ops::const_str_arg(cx, *key_v)?;
+                    if static_key == "__proto__" || !seen_keys.insert(static_key) {
+                        return None;
+                    }
+                    prop_sets.push((cur_bb, oi));
+                }
+                OpKind::Call { .. } => {
+                    let (target_v, src_a) = is_object_assign_2arg(cx, op)?;
+                    if !src_aliases.contains(&src_a)
+                        || src_aliases.contains(&target_v)
+                        || assign_match.is_some()
+                    {
+                        return None;
+                    }
+                    assign_match = Some((cur_bb, oi, target_v));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    let (assign_bb, assign_oi, target_v) = assign_match?;
+    if assign_bb != obj_bb && !obj_pairs.is_empty() {
+        return None;
+    }
+    let cfg = crate::opt::cfg::Cfg::of(cx.func);
+    let region_blocks = collect_acyclic_dag_region(cx.func, &cfg, obj_bb, assign_bb)?;
+    for &(pbb, poi) in &prop_sets {
+        if !region_blocks.contains(&pbb) {
+            return None;
+        }
+        if pbb == obj_bb && poi <= obj_oi {
+            return None;
+        }
+        if pbb == assign_bb && poi >= assign_oi {
+            return None;
+        }
+    }
+
+    Some(DeadTempSrcAudit {
+        obj_bb,
+        obj_oi,
+        assign_bb,
+        assign_oi,
+        target_v,
+        src_aliases,
+        prop_sets,
+        region_blocks,
+        obj_pair_count: obj_pairs.len(),
+    })
+}
+
+/// Walks from `(target_bb, target_oi)` through `target_bb` and any bounded chain of
+/// single-predecessor unconditional `Goto` blocks (with zero block parameters, no `Invoke`, and
+/// only pure non-aliasing intervening ops) to locate the first bound immutable SSA alias of
+/// `target_root` (e.g. `ObjLit {}` in `bb7` -> `Field` / `RawToJs` in `bb12` -> bound `RawFromJs`
+/// in `bb13`). Fails closed (`None`) on any branch, merge, cycle, call, or mutation along the
+/// cross-block chain.
+fn find_bound_target_alias_along_goto_chain(
+    cx: &JsCx<'_>,
+    cfg: &crate::opt::cfg::Cfg,
+    target_root: ValueId,
+    target_bb: mires_jir_ssa::repr::RBlockId,
+    target_oi: usize,
+    assign_bb: mires_jir_ssa::repr::RBlockId,
+    assign_oi: usize,
+) -> Option<(ValueId, mires_jir_ssa::repr::RBlockId, usize)> {
+    let mut aliases = BTreeSet::from([target_root]);
+    let mut visited = BTreeSet::from([target_bb]);
+    let mut cur_bb = target_bb;
+    let mut start_oi = target_oi + 1;
+
+    for hop in 0..16usize {
+        let blk = &cx.func.blocks[cur_bb];
+        let limit = if cur_bb == assign_bb {
+            assign_oi
+        } else {
+            blk.plain_ops.len()
+        };
+        let mut can_cross_goto = true;
+        for (oi, op) in blk.plain_ops.iter().enumerate().take(limit).skip(start_oi) {
+            if let Some(s) = transparent_obj_alias_src_strict(cx, op) {
+                if aliases.contains(&s) {
+                    if let Some(res) = op.result {
+                        aliases.insert(res);
+                        if is_bound_immutable_ssa_root(cx, res) {
+                            return Some((res, cur_bb, oi));
+                        }
+                    }
+                    continue;
+                }
+            }
+            let mut touches_alias = false;
+            op.kind.for_each_use(|u| {
+                if aliases.contains(&u) {
+                    touches_alias = true;
+                }
+            });
+            let harmless_drop = matches!(
+                op.kind,
+                OpKind::Drop {
+                    glue: mires_object::jir::semantic::DropGlue::None,
+                    ..
+                }
+            );
+            let pure_non_aliasing = !touches_alias
+                && matches!(
+                    op.kind,
+                    OpKind::Const(_)
+                        | OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Field { .. }
+                        | OpKind::Aggregate { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            ..
+                        }
+                );
+            if !(harmless_drop || pure_non_aliasing) {
+                if hop > 0 {
+                    return None;
+                }
+                can_cross_goto = false;
+            }
+        }
+        if !can_cross_goto || cur_bb == assign_bb || blk.invoke_op().is_some() {
+            return None;
+        }
+        let mires_jir_ssa::repr::RTerm::Goto(next) = &blk.term else {
+            return None;
+        };
+        if !next.args.is_empty() || cfg.preds[next.block].len() != 1 || !visited.insert(next.block)
+        {
+            return None;
+        }
+        cur_bb = next.block;
+        start_oi = 0;
+    }
+    None
+}
+
+/// Audits whether `src_root` is a dead temporary `ObjLit` that is only populated via static
+/// non-`"__proto__"` `PropSet` writes and merged into an unescaped dominating `ObjLit`
+/// `target_root` via `Object.assign(target, src)`.
+///
+/// When this returns `Some(target_root)`, writes on `src_root` can be forwarded directly onto
+/// `target_root` and the temporary `{}` + `Object.assign` call elided with identical JS semantics.
+fn dead_temp_assign_target_for_obj_lit(cx: &JsCx<'_>, src_root: ValueId) -> Option<ValueId> {
+    let audit = audit_dead_temp_assign_src(cx, src_root)?;
+    let block = &cx.func.blocks[audit.assign_bb];
+
+    let target_root = canonical_transparent_obj_root(cx, audit.target_v);
+    if target_root == src_root || audit.src_aliases.contains(&target_root) {
+        return None;
+    }
+    let target_def = cx.def_of(target_root)?;
+    if !matches!(
+        family(cx, target_def),
+        Some(Family::Host(HostIntrinsic::ObjLit))
+    ) {
+        return None;
+    }
+    let (target_bb, target_oi) = cx.func.blocks.iter_enumerated().find_map(|(b, blk)| {
+        blk.plain_ops
+            .iter()
+            .position(|o| o.result == Some(target_root))
+            .map(|oi| (b, oi))
+    })?;
+    let cfg = crate::opt::cfg::Cfg::of(cx.func);
+    // `target_root` (`ObjLit`) may itself be bound, or it may be single-use and inlined into a
+    // chain of pure transparent wrappers (e.g. `RestProps(JsObject(HostHandle(ObjLit)))`, or
+    // `Field -> RawToJs -> RawFromJs`) within `target_bb` or across single-predecessor
+    // unconditional `Goto` blocks whose outer bound SSA variable holds the exact same JS object.
+    let (target_emit, target_emit_bb, target_emit_oi) =
+        if is_bound_immutable_ssa_root(cx, target_root) {
+            (target_root, target_bb, target_oi)
+        } else {
+            find_bound_target_alias_along_goto_chain(
+                cx,
+                &cfg,
+                target_root,
+                target_bb,
+                target_oi,
+                audit.assign_bb,
+                audit.assign_oi,
+            )?
+        };
+
+    let target_dominates_point = |bb: mires_jir_ssa::repr::RBlockId, oi: usize| -> bool {
+        if target_emit_bb == bb {
+            target_emit_oi < oi
+        } else {
+            cfg.doms.dominates(target_emit_bb, bb)
+        }
+    };
+    if !target_dominates_point(audit.assign_bb, audit.assign_oi) {
+        return None;
+    }
+    if audit.obj_pair_count > 0 && !target_dominates_point(audit.obj_bb, audit.obj_oi) {
+        return None;
+    }
+    for &(pbb, poi) in &audit.prop_sets {
+        if !target_dominates_point(pbb, poi) {
+            return None;
+        }
+    }
+
+    // Collect the set of blocks strictly between `target_bb` and `audit.assign_bb` (excluding
+    // `audit.assign_bb`) that can execute before `assign_oi`. Reject loops returning to
+    // `audit.assign_bb` without passing through `target_bb`.
+    let mut pre_blocks = BTreeSet::new();
+    if target_bb != audit.assign_bb {
+        let mut work = vec![audit.assign_bb];
+        while let Some(cur) = work.pop() {
+            for &pred in &cfg.preds[cur] {
+                if pred == audit.assign_bb {
+                    return None;
+                }
+                if pre_blocks.insert(pred) && pred != target_bb {
+                    work.push(pred);
+                }
+            }
+        }
+        if !pre_blocks.contains(&target_bb) {
+            return None;
+        }
+    }
+
+    let mut target_aliases = BTreeSet::from([target_root]);
+    let collect_aliases_in = |ops: &[Op], aliases: &mut BTreeSet<ValueId>| -> bool {
+        let mut grew = false;
+        for op in ops {
+            if let Some(s) = transparent_obj_alias_src_strict(cx, op) {
+                if aliases.contains(&s) {
+                    if let Some(res) = op.result {
+                        grew |= aliases.insert(res);
+                    }
+                }
+            }
+        }
+        grew
+    };
+    let bb_start = if target_bb == audit.assign_bb {
+        target_oi + 1
+    } else {
+        0
+    };
+    loop {
+        let mut grew = false;
+        for &b in &pre_blocks {
+            let start = if b == target_bb { target_oi + 1 } else { 0 };
+            grew |= collect_aliases_in(&cx.func.blocks[b].plain_ops[start..], &mut target_aliases);
+        }
+        grew |= collect_aliases_in(
+            &block.plain_ops[bb_start..audit.assign_oi],
+            &mut target_aliases,
+        );
+        if !grew {
+            break;
+        }
+    }
+
+    let target_loc = (target_bb, target_oi);
+    if !verify_dead_temp_assign_region_purity(
+        cx,
+        src_root,
+        &audit,
+        target_loc,
+        &pre_blocks,
+        &target_aliases,
+    ) {
+        return None;
+    }
+
+    Some(target_emit)
+}
+
+/// Phase 2 of dead-temp `Object.assign(target, src)` forwarding: verifies that `target` is never
+/// observed or mutated after any forwarded write, and that every op or inlined `Switch` scrutinee
+/// after the earliest forwarded write is pure and non-throwing so partial-write atomicity and JS
+/// property insertion order match `Object.assign(target, src)` identically.
+fn verify_dead_temp_assign_region_purity(
+    cx: &JsCx<'_>,
+    src_root: ValueId,
+    audit: &DeadTempSrcAudit,
+    target_loc: (mires_jir_ssa::repr::RBlockId, usize),
+    pre_blocks: &BTreeSet<mires_jir_ssa::repr::RBlockId>,
+    target_aliases: &BTreeSet<ValueId>,
+) -> bool {
+    let (target_bb, target_oi) = target_loc;
+    let block = &cx.func.blocks[audit.assign_bb];
+    let bb_start = if target_bb == audit.assign_bb {
+        target_oi + 1
+    } else {
+        0
+    };
+
+    let check_target_use_op = |op: &Op, allow_mutations: bool| -> bool {
+        let mut uses_target = false;
+        op.kind.for_each_use(|u| {
+            if target_aliases.contains(&u) {
+                uses_target = true;
+            }
+        });
+        if !uses_target {
+            return true;
+        }
+        if transparent_obj_alias_src_strict(cx, op).is_some()
+            || matches!(
+                &op.kind,
+                OpKind::Drop {
+                    glue: mires_object::jir::semantic::DropGlue::None,
+                    ..
+                }
+            )
+        {
+            return true;
+        }
+        if !allow_mutations {
+            return false;
+        }
+        match &op.kind {
+            OpKind::Call { args, .. }
+                if matches!(family(cx, op), Some(Family::Host(HostIntrinsic::PropSet))) =>
+            {
+                let [obj_a, key_v, val_v] = args.as_slice() else {
+                    return false;
+                };
+                !target_aliases.contains(key_v)
+                    && !target_aliases.contains(val_v)
+                    && target_aliases.contains(obj_a)
+                    && super::module_ops::const_str_arg(cx, *key_v)
+                        .is_some_and(|k| k != "__proto__")
+            }
+            OpKind::Call { .. } => is_object_assign_2arg(cx, op).is_some_and(|(t_a, s_a)| {
+                target_aliases.contains(&t_a) && !target_aliases.contains(&s_a)
+            }),
+            _ => false,
+        }
+    };
+
+    let mut earliest_write_in_block: BTreeMap<mires_jir_ssa::repr::RBlockId, usize> =
+        BTreeMap::new();
+    if audit.obj_pair_count > 0 {
+        earliest_write_in_block.insert(audit.obj_bb, audit.obj_oi);
+    }
+    for &(pbb, poi) in &audit.prop_sets {
+        earliest_write_in_block
+            .entry(pbb)
+            .and_modify(|e| *e = (*e).min(poi))
+            .or_insert(poi);
+    }
+    let write_blocks: BTreeSet<mires_jir_ssa::repr::RBlockId> =
+        earliest_write_in_block.keys().copied().collect();
+    let post_write_blocks = collect_post_write_blocks(
+        cx.func,
+        &audit.region_blocks,
+        &write_blocks,
+        audit.assign_bb,
+    );
+
+    let inline_val_pure = |val_id: ValueId| -> bool {
+        !cx.is_inline(val_id)
+            || cx.def_of(val_id).is_some_and(|vdef| {
+                is_pure_non_throwing_between_assign(cx, vdef, target_aliases, &audit.src_aliases)
+            })
+    };
+
+    for &b in pre_blocks {
+        let blk = &cx.func.blocks[b];
+        let start = if b == target_bb { target_oi + 1 } else { 0 };
+        let no_mut_from = if post_write_blocks.contains(&b) {
+            0
+        } else {
+            earliest_write_in_block
+                .get(&b)
+                .copied()
+                .unwrap_or(usize::MAX)
+        };
+        let in_region = audit.region_blocks.contains(&b);
+        for (oi, op) in blk.plain_ops.iter().enumerate().skip(start) {
+            if !check_target_use_op(op, oi < no_mut_from) {
+                return false;
+            }
+            if in_region
+                && (post_write_blocks.contains(&b)
+                    || earliest_write_in_block.get(&b).is_some_and(|&w| oi > w))
+                && !is_pure_non_throwing_between_assign(cx, op, target_aliases, &audit.src_aliases)
+            {
+                return false;
+            }
+        }
+        if blk
+            .invoke_op()
+            .is_some_and(|inv| !check_target_use_op(inv, no_mut_from == usize::MAX))
+        {
+            return false;
+        }
+        let mut term_uses_target = false;
+        blk.term.for_each_use(|u| {
+            if target_aliases.contains(&u) {
+                term_uses_target = true;
+            }
+        });
+        if term_uses_target {
+            return false;
+        }
+        if in_region && (post_write_blocks.contains(&b) || earliest_write_in_block.contains_key(&b))
+        {
+            if let mires_jir_ssa::repr::RTerm::Switch { scrut, .. } = blk.term {
+                if !inline_val_pure(scrut) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    let assign_no_mut_from = if post_write_blocks.contains(&audit.assign_bb) {
+        0
+    } else {
+        earliest_write_in_block
+            .get(&audit.assign_bb)
+            .copied()
+            .unwrap_or(audit.assign_oi)
+    };
+    for (oi, op) in block.plain_ops.iter().enumerate() {
+        if oi < bb_start || oi >= audit.assign_oi {
+            continue;
+        }
+        if !check_target_use_op(op, oi < assign_no_mut_from) {
+            return false;
+        }
+        if (post_write_blocks.contains(&audit.assign_bb)
+            || earliest_write_in_block
+                .get(&audit.assign_bb)
+                .is_some_and(|&w| oi > w))
+            && !is_pure_non_throwing_between_assign(cx, op, target_aliases, &audit.src_aliases)
+        {
+            return false;
+        }
+    }
+
+    // Verify exception / partial-write atomicity after the first forwarded write.
+    let total_writes = audit.obj_pair_count + audit.prop_sets.len();
+    if audit.obj_pair_count > 1 {
+        let Some(OpKind::Call { args: obj_args, .. }) = cx.def_of(src_root).map(|d| &d.kind) else {
+            return false;
+        };
+        let (obj_pairs, _) = obj_args.as_chunks::<2>();
+        if obj_pairs[1..]
+            .iter()
+            .any(|&[_, val_id]| !inline_val_pure(val_id))
+        {
+            return false;
+        }
+    }
+    if total_writes >= 2 {
+        for &(pbb, poi) in &audit.prop_sets {
+            let is_after_earlier_write = audit.obj_pair_count > 0
+                || post_write_blocks.contains(&pbb)
+                || earliest_write_in_block.get(&pbb).is_some_and(|&w| poi > w);
+            if is_after_earlier_write {
+                if let OpKind::Call { args, .. } = &cx.func.blocks[pbb].plain_ops[poi].kind {
+                    if !inline_val_pure(args[2]) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    true
+}
+
 /// Lowers `mires.host.objlit(k0, v0, ...)` to a pure-AST JS object literal when all keys are
 /// compile-time constant strings, or a temp-initialized comma sequence for dynamic keys.
-fn lower_obj_lit(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+///
+/// When `op` constructs a dead temporary object whose only uses are static non-`"__proto__"`
+/// `PropSet` writes immediately merged into a fresh unescaped `ObjLit` via `Object.assign(target,
+/// temp)`, forwards any initial properties directly onto `target` and elides the temp object.
+fn lower_obj_lit(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
     if !args.len().is_multiple_of(2) {
         return Err(decline(
             OpClass::Host,
             "`mires.host.objlit` takes an even number of key/value arguments",
         ));
+    }
+    if cx.opts.is_optimized() {
+        if let Some(res) = op.result {
+            if let Some(target_v) = dead_temp_assign_target_for_obj_lit(cx, res) {
+                if args.is_empty() {
+                    return Ok(jsast::undefined());
+                }
+                let mut seen_cse = BTreeSet::new();
+                let target_expr = cx.expr_of(target_v)?;
+                let (pairs, _) = args.as_chunks::<2>();
+                let mut seq = Vec::with_capacity(pairs.len() + 1);
+                for &[key_id, val_id] in pairs {
+                    let static_key = super::module_ops::const_str_arg(cx, key_id)
+                        .expect("verified static non-__proto__ key")
+                        .to_owned();
+                    let raw_val = cx.expr_of(val_id)?;
+                    let val_expr = host_argument_with_cse(cx, op, val_id, raw_val, &mut seen_cse)?;
+                    let assign_target = match jsast::PropName::try_new(static_key) {
+                        Some(prop) if jsast::is_plain_ident(prop.as_str()) => {
+                            jsast::AssignTarget::member_prop(target_expr.clone(), prop)
+                        }
+                        Some(prop) => jsast::AssignTarget::Index(
+                            Box::new(target_expr.clone()),
+                            Box::new(jsast::string(prop.into_string())),
+                        ),
+                        None => unreachable!("__proto__ rejected by dead_temp_assign_target"),
+                    };
+                    seq.push(jsast::assign(assign_target, val_expr));
+                }
+                seq.push(jsast::undefined());
+                return Ok(jsast::seq(seq));
+            }
+        }
     }
     if args.is_empty() {
         return Ok(jsast::object(Vec::new()));
@@ -824,6 +2707,7 @@ fn lower_obj_lit(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     let mut key_exprs: Vec<Option<Expr>> = Vec::with_capacity(pair_count);
     let mut val_exprs: Vec<Expr> = Vec::with_capacity(pair_count);
     let mut all_static = true;
+    let mut seen_cse = BTreeSet::new();
 
     let (pairs, _) = args.as_chunks::<2>();
     for &[key_id, val_id] in pairs {
@@ -832,7 +2716,7 @@ fn lower_obj_lit(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
             key_exprs.push(None);
         } else {
             let raw_key = cx.expr_of(key_id)?;
-            let host_key = host_argument(cx, key_id, raw_key)?;
+            let host_key = host_argument_with_cse(cx, op, key_id, raw_key, &mut seen_cse)?;
             if let Expr::Str(s) = host_key {
                 static_keys.push(Some(s));
                 key_exprs.push(None);
@@ -843,7 +2727,13 @@ fn lower_obj_lit(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
             }
         }
         let raw_val = cx.expr_of(val_id)?;
-        val_exprs.push(host_argument(cx, val_id, raw_val)?);
+        val_exprs.push(host_argument_with_cse(
+            cx,
+            op,
+            val_id,
+            raw_val,
+            &mut seen_cse,
+        )?);
     }
 
     if all_static {
@@ -896,47 +2786,55 @@ fn lower_obj_lit(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
 }
 
 /// Lowers `mires.host.arrlit(v0, v1, ...)` to a pure-AST JS array literal `[v0, v1, ...]`.
-fn lower_arr_lit(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+fn lower_arr_lit(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
+    let mut seen_cse = BTreeSet::new();
     let elems = args
         .iter()
         .map(|arg| {
             let expr = cx.expr_of(*arg)?;
-            host_argument(cx, *arg, expr)
+            host_argument_with_cse(cx, op, *arg, expr, &mut seen_cse)
         })
         .collect::<Res<Vec<Expr>>>()?;
     Ok(jsast::array(elems))
 }
 
-/// Lowers `arg` and converts any `&str` crossing to host UTF-16 text.
-fn lower_host_arg(cx: &mut JsCx<'_>, arg: ValueId) -> Res<Expr> {
+/// Lowers `arg` and converts any `&str` crossing to host UTF-16 text, applying `bstr_out` CSE.
+fn lower_host_arg_cse(
+    cx: &mut JsCx<'_>,
+    op: &Op,
+    arg: ValueId,
+    seen_cse: &mut BTreeSet<BstrOutKey>,
+) -> Res<Expr> {
     let expr = cx.expr_of(arg)?;
-    host_argument(cx, arg, expr)
+    host_argument_with_cse(cx, op, arg, expr, seen_cse)
 }
 
 /// Lowers `mires.host.slotget(arr, idx)` to `arr[idx]`.
-fn lower_slot_get(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+fn lower_slot_get(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
     let [arr, idx] = args else {
         return Err(decline(
             OpClass::Host,
             "`mires.host.slotget` takes an array and an index",
         ));
     };
-    let arr_expr = lower_host_arg(cx, *arr)?;
-    let idx_expr = lower_host_arg(cx, *idx)?;
+    let mut seen_cse = BTreeSet::new();
+    let arr_expr = lower_host_arg_cse(cx, op, *arr, &mut seen_cse)?;
+    let idx_expr = lower_host_arg_cse(cx, op, *idx, &mut seen_cse)?;
     Ok(Expr::Index(Box::new(arr_expr), Box::new(idx_expr)))
 }
 
 /// Lowers `mires.host.slotset(arr, idx, val)` to `arr[idx] = val`.
-fn lower_slot_set(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+fn lower_slot_set(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
     let [arr, idx, val] = args else {
         return Err(decline(
             OpClass::Host,
             "`mires.host.slotset` takes an array, an index, and a value",
         ));
     };
-    let arr_expr = lower_host_arg(cx, *arr)?;
-    let idx_expr = lower_host_arg(cx, *idx)?;
-    let val_expr = lower_host_arg(cx, *val)?;
+    let mut seen_cse = BTreeSet::new();
+    let arr_expr = lower_host_arg_cse(cx, op, *arr, &mut seen_cse)?;
+    let idx_expr = lower_host_arg_cse(cx, op, *idx, &mut seen_cse)?;
+    let val_expr = lower_host_arg_cse(cx, op, *val, &mut seen_cse)?;
     Ok(jsast::assign(
         jsast::AssignTarget::Index(Box::new(arr_expr), Box::new(idx_expr)),
         val_expr,
@@ -946,14 +2844,15 @@ fn lower_slot_set(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
 /// Lowers `mires.host.propget(obj, key)` to `obj.key` (plain ident) or `obj[key]`.
 ///
 /// Uses `jsast::member` so reads out of inline object literals may fold.
-fn lower_prop_get(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+fn lower_prop_get(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
     let [obj, key] = args else {
         return Err(decline(
             OpClass::Host,
             "`mires.host.propget` takes an object and a property key",
         ));
     };
-    let obj_expr = lower_host_arg(cx, *obj)?;
+    let mut seen_cse = BTreeSet::new();
+    let obj_expr = lower_host_arg_cse(cx, op, *obj, &mut seen_cse)?;
     if let Some(static_key) = super::module_ops::const_str_arg(cx, *key) {
         return Ok(if jsast::is_plain_ident(static_key) {
             jsast::member(obj_expr, static_key.to_owned())
@@ -961,7 +2860,7 @@ fn lower_prop_get(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
             Expr::Index(Box::new(obj_expr), Box::new(jsast::string(static_key)))
         });
     }
-    let key_expr = lower_host_arg(cx, *key)?;
+    let key_expr = lower_host_arg_cse(cx, op, *key, &mut seen_cse)?;
     if let Expr::Str(s) = &key_expr {
         if jsast::is_plain_ident(s) {
             return Ok(jsast::member(obj_expr, s.clone()));
@@ -971,14 +2870,21 @@ fn lower_prop_get(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
 }
 
 /// Lowers `mires.host.propset(obj, key, val)` to `obj.key = val` (plain ident) or `obj[key] = val`.
-fn lower_prop_set(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+fn lower_prop_set(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
     let [obj, key, val] = args else {
         return Err(decline(
             OpClass::Host,
             "`mires.host.propset` takes an object, a property key, and a value",
         ));
     };
-    let obj_expr = lower_host_arg(cx, *obj)?;
+    let effective_obj = if cx.opts.is_optimized() {
+        dead_temp_assign_target_for_obj_lit(cx, canonical_transparent_obj_root(cx, *obj))
+            .unwrap_or(*obj)
+    } else {
+        *obj
+    };
+    let mut seen_cse = BTreeSet::new();
+    let obj_expr = lower_host_arg_cse(cx, op, effective_obj, &mut seen_cse)?;
     let target = if let Some(static_key) = super::module_ops::const_str_arg(cx, *key) {
         match jsast::PropName::from_str_checked(static_key) {
             Some(prop) if jsast::is_plain_ident(prop.as_str()) => {
@@ -989,10 +2895,10 @@ fn lower_prop_set(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
             }
         }
     } else {
-        let key_expr = lower_host_arg(cx, *key)?;
+        let key_expr = lower_host_arg_cse(cx, op, *key, &mut seen_cse)?;
         jsast::AssignTarget::index(obj_expr, key_expr)
     };
-    let val_expr = lower_host_arg(cx, *val)?;
+    let val_expr = lower_host_arg_cse(cx, op, *val, &mut seen_cse)?;
     Ok(jsast::assign(target, val_expr))
 }
 
@@ -1021,6 +2927,19 @@ fn lower_prop_set(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
 ///   reuses that binding too. The arrow therefore receives its current value through an
 ///   immediately invoked wrapper.
 ///
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "five orthogonal closure thunk emission flags bundled to keep helper signatures compact"
+)]
+#[derive(Clone, Copy)]
+struct ClosureThunkOpts {
+    convert_params_in: bool,
+    convert_result_out: bool,
+    may_escape: bool,
+    share_env_with_drop: bool,
+    need_direct_call: bool,
+}
+
 /// A bare identifier in a body with no cycle needs neither and is spelled directly. The call form
 /// runs in the marker's own effect or accessor.
 pub(super) fn closure_thunk_with(
@@ -1029,7 +2948,18 @@ pub(super) fn closure_thunk_with(
     convert_params_in: bool,
     convert_result_out: bool,
 ) -> Res<(Option<Expr>, Expr, Expr)> {
-    closure_thunk_with_for_op(cx, None, closure, convert_params_in, convert_result_out)
+    closure_thunk_with_opts(
+        cx,
+        None,
+        closure,
+        ClosureThunkOpts {
+            convert_params_in,
+            convert_result_out,
+            may_escape: false,
+            share_env_with_drop: false,
+            need_direct_call: true,
+        },
+    )
 }
 
 fn closure_thunk_for_op(
@@ -1037,7 +2967,18 @@ fn closure_thunk_for_op(
     op: Option<&Op>,
     closure: ValueId,
 ) -> Res<(Option<Expr>, Expr, Expr)> {
-    closure_thunk_with_for_op(cx, op, closure, true, true)
+    closure_thunk_with_opts(
+        cx,
+        op,
+        closure,
+        ClosureThunkOpts {
+            convert_params_in: true,
+            convert_result_out: true,
+            may_escape: true,
+            share_env_with_drop: false,
+            need_direct_call: false,
+        },
+    )
 }
 
 struct ClosureThunkParts {
@@ -1048,14 +2989,13 @@ struct ClosureThunkParts {
     call: Expr,
 }
 
-fn closure_thunk_with_for_op(
+fn closure_thunk_with_opts(
     cx: &mut JsCx<'_>,
     op: Option<&Op>,
     closure: ValueId,
-    convert_params_in: bool,
-    convert_result_out: bool,
+    opts: ClosureThunkOpts,
 ) -> Res<(Option<Expr>, Expr, Expr)> {
-    let parts = closure_thunk_parts(cx, op, closure, convert_params_in, convert_result_out)?;
+    let parts = closure_thunk_parts(cx, op, closure, opts)?;
     Ok((parts.setup, parts.arrow, parts.call))
 }
 
@@ -1066,15 +3006,32 @@ fn closure_thunk_and_drop_for_op(
     cx: &mut JsCx<'_>,
     op: Option<&Op>,
     closure: ValueId,
-    snapshot_drop_in_cycle: bool,
+    may_escape: bool,
 ) -> Res<(Option<Expr>, Expr, Option<Expr>)> {
-    let parts = closure_thunk_parts(cx, op, closure, true, true)?;
-    let drop = closure_drop_with_env(
+    let closure_ty = cx.ty_of(closure)?;
+    let has_drop = glue_of_val(cx, closure_ty, Some(closure))?.is_some();
+    let parts = closure_thunk_parts(
         cx,
+        op,
         closure,
-        parts.environment.as_ref(),
-        snapshot_drop_in_cycle && parts.needs_snapshot,
+        ClosureThunkOpts {
+            convert_params_in: true,
+            convert_result_out: true,
+            may_escape,
+            share_env_with_drop: has_drop,
+            need_direct_call: false,
+        },
     )?;
+    let drop = if has_drop {
+        closure_drop_with_env(
+            cx,
+            closure,
+            parts.environment.as_ref(),
+            may_escape && parts.needs_snapshot,
+        )?
+    } else {
+        None
+    };
     Ok((parts.setup, parts.arrow, drop))
 }
 
@@ -1082,36 +3039,51 @@ fn closure_thunk_parts(
     cx: &mut JsCx<'_>,
     op: Option<&Op>,
     closure: ValueId,
-    convert_params_in: bool,
-    convert_result_out: bool,
+    opts: ClosureThunkOpts,
 ) -> Res<ClosureThunkParts> {
     let ty = cx.ty_of(closure)?;
     let (name, arity, param_tys, result_ty, has_environment) =
-        closure_item(cx, ty, convert_params_in, convert_result_out)?;
+        closure_item(cx, ty, opts.convert_params_in, opts.convert_result_out)?;
     let params: Vec<String> = (0..arity).map(|index| format!("$a{index}")).collect();
-    let (setup, environment) = match has_environment {
-        true => {
-            let value = cx.expr_of(closure)?;
-            match value {
-                Expr::Ident(_) | Expr::Undefined => (None, Some(value)),
-                _ if cx.table.is_zst(ty) && !super::ast_util::expr_has_side_effect(&value) => {
-                    (None, Some(jsast::undefined()))
-                }
-                _ => {
-                    let held_name = cx.alloc_temp();
-                    let held = jsast::id(held_name.clone());
-                    (
-                        Some(jsast::assign(jsast::AssignTarget::ident(held_name), value)),
-                        Some(held),
-                    )
-                }
+    let (raw_env, needs_hoist) = if has_environment {
+        let value = cx.expr_of(closure)?;
+        match value {
+            Expr::Ident(_) | Expr::Undefined => (Some(value), false),
+            _ if cx.table.is_zst(ty) && !super::ast_util::expr_has_side_effect(&value) => {
+                (Some(jsast::undefined()), false)
             }
+            other => (Some(other), true),
         }
-        false => (None, None),
+    } else {
+        (None, false)
+    };
+
+    let needs_snapshot = opts.may_escape
+        && raw_env
+            .as_ref()
+            .is_some_and(|env| !matches!(env, Expr::Undefined))
+        && closure_needs_cycle_snapshot(cx, op, closure, needs_hoist);
+
+    // When a snapshot IIFE `(($c) => ...)(env)` is the sole consumer of an inline environment
+    // expression (no drop callback sharing the binding and no direct `parts.call` consumer), pass
+    // the inline expression directly to the IIFE without allocating a redundant single-use temp.
+    let direct_snapshot_inline =
+        needs_snapshot && needs_hoist && !opts.share_env_with_drop && !opts.need_direct_call;
+
+    let (setup, environment) = match raw_env {
+        Some(value) if needs_hoist && !direct_snapshot_inline => {
+            let held_name = cx.alloc_temp();
+            let held = jsast::id(held_name.clone());
+            (
+                Some(jsast::assign(jsast::AssignTarget::ident(held_name), value)),
+                Some(held),
+            )
+        }
+        other => (None, other),
     };
 
     let convert_params = || -> Res<Vec<Expr>> {
-        if !convert_params_in {
+        if !opts.convert_params_in {
             return Ok(params.iter().cloned().map(jsast::id).collect());
         }
         params
@@ -1128,7 +3100,7 @@ fn closure_thunk_parts(
             .collect()
     };
     let convert_result = |call_expr: Expr| -> Res<Expr> {
-        if !convert_result_out {
+        if !opts.convert_result_out {
             return Ok(call_expr);
         }
         match result_ty {
@@ -1137,15 +3109,15 @@ fn closure_thunk_parts(
         }
     };
 
-    let mut raw_arguments = Vec::with_capacity(arity + 1);
-    raw_arguments.extend(environment.clone());
-    raw_arguments.extend(params.iter().cloned().map(jsast::id));
-    let call = convert_result(jsast::call(jsast::id(name.clone()), raw_arguments))?;
+    let call = if opts.need_direct_call {
+        let mut raw_arguments = Vec::with_capacity(arity + 1);
+        raw_arguments.extend(environment.clone());
+        raw_arguments.extend(params.iter().cloned().map(jsast::id));
+        convert_result(jsast::call(jsast::id(name.clone()), raw_arguments))?
+    } else {
+        jsast::undefined()
+    };
 
-    let needs_snapshot = environment
-        .as_ref()
-        .is_some_and(|env| !matches!(env, Expr::Undefined))
-        && closure_needs_cycle_snapshot(cx, op, closure, setup.is_some());
     let arrow = match environment.clone().filter(|_| needs_snapshot) {
         Some(captured) => {
             let mut arguments = Vec::with_capacity(arity + 1);
@@ -1397,8 +3369,124 @@ pub(super) fn committed_rcfree_types(cx: &JsCx<'_>) -> BTreeSet<TypeId> {
     out
 }
 
+/// Structural drop check extending `ty_effectively_needs_drop_for_heap` with committed native
+/// collections (`NativeMap`/`NativeSet`/`NativeBTreeMap`/`NativeBTreeSet`) and `Utf16StrPlan`
+/// `[u16]` containers so host callback `FinalizationRegistry` registration is elided whenever
+/// dropping `ty` is provably a no-op under all active link-time plans.
+fn ty_needs_observable_drop_in_cx(
+    cx: &JsCx<'_>,
+    ty: TypeId,
+    effective_heap: &crate::analysis::heap::HeapPlan,
+    committed_rcfree: &BTreeSet<TypeId>,
+) -> bool {
+    if !crate::analysis::heap::ty_effectively_needs_drop_for_heap(
+        cx.table,
+        ty,
+        effective_heap,
+        committed_rcfree,
+    ) {
+        return false;
+    }
+    let committed_collections = cx.plans.repr.committed_collections;
+    let utf16_enabled = cx.utf16_str_enabled();
+    let has_extra_native_vec =
+        cx.plans.heap.native_vec_enabled() && !effective_heap.native_vec_enabled();
+    if committed_collections.is_none_or(BTreeMap::is_empty)
+        && !utf16_enabled
+        && !has_extra_native_vec
+    {
+        return true;
+    }
+    let mut visited = BTreeSet::new();
+    let mut work = vec![ty];
+    while let Some(cur) = work.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        if !crate::analysis::heap::ty_effectively_needs_drop_for_heap(
+            cx.table,
+            cur,
+            effective_heap,
+            committed_rcfree,
+        ) {
+            continue;
+        }
+        if utf16_enabled
+            && (crate::analysis::utf16_str::is_u16_vec_ty(cx.table, cur)
+                || crate::analysis::utf16_str::is_u16_box_slice_ty(cx.table, cur)
+                || crate::analysis::utf16_str::is_u16_rc_slice_ty(cx.table, cur))
+        {
+            continue;
+        }
+        let peeled = cx.table.peeled(cur);
+        if let Some(kind) =
+            committed_collections.and_then(|cols| cols.get(&cur).or_else(|| cols.get(&peeled)))
+        {
+            let Some(TypeKind::Adt { args, .. }) = cx.table.get(peeled).map(|d| &d.kind) else {
+                return true;
+            };
+            let checked_args = match kind {
+                crate::lower::semantic_ops::map::NativeCollectionKind::BTreeMap
+                | crate::lower::semantic_ops::map::NativeCollectionKind::StdHashMap
+                | crate::lower::semantic_ops::map::NativeCollectionKind::HostHashMap => {
+                    if args.len() < 2 {
+                        return true;
+                    }
+                    &args[..2]
+                }
+                crate::lower::semantic_ops::map::NativeCollectionKind::StdHashSet => {
+                    if args.is_empty() {
+                        return true;
+                    }
+                    &args[..1]
+                }
+            };
+            work.extend(checked_args.iter().copied());
+            continue;
+        }
+        let Some(desc) = cx.table.get(cur) else {
+            return true;
+        };
+        // Global `Vec<T, Global>` under `native_vec` needs no observable Rust drop beyond its
+        // element type `T` (checked directly via final `HeapPlan::native_vec_enabled`).
+        if cx.plans.heap.native_vec_enabled()
+            && desc.candidate() == RepresentationCandidate::Vec
+            && desc.allocator() == mires_object::jir::types::AllocatorIdentity::Global
+        {
+            if let Some(elem) = crate::analysis::heap::global_vec_elem_ty(cx.table, peeled) {
+                work.push(elem);
+                continue;
+            }
+        }
+        if desc.layout.has_own_drop() {
+            return true;
+        }
+        match &desc.kind {
+            TypeKind::Tuple(elems) if !elems.is_empty() => work.extend(elems.iter().copied()),
+            TypeKind::Array { element, .. } | TypeKind::Slice(element) => work.push(*element),
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } if !fields.is_empty() => work.extend(fields.iter().map(|f| f.ty)),
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } if variants.iter().any(|v| !v.fields.is_empty()) => {
+                for v in variants {
+                    work.extend(v.fields.iter().map(|f| f.ty));
+                }
+            }
+            TypeKind::Closure { upvars, .. } if !upvars.is_empty() => {
+                work.extend(upvars.iter().copied());
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// Whether dropping a value of `ty` can execute any observable drop effect under the active
-/// `HeapPlan` and committed `rcfree` types.
+/// `HeapPlan`, committed `rcfree` types, committed native collections, and `Utf16StrPlan`.
 pub(super) fn needs_observable_drop(cx: &JsCx<'_>, ty: TypeId) -> bool {
     if !cx
         .table
@@ -1415,32 +3503,23 @@ pub(super) fn needs_observable_drop(cx: &JsCx<'_>, ty: TypeId) -> bool {
     } else {
         heap
     };
-    let empty = BTreeSet::new();
-    if !crate::analysis::heap::ty_effectively_needs_drop_for_heap(
-        cx.table,
-        ty,
-        effective_heap,
-        &empty,
-    ) {
-        return false;
-    }
-    if cx.plans.repr.rc_cell_ops.is_none() {
-        return true;
-    }
-    let committed_rcfree = committed_rcfree_types(cx);
-    if committed_rcfree.is_empty() {
-        return true;
-    }
-    crate::analysis::heap::ty_effectively_needs_drop_for_heap(
-        cx.table,
-        ty,
-        effective_heap,
-        &committed_rcfree,
-    )
+    let committed_rcfree = if cx.plans.repr.rc_cell_ops.is_some() {
+        committed_rcfree_types(cx)
+    } else {
+        BTreeSet::new()
+    };
+    ty_needs_observable_drop_in_cx(cx, ty, effective_heap, &committed_rcfree)
 }
 
 /// Whether `glue` is already proven to be a no-op drop function by active link-time plans.
 pub(super) fn is_known_noop_drop_glue(cx: &JsCx<'_>, glue: &str) -> bool {
+    if cx
+        .plans
+        .readonly_callees
+        .is_some_and(|ro| super::host_box::HostBoxStreamlineKey::NoopDropGlue.contains(ro, glue))
+    {
+        return true;
+    }
     if cx.plans.soa.is_some_and(|soa| {
         !soa.is_empty() && soa.is_noop_drop_fn(&mires_object::item::JsName::new(glue.to_owned()))
     }) {
@@ -1457,10 +3536,493 @@ pub(super) fn is_known_noop_drop_glue(cx: &JsCx<'_>, glue: &str) -> bool {
     })
 }
 
+/// Whether `ty` (or a specific local SSA `val` of type `ty`) can execute any observable drop
+/// effect under the active `HeapPlan` and committed `rcfree` types.
+///
+/// When `val` is `Some(v)`, traces bounded-depth local `Aggregate` / `Copy` / `Move` /
+/// `Cast(PointerCoercion(Unsize) | Subtype)` / `Box::new` / `Rc::new` chains within `cx.func`
+/// through `Freeze` (interior-mutability-free) types with no custom `impl Drop`. When a local
+/// `Box<dyn Trait>` or committed `rcfree` `Rc<dyn Trait>` originates from a local `Unsize`
+/// coercion of concrete type `C`, checks `C` instead of falling back to global CHA. Fails closed
+/// to type-based analysis on `BlockParam`, `CellLoad`, arbitrary `Call`, `!Freeze` (`UnsafeCell`),
+/// or custom `Drop`.
+pub(super) fn needs_observable_drop_val(cx: &JsCx<'_>, ty: TypeId, val: Option<ValueId>) -> bool {
+    if !needs_observable_drop(cx, ty) {
+        return false;
+    }
+    let Some(v) = val else {
+        return true;
+    };
+    let heap = cx.heap();
+    let no_vec_heap;
+    let effective_heap = if heap.non_rc_raw_alloc_reachable() && heap.native_vec_enabled() {
+        no_vec_heap = heap.without_native_vec();
+        &no_vec_heap
+    } else {
+        heap
+    };
+    let committed_rcfree = if cx.plans.repr.rc_cell_ops.is_some() {
+        committed_rcfree_types(cx)
+    } else {
+        BTreeSet::new()
+    };
+    let mut seen_params = BTreeSet::new();
+    val_needs_observable_drop(
+        cx,
+        ty,
+        v,
+        effective_heap,
+        &committed_rcfree,
+        &mut seen_params,
+        0,
+    )
+}
+
+fn find_non_entry_block_param(
+    func: &mires_jir_ssa::repr::Func,
+    v: ValueId,
+) -> Option<(mires_jir_ssa::repr::RBlockId, usize)> {
+    if func.blocks[mires_jir_ssa::repr::RBlockId(0)]
+        .params
+        .contains(&v)
+    {
+        return None;
+    }
+    func.blocks
+        .iter_enumerated()
+        .find_map(|(bb, blk)| blk.params.iter().position(|&p| p == v).map(|idx| (bb, idx)))
+}
+
+fn field_proj_needs_observable_drop(
+    cx: &JsCx<'_>,
+    base: ValueId,
+    (variant, field): (Option<u32>, u32),
+    effective_heap: &crate::analysis::heap::HeapPlan,
+    committed_rcfree: &BTreeSet<TypeId>,
+    seen_params: &mut BTreeSet<(ValueId, Option<(u32, u32)>)>,
+    depth: u8,
+) -> bool {
+    let b = canonical_copy_move_root(cx, base);
+    if let Ok(bty) = cx.ty_of(b) {
+        if cx.table.crosses_transparent_union(bty) || !cx.table.is_freeze(bty) {
+            return true;
+        }
+    }
+    if let Some(bdef) = cx.def_of(b) {
+        if let OpKind::Aggregate {
+            variant: agg_v,
+            active_field: None,
+            fields,
+            ..
+        } = &bdef.kind
+        {
+            if variant.is_none_or(|w| w == *agg_v) {
+                if let Some(&fv) = fields.get(field as usize) {
+                    let Ok(fty) = cx.ty_of(fv) else {
+                        return true;
+                    };
+                    return val_needs_observable_drop(
+                        cx,
+                        fty,
+                        fv,
+                        effective_heap,
+                        committed_rcfree,
+                        seen_params,
+                        depth + 1,
+                    );
+                }
+            }
+        }
+        return true;
+    }
+    let Some((owner_bb, param_idx)) = find_non_entry_block_param(cx.func, b) else {
+        return true;
+    };
+    let key = (b, Some((variant.unwrap_or(u32::MAX), field)));
+    if !seen_params.insert(key) {
+        return true;
+    }
+    let mut saw_edge = false;
+    let mut needs_drop = false;
+    for blk in &cx.func.blocks {
+        blk.term.for_each_target(|t| {
+            if !needs_drop && t.block == owner_bb {
+                saw_edge = true;
+                let Some(&raw_in) = t.args.get(param_idx) else {
+                    needs_drop = true;
+                    return;
+                };
+                let in_v = canonical_copy_move_root(cx, raw_in);
+                let Some(in_def) = cx.def_of(in_v) else {
+                    needs_drop = true;
+                    return;
+                };
+                match &in_def.kind {
+                    OpKind::Const(ConstTree::Variant { variant: cv, .. })
+                        if variant.is_some_and(|w| cv.0 != w) => {}
+                    OpKind::Aggregate {
+                        variant: av,
+                        active_field: None,
+                        fields,
+                        ..
+                    } => {
+                        if variant.is_some_and(|w| *av != w) {
+                            // Impossible variant for this downcast path (e.g. `None` cannot
+                            // enter a `Some` field extraction).
+                        } else if variant.is_none() && *av != 0 {
+                            needs_drop = true;
+                        } else if let Some(&fv) = fields.get(field as usize) {
+                            match cx.ty_of(fv) {
+                                Ok(fty) => {
+                                    if val_needs_observable_drop(
+                                        cx,
+                                        fty,
+                                        fv,
+                                        effective_heap,
+                                        committed_rcfree,
+                                        seen_params,
+                                        depth + 1,
+                                    ) {
+                                        needs_drop = true;
+                                    }
+                                }
+                                Err(_) => needs_drop = true,
+                            }
+                        } else {
+                            needs_drop = true;
+                        }
+                    }
+                    _ => needs_drop = true,
+                }
+            }
+        });
+        if needs_drop {
+            break;
+        }
+    }
+    seen_params.remove(&key);
+    !saw_edge || needs_drop
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "fail-closed value-level observable drop analysis across aggregates, unsizing, cells, and block params"
+)]
+fn val_needs_observable_drop(
+    cx: &JsCx<'_>,
+    ty: TypeId,
+    mut v: ValueId,
+    effective_heap: &crate::analysis::heap::HeapPlan,
+    committed_rcfree: &BTreeSet<TypeId>,
+    seen_params: &mut BTreeSet<(ValueId, Option<(u32, u32)>)>,
+    depth: u8,
+) -> bool {
+    if !ty_needs_observable_drop_in_cx(cx, ty, effective_heap, committed_rcfree) {
+        return false;
+    }
+    if depth >= 8 {
+        return true;
+    }
+    for _ in 0..8 {
+        let Some(def) = cx.def_of(v) else {
+            break;
+        };
+        match &def.kind {
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: src,
+                ..
+            } if *src != v => v = *src,
+            _ => break,
+        }
+    }
+    // Owned unmutated `Aggregate` (e.g., closure environment capturing a no-drop `!Freeze` field
+    // such as `Cell<u32>` or `RefCell<String>` alongside a `Freeze` `Box<dyn FnOnce()>`): inspect
+    // each field individually rather than rejecting the whole aggregate on sibling `!Freeze`.
+    if let Some(OpKind::Aggregate {
+        ty: agg_ty,
+        active_field: None,
+        fields,
+        ..
+    }) = cx.def_of(v).map(|d| &d.kind)
+    {
+        let peeled = cx.table.peeled(*agg_ty);
+        if let Some(desc) = cx.table.get(peeled) {
+            let supported_kind = matches!(
+                &desc.kind,
+                TypeKind::Tuple(_)
+                    | TypeKind::Closure { .. }
+                    | TypeKind::Adt {
+                        kind: AdtKind::Struct { .. } | AdtKind::Enum { .. },
+                        ..
+                    }
+            );
+            if supported_kind
+                && !desc.layout.has_own_drop()
+                && !desc.js.crosses_transparent_union
+                && ssa_value_is_unmutated(cx, v)
+                // Any `!Freeze` aggregate whose fields are all `Freeze` is an interior-mutability
+                // primitive (e.g. `UnsafeCell<T>`) whose payload can be swapped via `&self`, so
+                // fail closed unless `!Freeze` is strictly inherited from at least one `!Freeze`
+                // field. For every `!Freeze` field, check static type drop freedom only (never
+                // value-sensitive inspection of interior-mutable contents like `RefCell<Box<dyn>>`).
+                && fields
+                    .iter()
+                    .any(|&f| cx.ty_of(f).is_ok_and(|fty| !cx.table.is_freeze(fty)))
+            {
+                return fields.iter().any(|&f| {
+                    cx.ty_of(f).is_ok_and(|fty| {
+                        if !cx.table.is_freeze(fty) {
+                            ty_needs_observable_drop_in_cx(
+                                cx,
+                                fty,
+                                effective_heap,
+                                committed_rcfree,
+                            )
+                        } else {
+                            val_needs_observable_drop(
+                                cx,
+                                fty,
+                                f,
+                                effective_heap,
+                                committed_rcfree,
+                                seen_params,
+                                depth + 1,
+                            )
+                        }
+                    }) || cx.ty_of(f).is_err()
+                });
+            }
+        }
+    }
+    if !cx.table.is_freeze(ty) {
+        return true;
+    }
+    let Some(def) = cx.def_of(v) else {
+        let Some((owner_bb, param_idx)) = find_non_entry_block_param(cx.func, v) else {
+            return true;
+        };
+        if !seen_params.insert((v, None)) {
+            return true;
+        }
+        let mut saw_edge = false;
+        let mut needs_drop = false;
+        for blk in &cx.func.blocks {
+            blk.term.for_each_target(|t| {
+                if !needs_drop && t.block == owner_bb {
+                    saw_edge = true;
+                    match t.args.get(param_idx) {
+                        Some(&arg) => {
+                            if val_needs_observable_drop(
+                                cx,
+                                ty,
+                                arg,
+                                effective_heap,
+                                committed_rcfree,
+                                seen_params,
+                                depth + 1,
+                            ) {
+                                needs_drop = true;
+                            }
+                        }
+                        None => needs_drop = true,
+                    }
+                }
+            });
+            if needs_drop {
+                break;
+            }
+        }
+        seen_params.remove(&(v, None));
+        return !saw_edge || needs_drop;
+    };
+    match &def.kind {
+        OpKind::Cast {
+            kind: CastKind::PointerCoercion,
+            v: src,
+            from,
+            to,
+        } => {
+            let from_peeled = cx.table.peeled(*from);
+            let to_peeled = cx.table.peeled(*to);
+            let from_desc = cx.table.get(from_peeled);
+            let to_desc = cx.table.get(to_peeled);
+            let is_local_box_unsize = from_desc.is_some_and(|d| {
+                d.candidate() == RepresentationCandidate::Box
+                    && d.allocator() == AllocatorIdentity::Global
+            }) && to_desc.is_some_and(|d| {
+                d.candidate() == RepresentationCandidate::Box
+                    && d.allocator() == AllocatorIdentity::Global
+            }) && effective_heap.typed_heap_enabled()
+                && !effective_heap.non_rc_raw_alloc_reachable();
+            let rc_plan = effective_heap.native_rc_plan();
+            let is_rc_or_arc = |d: &mires_object::jir::types::TypeDescriptor| {
+                matches!(
+                    d.candidate(),
+                    RepresentationCandidate::Rc | RepresentationCandidate::Arc
+                )
+            };
+            let is_zero_cost_rc = |tid: TypeId, peeled: TypeId| {
+                committed_rcfree.contains(&tid)
+                    || committed_rcfree.contains(&peeled)
+                    || (effective_heap.is_native_rc_ty(cx.table, peeled)
+                        && rc_plan.is_some_and(|plan| !plan.is_count_observed(peeled)))
+            };
+            let is_local_rc_unsize = from_desc.is_some_and(is_rc_or_arc)
+                && to_desc.is_some_and(is_rc_or_arc)
+                && from_desc.map(|d| d.candidate()) == to_desc.map(|d| d.candidate())
+                && is_zero_cost_rc(*from, from_peeled)
+                && is_zero_cost_rc(*to, to_peeled);
+            if is_local_box_unsize || is_local_rc_unsize {
+                val_needs_observable_drop(
+                    cx,
+                    *from,
+                    *src,
+                    effective_heap,
+                    committed_rcfree,
+                    seen_params,
+                    depth + 1,
+                )
+            } else {
+                true
+            }
+        }
+        OpKind::Field {
+            base,
+            variant,
+            field,
+        } => field_proj_needs_observable_drop(
+            cx,
+            *base,
+            (*variant, *field),
+            effective_heap,
+            committed_rcfree,
+            seen_params,
+            depth,
+        ),
+        OpKind::Call {
+            semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+            args,
+            ..
+        } if args.len() == 1
+            && effective_heap.typed_heap_enabled()
+            && !effective_heap.non_rc_raw_alloc_reachable()
+            && cx.table.get(cx.table.peeled(ty)).is_some_and(|d| {
+                d.candidate() == RepresentationCandidate::Box
+                    && d.allocator() == AllocatorIdentity::Global
+            }) =>
+        {
+            let inner = args[0];
+            let Ok(inner_ty) = cx.ty_of(inner) else {
+                return true;
+            };
+            val_needs_observable_drop(
+                cx,
+                inner_ty,
+                inner,
+                effective_heap,
+                committed_rcfree,
+                seen_params,
+                depth + 1,
+            )
+        }
+        OpKind::Call {
+            semantic: CallSemantic::Standard(StandardOperation::RcNew),
+            args,
+            ..
+        } if args.len() == 1
+            && (committed_rcfree.contains(&ty)
+                || committed_rcfree.contains(&cx.table.peeled(ty))) =>
+        {
+            let inner = args[0];
+            let Ok(inner_ty) = cx.ty_of(inner) else {
+                return true;
+            };
+            val_needs_observable_drop(
+                cx,
+                inner_ty,
+                inner,
+                effective_heap,
+                committed_rcfree,
+                seen_params,
+                depth + 1,
+            )
+        }
+        OpKind::Aggregate {
+            ty: agg_ty,
+            active_field: None,
+            fields,
+            ..
+        } => {
+            let peeled = cx.table.peeled(*agg_ty);
+            let Some(desc) = cx.table.get(peeled) else {
+                return true;
+            };
+            if desc.layout.has_own_drop()
+                || desc.js.crosses_transparent_union
+                || !cx.table.is_freeze(*agg_ty)
+            {
+                return true;
+            }
+            let supported_kind = matches!(
+                &desc.kind,
+                TypeKind::Tuple(_)
+                    | TypeKind::Closure { .. }
+                    | TypeKind::Adt {
+                        kind: AdtKind::Struct { .. } | AdtKind::Enum { .. },
+                        ..
+                    }
+            );
+            if !supported_kind {
+                return true;
+            }
+            fields.iter().any(|&f| {
+                cx.ty_of(f).map_or(true, |fty| {
+                    val_needs_observable_drop(
+                        cx,
+                        fty,
+                        f,
+                        effective_heap,
+                        committed_rcfree,
+                        seen_params,
+                        depth + 1,
+                    )
+                })
+            })
+        }
+        OpKind::CellLoad(cell) if cell_is_write_once_non_cyclic(cx, *cell) => {
+            let single_store = cx.func.blocks.iter().find_map(|blk| {
+                blk.all_ops().find_map(|o| match o.kind {
+                    OpKind::CellStore { cell: c, v: init } if c == *cell => Some(init),
+                    _ => None,
+                })
+            });
+            single_store.is_none_or(|init| {
+                val_needs_observable_drop(
+                    cx,
+                    ty,
+                    init,
+                    effective_heap,
+                    committed_rcfree,
+                    seen_params,
+                    depth + 1,
+                )
+            })
+        }
+        OpKind::Const(ConstTree::Variant { fields, .. }) if fields.is_empty() => {
+            let peeled = cx.table.peeled(ty);
+            cx.table.get(peeled).is_none_or(|d| d.layout.has_own_drop())
+        }
+        _ => true,
+    }
+}
+
 /// The drop glue of a value a host marker takes ownership of, or `None` when the glue is empty
 /// or has no observable drop effect under the active heap / `rcfree` plans.
-fn glue_of(cx: &JsCx<'_>, ty: TypeId) -> Res<Option<String>> {
-    if !needs_observable_drop(cx, ty) {
+fn glue_of_val(cx: &JsCx<'_>, ty: TypeId, val: Option<ValueId>) -> Res<Option<String>> {
+    if !needs_observable_drop_val(cx, ty, val) {
         return Ok(None);
     }
     let peeled = cx.table.peeled(ty);
@@ -1482,6 +4044,10 @@ fn glue_of(cx: &JsCx<'_>, ty: TypeId) -> Res<Option<String>> {
     Ok(Some(glue.clone()))
 }
 
+fn glue_of(cx: &JsCx<'_>, ty: TypeId) -> Res<Option<String>> {
+    glue_of_val(cx, ty, None)
+}
+
 /// The one-shot drop callback of a closure a host marker takes ownership of, or `None` when its
 /// drop glue is empty.
 fn closure_drop_with_env(
@@ -1490,7 +4056,7 @@ fn closure_drop_with_env(
     environment: Option<&Expr>,
     snapshot_in_cycle: bool,
 ) -> Res<Option<Expr>> {
-    let Some(glue) = glue_of(cx, cx.ty_of(closure)?)? else {
+    let Some(glue) = glue_of_val(cx, cx.ty_of(closure)?, Some(closure))? else {
         return Ok(None);
     };
     let target = match environment {
@@ -1580,8 +4146,47 @@ fn future_driver(
     Ok(jsast::rt_call(helper_name, vec![future, poll, drop]))
 }
 
+/// Statically proven UTF-16 well-formedness / ASCII guarantee on a JS host string value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StrGuarantee {
+    None,
+    /// Guaranteed well-formed UTF-16 (no lone surrogates — skips `__rt.hstr_in` / `toWellFormed`).
+    WellFormedUtf16,
+    /// Guaranteed pure ASCII (`<= 0x7F` — skips both `__rt.hstr_in` and `__rt.bstr_in`).
+    Ascii,
+}
+
+impl StrGuarantee {
+    const fn meet(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Ascii, Self::Ascii) => Self::Ascii,
+            (Self::None, _) | (_, Self::None) => Self::None,
+            _ => Self::WellFormedUtf16,
+        }
+    }
+}
+
 /// A host result can contain strings nested inside other values.
 fn boundary_value(cx: &JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
+    boundary_value_with_guarantee(cx, ty, value, StrGuarantee::None)
+}
+
+fn boundary_value_with_guarantee(
+    cx: &JsCx<'_>,
+    ty: TypeId,
+    value: Expr,
+    guarantee: StrGuarantee,
+) -> Res<Expr> {
+    if value::is_const_str_ptr(cx.table, ty) {
+        match (cx.str_repr, guarantee) {
+            (
+                crate::lower::StrWireRepr::HostUtf16,
+                StrGuarantee::WellFormedUtf16 | StrGuarantee::Ascii,
+            )
+            | (crate::lower::StrWireRepr::Bytes, StrGuarantee::Ascii) => return Ok(value),
+            _ => {}
+        }
+    }
     if crate::lower::bstr::reaches_str(cx.table, ty) {
         return crossing(cx, ty, value, crate::lower::bstr::Crossing::In);
     }
@@ -1589,6 +4194,222 @@ fn boundary_value(cx: &JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
         Some(32) => jsast::fround(value),
         _ => value,
     })
+}
+
+fn is_rust_owned_string_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let peeled = table.peeled(ty);
+    table
+        .get(peeled)
+        .is_some_and(|d| d.candidate() == mires_object::jir::types::RepresentationCandidate::String)
+}
+
+fn is_js_string_ty(table: &TypeTable, ty: TypeId) -> bool {
+    table
+        .get(ty)
+        .is_some_and(|d| d.boundary_kind() == mires_object::jir::types::BoundaryKind::JsString)
+}
+
+fn is_ascii_only_rust_scalar_ty(table: &TypeTable, ty: TypeId) -> bool {
+    // Do NOT peel transparent wrappers here: host handles (`JsValue`, `JsString`, `JsFn`,
+    // `HostBox`, `#[js_interface]`, etc.) are `#[repr(transparent)]` over integer scalars and
+    // can hold arbitrary non-ASCII JS values!
+    matches!(
+        table.get(ty).map(|d| (d.boundary_kind(), &d.kind)),
+        Some((
+            mires_object::jir::types::BoundaryKind::None,
+            TypeKind::Bool | TypeKind::Integer { .. } | TypeKind::Float(_),
+        ))
+    )
+}
+
+fn is_known_ascii_str_arg(cx: &JsCx<'_>, arg: ValueId) -> bool {
+    if super::module_ops::const_str_arg(cx, arg).is_some_and(str::is_ascii) {
+        return true;
+    }
+    let mut cur = arg;
+    for _ in 0..8 {
+        if cx.is_known_ascii(cur) {
+            return true;
+        }
+        let Some(def) = cx.def_of(cur) else {
+            break;
+        };
+        match def.kind {
+            OpKind::Copy(src) | OpKind::Move(src) => cur = src,
+            _ => break,
+        }
+    }
+    false
+}
+
+fn rust_value_str_guarantee(cx: &JsCx<'_>, v: ValueId) -> StrGuarantee {
+    let Ok(ty) = cx.ty_of(v) else {
+        return StrGuarantee::None;
+    };
+    if is_ascii_only_rust_scalar_ty(cx.table, ty) {
+        return StrGuarantee::Ascii;
+    }
+    if value::is_const_str_ptr(cx.table, ty) {
+        return if is_known_ascii_str_arg(cx, v) {
+            StrGuarantee::Ascii
+        } else {
+            StrGuarantee::WellFormedUtf16
+        };
+    }
+    if is_rust_owned_string_ty(cx.table, ty) {
+        return if cx.is_known_ascii(v) {
+            StrGuarantee::Ascii
+        } else {
+            StrGuarantee::WellFormedUtf16
+        };
+    }
+    if matches!(
+        cx.table.get(ty).map(|d| (d.boundary_kind(), &d.kind)),
+        Some((mires_object::jir::types::BoundaryKind::None, TypeKind::Char))
+    ) {
+        return StrGuarantee::WellFormedUtf16;
+    }
+    if is_js_string_ty(cx.table, ty) {
+        return value_str_guarantee(cx, v);
+    }
+    StrGuarantee::None
+}
+
+fn obj_lit_keys_str_guarantee(cx: &JsCx<'_>, obj_val: ValueId) -> StrGuarantee {
+    let mut cur = obj_val;
+    for _ in 0..8 {
+        let Some(def) = cx.def_of(cur) else {
+            return StrGuarantee::None;
+        };
+        match &def.kind {
+            OpKind::Copy(src) | OpKind::Move(src) => cur = *src,
+            OpKind::Call { args, .. }
+                if matches!(family(cx, def), Some(Family::Host(HostIntrinsic::ObjLit)))
+                    && args.len().is_multiple_of(2) =>
+            {
+                let mut acc = StrGuarantee::Ascii;
+                for pair in args.as_chunks::<2>().0 {
+                    let key_g = rust_value_str_guarantee(cx, pair[0]);
+                    acc = acc.meet(key_g);
+                    if acc == StrGuarantee::None {
+                        return StrGuarantee::None;
+                    }
+                }
+                return acc;
+            }
+            _ => return StrGuarantee::None,
+        }
+    }
+    StrGuarantee::None
+}
+
+fn extern_result_str_guarantee(
+    cx: &JsCx<'_>,
+    descriptor: &Descriptor,
+    args: &[ValueId],
+) -> StrGuarantee {
+    let segments = descriptor.segments();
+    match &descriptor.op {
+        JsOp::Call { .. } if !descriptor.acts_on_argument() => match segments.as_slice() {
+            ["btoa" | "encodeURI" | "encodeURIComponent"] => StrGuarantee::Ascii,
+            ["String"] if args.len() == 1 => rust_value_str_guarantee(cx, args[0]),
+            _ => StrGuarantee::None,
+        },
+        JsOp::Method { .. } if descriptor.acts_on_argument() => match segments.as_slice() {
+            ["toISOString" | "toFixed" | "toExponential" | "toPrecision"] => StrGuarantee::Ascii,
+            ["toWellFormed"] => StrGuarantee::WellFormedUtf16,
+            ["toLowerCase" | "toUpperCase" | "trim" | "trimStart" | "trimEnd"] => args
+                .first()
+                .map_or(StrGuarantee::None, |&recv| value_str_guarantee(cx, recv)),
+            _ => StrGuarantee::None,
+        },
+        JsOp::Index { .. } if descriptor.acts_on_argument() && segments.is_empty() => {
+            args.first().map_or(StrGuarantee::None, |&arr| {
+                object_keys_array_guarantee(cx, arr)
+            })
+        }
+        _ => StrGuarantee::None,
+    }
+}
+
+fn object_keys_array_guarantee(cx: &JsCx<'_>, arr_val: ValueId) -> StrGuarantee {
+    let mut cur = arr_val;
+    for _ in 0..8 {
+        let Some(def) = cx.def_of(cur) else {
+            return StrGuarantee::None;
+        };
+        match &def.kind {
+            OpKind::Copy(src) | OpKind::Move(src) => cur = *src,
+            OpKind::Call { args, .. } => match family(cx, def) {
+                Some(Family::Host(HostIntrinsic::Read | HostIntrinsic::Erase))
+                    if args.len() == 1 =>
+                {
+                    cur = args[0];
+                }
+                Some(Family::Extern(bytes)) if args.len() == 1 => {
+                    let is_object_keys = std::str::from_utf8(bytes)
+                        .ok()
+                        .and_then(|text| Descriptor::decode(text).ok())
+                        .is_some_and(|desc| {
+                            matches!(desc.op, JsOp::Call { .. })
+                                && !desc.acts_on_argument()
+                                && desc.segments().as_slice() == ["Object", "keys"]
+                        });
+                    return if is_object_keys {
+                        obj_lit_keys_str_guarantee(cx, args[0])
+                    } else {
+                        StrGuarantee::None
+                    };
+                }
+                _ => return StrGuarantee::None,
+            },
+            _ => return StrGuarantee::None,
+        }
+    }
+    StrGuarantee::None
+}
+
+fn value_str_guarantee(cx: &JsCx<'_>, v: ValueId) -> StrGuarantee {
+    let mut cur = v;
+    for _ in 0..8 {
+        if let Ok(ty) = cx.ty_of(cur) {
+            if value::is_const_str_ptr(cx.table, ty) {
+                return if is_known_ascii_str_arg(cx, cur) {
+                    StrGuarantee::Ascii
+                } else {
+                    StrGuarantee::WellFormedUtf16
+                };
+            }
+        }
+        let Some(def) = cx.def_of(cur) else {
+            return StrGuarantee::None;
+        };
+        match &def.kind {
+            OpKind::Copy(src) | OpKind::Move(src) => cur = *src,
+            OpKind::Call { args, .. } => match family(cx, def) {
+                Some(Family::Host(HostIntrinsic::Erase)) if args.len() == 1 => {
+                    return rust_value_str_guarantee(cx, args[0]);
+                }
+                Some(Family::Host(HostIntrinsic::Read)) if args.len() == 1 => {
+                    cur = args[0];
+                }
+                Some(Family::Host(HostIntrinsic::SlotGet)) if args.len() == 2 => {
+                    return object_keys_array_guarantee(cx, args[0]);
+                }
+                Some(Family::Extern(bytes)) => {
+                    return std::str::from_utf8(bytes)
+                        .ok()
+                        .and_then(|text| Descriptor::decode(text).ok())
+                        .map_or(StrGuarantee::None, |desc| {
+                            extern_result_str_guarantee(cx, &desc, args)
+                        });
+                }
+                _ => return StrGuarantee::None,
+            },
+            _ => return StrGuarantee::None,
+        }
+    }
+    StrGuarantee::None
 }
 
 /// Recognizes `core::option::Option<T>` in the type table and returns `(none_idx, some_idx, inner_ty)`.
@@ -1802,6 +4623,1596 @@ fn host_argument_for_ty(
     })
 }
 
+/// How an immutable `&str` was dereferenced from its underlying container/field.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum BstrOutDerefKind {
+    DirectStr,
+    StringAsStr,
+    RcStrDeref,
+}
+
+/// Canonical identity of an inlined pure shared-reference (`&T`) chain peeled down to a bound,
+/// unmutated immutable SSA root (e.g., `Option<&T>` downcast `Field(Some(1), 0)` from
+/// `slice::Iter::next` or `Cast(Transmute | PtrToPtr)` of `Binary::Offset`).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum ProjectedSharedPtr {
+    /// Bound immutable SSA pointer reached through pure `Cast(Transmute | PtrToPtr | Subtype)`
+    /// or `Field` of an inlined `Aggregate`.
+    Bound(ValueId),
+    /// Inlined pure `Field { base, variant, field }` on a bound, unmutated non-reference SSA value.
+    FieldOfBound {
+        base: ValueId,
+        variant: Option<u32>,
+        field: u32,
+    },
+    /// Inlined `Binary::Offset(ptr_base, offset)` with bound `ptr_base` and bound `offset`.
+    OffsetBound { ptr_base: ValueId, offset: ValueId },
+    /// Inlined `Binary::Offset(ptr_base, const_offset)` with bound `ptr_base` and scalar const.
+    OffsetConst {
+        ptr_base: ValueId,
+        offset_bits: u128,
+    },
+}
+
+/// Immutable slice/vec origin canonicalized for `BstrOutKey` CSE.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum CanonicalSliceBase {
+    /// Bound immutable `&[Elem]`, `&[Elem; N]`, or `&Vec<Elem>` SSA root.
+    Bound(ValueId),
+    /// Immutable `&[Elem]` or `&Vec<Elem>` field projected from a bound immutable `&Owner`.
+    FieldOfBound {
+        base: ValueId,
+        variant: Option<u32>,
+        field: u32,
+    },
+}
+
+/// Canonical identity of an immutable `&str` expression eligible for dominating `bstr_out` CSE.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum BstrOutKey {
+    /// Non-inlined `&str` SSA value (never an inlined mutable `CellLoad`).
+    StrVal(ValueId),
+    /// Write-once, non-cyclic, never-mutably-borrowed local `&str` cell.
+    CellStrVal(mires_jir_ssa::repr::CellId),
+    /// `NativeStrAsStr`/`StringAsStr` or `RcDeref` on a non-inlined immutable `&String`/`&Rc<str>`.
+    StrOfSharedDeref {
+        ptr: ValueId,
+        kind: BstrOutDerefKind,
+    },
+    /// Immutable `&str` (directly, via `String::as_str`, or via `Rc<str>::deref`) projected from
+    /// a non-inlined immutable `&T` (non-`UnsafeCell`, target field `Freeze`) or unmutated by-value `T`.
+    SharedFieldStr {
+        base: ValueId,
+        variant: Option<u32>,
+        field: u32,
+        kind: BstrOutDerefKind,
+    },
+    /// Immutable `&str` (directly, via `String::as_str`, or via `Rc<str>::deref`) projected from
+    /// an element of a non-inlined immutable `&[Elem]` / `&Vec<Elem>` at a non-inlined `index`.
+    SharedSliceElemStr {
+        slice_base: ValueId,
+        index: ValueId,
+        field: Option<u32>,
+        kind: BstrOutDerefKind,
+    },
+    /// Immutable `&str` projected from an element of an immutable `&[Elem]` / `&Vec<Elem>` field
+    /// on a bound immutable `&Owner` (e.g. `self.fields[e].0`) at a bound `index`.
+    SharedFieldSliceElemStr {
+        base: ValueId,
+        variant: Option<u32>,
+        base_field: u32,
+        index: ValueId,
+        elem_field: Option<u32>,
+        kind: BstrOutDerefKind,
+    },
+    /// Immutable `&str` (directly, via `String::as_str`, or via `Rc<str>::deref`) projected from
+    /// an inlined pure `Field` / `Binary::Offset` / `Cast` shared-reference chain rooted at a
+    /// bound, unmutated immutable SSA value.
+    SharedProjectedPtrStr {
+        ptr: ProjectedSharedPtr,
+        field: Option<u32>,
+        kind: BstrOutDerefKind,
+    },
+}
+
+fn make_slice_elem_bstr_out_key(
+    slice_base: CanonicalSliceBase,
+    index: ValueId,
+    field: Option<u32>,
+    kind: BstrOutDerefKind,
+) -> BstrOutKey {
+    match slice_base {
+        CanonicalSliceBase::Bound(v) => BstrOutKey::SharedSliceElemStr {
+            slice_base: v,
+            index,
+            field,
+            kind,
+        },
+        CanonicalSliceBase::FieldOfBound {
+            base,
+            variant,
+            field: base_field,
+        } => BstrOutKey::SharedFieldSliceElemStr {
+            base,
+            variant,
+            base_field,
+            index,
+            elem_field: field,
+            kind,
+        },
+    }
+}
+
+/// Walks `Copy`/`Move`/`Cast::Subtype` hops to the canonical root SSA value.
+fn canonical_copy_move_root(cx: &JsCx<'_>, mut v: ValueId) -> ValueId {
+    for _ in 0..8 {
+        let Some(def) = cx.def_of(v) else {
+            break;
+        };
+        match def.kind {
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind: mires_object::jir::semantic::CastKind::Subtype,
+                v: src,
+                ..
+            } if src != v => v = src,
+            _ => break,
+        }
+    }
+    v
+}
+
+/// Walks `Copy`/`Move`/`Cast::Subtype` plus immutable shared reborrows (`&(*src)` where `src` is
+/// an immutable `TypeKind::Reference { mutable: false, .. }`) to the canonical SSA root.
+/// Fails closed on `&mut` reborrows, raw pointers, or `BorrowView` with other projections.
+fn canonical_shared_ref_root(cx: &JsCx<'_>, mut v: ValueId) -> ValueId {
+    for _ in 0..8 {
+        v = canonical_copy_move_root(cx, v);
+        let Some(def) = cx.def_of(v) else {
+            break;
+        };
+        match &def.kind {
+            OpKind::BorrowView {
+                root: mires_jir_ssa::repr::Root::Value(src),
+                path,
+                mutable: false,
+            } if matches!(path.as_slice(), [mires_jir_ssa::repr::Proj::Deref])
+                && *src != v
+                && cx.ty_of(*src).ok().is_some_and(|t| {
+                    matches!(
+                        cx.table.get(cx.table.peeled(t)).map(|d| &d.kind),
+                        Some(TypeKind::Reference { mutable: false, .. })
+                    )
+                }) =>
+            {
+                v = *src;
+            }
+            _ => break,
+        }
+    }
+    v
+}
+
+/// Returns `true` iff `cell` is written by at most one `CellStore` in `cx.func`, that store is
+/// outside every loop cycle, and `cell` is never mutably borrowed or taken via `RawView`.
+fn cell_is_write_once_non_cyclic(cx: &JsCx<'_>, cell: mires_jir_ssa::repr::CellId) -> bool {
+    let mut store_bb: Option<mires_jir_ssa::repr::RBlockId> = None;
+    for (bb, blk) in cx.func.blocks.iter_enumerated() {
+        for op in blk.all_ops() {
+            match &op.kind {
+                OpKind::CellStore { cell: c, .. } if *c == cell => {
+                    if store_bb.is_some() {
+                        return false;
+                    }
+                    store_bb = Some(bb);
+                }
+                OpKind::BorrowView {
+                    root: mires_jir_ssa::repr::Root::Cell(c),
+                    mutable: true,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: mires_jir_ssa::repr::Root::Cell(c),
+                    ..
+                } if *c == cell => return false,
+                _ => {}
+            }
+        }
+    }
+    let Some(sbb) = store_bb else {
+        return false;
+    };
+    let n = cx.func.blocks.len();
+    let cyclic = crate::analysis::graph::cyclic_nodes(n, |b| {
+        cx.func.blocks[mires_jir_ssa::repr::RBlockId(b as u32)]
+            .term
+            .successors()
+            .into_iter()
+            .map(|id| id.0 as usize)
+            .filter(|&succ| succ < n)
+    });
+    !cyclic[sbb.0 as usize]
+}
+
+/// Canonicalizes a slice index SSA value through `Copy`/`Move`/`Subtype` and `0 + idx` / `idx + 0`.
+fn canonical_slice_index_root(cx: &JsCx<'_>, mut v: ValueId) -> ValueId {
+    for _ in 0..8 {
+        v = canonical_copy_move_root(cx, v);
+        let Some(def) = cx.def_of(v) else {
+            break;
+        };
+        match def.kind {
+            OpKind::Binary {
+                op: mires_object::jir::semantic::BinaryOp::Add,
+                l,
+                r,
+                ..
+            } => {
+                let l_zero = cx.def_of(l).is_some_and(|d| {
+                    matches!(d.kind, OpKind::Const(ConstTree::Scalar { bits: 0, .. }))
+                });
+                let r_zero = cx.def_of(r).is_some_and(|d| {
+                    matches!(d.kind, OpKind::Const(ConstTree::Scalar { bits: 0, .. }))
+                });
+                if l_zero && r != v {
+                    v = r;
+                    continue;
+                }
+                if r_zero && l != v {
+                    v = l;
+                    continue;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    v
+}
+
+/// Whether `v` (already peeled via `canonical_copy_move_root`) is a bound, immutable SSA value
+/// (not an inlined op that could re-read a mutable cell or re-run a call on each use).
+fn is_bound_immutable_ssa_root(cx: &JsCx<'_>, v: ValueId) -> bool {
+    !cx.is_inline(v)
+}
+
+/// Whether `ty` is an immutable `&T` whose pointee `T` satisfies `Freeze` (no interior mutability),
+/// OR (when `field` is `Some(f)`) whose pointee is a non-`UnsafeCell` tuple/struct whose field `f`
+/// itself satisfies `Freeze` (even if sibling fields contain interior mutability).
+fn shared_ref_field_is_freeze(
+    table: &TypeTable,
+    interns: &Interns,
+    ref_ty: TypeId,
+    field: Option<u32>,
+) -> bool {
+    let Some(TypeKind::Reference {
+        mutable: false,
+        pointee,
+    }) = table.get(table.peeled(ref_ty)).map(|d| &d.kind)
+    else {
+        return false;
+    };
+    type_field_is_freeze(table, interns, *pointee, field)
+}
+
+fn type_field_is_freeze(
+    table: &TypeTable,
+    interns: &Interns,
+    container_ty: TypeId,
+    field: Option<u32>,
+) -> bool {
+    if table.is_freeze(container_ty) {
+        return true;
+    }
+    let Some(field_idx) = field else {
+        return false;
+    };
+    let Some(desc) = table.get(container_ty) else {
+        return false;
+    };
+    if desc.js.crosses_transparent_union {
+        return false;
+    }
+    match &desc.kind {
+        TypeKind::Tuple(elems) => elems
+            .get(field_idx as usize)
+            .is_some_and(|&ft| table.is_freeze(ft)),
+        TypeKind::Adt {
+            kind: AdtKind::Struct { name, fields, .. },
+            ..
+        } => {
+            // `UnsafeCell<T>` is `#[repr(transparent)]`, so rejecting transparent structs and any
+            // struct named `"UnsafeCell"` guarantees no interior mutability on `container_ty`.
+            desc.js.transparent.is_none()
+                && interns.str(*name) != Some("UnsafeCell")
+                && fields
+                    .get(mires_object::jir::types::FieldIdx(field_idx))
+                    .is_some_and(|fd| table.is_freeze(fd.ty))
+        }
+        _ => false,
+    }
+}
+
+/// Peels a shared reference `&F` (e.g. `&self.fields`) back to a `CanonicalSliceBase`, checking
+/// deep `FieldOfBound` before falling back to `Bound(v)` so two separately bound/inlined borrows
+/// of the same `Freeze` field canonicalize identically.
+fn canonical_slice_base_from_ref(cx: &JsCx<'_>, v: ValueId) -> Option<CanonicalSliceBase> {
+    let cur = canonical_shared_ref_root(cx, v);
+    if let Some(OpKind::BorrowView {
+        root: mires_jir_ssa::repr::Root::Value(owner),
+        path,
+        mutable: false,
+    }) = cx.def_of(cur).map(|d| &d.kind)
+    {
+        let owner_root = canonical_shared_ref_root(cx, *owner);
+        if is_bound_immutable_ssa_root(cx, owner_root) {
+            if let Ok(owner_ty) = cx.ty_of(owner_root) {
+                match path.as_slice() {
+                    [mires_jir_ssa::repr::Proj::Deref, mires_jir_ssa::repr::Proj::Field { field, .. }]
+                        if shared_ref_field_is_freeze(
+                            cx.table,
+                            cx.interns,
+                            owner_ty,
+                            Some(*field),
+                        ) =>
+                    {
+                        return Some(CanonicalSliceBase::FieldOfBound {
+                            base: owner_root,
+                            variant: None,
+                            field: *field,
+                        });
+                    }
+                    [mires_jir_ssa::repr::Proj::Deref, mires_jir_ssa::repr::Proj::Downcast { variant }, mires_jir_ssa::repr::Proj::Field { field, .. }]
+                        if shared_ref_field_is_freeze(cx.table, cx.interns, owner_ty, None) =>
+                    {
+                        return Some(CanonicalSliceBase::FieldOfBound {
+                            base: owner_root,
+                            variant: Some(*variant),
+                            field: *field,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if let Some(OpKind::Deref(ptr)) = cx.def_of(cur).map(|d| &d.kind) {
+        if let Some(base) = canonical_slice_base_from_ref(cx, *ptr) {
+            return Some(base);
+        }
+    }
+    if let Some(OpKind::Field {
+        base,
+        variant,
+        field,
+    }) = cx.def_of(cur).map(|d| &d.kind)
+    {
+        let b = canonical_shared_ref_root(cx, *base);
+        let owner_root_opt = match cx.def_of(b).map(|d| &d.kind) {
+            Some(OpKind::Deref(ptr)) => Some(canonical_shared_ref_root(cx, *ptr)),
+            _ if cx.ty_of(b).ok().is_some_and(|t| {
+                matches!(
+                    cx.table.get(cx.table.peeled(t)).map(|d| &d.kind),
+                    Some(TypeKind::Reference { mutable: false, .. })
+                )
+            }) =>
+            {
+                Some(b)
+            }
+            _ => None,
+        };
+        if let Some(owner_root) = owner_root_opt {
+            if is_bound_immutable_ssa_root(cx, owner_root) {
+                if let Ok(owner_ty) = cx.ty_of(owner_root) {
+                    let field_opt = if variant.is_some() {
+                        None
+                    } else {
+                        Some(*field)
+                    };
+                    if shared_ref_field_is_freeze(cx.table, cx.interns, owner_ty, field_opt) {
+                        return Some(CanonicalSliceBase::FieldOfBound {
+                            base: owner_root,
+                            variant: *variant,
+                            field: *field,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // Fail closed if `cur` is a shared reborrow of a mutable reference, raw pointer, or local cell
+    // (those borrows are lifetime-bounded and can be invalidated by subsequent mutations).
+    if let Some(OpKind::BorrowView { root, .. }) = cx.def_of(cur).map(|d| &d.kind) {
+        let backed_by_mut_or_cell = match root {
+            mires_jir_ssa::repr::Root::Cell(_) => true,
+            mires_jir_ssa::repr::Root::Value(owner) => {
+                let owner_root = canonical_shared_ref_root(cx, *owner);
+                cx.ty_of(owner_root).ok().is_none_or(|t| {
+                    matches!(
+                        cx.table.get(cx.table.peeled(t)).map(|d| &d.kind),
+                        Some(
+                            TypeKind::Reference { mutable: true, .. } | TypeKind::RawPointer { .. }
+                        )
+                    ) || !shared_ref_field_is_freeze(cx.table, cx.interns, t, None)
+                })
+            }
+        };
+        if backed_by_mut_or_cell {
+            return None;
+        }
+    }
+    is_bound_immutable_ssa_root(cx, cur).then_some(CanonicalSliceBase::Bound(cur))
+}
+
+/// If `slice_v` is an immutable `&[Elem]` (or `NativeVecAsSlice`/`VecAsSlice` on an immutable
+/// `&Vec<Elem>`, whether bound or inlined), returns `(canonical_slice_base, elem_ty)`.
+fn canonical_shared_slice_base(
+    cx: &JsCx<'_>,
+    slice_v: ValueId,
+) -> Option<(CanonicalSliceBase, TypeId)> {
+    let cur = canonical_shared_ref_root(cx, slice_v);
+    let ty = cx.ty_of(cur).ok()?;
+    let TypeKind::Reference {
+        mutable: false,
+        pointee,
+    } = cx.table.get(cx.table.peeled(ty))?.kind
+    else {
+        return None;
+    };
+    let elem_ty = match cx.table.get(cx.table.peeled(pointee))?.kind {
+        TypeKind::Slice(elem) => elem,
+        TypeKind::Array { element, .. } => element,
+        _ => return None,
+    };
+    // Always peel `NativeVecAsSlice`/`VecAsSlice` BEFORE checking `is_bound_immutable_ssa_root`
+    // so two separately bound `as_slice()` calls on the same `&Vec<Elem>` share one key.
+    if let Some(OpKind::Call {
+        semantic:
+            CallSemantic::Standard(StandardOperation::NativeVecAsSlice | StandardOperation::VecAsSlice),
+        args,
+        ..
+    }) = cx.def_of(cur).map(|d| &d.kind)
+    {
+        if let [vec_ref] = args.as_slice() {
+            let vroot = canonical_shared_ref_root(cx, *vec_ref);
+            let vty = cx.ty_of(vroot).ok()?;
+            let is_shared_vec = matches!(
+                cx.table.get(cx.table.peeled(vty)).map(|d| &d.kind),
+                Some(TypeKind::Reference {
+                    mutable: false,
+                    pointee: vec_ty,
+                }) if crate::analysis::heap::global_vec_elem_ty(cx.table, *vec_ty) == Some(elem_ty)
+            );
+            if is_shared_vec {
+                return canonical_slice_base_from_ref(cx, vroot).map(|base| (base, elem_ty));
+            }
+            return None;
+        }
+    }
+    canonical_slice_base_from_ref(cx, cur).map(|base| (base, elem_ty))
+}
+
+/// Whether bound SSA value `root` is never mutated in place by `SetField`, `SetDiscriminant`,
+/// mutable `BorrowView`, or `RawView` anywhere in `cx.func`.
+fn ssa_value_is_unmutated(cx: &JsCx<'_>, root: ValueId) -> bool {
+    for blk in &cx.func.blocks {
+        for op in blk.all_ops() {
+            match &op.kind {
+                OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. }
+                    if canonical_copy_move_root(cx, *base) == root =>
+                {
+                    return false;
+                }
+                OpKind::BorrowView {
+                    root: mires_jir_ssa::repr::Root::Value(v),
+                    mutable: true,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: mires_jir_ssa::repr::Root::Value(v),
+                    ..
+                } if canonical_copy_move_root(cx, *v) == root => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/// Peels an inlined immutable shared reference `ptr_root: &T` (whose `target_field` has already
+/// been verified `Freeze`) through pure `OpKind::Field` (including enum downcast `Field(Some(v),
+/// 0)` on a bound unmutated `Option<&T>`), `Cast(Transmute | PtrToPtr | Subtype)` of immutable
+/// pointers, and `Binary::Offset` chains down to a bound immutable SSA root.
+///
+/// Fails closed (`None`) on `&mut`, `*mut`, `CellLoad`, `Call`, mutated bases, or transparent
+/// unions.
+fn canonical_projected_shared_ptr(cx: &JsCx<'_>, ptr_root: ValueId) -> Option<ProjectedSharedPtr> {
+    let is_immut_ptr_ty = |ty: TypeId| {
+        matches!(
+            cx.table.get(cx.table.peeled(ty)).map(|d| &d.kind),
+            Some(
+                TypeKind::Reference { mutable: false, .. }
+                    | TypeKind::RawPointer { mutable: false, .. }
+            )
+        )
+    };
+    let bound_fallback = |cur: ValueId, step: usize| -> Option<ProjectedSharedPtr> {
+        if step > 0 && is_bound_immutable_ssa_root(cx, cur) {
+            let cur_ty = cx.ty_of(cur).ok()?;
+            return is_immut_ptr_ty(cur_ty).then_some(ProjectedSharedPtr::Bound(cur));
+        }
+        None
+    };
+    let mut cur = ptr_root;
+    for step in 0..8 {
+        cur = canonical_shared_ref_root(cx, cur);
+        let Some(def) = cx.def_of(cur) else {
+            return bound_fallback(cur, step);
+        };
+        match &def.kind {
+            OpKind::Field {
+                base,
+                variant,
+                field,
+            } => {
+                let b = canonical_copy_move_root(cx, *base);
+                let b_ty = cx.ty_of(b).ok()?;
+                if cx.table.crosses_transparent_union(b_ty)
+                    || matches!(
+                        cx.table.get(cx.table.peeled(b_ty)).map(|d| &d.kind),
+                        Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+                    )
+                {
+                    return bound_fallback(cur, step);
+                }
+                if is_bound_immutable_ssa_root(cx, b) {
+                    if !ssa_value_is_unmutated(cx, b) {
+                        return bound_fallback(cur, step);
+                    }
+                    return Some(ProjectedSharedPtr::FieldOfBound {
+                        base: b,
+                        variant: *variant,
+                        field: *field,
+                    });
+                }
+                if let Some(OpKind::Aggregate {
+                    variant: agg_v,
+                    active_field: None,
+                    fields,
+                    ..
+                }) = cx.def_of(b).map(|d| &d.kind)
+                {
+                    if variant.unwrap_or(0) == *agg_v {
+                        if let Some(&inner) = fields.get(*field as usize) {
+                            let inner_ty = cx.ty_of(inner).ok()?;
+                            if is_immut_ptr_ty(inner_ty) {
+                                cur = inner;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                return bound_fallback(cur, step);
+            }
+            OpKind::Cast {
+                kind: CastKind::Transmute | CastKind::PtrToPtr | CastKind::Subtype,
+                v: src,
+                from,
+                ..
+            } => {
+                if !is_immut_ptr_ty(*from) {
+                    return bound_fallback(cur, step);
+                }
+                cur = *src;
+            }
+            OpKind::Binary {
+                op: mires_object::jir::semantic::BinaryOp::Offset,
+                l,
+                r,
+                ..
+            } => {
+                // Peel pure immutable pointer casts (`&[T] -> *const T`, `NonNull<T> -> *const T`)
+                // and immutable `NativeVecAsPtr(&Vec<T>)` on `l` so two separate `slice.as_ptr().add(e)`
+                // chains share the same canonical `ptr_base`.
+                let mut l_root = canonical_shared_ref_root(cx, *l);
+                for _ in 0..4 {
+                    let Some(ldef) = cx.def_of(l_root) else {
+                        break;
+                    };
+                    match &ldef.kind {
+                        OpKind::Cast {
+                            kind: CastKind::Transmute | CastKind::PtrToPtr | CastKind::Subtype,
+                            v: src,
+                            from,
+                            ..
+                        } if is_immut_ptr_ty(*from) => {
+                            l_root = canonical_shared_ref_root(cx, *src);
+                        }
+                        OpKind::Call {
+                            semantic: CallSemantic::Standard(StandardOperation::NativeVecAsPtr),
+                            args,
+                            ..
+                        } if args.len() == 1
+                            && cx.ty_of(args[0]).ok().is_some_and(|t| {
+                                matches!(
+                                    cx.table.get(cx.table.peeled(t)).map(|d| &d.kind),
+                                    Some(TypeKind::Reference { mutable: false, .. })
+                                )
+                            }) =>
+                        {
+                            l_root = canonical_shared_ref_root(cx, args[0]);
+                        }
+                        _ => break,
+                    }
+                }
+                let l_ty = cx.ty_of(l_root).ok()?;
+                if !is_immut_ptr_ty(l_ty) || !is_bound_immutable_ssa_root(cx, l_root) {
+                    return bound_fallback(cur, step);
+                }
+                let r_root = canonical_slice_index_root(cx, *r);
+                if is_bound_immutable_ssa_root(cx, r_root) {
+                    return Some(ProjectedSharedPtr::OffsetBound {
+                        ptr_base: l_root,
+                        offset: r_root,
+                    });
+                }
+                if let Some(OpKind::Const(ConstTree::Scalar { bits, .. })) =
+                    cx.def_of(r_root).map(|d| &d.kind)
+                {
+                    return Some(ProjectedSharedPtr::OffsetConst {
+                        ptr_base: l_root,
+                        offset_bits: *bits,
+                    });
+                }
+                return bound_fallback(cur, step);
+            }
+            _ => return bound_fallback(cur, step),
+        }
+    }
+    None
+}
+
+/// If `ptr_ref` is an immutable borrow projecting a field (and/or slice element) from a bound
+/// immutable SSA root, returns its canonical `BstrOutKey`.
+fn canonical_bstr_out_key_from_shared_ref(
+    cx: &JsCx<'_>,
+    ptr_ref: ValueId,
+    kind: BstrOutDerefKind,
+) -> Option<BstrOutKey> {
+    let ptr_ref = canonical_shared_ref_root(cx, ptr_ref);
+    if let Some(OpKind::BorrowView {
+        root: mires_jir_ssa::repr::Root::Value(b),
+        path,
+        mutable: false,
+    }) = cx.def_of(ptr_ref).map(|d| &d.kind)
+    {
+        let base = canonical_shared_ref_root(cx, *b);
+        match path.as_slice() {
+            [mires_jir_ssa::repr::Proj::Field { field, .. }] => {
+                if let Some(OpKind::Deref(inner_ptr)) = cx.def_of(base).map(|d| &d.kind) {
+                    let ptr_root = canonical_shared_ref_root(cx, *inner_ptr);
+                    if let Ok(ptr_ty) = cx.ty_of(ptr_root) {
+                        if shared_ref_field_is_freeze(cx.table, cx.interns, ptr_ty, Some(*field)) {
+                            if let Some(OpKind::BorrowView {
+                                root: mires_jir_ssa::repr::Root::Value(sl),
+                                path: inner_path,
+                                mutable: false,
+                            }) = cx.def_of(ptr_root).map(|d| &d.kind)
+                            {
+                                if let [mires_jir_ssa::repr::Proj::Deref, mires_jir_ssa::repr::Proj::Index(idx)] =
+                                    inner_path.as_slice()
+                                {
+                                    let idx_root = canonical_slice_index_root(cx, *idx);
+                                    if is_bound_immutable_ssa_root(cx, idx_root) {
+                                        if let Some((slice_base, elem_ty)) =
+                                            canonical_shared_slice_base(cx, *sl)
+                                        {
+                                            if type_field_is_freeze(
+                                                cx.table,
+                                                cx.interns,
+                                                elem_ty,
+                                                Some(*field),
+                                            ) {
+                                                return Some(make_slice_elem_bstr_out_key(
+                                                    slice_base,
+                                                    idx_root,
+                                                    Some(*field),
+                                                    kind,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(proj_ptr) = canonical_projected_shared_ptr(cx, ptr_root) {
+                                return Some(BstrOutKey::SharedProjectedPtrStr {
+                                    ptr: proj_ptr,
+                                    field: Some(*field),
+                                    kind,
+                                });
+                            }
+                            if is_bound_immutable_ssa_root(cx, ptr_root) {
+                                return Some(BstrOutKey::SharedFieldStr {
+                                    base: ptr_root,
+                                    variant: None,
+                                    field: *field,
+                                    kind,
+                                });
+                            }
+                        }
+                    }
+                }
+                if is_bound_immutable_ssa_root(cx, base)
+                    && cx.ty_of(base).ok().is_some_and(|t| {
+                        !matches!(
+                            cx.table.get(cx.table.peeled(t)).map(|d| &d.kind),
+                            Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+                        )
+                    })
+                {
+                    return Some(BstrOutKey::SharedFieldStr {
+                        base,
+                        variant: None,
+                        field: *field,
+                        kind,
+                    });
+                }
+            }
+            [mires_jir_ssa::repr::Proj::Deref, mires_jir_ssa::repr::Proj::Downcast { variant }, mires_jir_ssa::repr::Proj::Field { field, .. }] =>
+            {
+                let base_ty = cx.ty_of(base).ok()?;
+                if shared_ref_field_is_freeze(cx.table, cx.interns, base_ty, None)
+                    && is_bound_immutable_ssa_root(cx, base)
+                {
+                    return Some(BstrOutKey::SharedFieldStr {
+                        base,
+                        variant: Some(*variant),
+                        field: *field,
+                        kind,
+                    });
+                }
+            }
+            [mires_jir_ssa::repr::Proj::Deref, mires_jir_ssa::repr::Proj::Field { field, .. }] => {
+                let base_ty = cx.ty_of(base).ok()?;
+                if !shared_ref_field_is_freeze(cx.table, cx.interns, base_ty, Some(*field)) {
+                    return None;
+                }
+                // Check deeper immutable slice-element & projected-pointer origins BEFORE
+                // falling back to `is_bound_immutable_ssa_root(base)`, so two separately bound
+                // borrows of the same `slice[idx]` or `Offset(ptr, idx)` share one `BstrOutKey`.
+                if let Some(OpKind::BorrowView {
+                    root: mires_jir_ssa::repr::Root::Value(sl),
+                    path: inner_path,
+                    mutable: false,
+                }) = cx.def_of(base).map(|d| &d.kind)
+                {
+                    if let [mires_jir_ssa::repr::Proj::Deref, mires_jir_ssa::repr::Proj::Index(idx)] =
+                        inner_path.as_slice()
+                    {
+                        let idx_root = canonical_slice_index_root(cx, *idx);
+                        if is_bound_immutable_ssa_root(cx, idx_root) {
+                            if let Some((slice_base, elem_ty)) =
+                                canonical_shared_slice_base(cx, *sl)
+                            {
+                                if type_field_is_freeze(cx.table, cx.interns, elem_ty, Some(*field))
+                                {
+                                    return Some(make_slice_elem_bstr_out_key(
+                                        slice_base,
+                                        idx_root,
+                                        Some(*field),
+                                        kind,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(proj_ptr) = canonical_projected_shared_ptr(cx, base) {
+                    return Some(BstrOutKey::SharedProjectedPtrStr {
+                        ptr: proj_ptr,
+                        field: Some(*field),
+                        kind,
+                    });
+                }
+                if is_bound_immutable_ssa_root(cx, base) {
+                    return Some(BstrOutKey::SharedFieldStr {
+                        base,
+                        variant: None,
+                        field: *field,
+                        kind,
+                    });
+                }
+            }
+            [mires_jir_ssa::repr::Proj::Deref, mires_jir_ssa::repr::Proj::Index(idx)] => {
+                let idx_root = canonical_slice_index_root(cx, *idx);
+                if is_bound_immutable_ssa_root(cx, idx_root) {
+                    if let Some((slice_base, elem_ty)) = canonical_shared_slice_base(cx, base) {
+                        if type_field_is_freeze(cx.table, cx.interns, elem_ty, None) {
+                            return Some(make_slice_elem_bstr_out_key(
+                                slice_base, idx_root, None, kind,
+                            ));
+                        }
+                    }
+                }
+            }
+            [mires_jir_ssa::repr::Proj::Deref, mires_jir_ssa::repr::Proj::Index(idx), mires_jir_ssa::repr::Proj::Field { field, .. }] =>
+            {
+                let idx_root = canonical_slice_index_root(cx, *idx);
+                if is_bound_immutable_ssa_root(cx, idx_root) {
+                    if let Some((slice_base, elem_ty)) = canonical_shared_slice_base(cx, base) {
+                        if type_field_is_freeze(cx.table, cx.interns, elem_ty, Some(*field)) {
+                            return Some(make_slice_elem_bstr_out_key(
+                                slice_base,
+                                idx_root,
+                                Some(*field),
+                                kind,
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if cx
+        .ty_of(ptr_ref)
+        .ok()
+        .is_some_and(|t| shared_ref_field_is_freeze(cx.table, cx.interns, t, None))
+    {
+        if let Some(proj_ptr) = canonical_projected_shared_ptr(cx, ptr_ref) {
+            return Some(BstrOutKey::SharedProjectedPtrStr {
+                ptr: proj_ptr,
+                field: None,
+                kind,
+            });
+        }
+    }
+    if is_bound_immutable_ssa_root(cx, ptr_ref) && kind != BstrOutDerefKind::DirectStr {
+        return Some(BstrOutKey::StrOfSharedDeref { ptr: ptr_ref, kind });
+    }
+    None
+}
+
+fn is_rc_deref_call(
+    cx: &JsCx<'_>,
+    callee: &mires_jir_ssa::repr::RCallee,
+    semantic: &CallSemantic,
+) -> bool {
+    if matches!(semantic, CallSemantic::Standard(StandardOperation::RcDeref)) {
+        return true;
+    }
+    let Some(rc_cell_ops) = cx.plans.repr.rc_cell_ops else {
+        return false;
+    };
+    let mires_jir_ssa::repr::RCallee::Direct { link_name, .. } = callee else {
+        return false;
+    };
+    cx.interns
+        .str(*link_name)
+        .and_then(|name| rc_cell_ops.get(name))
+        .is_some_and(|inline| inline.op == StandardOperation::RcDeref)
+}
+
+/// Extracts a canonical `BstrOutKey` for a `&str` argument if its underlying UTF-8 bytes are
+/// guaranteed immutable across every dominated point in the CFG.
+fn canonical_bstr_out_key(cx: &JsCx<'_>, arg: ValueId) -> Option<BstrOutKey> {
+    let mut cur = canonical_shared_ref_root(cx, arg);
+    let ty = cx.ty_of(cur).ok()?;
+    if !value::is_const_str_ptr(cx.table, ty) {
+        return None;
+    }
+    // Peel transparent single-non-ZST-field `&str` wrappers (e.g. `struct Text(&str)` -> `.0`)
+    // and immutable shared reborrows.
+    for _ in 0..4 {
+        cur = canonical_shared_ref_root(cx, cur);
+        let Some(OpKind::Field {
+            base,
+            variant: None,
+            field,
+        }) = cx.def_of(cur).map(|d| &d.kind)
+        else {
+            break;
+        };
+        let b = canonical_shared_ref_root(cx, *base);
+        let Ok(bty) = cx.ty_of(b) else {
+            break;
+        };
+        if !cx.table.crosses_transparent_union(bty)
+            && cx
+                .table
+                .transparent_field(bty)
+                .is_some_and(|tf| tf.field.as_u32() == *field)
+            && value::is_const_str_ptr(cx.table, bty)
+        {
+            cur = b;
+            continue;
+        }
+        break;
+    }
+    if let Some(def) = cx.def_of(cur) {
+        match &def.kind {
+            OpKind::Call {
+                callee,
+                semantic,
+                args,
+                ..
+            } if args.len() == 1 => {
+                let ptr_ref = canonical_shared_ref_root(cx, args[0]);
+                let ref_ty = cx.ty_of(ptr_ref).ok()?;
+                if matches!(
+                    semantic,
+                    CallSemantic::Standard(
+                        StandardOperation::NativeStrAsStr | StandardOperation::StringAsStr
+                    )
+                ) && cx.heap().native_string_enabled()
+                    && !cx.is_fat_str()
+                {
+                    let is_shared_string_ref = matches!(
+                        cx.table.get(cx.table.peeled(ref_ty)).map(|d| &d.kind),
+                        Some(TypeKind::Reference {
+                            mutable: false,
+                            pointee,
+                        }) if is_rust_owned_string_ty(cx.table, *pointee)
+                    );
+                    if is_shared_string_ref {
+                        if let Some(key) = canonical_bstr_out_key_from_shared_ref(
+                            cx,
+                            ptr_ref,
+                            BstrOutDerefKind::StringAsStr,
+                        ) {
+                            return Some(key);
+                        }
+                    }
+                } else if is_rc_deref_call(cx, callee, semantic) {
+                    let is_shared_rc_ref = matches!(
+                        cx.table.get(cx.table.peeled(ref_ty)).map(|d| &d.kind),
+                        Some(TypeKind::Reference {
+                            mutable: false,
+                            pointee,
+                        }) if cx.table.is_freeze(*pointee)
+                            && cx.table.get(cx.table.peeled(*pointee)).is_some_and(|d| {
+                                matches!(
+                                    d.candidate(),
+                                    RepresentationCandidate::Rc | RepresentationCandidate::Arc
+                                )
+                            })
+                    );
+                    if is_shared_rc_ref {
+                        if let Some(key) = canonical_bstr_out_key_from_shared_ref(
+                            cx,
+                            ptr_ref,
+                            BstrOutDerefKind::RcStrDeref,
+                        ) {
+                            return Some(key);
+                        }
+                    }
+                }
+            }
+            OpKind::Field {
+                base,
+                variant,
+                field,
+            } => {
+                let b = canonical_shared_ref_root(cx, *base);
+                let ptr_root_opt = match cx.def_of(b).map(|d| &d.kind) {
+                    Some(OpKind::Deref(ptr)) => Some(canonical_shared_ref_root(cx, *ptr)),
+                    _ if cx.ty_of(b).ok().is_some_and(|t| {
+                        matches!(
+                            cx.table.get(cx.table.peeled(t)).map(|d| &d.kind),
+                            Some(TypeKind::Reference { mutable: false, .. })
+                        )
+                    }) =>
+                    {
+                        Some(b)
+                    }
+                    _ => None,
+                };
+                if let Some(ptr_root) = ptr_root_opt {
+                    if let Ok(ptr_ty) = cx.ty_of(ptr_root) {
+                        let field_opt = if variant.is_some() {
+                            None
+                        } else {
+                            Some(*field)
+                        };
+                        if shared_ref_field_is_freeze(cx.table, cx.interns, ptr_ty, field_opt) {
+                            // Peel slice-element and projected-pointer chains BEFORE falling back
+                            // to `is_bound_immutable_ssa_root(ptr_root)` so two separately bound
+                            // `&slice[e]` / `Offset(ptr, e)` reads share ONE `BstrOutKey`.
+                            if variant.is_none() {
+                                if let Some(OpKind::BorrowView {
+                                    root: mires_jir_ssa::repr::Root::Value(sl),
+                                    path,
+                                    mutable: false,
+                                }) = cx.def_of(ptr_root).map(|d| &d.kind)
+                                {
+                                    if let [mires_jir_ssa::repr::Proj::Deref, mires_jir_ssa::repr::Proj::Index(idx)] =
+                                        path.as_slice()
+                                    {
+                                        let idx_root = canonical_slice_index_root(cx, *idx);
+                                        if is_bound_immutable_ssa_root(cx, idx_root) {
+                                            if let Some((slice_base, elem_ty)) =
+                                                canonical_shared_slice_base(cx, *sl)
+                                            {
+                                                if type_field_is_freeze(
+                                                    cx.table,
+                                                    cx.interns,
+                                                    elem_ty,
+                                                    Some(*field),
+                                                ) {
+                                                    return Some(make_slice_elem_bstr_out_key(
+                                                        slice_base,
+                                                        idx_root,
+                                                        Some(*field),
+                                                        BstrOutDerefKind::DirectStr,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(proj_ptr) = canonical_projected_shared_ptr(cx, ptr_root)
+                                {
+                                    return Some(BstrOutKey::SharedProjectedPtrStr {
+                                        ptr: proj_ptr,
+                                        field: Some(*field),
+                                        kind: BstrOutDerefKind::DirectStr,
+                                    });
+                                }
+                            }
+                            if is_bound_immutable_ssa_root(cx, ptr_root) {
+                                return Some(BstrOutKey::SharedFieldStr {
+                                    base: ptr_root,
+                                    variant: *variant,
+                                    field: *field,
+                                    kind: BstrOutDerefKind::DirectStr,
+                                });
+                            }
+                        }
+                    }
+                }
+                if is_bound_immutable_ssa_root(cx, b)
+                    && cx.ty_of(b).ok().is_some_and(|t| {
+                        !matches!(
+                            cx.table.get(cx.table.peeled(t)).map(|d| &d.kind),
+                            Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+                        )
+                    })
+                    && (variant.is_none() || ssa_value_is_unmutated(cx, b))
+                {
+                    return Some(BstrOutKey::SharedFieldStr {
+                        base: b,
+                        variant: *variant,
+                        field: *field,
+                        kind: BstrOutDerefKind::DirectStr,
+                    });
+                }
+            }
+            OpKind::Deref(ptr) => {
+                if let Some(key) =
+                    canonical_bstr_out_key_from_shared_ref(cx, *ptr, BstrOutDerefKind::DirectStr)
+                {
+                    return Some(key);
+                }
+            }
+            OpKind::CellLoad(cell) if cell_is_write_once_non_cyclic(cx, *cell) => {
+                return Some(BstrOutKey::CellStrVal(*cell));
+            }
+            _ => {}
+        }
+    }
+    if !is_bound_immutable_ssa_root(cx, cur) {
+        return None;
+    }
+    Some(BstrOutKey::StrVal(cur))
+}
+
+/// Computes a collision-free deterministic prelude temp name for caching `__rt.bstr_out(key)`.
+fn bstr_out_cse_temp_name(cx: &JsCx<'_>, key: BstrOutKey) -> String {
+    let kind_tag = |k: BstrOutDerefKind| match k {
+        BstrOutDerefKind::DirectStr => "",
+        BstrOutDerefKind::StringAsStr => "s",
+        BstrOutDerefKind::RcStrDeref => "r",
+    };
+    let base = match key {
+        BstrOutKey::StrVal(v) => format!("$bo{}", v.0),
+        BstrOutKey::CellStrVal(c) => format!("$boc{}", c.0),
+        BstrOutKey::StrOfSharedDeref { ptr, kind } => {
+            format!("$bo{}_{}", kind_tag(kind), ptr.0)
+        }
+        BstrOutKey::SharedFieldStr {
+            base,
+            variant: None,
+            field,
+            kind,
+        } => {
+            format!("$bof{}_{}_{}", kind_tag(kind), base.0, field)
+        }
+        BstrOutKey::SharedFieldStr {
+            base,
+            variant: Some(v),
+            field,
+            kind,
+        } => {
+            format!("$bofv{}_{}_{v}_{}", kind_tag(kind), base.0, field)
+        }
+        BstrOutKey::SharedSliceElemStr {
+            slice_base,
+            index,
+            field: None,
+            kind,
+        } => format!("$boi{}_{}_{}", kind_tag(kind), slice_base.0, index.0),
+        BstrOutKey::SharedSliceElemStr {
+            slice_base,
+            index,
+            field: Some(f),
+            kind,
+        } => format!("$boif{}_{}_{}_{}", kind_tag(kind), slice_base.0, index.0, f),
+        BstrOutKey::SharedFieldSliceElemStr {
+            base,
+            variant,
+            base_field,
+            index,
+            elem_field,
+            kind,
+        } => {
+            let v_tag = match variant {
+                Some(v) => format!("v{v}"),
+                None => String::from("n"),
+            };
+            let ef_tag = match elem_field {
+                Some(f) => format!("f{f}"),
+                None => String::new(),
+            };
+            format!(
+                "$bofs{}_{}_{v_tag}_{base_field}_{}_{ef_tag}",
+                kind_tag(kind),
+                base.0,
+                index.0
+            )
+        }
+        BstrOutKey::SharedProjectedPtrStr { ptr, field, kind } => {
+            let f_tag = match field {
+                Some(f) => format!("f{f}"),
+                None => String::new(),
+            };
+            match ptr {
+                ProjectedSharedPtr::Bound(v) => {
+                    format!("$bopb{}_{}_{f_tag}", kind_tag(kind), v.0)
+                }
+                ProjectedSharedPtr::FieldOfBound {
+                    base,
+                    variant,
+                    field: pf,
+                } => {
+                    let v_tag = match variant {
+                        Some(v) => format!("v{v}"),
+                        None => String::from("n"),
+                    };
+                    format!("$bopf{}_{}_{v_tag}_{pf}_{f_tag}", kind_tag(kind), base.0)
+                }
+                ProjectedSharedPtr::OffsetBound { ptr_base, offset } => {
+                    format!(
+                        "$bopo{}_{}_{}_{f_tag}",
+                        kind_tag(kind),
+                        ptr_base.0,
+                        offset.0
+                    )
+                }
+                ProjectedSharedPtr::OffsetConst {
+                    ptr_base,
+                    offset_bits,
+                } => {
+                    format!(
+                        "$bopc{}_{}_{offset_bits}_{f_tag}",
+                        kind_tag(kind),
+                        ptr_base.0
+                    )
+                }
+            }
+        }
+    };
+    let collides = |cand: &str| {
+        cx.plan.globals.contains(cand)
+            || cx.state.formal_param_names.contains(cand)
+            || cx.plan.names.values().any(|n| n == cand)
+            || cx.plan.cell_names.values().any(|n| n == cand)
+    };
+    if !collides(&base) {
+        return base;
+    }
+    let mut suffix = 1u32;
+    loop {
+        let cand = format!("{base}${suffix}");
+        if !collides(&cand) {
+            return cand;
+        }
+        suffix += 1;
+    }
+}
+
+/// Resolves the `(block, op_index)` of host call `op` even when `op` is inlined into another op
+/// or into a block terminator (where `cx.state.cur_op_loc` points at the consumer or `None`).
+fn locate_host_op(cx: &JsCx<'_>, op: &Op) -> Option<(mires_jir_ssa::repr::RBlockId, u32)> {
+    if let Some(res) = op.result {
+        if let Some((bb, oi)) = cx.state.cur_op_loc {
+            if cx.func.blocks[bb]
+                .all_ops()
+                .nth(oi as usize)
+                .is_some_and(|cand| cand.result == Some(res))
+            {
+                return Some((bb, oi));
+            }
+        }
+        for (bb, block) in cx.func.blocks.iter_enumerated() {
+            for (oi, cand) in block.all_ops().enumerate() {
+                if cand.result == Some(res) {
+                    return Some((bb, oi as u32));
+                }
+            }
+        }
+        return None;
+    }
+    cx.state.cur_op_loc
+}
+
+/// Effective execution `(oi, is_invoke)` within `bb` for a host op guaranteed to execute
+/// unconditionally when `bb` runs. For non-inlined ops returns `(oi, is_invoke)`; for inlined
+/// ops walks the single-use chain strictly within `bb` through eager non-short-circuiting ops or
+/// terminators (`Switch` scrutinee, `Return`, `Throw`, `Goto` args).
+fn bstr_out_unconditional_exec_loc(
+    cx: &JsCx<'_>,
+    bb: mires_jir_ssa::repr::RBlockId,
+    oi: u32,
+) -> Option<(u32, bool)> {
+    let block = &cx.func.blocks[bb];
+    let mut cur_oi = oi as usize;
+    let op = block.all_ops().nth(cur_oi)?;
+    let Some(mut cur_val) = op.result else {
+        return Some((oi, block.is_invoke_op(cur_oi)));
+    };
+    if !cx.is_inline(cur_val) {
+        return Some((oi, block.is_invoke_op(cur_oi)));
+    }
+    for _ in 0..16 {
+        let mut op_consumer: Option<(usize, &Op)> = None;
+        let mut op_use_count = 0usize;
+        for (ci, cand) in block.all_ops().enumerate() {
+            let mut hits = 0usize;
+            cand.kind.for_each_use(|u| {
+                if u == cur_val {
+                    hits += 1;
+                }
+            });
+            if hits > 0 {
+                op_use_count += hits;
+                op_consumer = Some((ci, cand));
+            }
+        }
+        let mut term_use_count = 0usize;
+        block.term.for_each_use(|u| {
+            if u == cur_val {
+                term_use_count += 1;
+            }
+        });
+        if op_use_count + term_use_count != 1 {
+            return None;
+        }
+        if term_use_count == 1 {
+            let term_eager = match &block.term {
+                mires_jir_ssa::repr::RTerm::Return(Some(v))
+                | mires_jir_ssa::repr::RTerm::Throw(Some(v))
+                | mires_jir_ssa::repr::RTerm::Switch { scrut: v, .. } => *v == cur_val,
+                mires_jir_ssa::repr::RTerm::Goto(t) => t.args.contains(&cur_val),
+                _ => false,
+            };
+            return term_eager.then_some((block.all_ops().count() as u32, false));
+        }
+        let (ci, cand) = op_consumer?;
+        if ci <= cur_oi {
+            return None;
+        }
+        let eager = match &cand.kind {
+            OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Cast { .. }
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::CellStore { .. }
+            | OpKind::StoreThrough { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Assert { .. }
+            | OpKind::NativeMap(_) => true,
+            OpKind::Field { .. } | OpKind::BorrowView { .. } => {
+                !cand.result.is_some_and(|r| cx.is_zst_value(r))
+            }
+            OpKind::Call { semantic, .. } => match semantic {
+                CallSemantic::Ordinary
+                | CallSemantic::Standard(_)
+                | CallSemantic::GlobalAllocator
+                | CallSemantic::RawParts => true,
+                CallSemantic::Host(_) => matches!(
+                    family(cx, cand),
+                    Some(
+                        Family::Extern(_)
+                            | Family::Block(_)
+                            | Family::Host(
+                                HostIntrinsic::ObjLit
+                                    | HostIntrinsic::ArrLit
+                                    | HostIntrinsic::SlotGet
+                                    | HostIntrinsic::SlotSet
+                                    | HostIntrinsic::PropGet
+                                    | HostIntrinsic::PropSet
+                                    | HostIntrinsic::Erase
+                                    | HostIntrinsic::Read
+                                    | HostIntrinsic::Add
+                                    | HostIntrinsic::StrictEq
+                                    | HostIntrinsic::BadRead
+                                    | HostIntrinsic::Throw
+                                    | HostIntrinsic::Invoke
+                                    | HostIntrinsic::IsNull
+                                    | HostIntrinsic::IsUndefined
+                                    | HostIntrinsic::IsBoolean
+                                    | HostIntrinsic::IsNumber
+                                    | HostIntrinsic::IsBigInt
+                                    | HostIntrinsic::IsString
+                                    | HostIntrinsic::IsObject
+                                    | HostIntrinsic::IsFunction
+                                    | HostIntrinsic::IsError
+                                    | HostIntrinsic::IsInteger
+                                    | HostIntrinsic::Truthy
+                            )
+                    )
+                ),
+            },
+            _ => false,
+        };
+        if !eager {
+            return None;
+        }
+        cur_oi = ci;
+        match cand.result {
+            Some(next_v) if cx.is_inline(next_v) => cur_val = next_v,
+            _ => return Some((ci as u32, block.is_invoke_op(ci))),
+        }
+    }
+    None
+}
+
+/// Counts how many direct `&str` arguments of host call `cand_op` unconditionally decode `key`
+/// via `bstr_out`.
+fn op_unconditional_bstr_out_uses(cx: &JsCx<'_>, cand_op: &Op, key: BstrOutKey) -> usize {
+    let OpKind::Call { args, .. } = &cand_op.kind else {
+        return 0;
+    };
+    let Some(fam) = family(cx, cand_op) else {
+        return 0;
+    };
+    let check_arg = |arg: ValueId| -> bool {
+        let carrier = cx
+            .func
+            .values
+            .get(arg)
+            .map(|v| v.carrier)
+            .unwrap_or(mires_jir_ssa::repr::Carrier::Baseline);
+        carrier != mires_jir_ssa::repr::Carrier::FmtKernel
+            && !is_known_ascii_str_arg(cx, arg)
+            && canonical_bstr_out_key(cx, arg) == Some(key)
+    };
+    match fam {
+        Family::Extern(bytes) => {
+            let variadic = std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|t| Descriptor::decode(t).ok())
+                .is_some_and(|d| d.is_variadic());
+            let slice_end = if variadic {
+                args.len().saturating_sub(1)
+            } else {
+                args.len()
+            };
+            args[..slice_end].iter().filter(|&&a| check_arg(a)).count()
+        }
+        Family::Block(_) => args.iter().filter(|&&a| check_arg(a)).count(),
+        Family::Host(
+            HostIntrinsic::ObjLit
+            | HostIntrinsic::ArrLit
+            | HostIntrinsic::SlotGet
+            | HostIntrinsic::SlotSet
+            | HostIntrinsic::PropGet
+            | HostIntrinsic::PropSet
+            | HostIntrinsic::Erase
+            | HostIntrinsic::Add
+            | HostIntrinsic::StrictEq
+            | HostIntrinsic::BadRead
+            | HostIntrinsic::Throw,
+        ) => args.iter().filter(|&&a| check_arg(a)).count(),
+        Family::Host(HostIntrinsic::Invoke) => {
+            args.iter().take(2).filter(|&&a| check_arg(a)).count()
+        }
+        _ => 0,
+    }
+}
+
+fn bstr_out_producer_dominates(
+    cfg: &crate::opt::cfg::Cfg,
+    func: &mires_jir_ssa::repr::Func,
+    prod_bb: mires_jir_ssa::repr::RBlockId,
+    prod_eff_oi: u32,
+    prod_is_invoke: bool,
+    use_bb: mires_jir_ssa::repr::RBlockId,
+    use_eff_oi: u32,
+) -> bool {
+    if prod_bb == use_bb {
+        return prod_eff_oi < use_eff_oi;
+    }
+    if !prod_is_invoke {
+        return cfg.doms.dominates(prod_bb, use_bb);
+    }
+    matches!(
+        &func.blocks[prod_bb].term,
+        mires_jir_ssa::repr::RTerm::Invoke { normal, unwind, .. }
+            if normal.block != unwind.block && cfg.doms.dominates(normal.block, use_bb)
+    )
+}
+
+/// Common-subexpression elimination for repeated `__rt.bstr_out(v)` on the same canonical
+/// immutable `&str` key across a basic block or dominating CFG path in optimized `Bytes` mode.
+///
+/// Soundness: every unconditionally executed dominating producer (including single-use inlined
+/// host calls such as `host::get` / `Reflect.has` feeding eager ops or `Switch` scrutinees)
+/// assigns the deterministic prelude temp `$bo*`, and every strictly dominated use reads `$bo*`
+/// (remaining safe under structured block duplication because every copy of the producer block
+/// still executes the assignment before its dominated uses, and safe under loops because the
+/// key's root dominates every producer so each loop iteration refreshes `$bo*`).
+fn try_cse_bstr_out(
+    cx: &mut JsCx<'_>,
+    op: &Op,
+    arg: ValueId,
+    value: &Expr,
+    seen_in_op: &mut BTreeSet<BstrOutKey>,
+) -> Option<Expr> {
+    if !cx.opts.is_optimized() || !cx.str_repr.is_bytes() {
+        return None;
+    }
+    if super::ast_util::expr_has_side_effect(value) {
+        return None;
+    }
+    let key = canonical_bstr_out_key(cx, arg)?;
+    if let BstrOutKey::StrVal(canon) = key {
+        if is_known_ascii_str_arg(cx, canon) {
+            return None;
+        }
+    }
+    let (cur_bb, cur_oi) = locate_host_op(cx, op)?;
+    let (cur_eff_oi, cur_is_invoke) = bstr_out_unconditional_exec_loc(cx, cur_bb, cur_oi)?;
+    let temp_name = bstr_out_cse_temp_name(cx, key);
+    if seen_in_op.contains(&key) {
+        return Some(jsast::id(temp_name));
+    }
+
+    let cfg = crate::opt::cfg::Cfg::of(cx.func);
+
+    // 1. Check whether any strictly dominating unconditional host op already computed `$bo*`.
+    let mut walk_bb = Some(cur_bb);
+    while let Some(bb) = walk_bb {
+        let block = &cx.func.blocks[bb];
+        for (oi_usize, cand) in block.all_ops().enumerate() {
+            let oi = oi_usize as u32;
+            if op_unconditional_bstr_out_uses(cx, cand, key) == 0 {
+                continue;
+            }
+            let Some((prod_eff_oi, prod_is_invoke)) = bstr_out_unconditional_exec_loc(cx, bb, oi)
+            else {
+                continue;
+            };
+            if bstr_out_producer_dominates(
+                &cfg,
+                cx.func,
+                bb,
+                prod_eff_oi,
+                prod_is_invoke,
+                cur_bb,
+                cur_eff_oi,
+            ) {
+                if !cx.state.temps.contains(&temp_name) {
+                    cx.state.temps.push(temp_name.clone());
+                }
+                seen_in_op.insert(key);
+                return Some(jsast::id(temp_name));
+            }
+        }
+        walk_bb = cfg.doms.idom[bb];
+    }
+
+    // 2. No strictly dominating producer exists: if THIS op unconditionally executes and
+    //    dominates at least one subsequent `bstr_out(key)` use (or uses `key` twice itself),
+    //    assign `$bo*`.
+    let self_uses = op_unconditional_bstr_out_uses(cx, op, key);
+    if self_uses == 0 {
+        return None;
+    }
+    let mut has_later_dominated_use = self_uses >= 2;
+    if !has_later_dominated_use {
+        'scan: for (bb_id, block) in cx.func.blocks.iter_enumerated() {
+            if bb_id != cur_bb && !cfg.doms.dominates(cur_bb, bb_id) {
+                continue;
+            }
+            for (oi_usize, cand) in block.all_ops().enumerate() {
+                let oi = oi_usize as u32;
+                if op_unconditional_bstr_out_uses(cx, cand, key) == 0 {
+                    continue;
+                }
+                let Some((use_eff_oi, _)) = bstr_out_unconditional_exec_loc(cx, bb_id, oi) else {
+                    continue;
+                };
+                if bstr_out_producer_dominates(
+                    &cfg,
+                    cx.func,
+                    cur_bb,
+                    cur_eff_oi,
+                    cur_is_invoke,
+                    bb_id,
+                    use_eff_oi,
+                ) {
+                    has_later_dominated_use = true;
+                    break 'scan;
+                }
+            }
+        }
+    }
+    if !has_later_dominated_use {
+        return None;
+    }
+    if !cx.state.temps.contains(&temp_name) {
+        cx.state.temps.push(temp_name.clone());
+    }
+    seen_in_op.insert(key);
+    let converted = crate::lower::bstr::host_out_for(value.clone(), cx.str_repr);
+    Some(jsast::assign(
+        jsast::AssignTarget::ident(temp_name),
+        converted,
+    ))
+}
+
+/// What the host is handed for the Rust value `arg`, spelled `value`, with static ASCII literal
+/// bypass and per-block / dominating-path `bstr_out` CSE.
+fn host_argument_with_cse(
+    cx: &mut JsCx<'_>,
+    op: &Op,
+    arg: ValueId,
+    value: Expr,
+    seen_in_op: &mut BTreeSet<BstrOutKey>,
+) -> Res<Expr> {
+    let carrier = cx
+        .func
+        .values
+        .get(arg)
+        .map(|v| v.carrier)
+        .unwrap_or(mires_jir_ssa::repr::Carrier::Baseline);
+    let ty = cx.ty_of(arg)?;
+    if value::is_const_str_ptr(cx.table, ty) {
+        if let Some(static_s) = super::module_ops::const_str_arg(cx, arg) {
+            if static_s.is_ascii() && jsast::is_droppable(&value) {
+                return Ok(jsast::string(static_s));
+            }
+        }
+    }
+    let known_ascii = is_known_ascii_str_arg(cx, arg);
+    if !known_ascii
+        && carrier != mires_jir_ssa::repr::Carrier::FmtKernel
+        && value::is_const_str_ptr(cx.table, ty)
+    {
+        if let Some(cse_expr) = try_cse_bstr_out(cx, op, arg, &value, seen_in_op) {
+            return Ok(cse_expr);
+        }
+    }
+    host_argument_for_ty(cx, ty, value, known_ascii, carrier, 0)
+}
+
 /// What the host is handed for the Rust value `arg`, spelled `value`.
 ///
 /// Unwraps `Option<T>` parameters (`Some(v)` -> lowered `v`, `None` -> `undefined`) across all
@@ -1814,7 +6225,14 @@ fn host_argument(cx: &JsCx<'_>, arg: ValueId, value: Expr) -> Res<Expr> {
         .map(|v| v.carrier)
         .unwrap_or(mires_jir_ssa::repr::Carrier::Baseline);
     let ty = cx.ty_of(arg)?;
-    let known_ascii = cx.is_known_ascii(arg);
+    if value::is_const_str_ptr(cx.table, ty) {
+        if let Some(static_s) = super::module_ops::const_str_arg(cx, arg) {
+            if static_s.is_ascii() && jsast::is_droppable(&value) {
+                return Ok(jsast::string(static_s));
+            }
+        }
+    }
+    let known_ascii = is_known_ascii_str_arg(cx, arg);
     host_argument_for_ty(cx, ty, value, known_ascii, carrier, 0)
 }
 
@@ -1858,11 +6276,12 @@ fn js_block(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<E
     let value = match block.slots {
         0 => jsast::raw_expr(block.text),
         slots => {
+            let mut seen_cse = BTreeSet::new();
             let captures: Res<Vec<Expr>> = args
                 .iter()
                 .map(|arg| {
                     let expr = cx.expr_of(*arg)?;
-                    host_argument(cx, *arg, expr)
+                    host_argument_with_cse(cx, op, *arg, expr, &mut seen_cse)
                 })
                 .collect();
             let params = (0..slots).map(block::slot_name).collect();
@@ -2087,6 +6506,27 @@ fn owned_import_layout(table: &TypeTable, ty: TypeId) -> Option<&'static str> {
 
 /// Lowers a call to a `#[js_extern]` declaration.
 fn js_extern(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<Expr> {
+    js_extern_inner(cx, op, bytes, args, false)?
+        .into_expr()
+        .ok_or_else(|| decline(OpClass::Host, "host argument capture is not an expression"))
+}
+
+fn js_extern_lowered(
+    cx: &mut JsCx<'_>,
+    op: &Op,
+    bytes: &[u8],
+    args: &[ValueId],
+) -> Res<super::call::Lowered> {
+    js_extern_inner(cx, op, bytes, args, true)
+}
+
+fn js_extern_inner(
+    cx: &mut JsCx<'_>,
+    op: &Op,
+    bytes: &[u8],
+    args: &[ValueId],
+    allow_try_stmt: bool,
+) -> Res<super::call::Lowered> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| decline(OpClass::Host, "a `#[js_extern]` descriptor is not UTF-8"))?;
     let descriptor =
@@ -2094,12 +6534,12 @@ fn js_extern(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<
 
     if let Some(result) = op.result {
         if let Some(layout) = owned_import_layout(cx.table, cx.ty_of(result)?) {
-            return Ok(cx.zombie(format!(
+            return Ok(super::call::Lowered::value(cx.zombie(format!(
                 "`js_bindings!` import `{}` cannot return a Rust-owned `{layout}` directly or \
                  inside another value; use `JsString` or return `JsValue` and decode with \
                  `FromJs` or `marshal_from_js`",
                 descriptor.name,
-            )));
+            ))));
         }
     }
 
@@ -2130,6 +6570,7 @@ fn js_extern(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<
     };
 
     let last_idx = args.len().saturating_sub(1);
+    let mut seen_cse = BTreeSet::new();
     let lowered: Vec<Expr> = args
         .iter()
         .enumerate()
@@ -2141,7 +6582,7 @@ fn js_extern(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<
             if variadic_slice.is_some() && index == last_idx {
                 Ok(expr)
             } else {
-                host_argument(cx, *arg, expr)
+                host_argument_with_cse(cx, op, *arg, expr, &mut seen_cse)
             }
         })
         .collect::<Res<Vec<Expr>>>()?;
@@ -2176,16 +6617,14 @@ fn js_extern(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<
         cx,
         op,
         &descriptor,
-        &arguments,
-        passed,
-        args.get(required).copied(),
+        JsExternArgs {
+            raw_args: args,
+            acted_on: &arguments,
+            passed,
+        },
         &mut setup,
+        allow_try_stmt,
     )
-    .and_then(|value| {
-        super::call::Lowered::Value(setup, value)
-            .into_expr()
-            .ok_or_else(|| decline(OpClass::Host, "host argument capture is not an expression"))
-    })
 }
 
 fn unwrap_copy_move_chain(cx: &JsCx<'_>, mut v: ValueId) -> Vec<ValueId> {
@@ -2358,6 +6797,201 @@ fn is_dominated_host_object(cx: &JsCx<'_>, op: &Op, target: ValueId) -> bool {
     false
 }
 
+fn is_known_host_string_producer(cx: &JsCx<'_>, v: ValueId) -> bool {
+    if cx
+        .ty_of(v)
+        .ok()
+        .is_some_and(|ty| value::is_const_str_ptr(cx.table, ty) || is_js_string_ty(cx.table, ty))
+    {
+        return true;
+    }
+    let Some(def_op) = cx.def_of(v) else {
+        return false;
+    };
+    match (&def_op.kind, family(cx, def_op)) {
+        (OpKind::Call { args, .. }, Some(Family::Host(HostIntrinsic::Erase)))
+            if args.len() == 1 =>
+        {
+            cx.ty_of(args[0]).ok().is_some_and(|ty| {
+                value::is_const_str_ptr(cx.table, ty)
+                    || is_rust_owned_string_ty(cx.table, ty)
+                    || is_js_string_ty(cx.table, ty)
+            })
+        }
+        (OpKind::Call { args, .. }, Some(Family::Extern(bytes))) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| Descriptor::decode(text).ok())
+            .is_some_and(|desc| {
+                extern_result_str_guarantee(cx, &desc, args) != StrGuarantee::None
+                    || (matches!(desc.op, JsOp::Call { .. })
+                        && !desc.acts_on_argument()
+                        && matches!(
+                            desc.segments().as_slice(),
+                            ["String"] | ["String", "fromCharCode"] | ["String", "fromCodePoint"]
+                        ))
+            }),
+        _ => false,
+    }
+}
+
+fn cond_proves_host_string_state(
+    cx: &JsCx<'_>,
+    mut cond: ValueId,
+    mut expected: bool,
+    target_equiv: &[ValueId],
+) -> Option<bool> {
+    for _ in 0..6 {
+        let def_op = cx.def_of(cond)?;
+        match &def_op.kind {
+            OpKind::Copy(src) | OpKind::Move(src) => cond = *src,
+            OpKind::Unary {
+                op: mires_object::jir::semantic::UnaryOp::Not,
+                v,
+                ..
+            } => {
+                expected = !expected;
+                cond = *v;
+            }
+            OpKind::Call { args, .. } if args.len() == 1 => match family(cx, def_op) {
+                Some(Family::Host(HostIntrinsic::IsString)) => {
+                    let arg_chain = unwrap_copy_move_chain(cx, args[0]);
+                    if arg_chain.iter().any(|u| target_equiv.contains(u)) {
+                        return Some(expected);
+                    }
+                    return None;
+                }
+                Some(Family::Host(
+                    HostIntrinsic::IsObject
+                    | HostIntrinsic::IsNull
+                    | HostIntrinsic::IsUndefined
+                    | HostIntrinsic::IsBoolean
+                    | HostIntrinsic::IsNumber
+                    | HostIntrinsic::IsBigInt
+                    | HostIntrinsic::IsFunction,
+                )) if expected => {
+                    let arg_chain = unwrap_copy_move_chain(cx, args[0]);
+                    if arg_chain.iter().any(|u| target_equiv.contains(u)) {
+                        return Some(false);
+                    }
+                    return None;
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Returns `Some(true)` when `target` is statically proven to satisfy `typeof target === "string"`
+/// at `op`, `Some(false)` when proven `typeof target !== "string"` (dominated by a negated
+/// `IsString` guard or a positive disjoint type guard such as `IsObject`), or `None` if unknown.
+fn dominated_host_string_state(cx: &JsCx<'_>, op: &Op, target: ValueId) -> Option<bool> {
+    let equiv = unwrap_copy_move_chain(cx, target);
+    if equiv.iter().any(|&v| is_known_host_string_producer(cx, v)) {
+        return Some(true);
+    }
+    if equiv.iter().any(|&v| is_non_null_object_producer(cx, v)) {
+        return Some(false);
+    }
+    let has_type_guard = cx.func.blocks.iter().any(|block| {
+        block.all_ops().any(|cand| {
+            matches!(
+                family(cx, cand),
+                Some(Family::Host(
+                    HostIntrinsic::IsString
+                        | HostIntrinsic::IsObject
+                        | HostIntrinsic::IsNull
+                        | HostIntrinsic::IsUndefined
+                        | HostIntrinsic::IsBoolean
+                        | HostIntrinsic::IsNumber
+                        | HostIntrinsic::IsBigInt
+                        | HostIntrinsic::IsFunction
+                ))
+            )
+        })
+    });
+    if !has_type_guard {
+        return None;
+    }
+    let op_bb = op_block_of(cx, op)?;
+    let cfg = crate::opt::cfg::Cfg::of(cx.func);
+    let mut cur = op_bb;
+    loop {
+        let block = &cx.func.blocks[cur];
+        for cand in &block.plain_ops {
+            if cur == op_bb && std::ptr::eq(cand, op) {
+                break;
+            }
+            if let OpKind::Assert { cond, expected, .. } = &cand.kind {
+                if let Some(state) = cond_proves_host_string_state(cx, *cond, *expected, &equiv) {
+                    return Some(state);
+                }
+            }
+        }
+        let Some(idom) = cfg.doms.idom[cur] else {
+            break;
+        };
+        let mut preds = cfg.reachable_preds(cur);
+        let is_sole_pred = matches!((preds.next(), preds.next()), (Some(p), None) if p == idom);
+        if is_sole_pred {
+            if let mires_jir_ssa::repr::RTerm::Switch {
+                scrut,
+                scrut_ty,
+                cases,
+                default,
+            } = &cx.func.blocks[idom].term
+            {
+                let is_bool = matches!(
+                    cx.table.get(cx.table.peeled(*scrut_ty)).map(|d| &d.kind),
+                    Some(TypeKind::Bool)
+                );
+                if is_bool {
+                    let default_matches = default.block == cur;
+                    let mut matched: Option<u128> = None;
+                    let mut multi = false;
+                    for case in cases {
+                        if case.target.block != cur {
+                            continue;
+                        }
+                        let val = case.value & 1;
+                        match matched {
+                            None => matched = Some(val),
+                            Some(prev) if prev == val => {}
+                            Some(_) => {
+                                multi = true;
+                                break;
+                            }
+                        }
+                    }
+                    let forced = if !default_matches {
+                        (!multi).then_some(matched).flatten().map(|v| v != 0)
+                    } else if matched.is_none() {
+                        let has_zero = cases.iter().any(|c| (c.value & 1) == 0);
+                        let has_one = cases.iter().any(|c| (c.value & 1) == 1);
+                        match (has_zero, has_one) {
+                            (true, false) => Some(true),
+                            (false, true) => Some(false),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(expected) = forced {
+                        if let Some(state) =
+                            cond_proves_host_string_state(cx, *scrut, expected, &equiv)
+                        {
+                            return Some(state);
+                        }
+                    }
+                }
+            }
+        }
+        cur = idom;
+    }
+    None
+}
+
 fn is_safe_ascii_ident(name: &str) -> bool {
     let bytes = name.as_bytes();
     if bytes.is_empty() || name == "__proto__" {
@@ -2372,15 +7006,28 @@ fn is_safe_ascii_ident(name: &str) -> bool {
         .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
 }
 
+struct JsExternArgs<'a> {
+    raw_args: &'a [ValueId],
+    acted_on: &'a [Expr],
+    passed: Vec<jsast::ArgOrElem>,
+}
+
 fn js_extern_value(
     cx: &mut JsCx<'_>,
     op: &Op,
     descriptor: &Descriptor,
-    acted_on: &[Expr],
-    passed: Vec<jsast::ArgOrElem>,
-    first_passed_arg: Option<ValueId>,
+    extern_args: JsExternArgs<'_>,
     setup: &mut Vec<jsast::Stmt>,
-) -> Res<Expr> {
+    allow_try_stmt: bool,
+) -> Res<super::call::Lowered> {
+    let JsExternArgs {
+        raw_args,
+        acted_on,
+        passed,
+    } = extern_args;
+    let first_passed_arg = raw_args
+        .get(usize::from(descriptor.acts_on_argument()))
+        .copied();
     let mut operands = acted_on.iter();
     let root = match descriptor.acts_on_argument() {
         true => operands.next().cloned().unwrap_or_else(jsast::undefined),
@@ -2393,6 +7040,33 @@ fn js_extern_value(
     };
 
     let value = match &descriptor.op {
+        JsOp::Call { .. }
+            if cx.opts.is_optimized()
+                && !descriptor.acts_on_argument()
+                && matches!(&root, Expr::Ident(name) if name == "Object")
+                && steps == ["assign"]
+                && passed.len() == 2
+                && raw_args.len() == 2
+                && passed
+                    .iter()
+                    .all(|arg| matches!(arg, jsast::ArgOrElem::Value(_)))
+                && dead_temp_assign_target_for_obj_lit(
+                    cx,
+                    canonical_transparent_obj_root(cx, raw_args[1]),
+                )
+                .is_some_and(|forwarded_target| {
+                    canonical_transparent_obj_root(cx, forwarded_target)
+                        == canonical_transparent_obj_root(cx, raw_args[0])
+                }) =>
+        {
+            let mut it = passed.into_iter().map(jsast::ArgOrElem::into_expr);
+            let target_expr = it.next().expect("checked len == 2");
+            let src_expr = it.next().expect("checked len == 2");
+            if !jsast::is_droppable(&src_expr) {
+                setup.push(jsast::expr_stmt(src_expr));
+            }
+            target_expr
+        }
         JsOp::Call { .. }
             if cx.opts.is_optimized()
                 && !descriptor.acts_on_argument()
@@ -2523,9 +7197,10 @@ fn js_extern_value(
     let result_ty = match op.result {
         Some(result) => cx.ty_of(result)?,
         // A declaration whose result is unused still performs its operation.
-        None => return Ok(value),
+        None => return Ok(super::call::Lowered::Value(std::mem::take(setup), value)),
     };
 
+    let guarantee = extern_result_str_guarantee(cx, descriptor, raw_args);
     match descriptor.return_kind() {
         ReturnKind::Fallible => {
             // The destination a `#[js(fallible)]` declaration promises is
@@ -2533,28 +7208,115 @@ fn js_extern_value(
             // silently receive a JavaScript exception it has no representation for. The type table
             // marks `mires` host handle types with `PinnedBoundary::Host`.
             let Some(ok_ty) = result_value_ty(cx, result_ty) else {
-                return Ok(cx.zombie(
-                    "`#[js(fallible)]` returns a `Result<T, mires::JsValue>`, and this \
-                     declaration does not"
-                        .to_owned(),
+                return Ok(super::call::Lowered::Value(
+                    std::mem::take(setup),
+                    cx.zombie(
+                        "`#[js(fallible)]` returns a `Result<T, mires::JsValue>`, and this \
+                         declaration does not"
+                            .to_owned(),
+                    ),
                 ));
             };
             if !fallible_error_is_host_value(cx, result_ty) {
-                return Ok(cx.zombie(
-                    "`#[js(fallible)]` returns a `Result<T, mires::JsValue>`, and this \
-                     declaration returns another error type"
-                        .to_owned(),
+                return Ok(super::call::Lowered::Value(
+                    std::mem::take(setup),
+                    cx.zombie(
+                        "`#[js(fallible)]` returns a `Result<T, mires::JsValue>`, and this \
+                         declaration returns another error type"
+                            .to_owned(),
+                    ),
                 ));
             }
-            let value = boundary_value(cx, ok_ty, value)?;
-            Ok(jsast::rt_call(
-                ShimHelper::HostTry.js_name(),
-                vec![jsast::arrow(Vec::new(), value)],
+            let value = boundary_value_with_guarantee(cx, ok_ty, value, guarantee)?;
+            if allow_try_stmt && cx.opts.is_optimized() {
+                if let Some(inlined) = emit_inline_host_try(cx, op, setup, value.clone(), None)? {
+                    return Ok(inlined);
+                }
+            }
+            Ok(super::call::Lowered::Value(
+                std::mem::take(setup),
+                jsast::rt_call(
+                    ShimHelper::HostTry.js_name(),
+                    vec![jsast::arrow(Vec::new(), value)],
+                ),
             ))
         }
-        ReturnKind::Nullable => nullable(cx, result_ty, value),
-        ReturnKind::Plain => boundary_value(cx, result_ty, value),
+        ReturnKind::Nullable => Ok(super::call::Lowered::Value(
+            std::mem::take(setup),
+            nullable_with_guarantee(cx, result_ty, value, guarantee)?,
+        )),
+        ReturnKind::Plain => {
+            // Rewritten by `opt/inline` from `try_host(|| extern_call(...))`: a `ReturnKind::Plain`
+            // `#[js_extern]` whose result type is `Result<Ok, JsValue>`. Void setters
+            // (`Set` / `IndexSet`) evaluate for side effects and yield `Ok(void 0)`; value-returning
+            // externs convert their result into `Ok(val)`.
+            if let Some(ok_ty) = result_value_ty(cx, result_ty)
+                .filter(|_| fallible_error_is_host_value(cx, result_ty))
+            {
+                return lower_inlined_try_host_extern_plain(
+                    cx,
+                    op,
+                    setup,
+                    value,
+                    TryExternPlainSpec {
+                        ok_ty,
+                        is_void_setter: matches!(
+                            descriptor.op,
+                            JsOp::Set { .. } | JsOp::IndexSet { .. }
+                        ),
+                        guarantee,
+                        allow_try_stmt,
+                    },
+                );
+            }
+            Ok(super::call::Lowered::Value(
+                std::mem::take(setup),
+                boundary_value_with_guarantee(cx, result_ty, value, guarantee)?,
+            ))
+        }
     }
+}
+
+struct TryExternPlainSpec {
+    ok_ty: TypeId,
+    is_void_setter: bool,
+    guarantee: StrGuarantee,
+    allow_try_stmt: bool,
+}
+
+fn lower_inlined_try_host_extern_plain(
+    cx: &mut JsCx<'_>,
+    op: &Op,
+    setup: &mut Vec<jsast::Stmt>,
+    value: Expr,
+    spec: TryExternPlainSpec,
+) -> Res<super::call::Lowered> {
+    let (ok_mode, body_expr) = if spec.is_void_setter {
+        (HostTryOkMode::Void, value)
+    } else {
+        (
+            HostTryOkMode::Value,
+            boundary_value_with_guarantee(cx, spec.ok_ty, value, spec.guarantee)?,
+        )
+    };
+    if spec.allow_try_stmt && cx.opts.is_optimized() {
+        if let Some(inlined) =
+            emit_inline_host_try_with_mode(cx, op, setup, body_expr.clone(), None, ok_mode)?
+        {
+            return Ok(inlined);
+        }
+    }
+    let thunk_body = match ok_mode {
+        HostTryOkMode::Void => jsast::seq(vec![body_expr, jsast::undefined()]),
+        HostTryOkMode::Value => body_expr,
+    };
+    Ok(super::call::Lowered::Value(
+        std::mem::take(setup),
+        jsast::rt_call(
+            ShimHelper::HostTry.js_name(),
+            vec![jsast::arrow(Vec::new(), thunk_body)],
+        ),
+    ))
 }
 
 /// What a `#[js_extern]` path is rooted at when it is not rooted at an argument: the module's
@@ -2578,7 +7340,12 @@ fn js_binding(descriptor: &Descriptor) -> Expr {
 }
 
 /// `#[js(nullable)]`: `null` and `undefined` become `None`, anything else `Some`.
-fn nullable(cx: &mut JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
+fn nullable_with_guarantee(
+    cx: &mut JsCx<'_>,
+    ty: TypeId,
+    value: Expr,
+    guarantee: StrGuarantee,
+) -> Res<Expr> {
     let peeled = cx.table.peeled(ty);
     let variants = cx.table.variants(peeled);
     let index = |name: &str| -> Option<u32> {
@@ -2614,7 +7381,10 @@ fn nullable(cx: &mut JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
         cx.interns,
         peeled,
         some,
-        vec![("_0".to_owned(), boundary_value(cx, value_ty, held.clone())?)],
+        vec![(
+            "_0".to_owned(),
+            boundary_value_with_guarantee(cx, value_ty, held.clone(), guarantee)?,
+        )],
     )
     .ok_or_else(|| decline(OpClass::Host, "an `Option` with no enum representation"))?;
     let none = value::enum_value(cx.table, cx.interns, peeled, none, Vec::new())
@@ -3063,6 +7833,7 @@ mod tests {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         }
     }
@@ -6597,6 +11368,6927 @@ console.log("FAST_AST_MARKERS_OK");
         assert_eq!(
             jsast::expr_to_string(&direct_invoke_expr(jsast::id("eval"), vec![jsast::id("s")])),
             "(0, eval)(s)"
+        );
+    }
+
+    #[test]
+    fn host_codec_ascii_bypass_bstr_out_cse_is_string_dom_and_well_formed_elision() {
+        let mut interns = Interns::default();
+        let t_str = TypeId(1);
+        let t_ref_str = TypeId(2);
+        let t_js = TypeId(3);
+        let t_bool = TypeId(4);
+        interns.intern_type(type_desc(t_str, TypeKind::Str, false, false));
+        interns.intern_type(type_desc(
+            t_ref_str,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_str,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(type_desc(
+            t_js,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(type_desc(t_bool, TypeKind::Bool, false, false));
+
+        let s_prop_get = interns.intern_str("mires.host.propget");
+        let s_ext_link = interns.intern_str("ext_call");
+        let b_js_foo = interns.intern_bytes(b"3.c-.-.0,3.foo");
+        let s_is_str = interns.intern_str("mires.host.isstring");
+        let s_is_num = interns.intern_str("mires.host.isnumber");
+        let s_ascii = interns.intern_str("field_name");
+        let s_utf8 = interns.intern_str("caf\u{00e9}");
+        let b_btoa = interns.intern_bytes(b"3.c-.-.0,4.btoa");
+        let b_obj_keys = interns.intern_bytes(b"3.c-.-.0,11.Object.keys");
+
+        let mk_marker =
+            |n: u64, section: mires_object::jir::StrId, args: Vec<ValueId>| OpKind::Call {
+                callee: mires_jir_ssa::repr::RCallee::Direct {
+                    item: item(n),
+                    link_name: section,
+                },
+                args,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section,
+                    def: def(n),
+                    helpers: Vec::new(),
+                }),
+                track_caller: CallerLocation::None,
+            };
+        let mk_extern =
+            |n: u64, bytes: mires_object::jir::BytesId, args: Vec<ValueId>| OpKind::Call {
+                callee: mires_jir_ssa::repr::RCallee::Direct {
+                    item: item(n),
+                    link_name: s_ext_link,
+                },
+                args,
+                semantic: CallSemantic::Host(HostPayload::Extern(bytes)),
+                track_caller: CallerLocation::None,
+            };
+
+        let mut b = FuncBuilder::new(
+            item(100),
+            Signature {
+                arguments: vec![t_js, t_ref_str],
+                result: t_js,
+                abi: AbiSignature::default(),
+            },
+        );
+        let b0 = FuncBuilder::ENTRY;
+        let b_str = b.block();
+        let b_not_str = b.block();
+        let obj = b.param(t_js, NO_ORIGIN);
+        let dyn_key = b.param(t_ref_str, NO_ORIGIN);
+
+        // Static ASCII vs non-ASCII `&str` literals.
+        let lit_ascii = b.op(
+            b0,
+            OpKind::Const(mires_object::jir::semantic::ConstTree::Str(s_ascii)),
+            t_ref_str,
+            NO_ORIGIN,
+        );
+        let lit_utf8 = b.op(
+            b0,
+            OpKind::Const(mires_object::jir::semantic::ConstTree::Str(s_utf8)),
+            t_ref_str,
+            NO_ORIGIN,
+        );
+        let get_ascii = b.op(b0, mk_extern(1, b_js_foo, vec![lit_ascii]), t_js, NO_ORIGIN);
+        let get_utf8 = b.op(b0, mk_extern(2, b_js_foo, vec![lit_utf8]), t_js, NO_ORIGIN);
+        // Repeated `bstr_out(dyn_key)` in the same block -> CSE into `$bo*`.
+        let get_dyn1 = b.op(
+            b0,
+            mk_marker(3, s_prop_get, vec![obj, dyn_key]),
+            t_js,
+            NO_ORIGIN,
+        );
+        let get_dyn2 = b.op(
+            b0,
+            mk_marker(4, s_prop_get, vec![obj, dyn_key]),
+            t_js,
+            NO_ORIGIN,
+        );
+        // Well-formed producer (`btoa`) vs arbitrary `Object.keys(obj)`.
+        let btoa_res = b.op(b0, mk_extern(5, b_btoa, vec![obj]), t_js, NO_ORIGIN);
+        let keys_unknown = b.op(b0, mk_extern(6, b_obj_keys, vec![obj]), t_js, NO_ORIGIN);
+
+        let is_s = b.op(b0, mk_marker(7, s_is_str, vec![obj]), t_bool, NO_ORIGIN);
+        b.terminate(
+            b0,
+            RTerm::Switch {
+                scrut: is_s,
+                scrut_ty: t_bool,
+                cases: vec![mires_jir_ssa::repr::SwitchCase::bare(1, b_str)],
+                default: mires_jir_ssa::repr::BlockTarget::bare(b_not_str),
+            },
+        );
+
+        let dom_is_str_true = b.op(b_str, mk_marker(8, s_is_str, vec![obj]), t_bool, NO_ORIGIN);
+        let dom_is_num_false = b.op(b_str, mk_marker(9, s_is_num, vec![obj]), t_bool, NO_ORIGIN);
+        b.terminate(b_str, RTerm::Return(Some(get_dyn2)));
+
+        let dom_is_str_false = b.op(
+            b_not_str,
+            mk_marker(10, s_is_str, vec![obj]),
+            t_bool,
+            NO_ORIGIN,
+        );
+        b.terminate(b_not_str, RTerm::Return(Some(get_dyn1)));
+
+        let func = b.finish();
+        let mut plan = Plan::default();
+        plan.names.insert(obj, "obj".to_owned());
+        plan.names.insert(dyn_key, "k".to_owned());
+        plan.names.insert(lit_ascii, "la".to_owned());
+        plan.names.insert(lit_utf8, "lu".to_owned());
+        plan.names.insert(get_ascii, "ga".to_owned());
+        plan.names.insert(get_utf8, "gu".to_owned());
+        plan.names.insert(get_dyn1, "gd1".to_owned());
+        plan.names.insert(get_dyn2, "gd2".to_owned());
+        plan.names.insert(btoa_res, "br".to_owned());
+        plan.names.insert(keys_unknown, "ku".to_owned());
+        plan.names.insert(is_s, "is_s".to_owned());
+        plan.names.insert(dom_is_str_true, "dst".to_owned());
+        plan.names.insert(dom_is_num_false, "dnf".to_owned());
+        plan.names.insert(dom_is_str_false, "dsf".to_owned());
+
+        let opts = Opts::default().with_optimized();
+        let summary = empty_summary();
+        let mut cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig::default(),
+        );
+
+        // 1. Static ASCII bypass vs non-ASCII `bstr_out`.
+        cx.state.cur_op_loc = Some((b0, 2));
+        let js_ascii =
+            jsast::expr_to_string(&lower_call(&mut cx, &func.blocks[b0].plain_ops[2]).unwrap());
+        assert!(
+            !js_ascii.contains("bstr_out"),
+            "static ASCII &str literal must bypass bstr_out: {js_ascii}"
+        );
+        cx.state.cur_op_loc = Some((b0, 3));
+        let js_utf8 =
+            jsast::expr_to_string(&lower_call(&mut cx, &func.blocks[b0].plain_ops[3]).unwrap());
+        assert!(
+            js_utf8.contains("bstr_out"),
+            "non-ASCII &str literal must keep bstr_out: {js_utf8}"
+        );
+
+        // 2. CSE repeated `bstr_out(dyn_key)`: first binds `$bo*`, second reuses `$bo*`.
+        cx.state.cur_op_loc = Some((b0, 4));
+        let js_d1 =
+            jsast::expr_to_string(&lower_call(&mut cx, &func.blocks[b0].plain_ops[4]).unwrap());
+        cx.state.cur_op_loc = Some((b0, 5));
+        let js_d2 =
+            jsast::expr_to_string(&lower_call(&mut cx, &func.blocks[b0].plain_ops[5]).unwrap());
+        assert!(
+            js_d1.contains("bstr_out") && js_d1.contains("$bo"),
+            "first bstr_out(dyn_key) must populate CSE temp: {js_d1}"
+        );
+        assert!(
+            !js_d2.contains("bstr_out") && js_d2.contains("$bo"),
+            "second bstr_out(dyn_key) must reuse CSE temp without calling bstr_out: {js_d2}"
+        );
+
+        // 3. `btoa` produces guaranteed ASCII (`StrGuarantee::Ascii`); arbitrary `Object.keys(obj)`
+        // fails closed (`StrGuarantee::None`, because JS object keys can hold lone surrogates).
+        assert_eq!(value_str_guarantee(&cx, btoa_res), StrGuarantee::Ascii);
+        assert_eq!(
+            object_keys_array_guarantee(&cx, keys_unknown),
+            StrGuarantee::None
+        );
+
+        // 4. Dominated `IsString` folding & mutually exclusive `IsNumber` folding.
+        cx.state.cur_op_loc = Some((b_str, 0));
+        let js_dom_true =
+            jsast::expr_to_string(&lower_call(&mut cx, &func.blocks[b_str].plain_ops[0]).unwrap());
+        assert_eq!(js_dom_true, "true");
+        cx.state.cur_op_loc = Some((b_str, 1));
+        let js_dom_num =
+            jsast::expr_to_string(&lower_call(&mut cx, &func.blocks[b_str].plain_ops[1]).unwrap());
+        assert_eq!(js_dom_num, "false");
+        cx.state.cur_op_loc = Some((b_not_str, 0));
+        let js_dom_false = jsast::expr_to_string(
+            &lower_call(&mut cx, &func.blocks[b_not_str].plain_ops[0]).unwrap(),
+        );
+        assert_eq!(js_dom_false, "false");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests cross-block bstr_out CSE across inlined host::get -> inlined Reflect.has in Switch -> dominated host::set, shared &String as_str, and fail-closed on inlined CellLoad"
+    )]
+    fn bstr_out_cse_cross_block_inlined_producers_and_shared_string_ref() {
+        let mut interns = Interns::default();
+        let sized = |s: u64, a: u64| LayoutFacts::sized(s, std::num::NonZeroU64::new(a).unwrap());
+        let t_unit = TypeId(1);
+        let t_bool = TypeId(2);
+        let t_js = TypeId(3);
+        let t_str = TypeId(4);
+        let t_ref_str = TypeId(5);
+        let t_string = TypeId(6);
+        let t_ref_string = TypeId(7);
+        let sym_string = interns.intern_str("String");
+        interns.intern_type(type_desc(t_unit, TypeKind::Tuple(Vec::new()), false, false));
+        interns.intern_type(type_desc(t_bool, TypeKind::Bool, false, false));
+        interns.intern_type(type_desc(
+            t_js,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(type_desc(t_str, TypeKind::Str, false, false));
+        let mut ref_str_desc = type_desc(
+            t_ref_str,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_str,
+            },
+            false,
+            false,
+        );
+        ref_str_desc.js.shape =
+            mires_object::jir::types::JsShape::Pointer(mires_object::jir::types::PointerForm::Str);
+        interns.intern_type(ref_str_desc);
+        interns.intern_type(TypeDescriptor {
+            id: t_string,
+            name: Some(sym_string),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 6,
+                },
+                args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: sym_string,
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta {
+                        candidate: mires_object::jir::types::StructCandidate::String,
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(24, 8),
+            js: JsFacts {
+                is_indirect: true,
+                is_freeze: true,
+                ..JsFacts::plain(t_string)
+            },
+        });
+        interns.intern_type(type_desc(
+            t_ref_string,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_string,
+            },
+            false,
+            false,
+        ));
+
+        let s_prop_get = interns.intern_str(HostIntrinsic::PropGet.section_name());
+        let s_prop_set = interns.intern_str(HostIntrinsic::PropSet.section_name());
+        let s_ext_link = interns.intern_str("ext_reflect_has");
+        let b_reflect_has = interns.intern_bytes(b"3.c-.-.0,11.Reflect.has");
+        let s_as_str = interns.intern_str("String::as_str");
+        let s_sink = interns.intern_str("sink");
+
+        let mk_marker =
+            |h: u64, section: mires_object::jir::StrId, args: Vec<ValueId>| OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(h),
+                    link_name: section,
+                },
+                args,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section,
+                    def: def(h),
+                    helpers: Vec::new(),
+                }),
+                track_caller: CallerLocation::None,
+            };
+        let mk_extern =
+            |h: u64, bytes: mires_object::jir::BytesId, args: Vec<ValueId>| OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(h),
+                    link_name: s_ext_link,
+                },
+                args,
+                semantic: CallSemantic::Host(HostPayload::Extern(bytes)),
+                track_caller: CallerLocation::None,
+            };
+
+        // Pattern matching object parsing:
+        //   b0:
+        //     val = PropGet(input, key)        [inlined into ordinary call sink(val)]
+        //     sink(val)
+        //     has = Reflect.has(input, key)    [inlined into Switch scrutinee!]
+        //     switch has { 1 -> b_then, _ -> b_else }
+        //   b_then:
+        //     PropSet(out, key, val_param)
+        //     s1 = String::as_str(str_ref)     [inlined into PropGet]
+        //     g1 = PropGet(out, s1)
+        //     s2 = String::as_str(str_ref)     [inlined into PropSet]
+        //     PropSet(out, s2, g1)
+        //     return g1
+        //   b_else:
+        //     return out
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 90,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_js, t_js, t_ref_str, t_ref_string],
+                result: t_js,
+                abi: AbiSignature {
+                    parameters: 4,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let b0 = FuncBuilder::ENTRY;
+        let b_then = b.block();
+        let b_else = b.block();
+        let input = b.param(t_js, NO_ORIGIN);
+        let out = b.param(t_js, NO_ORIGIN);
+        let key = b.param(t_ref_str, NO_ORIGIN);
+        let str_ref = b.param(t_ref_string, NO_ORIGIN);
+
+        let get_inlined = b.op(
+            b0,
+            mk_marker(1, s_prop_get, vec![input, key]),
+            t_js,
+            NO_ORIGIN,
+        );
+        b.effect(
+            b0,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 2,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_sink,
+                },
+                args: vec![get_inlined],
+                semantic: CallSemantic::Ordinary,
+                track_caller: CallerLocation::None,
+            },
+            NO_ORIGIN,
+        );
+        let has_inlined = b.op(
+            b0,
+            mk_extern(3, b_reflect_has, vec![input, key]),
+            t_bool,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            b0,
+            RTerm::Switch {
+                scrut: has_inlined,
+                scrut_ty: t_bool,
+                cases: vec![mires_jir_ssa::repr::SwitchCase::bare(1, b_then)],
+                default: mires_jir_ssa::repr::BlockTarget::bare(b_else),
+            },
+        );
+
+        b.effect(
+            b_then,
+            mk_marker(4, s_prop_set, vec![out, key, input]),
+            NO_ORIGIN,
+        );
+        let s1 = b.op(
+            b_then,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 5,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_as_str,
+                },
+                args: vec![str_ref],
+                semantic: CallSemantic::Standard(StandardOperation::StringAsStr),
+                track_caller: CallerLocation::None,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+        let g1 = b.op(
+            b_then,
+            mk_marker(6, s_prop_get, vec![out, s1]),
+            t_js,
+            NO_ORIGIN,
+        );
+        let s2 = b.op(
+            b_then,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 7,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_as_str,
+                },
+                args: vec![str_ref],
+                semantic: CallSemantic::Standard(StandardOperation::StringAsStr),
+                track_caller: CallerLocation::None,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+        b.effect(
+            b_then,
+            mk_marker(8, s_prop_set, vec![out, s2, g1]),
+            NO_ORIGIN,
+        );
+        b.terminate(b_then, RTerm::Return(Some(g1)));
+
+        b.terminate(b_else, RTerm::Return(Some(out)));
+
+        let func = b.finish();
+        let body =
+            mires_object::jir::semantic::Body::Function(mires_object::jir::semantic::FnBody {
+                item: func.item,
+                locals: mires_object::index_vec::IndexVec::new(),
+                blocks: mires_object::index_vec::IndexVec::new(),
+                semantic: mires_object::jir::semantic::BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+        let js_name = crate::item::JsName::new("obj_parse_cse".to_owned());
+        let summary = crate::jir::summary::ItemSummary::synthetic_available(js_name.clone(), None);
+        let opts = Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_profile(Some(crate::opts::Profile::ReleaseSpeed));
+        let items = ItemIndex::new();
+        let vtables = crate::lower::js::unsize::VtableIndex::new();
+        let heap = crate::analysis::heap::HeapPlan::default().with_native_string(true);
+        let plans = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            heap: &heap,
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let input_l = crate::lower::LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            origin_object: None,
+            plans: &plans,
+            ascii: None,
+        };
+        let verified = func
+            .into_verified::<crate::jir::repr::AnyStage>(input_l.table)
+            .expect("valid func");
+        let js = jsast::stmt_to_string(
+            &crate::lower::lower_func_probe(&input_l, &verified)
+                .expect("lower")
+                .decl,
+        );
+        // `key` is used 3x across inlined `PropGet`, inlined `Reflect.has` (in Switch), and
+        // dominated `PropSet`; `str_ref` is used 2x via `String::as_str`. Total `bstr_out` calls
+        // MUST be 2 (one for `key`, one for `str_ref`), NOT 5!
+        assert_eq!(
+            js.matches("bstr_out").count(),
+            2,
+            "expected exactly 2 bstr_out calls (1 for key across 3 inlined/cross-block uses, 1 for &String across 2 uses):\n{js}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests slice-element RcDeref bstr_out CSE with !Freeze sibling and fail-closed on UnsafeCell/&mut"
+    )]
+    fn bstr_out_cse_dedups_slice_elem_rc_deref_with_non_freeze_sibling_and_fails_closed() {
+        use mires_jir_ssa::repr::{Proj, Root};
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, HeapAllocator, IntWidth, NominalAbi,
+            PinnedBoundary, PointerForm, StructCandidate, StructMeta,
+        };
+
+        let mut interns = Interns::new();
+        let s_prop_get = interns.intern_str("mires.host.propget");
+        let s_prop_set = interns.intern_str("mires.host.propset");
+        let s_rc_deref = interns.intern_str("alloc$rc$Rc$deref");
+        let s_unsafe_cell = interns.intern_str("UnsafeCell");
+        let s_val = interns.intern_str("value");
+        let s_rc_name = interns.intern_str("Rc");
+
+        let t_u32 = TypeId(10);
+        let t_str = TypeId(11);
+        let t_ref_str = TypeId(12);
+        let t_js = TypeId(13);
+        let t_cell = TypeId(14);
+        let t_rc_str = TypeId(15);
+        let t_ref_rc_str = TypeId(16);
+        let t_tuple = TypeId(17);
+        let t_ref_tuple = TypeId(18);
+        let t_slice_tuple = TypeId(19);
+        let t_ref_slice = TypeId(20);
+        let t_mut_slice = TypeId(21);
+        let t_uc_rc = TypeId(22);
+        let t_ref_uc_rc = TypeId(23);
+
+        let mut d_u32 = type_desc(
+            t_u32,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            false,
+            false,
+        );
+        d_u32.js.is_freeze = true;
+        interns.intern_type(d_u32);
+
+        let mut d_str = type_desc(t_str, TypeKind::Str, true, false);
+        d_str.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap());
+        d_str.js.is_freeze = true;
+        interns.intern_type(d_str);
+
+        let mut d_ref_str = type_desc(
+            t_ref_str,
+            TypeKind::Reference {
+                pointee: t_str,
+                mutable: false,
+            },
+            false,
+            false,
+        );
+        d_ref_str.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Str);
+        d_ref_str.js.is_freeze = true;
+        interns.intern_type(d_ref_str);
+
+        let mut d_js = type_desc(
+            t_js,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            false,
+            false,
+        );
+        d_js.js.is_freeze = true;
+        interns.intern_type(d_js);
+
+        // `!Freeze` sibling type (interior mutability).
+        let mut d_cell = type_desc(
+            t_cell,
+            TypeKind::Adt {
+                def: def(50),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_unsafe_cell,
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_val),
+                        ty: t_u32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            true,
+            false,
+        );
+        d_cell.js.is_freeze = false;
+        interns.intern_type(d_cell);
+
+        // `Rc<str>` is `Freeze` (`NonNull<RcBox<str>>`).
+        let mut d_rc = type_desc(
+            t_rc_str,
+            TypeKind::Adt {
+                def: def(51),
+                args: vec![t_str],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc_name,
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            false,
+            false,
+        );
+        d_rc.js.is_freeze = true;
+        interns.intern_type(d_rc);
+
+        let mut d_ref_rc = type_desc(
+            t_ref_rc_str,
+            TypeKind::Reference {
+                pointee: t_rc_str,
+                mutable: false,
+            },
+            false,
+            false,
+        );
+        d_ref_rc.js.is_freeze = true;
+        interns.intern_type(d_ref_rc);
+
+        // `(Rc<str>, UnsafeCell<u32>)`: whole tuple is `!Freeze`, field 0 (`Rc<str>`) IS `Freeze`.
+        let mut d_tuple = type_desc(
+            t_tuple,
+            TypeKind::Tuple(vec![t_rc_str, t_cell]),
+            true,
+            false,
+        );
+        d_tuple.js.is_freeze = false;
+        interns.intern_type(d_tuple);
+
+        let mut d_ref_tuple = type_desc(
+            t_ref_tuple,
+            TypeKind::Reference {
+                pointee: t_tuple,
+                mutable: false,
+            },
+            false,
+            false,
+        );
+        d_ref_tuple.js.is_freeze = true;
+        interns.intern_type(d_ref_tuple);
+
+        let mut d_slice = type_desc(t_slice_tuple, TypeKind::Slice(t_tuple), true, false);
+        d_slice.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap());
+        d_slice.js.is_freeze = false;
+        interns.intern_type(d_slice);
+
+        let mut d_ref_slice = type_desc(
+            t_ref_slice,
+            TypeKind::Reference {
+                pointee: t_slice_tuple,
+                mutable: false,
+            },
+            false,
+            false,
+        );
+        d_ref_slice.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
+        d_ref_slice.js.is_freeze = true;
+        interns.intern_type(d_ref_slice);
+
+        let mut d_mut_slice = type_desc(
+            t_mut_slice,
+            TypeKind::Reference {
+                pointee: t_slice_tuple,
+                mutable: true,
+            },
+            false,
+            false,
+        );
+        d_mut_slice.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
+        d_mut_slice.js.is_freeze = true;
+        interns.intern_type(d_mut_slice);
+
+        // `UnsafeCell<Rc<str>>` (transparent + named `UnsafeCell`, `!Freeze`): MUST fail closed!
+        let mut d_uc_rc = type_desc(
+            t_uc_rc,
+            TypeKind::Adt {
+                def: def(52),
+                args: vec![t_rc_str],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_unsafe_cell,
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_val),
+                        ty: t_rc_str,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            false,
+            false,
+        );
+        d_uc_rc.js.is_freeze = false;
+        d_uc_rc.js.transparent = Some(mires_object::jir::types::TransparentField {
+            field: mires_object::jir::types::FieldIdx(0),
+            ty: t_rc_str,
+        });
+        interns.intern_type(d_uc_rc);
+        let mut d_ref_uc_rc = type_desc(
+            t_ref_uc_rc,
+            TypeKind::Reference {
+                pointee: t_uc_rc,
+                mutable: false,
+            },
+            false,
+            false,
+        );
+        d_ref_uc_rc.js.is_freeze = true;
+        interns.intern_type(d_ref_uc_rc);
+
+        // 1. Positive: `&[(Rc<str>, UnsafeCell<u32>)]` -> inlined `BorrowView([Deref, Index(idx)])`
+        //    -> two separate `BorrowView([Deref, Field(0)])` + `RcDeref` calls MUST share ONE `BstrOutKey`!
+        let mut b = FuncBuilder::new(
+            item(901),
+            Signature {
+                arguments: vec![t_ref_slice, t_u32, t_js, t_mut_slice, t_ref_uc_rc],
+                result: t_js,
+                abi: AbiSignature {
+                    parameters: 5,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p_slice = b.param(t_ref_slice, NO_ORIGIN);
+        let p_idx = b.param(t_u32, NO_ORIGIN);
+        let p_obj = b.param(t_js, NO_ORIGIN);
+        let p_mut_slice = b.param(t_mut_slice, NO_ORIGIN);
+        let p_uc = b.param(t_ref_uc_rc, NO_ORIGIN);
+        let e = FuncBuilder::ENTRY;
+
+        let mk_rc_deref = |arg: ValueId| OpKind::Call {
+            callee: RCallee::Direct {
+                item: item(902),
+                link_name: s_rc_deref,
+            },
+            args: vec![arg],
+            semantic: CallSemantic::Standard(StandardOperation::RcDeref),
+            track_caller: CallerLocation::None,
+        };
+        let elem_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(p_slice),
+                path: vec![Proj::Deref, Proj::Index(p_idx)],
+                mutable: false,
+            },
+            t_ref_tuple,
+            NO_ORIGIN,
+        );
+        let f0_a = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(elem_ref),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t_rc_str,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_rc_str,
+            NO_ORIGIN,
+        );
+        let k_a = b.op(e, mk_rc_deref(f0_a), t_ref_str, NO_ORIGIN);
+        let f0_b = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(elem_ref),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t_rc_str,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_rc_str,
+            NO_ORIGIN,
+        );
+        let k_b = b.op(e, mk_rc_deref(f0_b), t_ref_str, NO_ORIGIN);
+
+        // Negative 1: `&mut [(Rc<str>, UnsafeCell<u32>)]` -> MUST NOT share a slice-elem key.
+        let mut_elem = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(p_mut_slice),
+                path: vec![Proj::Deref, Proj::Index(p_idx)],
+                mutable: false,
+            },
+            t_ref_tuple,
+            NO_ORIGIN,
+        );
+        let mut_f0 = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(mut_elem),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t_rc_str,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_rc_str,
+            NO_ORIGIN,
+        );
+        let k_mut = b.op(e, mk_rc_deref(mut_f0), t_ref_str, NO_ORIGIN);
+
+        // Negative 2: `&UnsafeCell<Rc<str>>` field 0 -> MUST fail closed (`None` when inlined).
+        let uc_f0 = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(p_uc),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t_rc_str,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_rc_str,
+            NO_ORIGIN,
+        );
+        let k_uc = b.op(e, mk_rc_deref(uc_f0), t_ref_str, NO_ORIGIN);
+
+        let g = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(903),
+                    link_name: s_prop_get,
+                },
+                args: vec![p_obj, k_a],
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_prop_get,
+                    def: def(903),
+                    helpers: Vec::new(),
+                }),
+                track_caller: CallerLocation::None,
+            },
+            t_js,
+            NO_ORIGIN,
+        );
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(904),
+                    link_name: s_prop_set,
+                },
+                args: vec![p_obj, k_b, g],
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_prop_set,
+                    def: def(904),
+                    helpers: Vec::new(),
+                }),
+                track_caller: CallerLocation::None,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(g)));
+        let func = b.finish();
+
+        let mut plan = Plan::default();
+        plan.inline.insert(elem_ref);
+        plan.inline.insert(f0_a);
+        plan.inline.insert(f0_b);
+        plan.inline.insert(mut_elem);
+        plan.inline.insert(mut_f0);
+        plan.inline.insert(k_mut);
+        plan.inline.insert(uc_f0);
+        plan.inline.insert(k_uc);
+        let opts = Opts::default().with_optimized();
+        let summary = empty_summary();
+        let plans = crate::lower::WholeProgramPlans::default();
+        let cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let key_a = canonical_bstr_out_key(&cx, k_a);
+        let key_b = canonical_bstr_out_key(&cx, k_b);
+        assert_eq!(
+            key_a,
+            Some(BstrOutKey::SharedSliceElemStr {
+                slice_base: p_slice,
+                index: p_idx,
+                field: Some(0),
+                kind: BstrOutDerefKind::RcStrDeref,
+            })
+        );
+        assert_eq!(
+            key_a, key_b,
+            "both RcDeref reads of slice[idx].0 must share one BstrOutKey"
+        );
+        assert_eq!(
+            canonical_bstr_out_key(&cx, k_mut),
+            None,
+            "&mut [T] slice must fail closed for bstr_out CSE"
+        );
+        assert_eq!(
+            canonical_bstr_out_key(&cx, k_uc),
+            None,
+            "UnsafeCell<Rc<str>> field must fail closed for bstr_out CSE"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests value-sensitive needs_observable_drop_val for local Unsize Box<dyn FnOnce> and fail-closed negatives"
+    )]
+    fn value_sensitive_drop_elides_local_unsize_box_dyn_fn_once_and_fails_closed() {
+        use mires_object::jir::types::{
+            AdtKind, EnumMeta, FieldDescriptor, FieldKey, HeapAllocator, NominalAbi,
+            PinnedBoundary, StructCandidate, StructMeta, VariantDescriptor,
+        };
+
+        let mut interns = Interns::new();
+        let s_box = interns.intern_str("Box");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("_0");
+        let s_refcell = interns.intern_str("RefCell");
+        let s_box_new = interns.intern_str("alloc$boxed$Box$new");
+
+        let fn_once_def = def(700);
+        let t_u32 = TypeId(10);
+        let t_noop_cl = TypeId(11);
+        let t_drop_cl = TypeId(12);
+        let t_dyn_fn = TypeId(13);
+        let t_box_noop = TypeId(14);
+        let t_box_drop = TypeId(15);
+        let t_box_dyn = TypeId(16);
+        let t_opt_box_dyn = TypeId(17);
+        let t_wrapper_cl = TypeId(18);
+        let t_refcell_opt = TypeId(19);
+        let t_refcell_cl = TypeId(20);
+
+        let mut d_u32 = type_desc(
+            t_u32,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            false,
+            false,
+        );
+        d_u32.js.is_freeze = true;
+        interns.intern_type(d_u32);
+
+        let mut d_noop_cl = type_desc(
+            t_noop_cl,
+            TypeKind::Closure {
+                def: def(701),
+                upvars: vec![t_u32],
+                fn_pointer_shim: None,
+            },
+            true,
+            false,
+        );
+        d_noop_cl.js.is_freeze = true;
+        interns.intern_type(d_noop_cl);
+
+        // Concrete closure with custom `impl Drop` (`has_own_drop() == true`).
+        let mut d_drop_cl = type_desc(
+            t_drop_cl,
+            TypeKind::Closure {
+                def: def(702),
+                upvars: vec![t_u32],
+                fn_pointer_shim: None,
+            },
+            true,
+            true,
+        );
+        d_drop_cl.layout.drop = mires_object::jir::types::DropKind::Own;
+        d_drop_cl.js.is_freeze = true;
+        interns.intern_type(d_drop_cl);
+
+        let mut d_dyn = type_desc(
+            t_dyn_fn,
+            TypeKind::Dynamic {
+                principal: Some(fn_once_def),
+                auto: Vec::new(),
+            },
+            true,
+            true,
+        );
+        d_dyn.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap());
+        d_dyn.layout.drop = mires_object::jir::types::DropKind::Structural;
+        d_dyn.js.is_freeze = true;
+        interns.intern_type(d_dyn);
+
+        let mk_box = |id: TypeId, pointee: TypeId, d_num: u64, needs_drop: bool| {
+            let mut d = type_desc(
+                id,
+                TypeKind::Adt {
+                    def: def(d_num),
+                    args: vec![pointee],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_box,
+                        fields: mires_object::index_vec::IndexVec::new(),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Box(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                false,
+                needs_drop,
+            );
+            d.js.is_freeze = true;
+            d
+        };
+        interns.intern_type(mk_box(t_box_noop, t_noop_cl, 710, true));
+        interns.intern_type(mk_box(t_box_drop, t_drop_cl, 711, true));
+        interns.intern_type(mk_box(t_box_dyn, t_dyn_fn, 712, true));
+
+        let mut d_opt = type_desc(
+            t_opt_box_dyn,
+            TypeKind::Adt {
+                def: def(713),
+                args: vec![t_box_dyn],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: mires_object::index_vec::IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: mires_object::index_vec::IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: mires_object::index_vec::IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(s_f0),
+                                    ty: t_box_dyn,
+                                    offset: 0,
+                                },
+                            ]),
+                        },
+                    ]),
+                    tag_layout: mires_object::jir::types::EnumTagLayout::Direct(
+                        mires_object::jir::types::IntWidth::W8,
+                    ),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            true,
+            true,
+        );
+        d_opt.js.is_freeze = true;
+        interns.intern_type(d_opt);
+
+        let mut d_wrap = type_desc(
+            t_wrapper_cl,
+            TypeKind::Closure {
+                def: def(714),
+                upvars: vec![t_opt_box_dyn],
+                fn_pointer_shim: None,
+            },
+            true,
+            true,
+        );
+        d_wrap.js.is_freeze = true;
+        interns.intern_type(d_wrap);
+
+        // `!Freeze` RefCell wrapping `Option<Box<dyn FnOnce()>>`.
+        let mut d_rcell = type_desc(
+            t_refcell_opt,
+            TypeKind::Adt {
+                def: def(715),
+                args: vec![t_opt_box_dyn],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_refcell,
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_opt_box_dyn,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::RefCell,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            true,
+            true,
+        );
+        d_rcell.js.is_freeze = false;
+        interns.intern_type(d_rcell);
+
+        let mut d_rcell_cl = type_desc(
+            t_refcell_cl,
+            TypeKind::Closure {
+                def: def(716),
+                upvars: vec![t_refcell_opt],
+                fn_pointer_shim: None,
+            },
+            true,
+            true,
+        );
+        d_rcell_cl.js.is_freeze = false;
+        interns.intern_type(d_rcell_cl);
+
+        let mut b = FuncBuilder::new(
+            item(950),
+            Signature {
+                arguments: vec![t_u32, t_box_dyn],
+                result: t_u32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p_x = b.param(t_u32, NO_ORIGIN);
+        let p_param_dyn = b.param(t_box_dyn, NO_ORIGIN);
+        let e = FuncBuilder::ENTRY;
+
+        // 1. Drop-free concrete closure -> Box::new -> Unsize -> Some -> Closure env.
+        let c_noop = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_noop_cl,
+                variant: 0,
+                active_field: None,
+                fields: vec![p_x],
+            },
+            t_noop_cl,
+            NO_ORIGIN,
+        );
+        let box_noop = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(951),
+                    link_name: s_box_new,
+                },
+                args: vec![c_noop],
+                semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+                track_caller: CallerLocation::None,
+            },
+            t_box_noop,
+            NO_ORIGIN,
+        );
+        let unsized_noop = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: box_noop,
+                from: t_box_noop,
+                to: t_box_dyn,
+            },
+            t_box_dyn,
+            NO_ORIGIN,
+        );
+        let some_noop = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_opt_box_dyn,
+                variant: 1,
+                active_field: None,
+                fields: vec![unsized_noop],
+            },
+            t_opt_box_dyn,
+            NO_ORIGIN,
+        );
+        let env_noop = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_wrapper_cl,
+                variant: 0,
+                active_field: None,
+                fields: vec![some_noop],
+            },
+            t_wrapper_cl,
+            NO_ORIGIN,
+        );
+
+        // 2. Droppable concrete closure -> Box::new -> Unsize -> Some -> Closure env (MUST keep drop!).
+        let c_drop = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_drop_cl,
+                variant: 0,
+                active_field: None,
+                fields: vec![p_x],
+            },
+            t_drop_cl,
+            NO_ORIGIN,
+        );
+        let box_drop = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(952),
+                    link_name: s_box_new,
+                },
+                args: vec![c_drop],
+                semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+                track_caller: CallerLocation::None,
+            },
+            t_box_drop,
+            NO_ORIGIN,
+        );
+        let unsized_drop = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: box_drop,
+                from: t_box_drop,
+                to: t_box_dyn,
+            },
+            t_box_dyn,
+            NO_ORIGIN,
+        );
+        let some_drop = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_opt_box_dyn,
+                variant: 1,
+                active_field: None,
+                fields: vec![unsized_drop],
+            },
+            t_opt_box_dyn,
+            NO_ORIGIN,
+        );
+        let env_drop = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_wrapper_cl,
+                variant: 0,
+                active_field: None,
+                fields: vec![some_drop],
+            },
+            t_wrapper_cl,
+            NO_ORIGIN,
+        );
+
+        // 3. Non-local `Box<dyn FnOnce()>` param -> Some -> Closure env (MUST fail closed!).
+        let some_param = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_opt_box_dyn,
+                variant: 1,
+                active_field: None,
+                fields: vec![p_param_dyn],
+            },
+            t_opt_box_dyn,
+            NO_ORIGIN,
+        );
+        let env_param = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_wrapper_cl,
+                variant: 0,
+                active_field: None,
+                fields: vec![some_param],
+            },
+            t_wrapper_cl,
+            NO_ORIGIN,
+        );
+
+        // 4. Local drop-free unsized box inside `!Freeze` `RefCell` (MUST fail closed!).
+        let rcell_v = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_refcell_opt,
+                variant: 0,
+                active_field: None,
+                fields: vec![some_noop],
+            },
+            t_refcell_opt,
+            NO_ORIGIN,
+        );
+        let env_refcell = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_refcell_cl,
+                variant: 0,
+                active_field: None,
+                fields: vec![rcell_v],
+            },
+            t_refcell_cl,
+            NO_ORIGIN,
+        );
+
+        b.terminate(e, RTerm::Return(Some(p_x)));
+        let func = b.finish();
+
+        // HeapPlan has typed_heap enabled with no raw alloc reachable, and NO `fn_once_def` in
+        // `noop_drop_dyn_principals` (simulating an unrelated droppable `dyn FnOnce()` elsewhere
+        // in the program).
+        let heap = crate::analysis::heap::HeapPlan::default()
+            .with_typed_heap_mode(crate::analysis::heap::TypedHeapMode::Unregistered)
+            .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None);
+        let plans = crate::lower::WholeProgramPlans {
+            heap: &heap,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let plan = Plan::default();
+        let opts = Opts::default().with_optimized();
+        let summary = empty_summary();
+        let cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+
+        // Type-based analysis conservatively says `true` (global CHA has droppable `dyn FnOnce`).
+        assert!(needs_observable_drop(&cx, t_wrapper_cl));
+        assert!(needs_observable_drop_val(&cx, t_wrapper_cl, None));
+
+        // Value-sensitive analysis proves local drop-free Unsize needs NO drop!
+        assert!(
+            !needs_observable_drop_val(&cx, t_wrapper_cl, Some(env_noop)),
+            "local Unsize of drop-free Box<Concrete> inside Freeze closure must elide FR.register"
+        );
+        // Fail-closed negatives:
+        assert!(
+            needs_observable_drop_val(&cx, t_wrapper_cl, Some(env_drop)),
+            "local Unsize of droppable Box<Droppable> MUST keep drop"
+        );
+        assert!(
+            needs_observable_drop_val(&cx, t_wrapper_cl, Some(env_param)),
+            "non-local Box<dyn FnOnce()> param MUST fail closed and keep drop"
+        );
+        assert!(
+            needs_observable_drop_val(&cx, t_refcell_cl, Some(env_refcell)),
+            "!Freeze RefCell wrapping Box<dyn FnOnce()> MUST fail closed and keep drop"
+        );
+
+        // Fail-closed negative when general raw alloc is reachable (`Box` drop frees raw memory).
+        let raw_heap = crate::analysis::heap::HeapPlan::default()
+            .with_typed_heap_mode(crate::analysis::heap::TypedHeapMode::Unregistered)
+            .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::General);
+        let raw_plans = crate::lower::WholeProgramPlans {
+            heap: &raw_heap,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let cx_raw = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &raw_plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        assert!(
+            needs_observable_drop_val(&cx_raw, t_wrapper_cl, Some(env_noop)),
+            "general raw-alloc reachability MUST fail closed and keep Box drop"
+        );
+    }
+
+    #[test]
+    fn dead_temp_object_assign_forwards_writes_and_fails_closed() {
+        use mires_jir_ssa::repr::{BlockTarget, SwitchCase};
+
+        let mut interns = Interns::new();
+        let s_objlit = interns.intern_str("mires.host.objlit");
+        let s_propset = interns.intern_str("mires.host.propset");
+        let s_assign_sym = interns.intern_str("js_object_assign");
+        let b_assign = interns.intern_bytes(b"3.c-.-.0,13.Object.assign");
+        let s_k_cmdk = interns.intern_str("cmdk-item");
+        let s_k_move = interns.intern_str("onPointerMove");
+        let s_k_proto = interns.intern_str("__proto__");
+        let s_v_empty = interns.intern_str("");
+        let s_v_handler = interns.intern_str("fn_move");
+
+        let t_js = TypeId(10);
+        let t_bool = TypeId(11);
+        let t_str = TypeId(12);
+        let t_ref_str = TypeId(13);
+        let t_unit = TypeId(14);
+        interns.intern_type(type_desc(
+            t_js,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(type_desc(t_bool, TypeKind::Bool, false, false));
+        let mut d_str = type_desc(t_str, TypeKind::Str, true, false);
+        d_str.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap());
+        interns.intern_type(d_str);
+        let mut d_rstr = type_desc(
+            t_ref_str,
+            TypeKind::Reference {
+                pointee: t_str,
+                mutable: false,
+            },
+            false,
+            false,
+        );
+        d_rstr.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Str);
+        interns.intern_type(d_rstr);
+        let mut d_unit = type_desc(t_unit, TypeKind::Tuple(Vec::new()), false, false);
+        d_unit.layout = LayoutFacts::zst();
+        interns.intern_type(d_unit);
+
+        let mk_host = |id: u64, section: mires_object::jir::interns::StrId, args: Vec<ValueId>| {
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(id),
+                    link_name: section,
+                },
+                args,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section,
+                    def: def(id),
+                    helpers: Vec::new(),
+                }),
+                track_caller: CallerLocation::None,
+            }
+        };
+        let mk_assign = |id: u64, target: ValueId, src: ValueId| OpKind::Call {
+            callee: RCallee::Direct {
+                item: item(id),
+                link_name: s_assign_sym,
+            },
+            args: vec![target, src],
+            semantic: CallSemantic::Host(HostPayload::Extern(b_assign)),
+            track_caller: CallerLocation::None,
+        };
+        let mk_str = |s: mires_object::jir::interns::StrId| {
+            OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Str(s))))
+        };
+
+        let lower_case = |use_proto: bool, escape_tmp: bool, param_target: bool| -> String {
+            let mut b = FuncBuilder::new(
+                item(980),
+                Signature {
+                    arguments: vec![t_bool, t_js],
+                    result: t_js,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let p_cond = b.param(t_bool, NO_ORIGIN);
+            let p_ext_target = b.param(t_js, NO_ORIGIN);
+            let bb0 = FuncBuilder::ENTRY;
+            let bb1 = b.block();
+            let bb2 = b.block();
+            let bb3 = b.block();
+            let v_val = b.block_param(bb3, t_ref_str, NO_ORIGIN);
+
+            let target = if param_target {
+                p_ext_target
+            } else {
+                let t = b.op(bb0, mk_host(981, s_objlit, Vec::new()), t_js, NO_ORIGIN);
+                let tmp1 = b.op(bb0, mk_host(982, s_objlit, Vec::new()), t_js, NO_ORIGIN);
+                let k1 = b.op(bb0, mk_str(s_k_cmdk), t_ref_str, NO_ORIGIN);
+                let v1 = b.op(bb0, mk_str(s_v_empty), t_ref_str, NO_ORIGIN);
+                b.effect(bb0, mk_host(983, s_propset, vec![tmp1, k1, v1]), NO_ORIGIN);
+                b.effect(bb0, mk_assign(984, t, tmp1), NO_ORIGIN);
+                t
+            };
+            b.terminate(
+                bb0,
+                RTerm::Switch {
+                    scrut: p_cond,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::bare(1, bb1)],
+                    default: BlockTarget::bare(bb2),
+                },
+            );
+            let s_yes = b.op(bb1, mk_str(s_v_handler), t_ref_str, NO_ORIGIN);
+            b.terminate(
+                bb1,
+                RTerm::Goto(BlockTarget {
+                    block: bb3,
+                    args: vec![s_yes],
+                }),
+            );
+            let s_no = b.op(bb2, mk_str(s_v_empty), t_ref_str, NO_ORIGIN);
+            b.terminate(
+                bb2,
+                RTerm::Goto(BlockTarget {
+                    block: bb3,
+                    args: vec![s_no],
+                }),
+            );
+
+            // In `bb3` (dominated by `bb0`): build second temp object and merge into `target`.
+            let tmp2 = b.op(bb3, mk_host(985, s_objlit, Vec::new()), t_js, NO_ORIGIN);
+            let k2 = b.op(
+                bb3,
+                mk_str(if use_proto { s_k_proto } else { s_k_move }),
+                t_ref_str,
+                NO_ORIGIN,
+            );
+            b.effect(
+                bb3,
+                mk_host(986, s_propset, vec![tmp2, k2, v_val]),
+                NO_ORIGIN,
+            );
+            b.effect(bb3, mk_assign(987, target, tmp2), NO_ORIGIN);
+            b.terminate(
+                bb3,
+                RTerm::Return(Some(if escape_tmp { tmp2 } else { target })),
+            );
+
+            let func = b.finish();
+            let body =
+                mires_object::jir::semantic::Body::Function(mires_object::jir::semantic::FnBody {
+                    item: func.item,
+                    locals: mires_object::index_vec::IndexVec::new(),
+                    blocks: mires_object::index_vec::IndexVec::new(),
+                    semantic: mires_object::jir::semantic::BodySemantic::Ordinary,
+                    signature: func.sig.clone(),
+                });
+            let js_name = crate::item::JsName::new("build_props".to_owned());
+            let summary =
+                crate::jir::summary::ItemSummary::synthetic_available(js_name.clone(), None);
+            let opts = Opts::default()
+                .with_optimizer(crate::opts::OptimizerConfig::on())
+                .with_profile(Some(crate::opts::Profile::ReleaseSpeed));
+            let items = ItemIndex::new();
+            let vtables = crate::lower::js::unsize::VtableIndex::new();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input_l = crate::lower::LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: crate::lower::StrWireRepr::HostUtf16,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<crate::jir::repr::AnyStage>(input_l.table)
+                .expect("valid func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func_probe(&input_l, &verified)
+                    .expect("lower")
+                    .decl,
+            )
+        };
+
+        let js_ok = lower_case(false, false, false);
+        assert!(
+            !js_ok.contains("Object.assign"),
+            "both same-block and cross-block dead temp Object.assign must be forwarded:\n{js_ok}"
+        );
+        let js_proto = lower_case(true, false, false);
+        assert!(
+            js_proto.contains("Object.assign"),
+            "__proto__ key MUST fail closed and keep Object.assign:\n{js_proto}"
+        );
+        let js_esc = lower_case(false, true, false);
+        assert!(
+            js_esc.contains("Object.assign"),
+            "escaping temp object MUST fail closed and keep Object.assign:\n{js_esc}"
+        );
+        let js_param = lower_case(false, false, true);
+        assert!(
+            js_param.contains("Object.assign"),
+            "non-ObjLit target param MUST fail closed and keep Object.assign:\n{js_param}"
+        );
+
+        let script = format!(
+            "{js_ok}\n\
+             const a = build_props(true, null);\n\
+             const b = build_props(false, null);\n\
+             if (a['cmdk-item'] !== '' || a.onPointerMove !== 'fn_move') throw new Error(JSON.stringify(a));\n\
+             if (b['cmdk-item'] !== '' || b.onPointerMove !== '') throw new Error(JSON.stringify(b));\n\
+             console.log('ok');\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node run");
+        assert!(
+            out.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests Gate 2 BstrOutKey CSE on inlined Field downcast / Binary::Offset and fail-closed negatives"
+    )]
+    fn bstr_out_cse_peels_inlined_field_downcast_and_offset_and_fails_closed() {
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, RCallee, RTerm};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, BinaryOp, DefinitionId, ItemId, Signature,
+        };
+        use mires_object::jir::types::{
+            AdtKind, EnumBoundaryKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey,
+            IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary,
+            PointerForm, StructMeta, TypeDescriptor, TypeKind, VariantDescriptor,
+        };
+
+        const RUNTIME: &str = include_str!("../../../../runtime/shim.js");
+
+        let mut interns = Interns::new();
+        let sym_none = interns.intern_str("None");
+        let sym_some = interns.intern_str("Some");
+        let sym_f0 = interns.intern_str("_0");
+        let sym_uc = interns.intern_str("UnsafeCell");
+        let sym_val = interns.intern_str("value");
+        let s_reflect_has = interns.intern_str("Reflect::has");
+        let s_reflect_get = interns.intern_str("Reflect::get");
+        let b_reflect_has = interns.intern_bytes(b"3.c-.-.0,11.Reflect.has");
+        let b_reflect_get = interns.intern_bytes(b"3.c-.-.0,11.Reflect.get");
+
+        let mk_td = |id: TypeId, kind: TypeKind, indirect: bool, freeze: bool| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: indirect,
+                is_freeze: freeze,
+                ..JsFacts::plain(id)
+            },
+        };
+
+        let t_js = TypeId(1);
+        let t_bool = TypeId(2);
+        let t_u32 = TypeId(3);
+        let t_str = TypeId(4);
+        let t_ref_str = TypeId(5);
+        let t_pair = TypeId(6);
+        let t_ref_pair = TypeId(7);
+        let t_mut_pair = TypeId(8);
+        let t_raw_pair = TypeId(9);
+        let t_opt_ref_pair = TypeId(10);
+        let t_opt_mut_pair = TypeId(11);
+        let t_uc_str = TypeId(12);
+        let t_ref_uc_str = TypeId(13);
+        let t_opt_ref_uc = TypeId(14);
+        let t_usize = TypeId(15);
+
+        interns.intern_type(mk_td(t_js, TypeKind::Tuple(Vec::new()), false, true));
+        interns.intern_type(mk_td(t_bool, TypeKind::Bool, false, true));
+        let mut d_u32 = mk_td(
+            t_u32,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            false,
+            true,
+        );
+        d_u32.js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        interns.intern_type(d_u32);
+        let mut d_usize = mk_td(
+            t_usize,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            false,
+            true,
+        );
+        d_usize.js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        interns.intern_type(d_usize);
+        interns.intern_type(mk_td(t_str, TypeKind::Str, true, true));
+        let mut d_ref_str = mk_td(
+            t_ref_str,
+            TypeKind::Reference {
+                pointee: t_str,
+                mutable: false,
+            },
+            false,
+            true,
+        );
+        d_ref_str.js.shape = JsShape::Pointer(PointerForm::Str);
+        interns.intern_type(d_ref_str);
+        let mut d_pair = mk_td(t_pair, TypeKind::Tuple(vec![t_ref_str, t_u32]), true, true);
+        d_pair.js.shape = JsShape::PositionalFields(IndexVec::from(vec![
+            FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: t_ref_str,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Index(1),
+                ty: t_u32,
+                offset: 8,
+            },
+        ]));
+        interns.intern_type(d_pair);
+        let mut d_ref_pair = mk_td(
+            t_ref_pair,
+            TypeKind::Reference {
+                pointee: t_pair,
+                mutable: false,
+            },
+            false,
+            true,
+        );
+        d_ref_pair.js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.intern_type(d_ref_pair);
+        let mut d_mut_pair = mk_td(
+            t_mut_pair,
+            TypeKind::Reference {
+                pointee: t_pair,
+                mutable: true,
+            },
+            false,
+            true,
+        );
+        d_mut_pair.js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.intern_type(d_mut_pair);
+        let mut d_raw_pair = mk_td(
+            t_raw_pair,
+            TypeKind::RawPointer {
+                pointee: t_pair,
+                mutable: false,
+            },
+            false,
+            true,
+        );
+        d_raw_pair.js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.intern_type(d_raw_pair);
+
+        let mk_opt = |id: TypeId, inner: TypeId, hash: u64| {
+            let mut td = mk_td(
+                id,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    args: vec![inner],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: sym_none,
+                                logical_discr: 0,
+                                fields: IndexVec::new(),
+                            },
+                            VariantDescriptor {
+                                name: sym_some,
+                                logical_discr: 1,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Name(sym_f0),
+                                    ty: inner,
+                                    offset: 0,
+                                }]),
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::None,
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta {
+                            boundary_kind: EnumBoundaryKind::Option,
+                            ..EnumMeta::default()
+                        },
+                    },
+                },
+                true,
+                true,
+            );
+            td.js.shape =
+                JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+            td
+        };
+        interns.intern_type(mk_opt(t_opt_ref_pair, t_ref_pair, 31));
+        interns.intern_type(mk_opt(t_opt_mut_pair, t_mut_pair, 32));
+
+        interns.intern_type(mk_td(
+            t_uc_str,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 33,
+                },
+                args: vec![t_ref_str],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_uc,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(sym_val),
+                        ty: t_ref_str,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            true,
+            false,
+        ));
+        let mut d_ref_uc = mk_td(
+            t_ref_uc_str,
+            TypeKind::Reference {
+                pointee: t_uc_str,
+                mutable: false,
+            },
+            false,
+            true,
+        );
+        d_ref_uc.js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.intern_type(d_ref_uc);
+        interns.intern_type(mk_opt(t_opt_ref_uc, t_ref_uc_str, 34));
+
+        // Build SSA checking all positive & negative `canonical_bstr_out_key` cases:
+        // - `p_opt`: bound `Option<&(&str, u32)>`, `v_ref = Field(p_opt, Some(1), 0)` (inlined!)
+        //   Two separate `Deref(v_ref); Field(0)` loads must share ONE `BstrOutKey`!
+        // - `p_raw` + `p_idx`: inlined `Binary::Offset(p_raw, p_idx)` -> `Cast(Transmute, &pair)`
+        //   Two separate `Deref; Field(0)` loads must share ONE `BstrOutKey`!
+        // - `p_opt_mut`: `Option<&mut (&str, u32)>` -> MUST return `None`!
+        // - `p_opt_uc`: `Option<&UnsafeCell<&str>>` -> MUST return `None`!
+        // - `p_opt_mutated`: `Option<&(&str, u32)>` mutated by `SetField` -> MUST return `None`!
+        // - `c_opt`: inlined `CellLoad(c_opt)` -> MUST return `None`!
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 400,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![
+                    t_opt_ref_pair,
+                    t_raw_pair,
+                    t_usize,
+                    t_opt_mut_pair,
+                    t_opt_ref_uc,
+                    t_opt_ref_pair,
+                    t_js,
+                ],
+                result: t_js,
+                abi: AbiSignature {
+                    parameters: 7,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p_opt = b.param(t_opt_ref_pair, OriginId(0));
+        let p_raw = b.param(t_raw_pair, OriginId(0));
+        let p_idx = b.param(t_usize, OriginId(0));
+        let p_opt_mut = b.param(t_opt_mut_pair, OriginId(0));
+        let p_opt_uc = b.param(t_opt_ref_uc, OriginId(0));
+        let p_opt_mutated = b.param(t_opt_ref_pair, OriginId(0));
+        let p_obj = b.param(t_js, OriginId(0));
+        let e = FuncBuilder::ENTRY;
+
+        let v40 = b.op(
+            e,
+            OpKind::Field {
+                base: p_opt,
+                variant: Some(1),
+                field: 0,
+            },
+            t_ref_pair,
+            OriginId(0),
+        );
+        let d1 = b.op(e, OpKind::Deref(v40), t_pair, OriginId(0));
+        let k1 = b.op(
+            e,
+            OpKind::Field {
+                base: d1,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            OriginId(0),
+        );
+        let d2 = b.op(e, OpKind::Deref(v40), t_pair, OriginId(0));
+        let k2 = b.op(
+            e,
+            OpKind::Field {
+                base: d2,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            OriginId(0),
+        );
+
+        let off_a = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: p_raw,
+                r: p_idx,
+                ty: t_raw_pair,
+            },
+            t_raw_pair,
+            OriginId(0),
+        );
+        let cast_a = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: off_a,
+                from: t_raw_pair,
+                to: t_ref_pair,
+            },
+            t_ref_pair,
+            OriginId(0),
+        );
+        let od1 = b.op(e, OpKind::Deref(cast_a), t_pair, OriginId(0));
+        let ok1 = b.op(
+            e,
+            OpKind::Field {
+                base: od1,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            OriginId(0),
+        );
+        let off_b = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: p_raw,
+                r: p_idx,
+                ty: t_raw_pair,
+            },
+            t_raw_pair,
+            OriginId(0),
+        );
+        let cast_b = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: off_b,
+                from: t_raw_pair,
+                to: t_ref_pair,
+            },
+            t_ref_pair,
+            OriginId(0),
+        );
+        let od2 = b.op(e, OpKind::Deref(cast_b), t_pair, OriginId(0));
+        let ok2 = b.op(
+            e,
+            OpKind::Field {
+                base: od2,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            OriginId(0),
+        );
+
+        // Negatives:
+        let v_mut = b.op(
+            e,
+            OpKind::Field {
+                base: p_opt_mut,
+                variant: Some(1),
+                field: 0,
+            },
+            t_mut_pair,
+            OriginId(0),
+        );
+        let dm = b.op(e, OpKind::Deref(v_mut), t_pair, OriginId(0));
+        let km = b.op(
+            e,
+            OpKind::Field {
+                base: dm,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            OriginId(0),
+        );
+
+        let v_uc = b.op(
+            e,
+            OpKind::Field {
+                base: p_opt_uc,
+                variant: Some(1),
+                field: 0,
+            },
+            t_ref_uc_str,
+            OriginId(0),
+        );
+        let du = b.op(e, OpKind::Deref(v_uc), t_uc_str, OriginId(0));
+        let ku = b.op(
+            e,
+            OpKind::Field {
+                base: du,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            OriginId(0),
+        );
+
+        b.effect(
+            e,
+            OpKind::SetField {
+                base: p_opt_mutated,
+                variant: Some(1),
+                field: 0,
+                v: v40,
+            },
+            OriginId(0),
+        );
+        let v_mutated = b.op(
+            e,
+            OpKind::Field {
+                base: p_opt_mutated,
+                variant: Some(1),
+                field: 0,
+            },
+            t_ref_pair,
+            OriginId(0),
+        );
+        let dmut = b.op(e, OpKind::Deref(v_mutated), t_pair, OriginId(0));
+        let kmutated = b.op(
+            e,
+            OpKind::Field {
+                base: dmut,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            OriginId(0),
+        );
+
+        let c_opt = b.cell(t_opt_ref_pair, false, OriginId(0));
+        b.effect(e, OpKind::CellAlloc(c_opt), OriginId(0));
+        let cl_opt = b.op(e, OpKind::CellLoad(c_opt), t_opt_ref_pair, OriginId(0));
+        let v_cl = b.op(
+            e,
+            OpKind::Field {
+                base: cl_opt,
+                variant: Some(1),
+                field: 0,
+            },
+            t_ref_pair,
+            OriginId(0),
+        );
+        let dcl = b.op(e, OpKind::Deref(v_cl), t_pair, OriginId(0));
+        let kcl = b.op(
+            e,
+            OpKind::Field {
+                base: dcl,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(Some(p_obj)));
+        let func = b.finish();
+
+        let mut plan = Plan::default();
+        for v in [
+            v40, d1, k1, d2, k2, off_a, cast_a, od1, ok1, off_b, cast_b, od2, ok2, v_mut, dm, km,
+            v_uc, du, ku, v_mutated, dmut, kmutated, cl_opt, v_cl, dcl, kcl,
+        ] {
+            plan.inline.insert(v);
+        }
+        let opts = Opts::default().with_optimized();
+        let summary = empty_summary();
+        let plans = crate::lower::WholeProgramPlans::default();
+        let cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        assert_eq!(
+            canonical_bstr_out_key(&cx, k1),
+            Some(BstrOutKey::SharedProjectedPtrStr {
+                ptr: ProjectedSharedPtr::FieldOfBound {
+                    base: p_opt,
+                    variant: Some(1),
+                    field: 0,
+                },
+                field: Some(0),
+                kind: BstrOutDerefKind::DirectStr,
+            })
+        );
+        assert_eq!(
+            canonical_bstr_out_key(&cx, k1),
+            canonical_bstr_out_key(&cx, k2),
+            "both loads through inlined Field(Some(1), 0) must share one BstrOutKey"
+        );
+        assert_eq!(
+            canonical_bstr_out_key(&cx, ok1),
+            Some(BstrOutKey::SharedProjectedPtrStr {
+                ptr: ProjectedSharedPtr::OffsetBound {
+                    ptr_base: p_raw,
+                    offset: p_idx,
+                },
+                field: Some(0),
+                kind: BstrOutDerefKind::DirectStr,
+            })
+        );
+        assert_eq!(
+            canonical_bstr_out_key(&cx, ok1),
+            canonical_bstr_out_key(&cx, ok2),
+            "both loads through inlined Binary::Offset + Transmute must share one BstrOutKey"
+        );
+        assert_eq!(
+            canonical_bstr_out_key(&cx, km),
+            None,
+            "&mut T inside Option MUST fail closed"
+        );
+        assert_eq!(
+            canonical_bstr_out_key(&cx, ku),
+            None,
+            "&UnsafeCell<&str> inside Option MUST fail closed"
+        );
+        assert_eq!(
+            canonical_bstr_out_key(&cx, kmutated),
+            None,
+            "SetField-mutated Option base MUST fail closed"
+        );
+        assert_eq!(
+            canonical_bstr_out_key(&cx, kcl),
+            None,
+            "inlined CellLoad base MUST fail closed"
+        );
+
+        // End-to-end JS lowering: two host calls (`Reflect.has` + `Reflect.get`) reading `k1`/`k2`
+        // emit ONLY ONE `__rt.bstr_out(` call and run identically in Node!
+        let f_e2e = {
+            let mut fb = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 401,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_opt_ref_pair, t_js],
+                    result: t_js,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let opt_p = fb.param(t_opt_ref_pair, OriginId(0));
+            let obj_p = fb.param(t_js, OriginId(0));
+            let bb0 = FuncBuilder::ENTRY;
+            let ref_p = fb.op(
+                bb0,
+                OpKind::Field {
+                    base: opt_p,
+                    variant: Some(1),
+                    field: 0,
+                },
+                t_ref_pair,
+                OriginId(0),
+            );
+            let dd1 = fb.op(bb0, OpKind::Deref(ref_p), t_pair, OriginId(0));
+            let kk1 = fb.op(
+                bb0,
+                OpKind::Field {
+                    base: dd1,
+                    variant: None,
+                    field: 0,
+                },
+                t_ref_str,
+                OriginId(0),
+            );
+            let _has = fb.op(
+                bb0,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 8,
+                                local_hash: 1,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_reflect_has,
+                    },
+                    args: vec![obj_p, kk1],
+                    semantic: CallSemantic::Host(HostPayload::Extern(b_reflect_has)),
+                    track_caller: CallerLocation::None,
+                },
+                t_bool,
+                OriginId(0),
+            );
+            let dd2 = fb.op(bb0, OpKind::Deref(ref_p), t_pair, OriginId(0));
+            let kk2 = fb.op(
+                bb0,
+                OpKind::Field {
+                    base: dd2,
+                    variant: None,
+                    field: 0,
+                },
+                t_ref_str,
+                OriginId(0),
+            );
+            let got = fb.op(
+                bb0,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 8,
+                                local_hash: 2,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_reflect_get,
+                    },
+                    args: vec![obj_p, kk2],
+                    semantic: CallSemantic::Host(HostPayload::Extern(b_reflect_get)),
+                    track_caller: CallerLocation::None,
+                },
+                t_js,
+                OriginId(0),
+            );
+            fb.terminate(bb0, RTerm::Return(Some(got)));
+            fb.finish()
+        };
+        let body =
+            mires_object::jir::semantic::Body::Function(mires_object::jir::semantic::FnBody {
+                item: f_e2e.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: mires_object::jir::semantic::BodySemantic::Ordinary,
+                signature: f_e2e.sig.clone(),
+            });
+        let js_name = crate::item::JsName::new("lookup_field".to_owned());
+        let sum = crate::jir::summary::ItemSummary::synthetic_available(js_name.clone(), None);
+        let opts_speed = Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_profile(Some(crate::opts::Profile::ReleaseSpeed));
+        let items = ItemIndex::new();
+        let vtables = crate::lower::js::unsize::VtableIndex::new();
+        let plans_e2e = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let input_l = crate::lower::LowerInput {
+            name: &js_name,
+            summary: &sum,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts_speed,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            origin_object: None,
+            plans: &plans_e2e,
+            ascii: None,
+        };
+        let verified = f_e2e
+            .into_verified::<crate::jir::repr::AnyStage>(input_l.table)
+            .expect("valid func");
+        let js = jsast::stmt_to_string(
+            &crate::lower::lower_func_probe(&input_l, &verified)
+                .expect("lower")
+                .decl,
+        );
+        assert_eq!(
+            js.matches("__rt.bstr_out(").count(),
+            1,
+            "two host reads through inlined Field(Some(1), 0) must CSE to ONE __rt.bstr_out:\n{js}"
+        );
+        let script = format!(
+            "{RUNTIME}\n{js}\n\
+             const key = __rt.bstr_in('café');\n\
+             const opt = {{ TAG: 'Some', _0: [key, 7] }};\n\
+             const got = lookup_field(opt, {{ 'café': 42 }});\n\
+             if (got !== 42) throw new Error('expected 42, got ' + got);\n\
+             console.log('ok');\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node execution");
+        assert!(
+            out.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests Gate 4A transparent RestProps/JsObject wrapper forwarding and cross-block empty ObjLit in Node"
+    )]
+    fn dead_temp_object_assign_forwards_transparent_wrappers_and_cross_block_empty_objlit() {
+        use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, OpKind, RCallee, RTerm, SwitchCase};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldIdx, FieldKey, JsFacts, JsShape, LayoutFacts,
+            NominalAbi, PinnedBoundary, PointerForm, StructMeta, TransparentField, TypeDescriptor,
+            TypeKind,
+        };
+
+        const NO_ORIGIN: OriginId = OriginId(0);
+        let mut interns = Interns::new();
+        let s_objlit = interns.intern_str("mires.host.objlit");
+        let s_propset = interns.intern_str("mires.host.propset");
+        let s_assign_name = interns.intern_str("Object::assign");
+        let b_assign = interns.intern_bytes(b"3.c-.-.0,13.Object.assign");
+        let s_handle = interns.intern_str("HostHandle");
+        let s_rest = interns.intern_str("RestProps");
+        let s_f0 = interns.intern_str("_0");
+        let s_k_move = interns.intern_str("onPointerMove");
+        let s_k_init = interns.intern_str("init");
+        let s_v_yes = interns.intern_str("fn_move");
+        let s_v_no = interns.intern_str("none");
+
+        let t_handle = TypeId(1);
+        let t_rest = TypeId(2);
+        let t_bool = TypeId(3);
+        let t_str = TypeId(4);
+        let t_ref_str = TypeId(5);
+        let t_unit = TypeId(6);
+
+        let mk_td = |id: TypeId, kind: TypeKind| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+            js: JsFacts::plain(id),
+        };
+        interns.intern_type(mk_td(
+            t_handle,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_handle,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+        ));
+        let mut d_rest = mk_td(
+            t_rest,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rest,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_handle,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+        );
+        d_rest.js.peeled = t_handle;
+        d_rest.js.transparent = Some(TransparentField {
+            field: FieldIdx(0),
+            ty: t_handle,
+        });
+        interns.intern_type(d_rest);
+        interns.intern_type(mk_td(t_bool, TypeKind::Bool));
+        interns.intern_type(mk_td(t_str, TypeKind::Str));
+        let mut d_ref_str = mk_td(
+            t_ref_str,
+            TypeKind::Reference {
+                pointee: t_str,
+                mutable: false,
+            },
+        );
+        d_ref_str.js.shape = JsShape::Pointer(PointerForm::Str);
+        interns.intern_type(d_ref_str);
+        let mut d_unit = mk_td(t_unit, TypeKind::Tuple(Vec::new()));
+        d_unit.layout = LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap());
+        interns.intern_type(d_unit);
+
+        let lower_case = |non_empty_cross_block: bool| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 500,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_bool],
+                    result: t_rest,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let p_cond = b.param(t_bool, NO_ORIGIN);
+            let bb0 = FuncBuilder::ENTRY;
+            let bb1 = b.block();
+            let bb2 = b.block();
+            let bb3 = b.block();
+            let v_val = b.block_param(bb3, t_ref_str, NO_ORIGIN);
+
+            let mk_host = |hash: u64, section, args| OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: hash,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: section,
+                },
+                args,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section,
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    helpers: Vec::new(),
+                }),
+                track_caller: CallerLocation::None,
+            };
+
+            let raw_target = b.op(bb0, mk_host(10, s_objlit, Vec::new()), t_handle, NO_ORIGIN);
+            let target_rest = b.op(
+                bb0,
+                OpKind::Aggregate {
+                    ty: t_rest,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![raw_target],
+                },
+                t_rest,
+                NO_ORIGIN,
+            );
+            // Create `src` in `bb0` BEFORE the `Option::into_prop_value` diamond (`bb1`/`bb2` -> `bb3`)!
+            let src_args = if non_empty_cross_block {
+                let k0 = b.op(
+                    bb0,
+                    OpKind::Const(ConstTree::Str(s_k_init)),
+                    t_ref_str,
+                    NO_ORIGIN,
+                );
+                let v0 = b.op(
+                    bb0,
+                    OpKind::Const(ConstTree::Str(s_v_yes)),
+                    t_ref_str,
+                    NO_ORIGIN,
+                );
+                vec![k0, v0]
+            } else {
+                Vec::new()
+            };
+            let raw_src = b.op(bb0, mk_host(11, s_objlit, src_args), t_handle, NO_ORIGIN);
+            let src_rest = b.op(
+                bb0,
+                OpKind::Aggregate {
+                    ty: t_rest,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![raw_src],
+                },
+                t_rest,
+                NO_ORIGIN,
+            );
+            b.terminate(
+                bb0,
+                RTerm::Switch {
+                    scrut: p_cond,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::bare(1, bb1)],
+                    default: BlockTarget::bare(bb2),
+                },
+            );
+            let s1 = b.op(
+                bb1,
+                OpKind::Const(ConstTree::Str(s_v_yes)),
+                t_ref_str,
+                NO_ORIGIN,
+            );
+            b.terminate(
+                bb1,
+                RTerm::Goto(BlockTarget {
+                    block: bb3,
+                    args: vec![s1],
+                }),
+            );
+            let s2 = b.op(
+                bb2,
+                OpKind::Const(ConstTree::Str(s_v_no)),
+                t_ref_str,
+                NO_ORIGIN,
+            );
+            b.terminate(
+                bb2,
+                RTerm::Goto(BlockTarget {
+                    block: bb3,
+                    args: vec![s2],
+                }),
+            );
+
+            // In `bb3`: unwrap `RestProps` -> `HostHandle`, write `PropSet`, then `Object.assign`.
+            let src_h1 = b.op(
+                bb3,
+                OpKind::Field {
+                    base: src_rest,
+                    variant: None,
+                    field: 0,
+                },
+                t_handle,
+                NO_ORIGIN,
+            );
+            let k_move = b.op(
+                bb3,
+                OpKind::Const(ConstTree::Str(s_k_move)),
+                t_ref_str,
+                NO_ORIGIN,
+            );
+            b.effect(
+                bb3,
+                mk_host(12, s_propset, vec![src_h1, k_move, v_val]),
+                NO_ORIGIN,
+            );
+            let target_h = b.op(
+                bb3,
+                OpKind::Field {
+                    base: target_rest,
+                    variant: None,
+                    field: 0,
+                },
+                t_handle,
+                NO_ORIGIN,
+            );
+            let src_h2 = b.op(
+                bb3,
+                OpKind::Field {
+                    base: src_rest,
+                    variant: None,
+                    field: 0,
+                },
+                t_handle,
+                NO_ORIGIN,
+            );
+            b.effect(
+                bb3,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 13,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_assign_name,
+                    },
+                    args: vec![target_h, src_h2],
+                    semantic: CallSemantic::Host(HostPayload::Extern(b_assign)),
+                    track_caller: CallerLocation::None,
+                },
+                NO_ORIGIN,
+            );
+            b.terminate(bb3, RTerm::Return(Some(target_rest)));
+            let func = b.finish();
+            let body =
+                mires_object::jir::semantic::Body::Function(mires_object::jir::semantic::FnBody {
+                    item: func.item,
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                    semantic: mires_object::jir::semantic::BodySemantic::Ordinary,
+                    signature: func.sig.clone(),
+                });
+            let js_name = crate::item::JsName::new("build_rest_props".to_owned());
+            let sum = crate::jir::summary::ItemSummary::synthetic_available(js_name.clone(), None);
+            let opts = Opts::default()
+                .with_optimizer(crate::opts::OptimizerConfig::on())
+                .with_profile(Some(crate::opts::Profile::ReleaseSpeed));
+            let items = ItemIndex::new();
+            let vtables = crate::lower::js::unsize::VtableIndex::new();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input_l = crate::lower::LowerInput {
+                name: &js_name,
+                summary: &sum,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: crate::lower::StrWireRepr::HostUtf16,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<crate::jir::repr::AnyStage>(input_l.table)
+                .expect("valid func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func_probe(&input_l, &verified)
+                    .expect("lower")
+                    .decl,
+            )
+        };
+
+        let js_ok = lower_case(false);
+        assert!(
+            !js_ok.contains("Object.assign"),
+            "transparent RestProps wrapper + cross-block empty ObjLit must forward without Object.assign:\n{js_ok}"
+        );
+        let js_non_empty = lower_case(true);
+        assert!(
+            js_non_empty.contains("Object.assign"),
+            "cross-block non-empty ObjLit MUST fail closed and keep Object.assign:\n{js_non_empty}"
+        );
+
+        let script = format!(
+            "{js_ok}\n\
+             const a = build_rest_props(true);\n\
+             const b = build_rest_props(false);\n\
+             if (a.onPointerMove !== 'fn_move') throw new Error(JSON.stringify(a));\n\
+             if (b.onPointerMove !== 'none') throw new Error(JSON.stringify(b));\n\
+             console.log('ok');\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node execution");
+        assert!(
+            out.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests Gate 4B val_needs_observable_drop through Option<Box<dyn FnOnce()>> BlockParam and Field(Some, 0)"
+    )]
+    fn value_sensitive_drop_traces_field_and_option_block_param_and_fails_closed() {
+        use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, OpKind, RTerm, SwitchCase};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::origin::OriginId;
+        use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+        use mires_object::jir::types::{
+            AdtKind, DropKind, EnumBoundaryKind, EnumMeta, EnumTagLayout, FieldDescriptor,
+            FieldKey, HeapAllocator, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+            PinnedBoundary, PointerForm, StructCandidate, StructMeta, TypeDescriptor, TypeKind,
+            VariantDescriptor, VariantIdx,
+        };
+
+        let mut interns = Interns::new();
+        let sym_none = interns.intern_str("None");
+        let sym_some = interns.intern_str("Some");
+        let sym_f0 = interns.intern_str("_0");
+        let sym_drop_s = interns.intern_str("DropGuard");
+        let sym_box = interns.intern_str("Box");
+
+        let t_bool = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_drop_s = TypeId(3);
+        let t_cl_noop = TypeId(4);
+        let t_cl_drop = TypeId(5);
+        let t_dyn_fn = TypeId(6);
+        let t_box_noop = TypeId(7);
+        let t_box_drop = TypeId(8);
+        let t_box_dyn = TypeId(9);
+        let t_opt_box_dyn = TypeId(10);
+
+        let mk_td = |id: TypeId, kind: TypeKind, needs_drop: bool, has_own_drop: bool| {
+            let mut layout = LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap());
+            layout.drop = if has_own_drop {
+                DropKind::Own
+            } else if needs_drop {
+                DropKind::Structural
+            } else {
+                DropKind::None
+            };
+            TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout,
+                js: JsFacts {
+                    is_freeze: true,
+                    ..JsFacts::plain(id)
+                },
+            }
+        };
+
+        interns.intern_type(mk_td(t_bool, TypeKind::Bool, false, false));
+        interns.intern_type(mk_td(
+            t_u32,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(mk_td(
+            t_drop_s,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_drop_s,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            true,
+            true,
+        ));
+        interns.intern_type(mk_td(
+            t_cl_noop,
+            TypeKind::Closure {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 2,
+                },
+                upvars: vec![t_u32],
+                fn_pointer_shim: None,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(mk_td(
+            t_cl_drop,
+            TypeKind::Closure {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 3,
+                },
+                upvars: vec![t_drop_s],
+                fn_pointer_shim: None,
+            },
+            true,
+            false,
+        ));
+        interns.intern_type(mk_td(
+            t_dyn_fn,
+            TypeKind::Dynamic {
+                principal: None,
+                auto: Vec::new(),
+            },
+            true,
+            false,
+        ));
+        let mk_box = |id: TypeId, inner: TypeId, hash: u64, needs_drop: bool| {
+            let mut td = mk_td(
+                id,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    args: vec![inner],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: sym_box,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Box(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                needs_drop,
+                false,
+            );
+            td.js.shape = JsShape::Pointer(PointerForm::Thin);
+            td
+        };
+        interns.intern_type(mk_box(t_box_noop, t_cl_noop, 10, true));
+        interns.intern_type(mk_box(t_box_drop, t_cl_drop, 11, true));
+        interns.intern_type(mk_box(t_box_dyn, t_dyn_fn, 12, true));
+        let mut d_opt_box_dyn = mk_td(
+            t_opt_box_dyn,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 13,
+                },
+                args: vec![t_box_dyn],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: sym_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: sym_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(sym_f0),
+                                ty: t_box_dyn,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Option,
+                        ..EnumMeta::default()
+                    },
+                },
+            },
+            true,
+            false,
+        );
+        d_opt_box_dyn.js.shape =
+            JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        interns.intern_type(d_opt_box_dyn);
+
+        let check_case = |use_drop_closure: bool| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 600,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_bool, t_box_noop, t_box_drop],
+                    result: t_bool,
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let p_cond = b.param(t_bool, OriginId(0));
+            let p_box_noop = b.param(t_box_noop, OriginId(0));
+            let p_box_drop = b.param(t_box_drop, OriginId(0));
+            let bb0 = FuncBuilder::ENTRY;
+            let bb_none = b.block();
+            let bb_some = b.block();
+            let bb_join = b.block();
+            let v_opt = b.block_param(bb_join, t_opt_box_dyn, OriginId(0));
+
+            b.terminate(
+                bb0,
+                RTerm::Switch {
+                    scrut: p_cond,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::bare(1, bb_some)],
+                    default: BlockTarget::bare(bb_none),
+                },
+            );
+            let v_none = b.op(
+                bb_none,
+                OpKind::Const(ConstTree::Variant {
+                    variant: VariantIdx(0),
+                    fields: Vec::new(),
+                }),
+                t_opt_box_dyn,
+                OriginId(0),
+            );
+            b.terminate(
+                bb_none,
+                RTerm::Goto(BlockTarget {
+                    block: bb_join,
+                    args: vec![v_none],
+                }),
+            );
+            let (src_box, src_ty) = if use_drop_closure {
+                (p_box_drop, t_box_drop)
+            } else {
+                (p_box_noop, t_box_noop)
+            };
+            let v_dyn = b.op(
+                bb_some,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: src_box,
+                    from: src_ty,
+                    to: t_box_dyn,
+                },
+                t_box_dyn,
+                OriginId(0),
+            );
+            let v_some = b.op(
+                bb_some,
+                OpKind::Aggregate {
+                    ty: t_opt_box_dyn,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![v_dyn],
+                },
+                t_opt_box_dyn,
+                OriginId(0),
+            );
+            b.terminate(
+                bb_some,
+                RTerm::Goto(BlockTarget {
+                    block: bb_join,
+                    args: vec![v_some],
+                }),
+            );
+            let v_cleanup = b.op(
+                bb_join,
+                OpKind::Field {
+                    base: v_opt,
+                    variant: Some(1),
+                    field: 0,
+                },
+                t_box_dyn,
+                OriginId(0),
+            );
+            b.terminate(bb_join, RTerm::Return(Some(p_cond)));
+            let func = b.finish();
+            let plan = Plan::default();
+            let opts = Opts::default().with_optimized();
+            let summary = empty_summary();
+            let heap = crate::analysis::heap::HeapPlan::default()
+                .with_typed_heap_mode(crate::analysis::heap::TypedHeapMode::Unregistered)
+                .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None);
+            let plans = crate::lower::WholeProgramPlans {
+                heap: &heap,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let cx = JsCx::for_test(
+                &func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts,
+                &summary,
+                crate::lower::js::TestLowerConfig {
+                    plans: &plans,
+                    ..crate::lower::js::TestLowerConfig::default()
+                },
+            );
+            needs_observable_drop_val(&cx, t_box_dyn, Some(v_cleanup))
+        };
+
+        assert!(
+            !check_case(false),
+            "Option<Box<dyn FnOnce()>> BlockParam merging None + Box<NoopClosure> must elide observable drop"
+        );
+        assert!(
+            check_case(true),
+            "Option<Box<dyn FnOnce()>> BlockParam with DropGuard closure MUST keep observable drop"
+        );
+    }
+
+    #[test]
+    fn bstr_out_cse_peels_immutable_reborrow_and_write_once_cell_and_fails_closed() {
+        use mires_jir_ssa::repr::{BlockTarget, Proj, Root, SwitchCase};
+        let mut interns = Interns::default();
+        let t_bool = TypeId(1);
+        let t_str = TypeId(2);
+        let t_ref_str = TypeId(3);
+        let t_mut_str = TypeId(4);
+        interns.intern_type(type_desc(t_bool, TypeKind::Bool, false, false));
+        interns.intern_type(type_desc(t_str, TypeKind::Str, false, false));
+        let mut ref_d = type_desc(
+            t_ref_str,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_str,
+            },
+            false,
+            false,
+        );
+        ref_d.js.shape =
+            mires_object::jir::types::JsShape::Pointer(mires_object::jir::types::PointerForm::Str);
+        interns.intern_type(ref_d);
+        let mut mut_d = type_desc(
+            t_mut_str,
+            TypeKind::Reference {
+                mutable: true,
+                pointee: t_str,
+            },
+            false,
+            false,
+        );
+        mut_d.js.shape =
+            mires_object::jir::types::JsShape::Pointer(mires_object::jir::types::PointerForm::Str);
+        interns.intern_type(mut_d);
+
+        let mut b = FuncBuilder::new(
+            item(910),
+            Signature {
+                arguments: vec![t_ref_str, t_mut_str, t_bool],
+                result: t_bool,
+                abi: AbiSignature::default(),
+            },
+        );
+        let p_key = b.param(t_ref_str, NO_ORIGIN);
+        let p_mut_key = b.param(t_mut_str, NO_ORIGIN);
+        let p_cond = b.param(t_bool, NO_ORIGIN);
+        let e = FuncBuilder::ENTRY;
+        let bb_lp = b.block();
+        let bb_exit = b.block();
+
+        // Positive 1: two immutable reborrows `&*p_key`.
+        let r1 = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(p_key),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+        let r2 = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(p_key),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+        // Negative 1: reborrow from `&mut str` MUST fail closed.
+        let r_mut = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(p_mut_key),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+        // Positive 2: write-once non-cyclic `&str` cell.
+        let c_once = b.cell(t_ref_str, false, NO_ORIGIN);
+        b.effect(e, OpKind::CellAlloc(c_once), NO_ORIGIN);
+        b.effect(
+            e,
+            OpKind::CellStore {
+                cell: c_once,
+                v: p_key,
+            },
+            NO_ORIGIN,
+        );
+        let cl_once = b.op(e, OpKind::CellLoad(c_once), t_ref_str, NO_ORIGIN);
+        // Negative 2: twice-stored `&str` cell MUST fail closed.
+        let c_twice = b.cell(t_ref_str, false, NO_ORIGIN);
+        b.effect(e, OpKind::CellAlloc(c_twice), NO_ORIGIN);
+        b.effect(
+            e,
+            OpKind::CellStore {
+                cell: c_twice,
+                v: p_key,
+            },
+            NO_ORIGIN,
+        );
+        b.effect(
+            e,
+            OpKind::CellStore {
+                cell: c_twice,
+                v: p_key,
+            },
+            NO_ORIGIN,
+        );
+        let cl_twice = b.op(e, OpKind::CellLoad(c_twice), t_ref_str, NO_ORIGIN);
+        // Negative 3: single `CellStore` inside a loop cycle MUST fail closed.
+        let c_loop = b.cell(t_ref_str, false, NO_ORIGIN);
+        b.effect(e, OpKind::CellAlloc(c_loop), NO_ORIGIN);
+        b.terminate(e, RTerm::Goto(BlockTarget::bare(bb_lp)));
+        b.effect(
+            bb_lp,
+            OpKind::CellStore {
+                cell: c_loop,
+                v: p_key,
+            },
+            NO_ORIGIN,
+        );
+        let cl_loop = b.op(bb_lp, OpKind::CellLoad(c_loop), t_ref_str, NO_ORIGIN);
+        b.terminate(
+            bb_lp,
+            RTerm::Switch {
+                scrut: p_cond,
+                scrut_ty: t_bool,
+                cases: vec![SwitchCase::bare(1, bb_lp)],
+                default: BlockTarget::bare(bb_exit),
+            },
+        );
+        b.terminate(bb_exit, RTerm::Return(Some(p_cond)));
+        let func = b.finish();
+
+        let mut plan = Plan::default();
+        for v in [r1, r2, r_mut, cl_once, cl_twice, cl_loop] {
+            plan.inline.insert(v);
+        }
+        let opts = Opts::default().with_optimized();
+        let summary = empty_summary();
+        let plans = crate::lower::WholeProgramPlans::default();
+        let cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        assert_eq!(
+            canonical_bstr_out_key(&cx, r1),
+            Some(BstrOutKey::StrVal(p_key))
+        );
+        assert_eq!(
+            canonical_bstr_out_key(&cx, r1),
+            canonical_bstr_out_key(&cx, r2)
+        );
+        assert_eq!(
+            canonical_bstr_out_key(&cx, cl_once),
+            Some(BstrOutKey::CellStrVal(c_once))
+        );
+        assert_eq!(
+            canonical_bstr_out_key(&cx, r_mut),
+            None,
+            "&*mut_key reborrow MUST fail closed"
+        );
+        assert_eq!(
+            canonical_bstr_out_key(&cx, cl_twice),
+            None,
+            "twice-stored cell MUST fail closed"
+        );
+        assert_eq!(
+            canonical_bstr_out_key(&cx, cl_loop),
+            None,
+            "cyclic-block CellStore MUST fail closed"
+        );
+    }
+
+    #[test]
+    fn dead_temp_assign_cross_block_dag_forwards_and_fails_closed() {
+        use mires_jir_ssa::repr::{BlockTarget, SwitchCase};
+        let mut interns = Interns::default();
+        let t_bool = TypeId(1);
+        let t_js = TypeId(2);
+        let t_str = TypeId(3);
+        let t_ref_str = TypeId(4);
+        interns.intern_type(type_desc(t_bool, TypeKind::Bool, false, false));
+        interns.intern_type(type_desc(
+            t_js,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(type_desc(t_str, TypeKind::Str, false, false));
+        let mut ref_d = type_desc(
+            t_ref_str,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_str,
+            },
+            false,
+            false,
+        );
+        ref_d.js.shape =
+            mires_object::jir::types::JsShape::Pointer(mires_object::jir::types::PointerForm::Str);
+        interns.intern_type(ref_d);
+
+        let s_obj = interns.intern_str(HostIntrinsic::ObjLit.section_name());
+        let s_pset = interns.intern_str(HostIntrinsic::PropSet.section_name());
+        let s_assign = interns.intern_str("ext_obj_assign");
+        let b_assign = interns.intern_bytes(b"3.c-.-.0,13.Object.assign");
+        let k_id = interns.intern_str("id");
+        let k_late = interns.intern_str("late");
+        let s_throw = interns.intern_str("maybe_throw");
+
+        #[derive(Clone, Copy)]
+        enum Case {
+            ValidDag,
+            ThrowingOpBetween,
+            LateTargetPropSet,
+            EarlyExit,
+        }
+
+        let run_case = |case: Case| -> Option<ValueId> {
+            let mut b = FuncBuilder::new(
+                item(920),
+                Signature {
+                    arguments: vec![t_bool, t_js],
+                    result: t_js,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let p_cond = b.param(t_bool, NO_ORIGIN);
+            let p_val = b.param(t_js, NO_ORIGIN);
+            let e = FuncBuilder::ENTRY;
+            let bb_then = b.block();
+            let bb_else = b.block();
+            let bb_merge = b.block();
+
+            let mk_marker =
+                |h: u64, section: mires_object::jir::StrId, args: Vec<ValueId>| OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(h),
+                        link_name: section,
+                    },
+                    args,
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section,
+                        def: def(h),
+                        helpers: Vec::new(),
+                    }),
+                    track_caller: CallerLocation::None,
+                };
+            let target = b.op(e, mk_marker(1, s_obj, Vec::new()), t_js, NO_ORIGIN);
+            let temp = b.op(e, mk_marker(2, s_obj, Vec::new()), t_js, NO_ORIGIN);
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: p_cond,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::bare(1, bb_then)],
+                    default: BlockTarget::bare(bb_else),
+                },
+            );
+            let k1 = b.op(
+                bb_then,
+                OpKind::Const(ConstTree::Str(k_id)),
+                t_ref_str,
+                NO_ORIGIN,
+            );
+            b.effect(
+                bb_then,
+                mk_marker(3, s_pset, vec![temp, k1, p_val]),
+                NO_ORIGIN,
+            );
+            if matches!(case, Case::ThrowingOpBetween) {
+                b.effect(
+                    bb_then,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: item(9),
+                            link_name: s_throw,
+                        },
+                        args: Vec::new(),
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::None,
+                    },
+                    NO_ORIGIN,
+                );
+            }
+            b.terminate(bb_then, RTerm::Goto(BlockTarget::bare(bb_merge)));
+            if matches!(case, Case::EarlyExit) {
+                b.terminate(bb_else, RTerm::Return(Some(target)));
+            } else {
+                b.terminate(bb_else, RTerm::Goto(BlockTarget::bare(bb_merge)));
+            }
+            if matches!(case, Case::LateTargetPropSet) {
+                let k2 = b.op(
+                    bb_merge,
+                    OpKind::Const(ConstTree::Str(k_late)),
+                    t_ref_str,
+                    NO_ORIGIN,
+                );
+                b.effect(
+                    bb_merge,
+                    mk_marker(4, s_pset, vec![target, k2, p_val]),
+                    NO_ORIGIN,
+                );
+            }
+            let assigned = b.op(
+                bb_merge,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(5),
+                        link_name: s_assign,
+                    },
+                    args: vec![target, temp],
+                    semantic: CallSemantic::Host(HostPayload::Extern(b_assign)),
+                    track_caller: CallerLocation::None,
+                },
+                t_js,
+                NO_ORIGIN,
+            );
+            b.terminate(bb_merge, RTerm::Return(Some(assigned)));
+            let func = b.finish();
+            let plan = Plan::default();
+            let opts = Opts::default().with_optimized();
+            let summary = empty_summary();
+            let plans = crate::lower::WholeProgramPlans::default();
+            let cx = JsCx::for_test(
+                &func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts,
+                &summary,
+                crate::lower::js::TestLowerConfig {
+                    plans: &plans,
+                    ..crate::lower::js::TestLowerConfig::default()
+                },
+            );
+            dead_temp_assign_target_for_obj_lit(&cx, temp).map(|_| target)
+        };
+
+        assert!(
+            run_case(Case::ValidDag).is_some(),
+            "cross-block conditional PropSet in acyclic DAG must forward onto target"
+        );
+        assert!(
+            run_case(Case::ThrowingOpBetween).is_none(),
+            "throwing call after cross-block PropSet MUST fail closed"
+        );
+        assert!(
+            run_case(Case::LateTargetPropSet).is_none(),
+            "target PropSet after forwarded write MUST fail closed (property order)"
+        );
+        assert!(
+            run_case(Case::EarlyExit).is_none(),
+            "early return skipping assign_bb MUST fail closed"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests streamlined BoxRef read-only fast path, fail-closed effect callee, non-escaping CallbackScoped in loop, and direct-snapshot Callback0"
+    )]
+    fn streamlined_box_ref_and_scoped_callback_elide_overhead_and_fail_closed() {
+        use mires_jir_ssa::repr::{BlockTarget, SwitchCase};
+        let mut interns = Interns::default();
+        let t_bool = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_ref_u32 = TypeId(3);
+        let t_box_u32 = TypeId(4);
+        let t_fn_ro = TypeId(5);
+        let t_fn_eff = TypeId(6);
+        let t_closure = TypeId(7);
+        let t_scope = TypeId(8);
+        let s_box = interns.intern_str("HostBox");
+
+        interns.intern_type(type_desc(t_bool, TypeKind::Bool, false, false));
+        interns.intern_type(type_desc(
+            t_u32,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(type_desc(
+            t_ref_u32,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_u32,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(TypeDescriptor {
+            id: t_box_u32,
+            name: Some(s_box),
+            kind: TypeKind::Adt {
+                def: def(10),
+                args: vec![t_u32],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_box,
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(t_box_u32),
+        });
+        interns.intern_type(type_desc(
+            t_fn_ro,
+            TypeKind::FnDef {
+                def: def(11),
+                sig: mires_object::jir::SigId(0),
+                instance: None,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(type_desc(
+            t_fn_eff,
+            TypeKind::FnDef {
+                def: def(12),
+                sig: mires_object::jir::SigId(0),
+                instance: None,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(type_desc(
+            t_closure,
+            TypeKind::Closure {
+                def: def(13),
+                upvars: vec![t_u32],
+                fn_pointer_shim: None,
+            },
+            true,
+            false,
+        ));
+        interns.intern_type(type_desc(
+            t_scope,
+            TypeKind::Closure {
+                def: def(14),
+                upvars: vec![t_u32],
+                fn_pointer_shim: None,
+            },
+            true,
+            false,
+        ));
+
+        let mut items = ItemIndex::new();
+        items.insert(
+            ItemId {
+                definition: def(11),
+                instantiation: t_fn_ro.0,
+            },
+            ItemEntry {
+                name: "ro_len".to_owned(),
+                params: Some(1),
+                result: Some(t_u32),
+                arguments: vec![t_ref_u32],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: Some(StandardOperation::VecLen),
+            },
+        );
+        items.insert(
+            ItemId {
+                definition: def(12),
+                instantiation: t_fn_eff.0,
+            },
+            ItemEntry {
+                name: "effect_fn".to_owned(),
+                params: Some(1),
+                result: Some(t_u32),
+                arguments: vec![t_ref_u32],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        items.insert(
+            ItemId {
+                definition: def(13),
+                instantiation: t_closure.0,
+            },
+            ItemEntry {
+                name: "cb_body".to_owned(),
+                params: Some(1),
+                result: Some(t_u32),
+                arguments: vec![t_closure],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        items.insert(
+            ItemId {
+                definition: def(14),
+                instantiation: t_scope.0,
+            },
+            ItemEntry {
+                name: "scope_body".to_owned(),
+                params: Some(2),
+                result: Some(t_u32),
+                arguments: vec![t_scope, t_u32],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+
+        let s_boxref = interns.intern_str(HostIntrinsic::BoxRef.section_name());
+        let s_scoped = interns.intern_str(HostIntrinsic::CallbackScoped.section_name());
+        let s_cb0 = interns.intern_str(HostIntrinsic::Callback0.section_name());
+
+        let lower_box_ref = |fn_ty: TypeId| -> String {
+            let mut b = FuncBuilder::new(
+                item(930),
+                Signature {
+                    arguments: vec![t_box_u32, fn_ty],
+                    result: t_u32,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let p_cell = b.param(t_box_u32, NO_ORIGIN);
+            let p_fn = b.param(fn_ty, NO_ORIGIN);
+            let e = FuncBuilder::ENTRY;
+            let res = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(1),
+                        link_name: s_boxref,
+                    },
+                    args: vec![p_cell, p_fn],
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section: s_boxref,
+                        def: def(1),
+                        helpers: Vec::new(),
+                    }),
+                    track_caller: CallerLocation::None,
+                },
+                t_u32,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(res)));
+            let func = b.finish();
+            let mut plan = Plan::default();
+            plan.names.insert(p_cell, "c".to_owned());
+            plan.names.insert(p_fn, "f".to_owned());
+            let opts = Opts::default().with_optimized();
+            let summary = empty_summary();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let mut cx = JsCx::for_test(
+                &func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts,
+                &summary,
+                crate::lower::js::TestLowerConfig {
+                    plans: &plans,
+                    ..crate::lower::js::TestLowerConfig::default()
+                },
+            );
+            let op = &func.blocks[FuncBuilder::ENTRY].plain_ops[0];
+            match lower_call_lowered(&mut cx, op).expect("lower boxref") {
+                crate::lower::js::call::Lowered::Value(stmts, expr) => {
+                    let mut out = stmts
+                        .iter()
+                        .map(jsast::stmt_to_string)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    out.push_str(&jsast::expr_to_string(&expr));
+                    out
+                }
+                crate::lower::js::call::Lowered::Done(stmts) => stmts
+                    .iter()
+                    .map(jsast::stmt_to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                crate::lower::js::call::Lowered::Virtual(_, _)
+                | crate::lower::js::call::Lowered::Pair(_, _) => {
+                    panic!("unexpected Lowered variant for BoxRef")
+                }
+            }
+        };
+
+        let js_ro = lower_box_ref(t_fn_ro);
+        assert!(
+            !js_ro.contains("try") && !js_ro.contains("$b +=") && js_ro.contains("ro_len("),
+            "read-only std BoxRef callee must elide try/catch and $b counter:\n{js_ro}"
+        );
+        let js_eff = lower_box_ref(t_fn_eff);
+        assert!(
+            js_eff.contains("try") && js_eff.contains("$b +="),
+            "non-readonly BoxRef callee MUST fail closed to try/catch + $b counter:\n{js_eff}"
+        );
+
+        // CallbackScoped inside a loop elides snapshot IIFE, while escaping Callback0 passes
+        // inline env directly to snapshot IIFE without allocating a redundant setup temp.
+        let mut b = FuncBuilder::new(
+            item(931),
+            Signature {
+                arguments: vec![t_u32, t_bool],
+                result: t_u32,
+                abi: AbiSignature::default(),
+            },
+        );
+        let p_x = b.param(t_u32, NO_ORIGIN);
+        let p_cond = b.param(t_bool, NO_ORIGIN);
+        let e = FuncBuilder::ENTRY;
+        let lp = b.block();
+        let exit = b.block();
+        b.terminate(e, RTerm::Goto(BlockTarget::bare(lp)));
+        let env_f = b.op(
+            lp,
+            OpKind::Aggregate {
+                ty: t_closure,
+                variant: 0,
+                active_field: None,
+                fields: vec![p_x],
+            },
+            t_closure,
+            NO_ORIGIN,
+        );
+        let env_s = b.op(
+            lp,
+            OpKind::Aggregate {
+                ty: t_scope,
+                variant: 0,
+                active_field: None,
+                fields: vec![p_x],
+            },
+            t_scope,
+            NO_ORIGIN,
+        );
+        let scoped_res = b.op(
+            lp,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(2),
+                    link_name: s_scoped,
+                },
+                args: vec![env_f, env_s],
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_scoped,
+                    def: def(2),
+                    helpers: Vec::new(),
+                }),
+                track_caller: CallerLocation::None,
+            },
+            t_u32,
+            NO_ORIGIN,
+        );
+        let env_esc = b.op(
+            lp,
+            OpKind::Aggregate {
+                ty: t_closure,
+                variant: 0,
+                active_field: None,
+                fields: vec![p_x],
+            },
+            t_closure,
+            NO_ORIGIN,
+        );
+        let _esc_res = b.op(
+            lp,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(3),
+                    link_name: s_cb0,
+                },
+                args: vec![env_esc],
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_cb0,
+                    def: def(3),
+                    helpers: Vec::new(),
+                }),
+                track_caller: CallerLocation::None,
+            },
+            t_u32,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            lp,
+            RTerm::Switch {
+                scrut: p_cond,
+                scrut_ty: t_bool,
+                cases: vec![SwitchCase::bare(1, lp)],
+                default: BlockTarget::bare(exit),
+            },
+        );
+        b.terminate(exit, RTerm::Return(Some(scoped_res)));
+        let func = b.finish();
+        let mut plan = Plan::default();
+        plan.names.insert(p_x, "x".to_owned());
+        plan.inline.insert(env_f);
+        plan.inline.insert(env_s);
+        plan.inline.insert(env_esc);
+        let opts = Opts::default().with_optimized();
+        let summary = empty_summary();
+        let plans = crate::lower::WholeProgramPlans {
+            items: &items,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let scoped_js = jsast::expr_to_string(
+            &lower_call(&mut cx, &func.blocks[lp].plain_ops[2]).expect("lower scoped"),
+        );
+        assert!(
+            !scoped_js.contains("$c =>") && !scoped_js.contains("($c) =>"),
+            "CallbackScoped inside a loop must omit cycle snapshot IIFE:\n{scoped_js}"
+        );
+        let esc_js = jsast::expr_to_string(
+            &lower_call(&mut cx, &func.blocks[lp].plain_ops[4]).expect("lower escaping cb0"),
+        );
+        assert!(
+            esc_js.contains("($c) =>") && !esc_js.contains("$t"),
+            "escaping Callback0 in loop with inline no-drop env must snapshot directly without a dead $t temp:\n{esc_js}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests Wave 6 Task 4a/4b/4c/4d positive fast paths and fail-closed negative guards in host.rs"
+    )]
+    fn wave6_host_assign_identity_box_ref_drop_elision_and_bstr_cse() {
+        use mires_jir_ssa::repr::{BlockTarget, Proj, Root, SwitchCase};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::JsName;
+        use mires_object::jir::semantic::{BinaryOp, CastKind, ConstTree};
+        use mires_object::jir::types::{
+            FieldDescriptor, FieldKey, HeapAllocator, IntWidth, JsShape, NominalAbi,
+            PinnedBoundary, PointerForm, StructBoundaryKind, StructCandidate, StructMeta,
+        };
+        use std::collections::BTreeMap;
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::default();
+        let t_unit = TypeId(1);
+        let t_bool = TypeId(2);
+        let t_u32 = TypeId(3);
+        let t_js = TypeId(4);
+        let t_str = TypeId(5);
+        let t_ref_str = TypeId(6);
+        let t_box_u32 = TypeId(7);
+        let t_fn_rc_mut = TypeId(8);
+        let t_fn_str_eq = TypeId(9);
+        let t_fn_ord = TypeId(10);
+        let t_map_nodrop = TypeId(11);
+        let t_map_drop = TypeId(12);
+        let t_custom_drop = TypeId(13);
+        let t_cell_u32 = TypeId(14);
+        let t_cell_drop = TypeId(15);
+        let t_dyn_fn = TypeId(16);
+        let t_box_dyn = TypeId(17);
+        let t_concrete_fn = TypeId(18);
+        let t_box_concrete = TypeId(19);
+        let t_closure_ok = TypeId(20);
+        let t_closure_bad = TypeId(21);
+        let t_entry = TypeId(22);
+        let t_slice_entry = TypeId(23);
+        let t_ref_slice_entry = TypeId(24);
+        let t_mut_slice_entry = TypeId(25);
+        let t_ref_entry = TypeId(26);
+        let t_ptr_entry = TypeId(27);
+        let t_vec_entry = TypeId(28);
+        let t_ref_vec_entry = TypeId(29);
+        let t_owner = TypeId(30);
+        let t_ref_owner = TypeId(31);
+        let t_mut_owner = TypeId(32);
+
+        let mk_freeze = |mut d: TypeDescriptor| {
+            d.js.is_freeze = true;
+            d
+        };
+
+        interns.intern_type(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, NonZeroU64::new(1).unwrap()),
+            js: JsFacts {
+                is_freeze: true,
+                ..JsFacts::plain(t_unit)
+            },
+        });
+        interns.intern_type(mk_freeze(type_desc(t_bool, TypeKind::Bool, false, false)));
+        interns.intern_type(mk_freeze(type_desc(
+            t_u32,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            false,
+            false,
+        )));
+        interns.intern_type(mk_freeze(type_desc(
+            t_js,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            false,
+            false,
+        )));
+        interns.intern_type(mk_freeze(type_desc(t_str, TypeKind::Str, false, false)));
+        let mut d_ref_str = mk_freeze(type_desc(
+            t_ref_str,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_str,
+            },
+            false,
+            false,
+        ));
+        d_ref_str.js.shape = JsShape::Pointer(PointerForm::Str);
+        interns.intern_type(d_ref_str);
+
+        // --- 4a: Object.assign forwarding peels pure identity RawToJs/RawFromJs/OpaqueToJs/OpaqueFromJs ---
+        let s_obj = interns.intern_str(HostIntrinsic::ObjLit.section_name());
+        let s_pset = interns.intern_str(HostIntrinsic::PropSet.section_name());
+        let s_raw_to = interns.intern_str(HostIntrinsic::RawToJs.section_name());
+        let s_raw_from = interns.intern_str(HostIntrinsic::RawFromJs.section_name());
+        let s_opaque_to = interns.intern_str(HostIntrinsic::OpaqueToJs.section_name());
+        let s_opaque_from = interns.intern_str(HostIntrinsic::OpaqueFromJs.section_name());
+        let s_assign = interns.intern_str("ext_obj_assign");
+        let b_assign = interns.intern_bytes(b"3.c-.-.0,13.Object.assign");
+        let k_id = interns.intern_str("id");
+
+        #[derive(Clone, Copy)]
+        enum IdentityCase {
+            PureIdentityChain,
+            UnboxBoxHelperFailsClosed,
+            ZstTransferFailsClosed,
+        }
+        let run_4a = |case: IdentityCase| -> bool {
+            let mut b = FuncBuilder::new(
+                item(940),
+                Signature {
+                    arguments: vec![t_bool, t_js],
+                    result: t_js,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let p_cond = b.param(t_bool, NO_ORIGIN);
+            let p_val = b.param(t_js, NO_ORIGIN);
+            let e = FuncBuilder::ENTRY;
+            let bb_then = b.block();
+            let bb_else = b.block();
+            let bb_merge = b.block();
+            let mk_host = |h: u64,
+                           section: mires_object::jir::StrId,
+                           args: Vec<ValueId>,
+                           marker_def: DefinitionId| {
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(h),
+                        link_name: section,
+                    },
+                    args,
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section,
+                        def: marker_def,
+                        helpers: Vec::new(),
+                    }),
+                    track_caller: CallerLocation::None,
+                }
+            };
+            let target = b.op(e, mk_host(1, s_obj, Vec::new(), def(1)), t_js, NO_ORIGIN);
+            let temp = b.op(e, mk_host(2, s_obj, Vec::new(), def(2)), t_js, NO_ORIGIN);
+            let wrapped = match case {
+                IdentityCase::PureIdentityChain => {
+                    let w1 = b.op(e, mk_host(3, s_raw_to, vec![temp], def(3)), t_js, NO_ORIGIN);
+                    let w2 = b.op(e, mk_host(4, s_raw_from, vec![w1], def(4)), t_js, NO_ORIGIN);
+                    let w3 = b.op(
+                        e,
+                        mk_host(5, s_opaque_to, vec![w2], def(5)),
+                        t_js,
+                        NO_ORIGIN,
+                    );
+                    b.op(
+                        e,
+                        mk_host(6, s_opaque_from, vec![w3], def(6)),
+                        t_js,
+                        NO_ORIGIN,
+                    )
+                }
+                IdentityCase::UnboxBoxHelperFailsClosed => b.op(
+                    e,
+                    mk_host(
+                        3,
+                        s_raw_to,
+                        vec![temp],
+                        crate::lower::js::host_box::UnboxBoxMarker::NativeStringNew.def_id(),
+                    ),
+                    t_js,
+                    NO_ORIGIN,
+                ),
+                IdentityCase::ZstTransferFailsClosed => b.op(
+                    e,
+                    mk_host(3, s_raw_to, vec![temp], def(3)),
+                    t_unit,
+                    NO_ORIGIN,
+                ),
+            };
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: p_cond,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::bare(1, bb_then)],
+                    default: BlockTarget::bare(bb_else),
+                },
+            );
+            let k1 = b.op(
+                bb_then,
+                OpKind::Const(ConstTree::Str(k_id)),
+                t_ref_str,
+                NO_ORIGIN,
+            );
+            b.effect(
+                bb_then,
+                mk_host(7, s_pset, vec![wrapped, k1, p_val], def(7)),
+                NO_ORIGIN,
+            );
+            b.terminate(bb_then, RTerm::Goto(BlockTarget::bare(bb_merge)));
+            b.terminate(bb_else, RTerm::Goto(BlockTarget::bare(bb_merge)));
+            let assigned = b.op(
+                bb_merge,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(8),
+                        link_name: s_assign,
+                    },
+                    args: vec![target, wrapped],
+                    semantic: CallSemantic::Host(HostPayload::Extern(b_assign)),
+                    track_caller: CallerLocation::None,
+                },
+                t_js,
+                NO_ORIGIN,
+            );
+            b.terminate(bb_merge, RTerm::Return(Some(assigned)));
+            let func = b.finish();
+            let plan = Plan::default();
+            let opts = Opts::default().with_optimized();
+            let summary = empty_summary();
+            let plans = crate::lower::WholeProgramPlans::default();
+            let cx = JsCx::for_test(
+                &func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts,
+                &summary,
+                crate::lower::js::TestLowerConfig {
+                    plans: &plans,
+                    ..crate::lower::js::TestLowerConfig::default()
+                },
+            );
+            dead_temp_assign_target_for_obj_lit(&cx, temp).is_some()
+        };
+        assert!(
+            run_4a(IdentityCase::PureIdentityChain),
+            "4a: cross-block Object.assign forwarding must peel RawToJs/RawFromJs/OpaqueToJs/OpaqueFromJs"
+        );
+        assert!(
+            !run_4a(IdentityCase::UnboxBoxHelperFailsClosed),
+            "4a: RawToJs carrying UnboxBoxMarker MUST fail closed"
+        );
+        assert!(
+            !run_4a(IdentityCase::ZstTransferFailsClosed),
+            "4a: ZST RawToJs transfer MUST fail closed"
+        );
+
+        // --- 4b: streamlined BoxRef admits non-reentrant RefCellBorrowMut & StrEq, fails closed on ordinary ---
+        let s_box = interns.intern_str("HostBox");
+        interns.intern_type(TypeDescriptor {
+            id: t_box_u32,
+            name: Some(s_box),
+            kind: TypeKind::Adt {
+                def: def(10),
+                args: vec![t_u32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_box,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(t_box_u32),
+        });
+        for (ty, d) in [(t_fn_rc_mut, 11), (t_fn_str_eq, 12), (t_fn_ord, 13)] {
+            interns.intern_type(type_desc(
+                ty,
+                TypeKind::FnDef {
+                    def: def(d),
+                    sig: mires_object::jir::SigId(0),
+                    instance: None,
+                },
+                false,
+                false,
+            ));
+        }
+        let mut items = ItemIndex::new();
+        let rc_item = ItemId {
+            definition: def(11),
+            instantiation: t_fn_rc_mut.0,
+        };
+        items.insert(
+            rc_item,
+            ItemEntry {
+                name: "refcell_borrow_mut".to_owned(),
+                params: Some(1),
+                result: Some(t_u32),
+                arguments: vec![t_u32],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let str_eq_item = ItemId {
+            definition: def(12),
+            instantiation: t_fn_str_eq.0,
+        };
+        items.insert(
+            str_eq_item,
+            ItemEntry {
+                name: "str_eq_fn".to_owned(),
+                params: Some(1),
+                result: Some(t_bool),
+                arguments: vec![t_u32],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: Some(StandardOperation::StrEq),
+            },
+        );
+        let ord_item = ItemId {
+            definition: def(13),
+            instantiation: t_fn_ord.0,
+        };
+        items.insert(
+            ord_item,
+            ItemEntry {
+                name: "ordinary_user_fn".to_owned(),
+                params: Some(1),
+                result: Some(t_u32),
+                arguments: vec![t_u32],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let mut rc_cell_ops = BTreeMap::new();
+        rc_cell_ops.insert(
+            JsName::from("refcell_borrow_mut"),
+            crate::plan::rc_cell::RcCellInlineOp {
+                op: StandardOperation::RefCellBorrowMut,
+                payload_indirect: false,
+                payload_zst: false,
+                rc_payload: None,
+                rc_direct: false,
+                guard_direct: false,
+                lock_ok_repr: None,
+            },
+        );
+        let s_boxref = interns.intern_str(HostIntrinsic::BoxRef.section_name());
+        let run_4b = |fn_ty: TypeId| -> String {
+            let mut b = FuncBuilder::new(
+                item(941),
+                Signature {
+                    arguments: vec![t_box_u32, fn_ty],
+                    result: t_u32,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let p_cell = b.param(t_box_u32, NO_ORIGIN);
+            let p_fn = b.param(fn_ty, NO_ORIGIN);
+            let e = FuncBuilder::ENTRY;
+            let res = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(1),
+                        link_name: s_boxref,
+                    },
+                    args: vec![p_cell, p_fn],
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section: s_boxref,
+                        def: def(1),
+                        helpers: Vec::new(),
+                    }),
+                    track_caller: CallerLocation::None,
+                },
+                t_u32,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(res)));
+            let func = b.finish();
+            let mut plan = Plan::default();
+            plan.names.insert(p_cell, "c".to_owned());
+            plan.names.insert(p_fn, "f".to_owned());
+            let opts = Opts::default().with_optimized();
+            let summary = empty_summary();
+            let mut plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            plans.repr.rc_cell_ops = Some(&rc_cell_ops);
+            let mut cx = JsCx::for_test(
+                &func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts,
+                &summary,
+                crate::lower::js::TestLowerConfig {
+                    plans: &plans,
+                    ..crate::lower::js::TestLowerConfig::default()
+                },
+            );
+            match lower_call_lowered(&mut cx, &func.blocks[e].plain_ops[0]).expect("boxref") {
+                crate::lower::js::call::Lowered::Value(stmts, expr) => {
+                    let mut out = stmts
+                        .iter()
+                        .map(jsast::stmt_to_string)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    out.push_str(&jsast::expr_to_string(&expr));
+                    out
+                }
+                crate::lower::js::call::Lowered::Done(stmts) => stmts
+                    .iter()
+                    .map(jsast::stmt_to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => panic!("unexpected BoxRef lowering"),
+            }
+        };
+        let js_rc_mut = run_4b(t_fn_rc_mut);
+        assert!(
+            !js_rc_mut.contains("try") && !js_rc_mut.contains("$b +="),
+            "4b: RefCellBorrowMut BoxRef callee must streamline without try/catch or $b counter:\n{js_rc_mut}"
+        );
+        let js_str_eq = run_4b(t_fn_str_eq);
+        assert!(
+            !js_str_eq.contains("try") && !js_str_eq.contains("$b +="),
+            "4b: StrEq BoxRef callee must streamline without try/catch or $b counter:\n{js_str_eq}"
+        );
+        let js_ord = run_4b(t_fn_ord);
+        assert!(
+            js_ord.contains("try") && js_ord.contains("$b +="),
+            "4b: ordinary user BoxRef callee MUST fail closed to try/catch + $b counter:\n{js_ord}"
+        );
+
+        // --- 4c: FinalizationRegistry observable-drop elision ---
+        let s_map = interns.intern_str("BTreeMap");
+        let s_custom = interns.intern_str("CustomDrop");
+        let s_ucell = interns.intern_str("UnsafeCell");
+        let s_box_std = interns.intern_str("Box");
+        let mut d_custom = type_desc(
+            t_custom_drop,
+            TypeKind::Adt {
+                def: def(20),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_custom,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            true,
+            true,
+        );
+        d_custom.layout.drop = mires_object::jir::types::DropKind::Own;
+        interns.intern_type(d_custom);
+
+        let mk_map = |id: TypeId, val_ty: TypeId| TypeDescriptor {
+            id,
+            name: Some(s_map),
+            kind: TypeKind::Adt {
+                def: def(21),
+                args: vec![t_u32, val_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_map,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts {
+                drop: mires_object::jir::types::DropKind::Own,
+                ..LayoutFacts::sized(8, NonZeroU64::new(4).unwrap())
+            },
+            js: JsFacts {
+                is_indirect: true,
+                is_freeze: true,
+                ..JsFacts::plain(id)
+            },
+        };
+        interns.intern_type(mk_map(t_map_nodrop, t_u32));
+        interns.intern_type(mk_map(t_map_drop, t_custom_drop));
+
+        // !Freeze Cell<u32> (no drop) vs !Freeze UnsafeCell<CustomDrop> (droppable)
+        let mk_ucell = |id: TypeId, inner: TypeId, drop: bool| TypeDescriptor {
+            id,
+            name: Some(s_ucell),
+            kind: TypeKind::Adt {
+                def: def(22),
+                args: vec![inner],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_ucell,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: inner,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts {
+                drop: if drop {
+                    mires_object::jir::types::DropKind::Structural
+                } else {
+                    mires_object::jir::types::DropKind::None
+                },
+                ..LayoutFacts::sized(4, NonZeroU64::new(4).unwrap())
+            },
+            js: JsFacts {
+                is_indirect: true,
+                is_freeze: false,
+                ..JsFacts::plain(id)
+            },
+        };
+        interns.intern_type(mk_ucell(t_cell_u32, t_u32, false));
+        interns.intern_type(mk_ucell(t_cell_drop, t_custom_drop, true));
+
+        interns.intern_type(type_desc(
+            t_dyn_fn,
+            TypeKind::Dynamic {
+                principal: Some(def(23)),
+                auto: Vec::new(),
+            },
+            true,
+            true,
+        ));
+        let mk_box = |id: TypeId, inner: TypeId| {
+            let mut d = type_desc(
+                id,
+                TypeKind::Adt {
+                    def: def(24),
+                    args: vec![inner],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_box_std,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            boundary_kind: StructBoundaryKind::Box(HeapAllocator::Global),
+                            candidate: StructCandidate::Box(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                true,
+                true,
+            );
+            d.js.is_freeze = true;
+            d
+        };
+        interns.intern_type(mk_box(t_box_dyn, t_dyn_fn));
+        interns.intern_type(mk_freeze(type_desc(
+            t_concrete_fn,
+            TypeKind::Closure {
+                def: def(25),
+                upvars: vec![t_u32],
+                fn_pointer_shim: None,
+            },
+            true,
+            false,
+        )));
+        interns.intern_type(mk_box(t_box_concrete, t_concrete_fn));
+        interns.intern_type(TypeDescriptor {
+            id: t_closure_ok,
+            name: None,
+            kind: TypeKind::Closure {
+                def: def(26),
+                upvars: vec![t_cell_u32, t_box_dyn],
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts {
+                drop: mires_object::jir::types::DropKind::Structural,
+                ..LayoutFacts::sized(8, NonZeroU64::new(4).unwrap())
+            },
+            js: JsFacts {
+                is_indirect: true,
+                is_freeze: false,
+                ..JsFacts::plain(t_closure_ok)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_closure_bad,
+            name: None,
+            kind: TypeKind::Closure {
+                def: def(27),
+                upvars: vec![t_cell_drop, t_box_dyn],
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts {
+                drop: mires_object::jir::types::DropKind::Structural,
+                ..LayoutFacts::sized(8, NonZeroU64::new(4).unwrap())
+            },
+            js: JsFacts {
+                is_indirect: true,
+                is_freeze: false,
+                ..JsFacts::plain(t_closure_bad)
+            },
+        });
+
+        let mut committed = BTreeMap::new();
+        committed.insert(
+            t_map_nodrop,
+            crate::lower::semantic_ops::map::NativeCollectionKind::BTreeMap,
+        );
+        committed.insert(
+            t_map_drop,
+            crate::lower::semantic_ops::map::NativeCollectionKind::BTreeMap,
+        );
+
+        let mut b4c = FuncBuilder::new(
+            item(942),
+            Signature {
+                arguments: vec![t_cell_u32, t_cell_drop, t_box_concrete],
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+        );
+        let p_c_u32 = b4c.param(t_cell_u32, NO_ORIGIN);
+        let p_c_drop = b4c.param(t_cell_drop, NO_ORIGIN);
+        let p_box_conc = b4c.param(t_box_concrete, NO_ORIGIN);
+        let e4c = FuncBuilder::ENTRY;
+        let unsized_box = b4c.op(
+            e4c,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: p_box_conc,
+                from: t_box_concrete,
+                to: t_box_dyn,
+            },
+            t_box_dyn,
+            NO_ORIGIN,
+        );
+        let cell_box = b4c.cell(t_box_dyn, false, NO_ORIGIN);
+        b4c.effect(
+            e4c,
+            OpKind::CellStore {
+                cell: cell_box,
+                v: unsized_box,
+            },
+            NO_ORIGIN,
+        );
+        let loaded_box = b4c.op(e4c, OpKind::CellLoad(cell_box), t_box_dyn, NO_ORIGIN);
+        let agg_ok = b4c.op(
+            e4c,
+            OpKind::Aggregate {
+                ty: t_closure_ok,
+                variant: 0,
+                active_field: None,
+                fields: vec![p_c_u32, loaded_box],
+            },
+            t_closure_ok,
+            NO_ORIGIN,
+        );
+        let agg_bad = b4c.op(
+            e4c,
+            OpKind::Aggregate {
+                ty: t_closure_bad,
+                variant: 0,
+                active_field: None,
+                fields: vec![p_c_drop, loaded_box],
+            },
+            t_closure_bad,
+            NO_ORIGIN,
+        );
+        b4c.terminate(e4c, RTerm::Return(None));
+        let func4c = b4c.finish();
+        let plan4c = Plan::default();
+        let opts = Opts::default().with_optimized();
+        let summary = empty_summary();
+        let heap4c = crate::analysis::heap::HeapPlan::default()
+            .with_typed_heap_mode(crate::analysis::heap::TypedHeapMode::Unregistered)
+            .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None);
+        let mut plans4c = crate::lower::WholeProgramPlans {
+            heap: &heap4c,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        plans4c.repr.committed_collections = Some(&committed);
+        let cx4c = JsCx::for_test(
+            &func4c,
+            &plan4c,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans4c,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        assert!(
+            !needs_observable_drop(&cx4c, t_map_nodrop),
+            "4c: committed NativeBTreeMap<u32, u32> needs no observable drop"
+        );
+        assert!(
+            needs_observable_drop(&cx4c, t_map_drop),
+            "4c: committed NativeBTreeMap<u32, CustomDrop> MUST retain observable drop"
+        );
+        assert!(
+            !needs_observable_drop_val(&cx4c, t_box_dyn, Some(loaded_box)),
+            "4c: write-once non-cyclic CellLoad of concrete no-drop Box<dyn FnOnce()> needs no drop"
+        );
+        assert!(
+            !needs_observable_drop_val(&cx4c, t_closure_ok, Some(agg_ok)),
+            "4c: owned Aggregate with sibling no-drop !Freeze Cell<u32> + concrete no-drop Box<dyn> needs no drop"
+        );
+        assert!(
+            needs_observable_drop_val(&cx4c, t_closure_bad, Some(agg_bad)),
+            "4c: owned Aggregate with droppable !Freeze UnsafeCell<CustomDrop> MUST fail closed"
+        );
+
+        // --- 4d: BstrOutKey CSE across repeated BorrowView(Index), NativeVecAsSlice(&self.fields), Offset(Cast) ---
+        let s_entry = interns.intern_str("Entry");
+        let s_vec = interns.intern_str("Vec");
+        let s_owner = interns.intern_str("Owner");
+        let s_fields = interns.intern_str("fields");
+        interns.intern_type(TypeDescriptor {
+            id: t_entry,
+            name: Some(s_entry),
+            kind: TypeKind::Adt {
+                def: def(30),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_entry,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: t_ref_str,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                is_freeze: true,
+                ..JsFacts::plain(t_entry)
+            },
+        });
+        interns.intern_type(mk_freeze(type_desc(
+            t_slice_entry,
+            TypeKind::Slice(t_entry),
+            true,
+            false,
+        )));
+        interns.intern_type(mk_freeze(type_desc(
+            t_ref_slice_entry,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_slice_entry,
+            },
+            false,
+            false,
+        )));
+        interns.intern_type(mk_freeze(type_desc(
+            t_mut_slice_entry,
+            TypeKind::Reference {
+                mutable: true,
+                pointee: t_slice_entry,
+            },
+            false,
+            false,
+        )));
+        interns.intern_type(mk_freeze(type_desc(
+            t_ref_entry,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_entry,
+            },
+            false,
+            false,
+        )));
+        interns.intern_type(mk_freeze(type_desc(
+            t_ptr_entry,
+            TypeKind::RawPointer {
+                mutable: false,
+                pointee: t_entry,
+            },
+            false,
+            false,
+        )));
+        interns.intern_type(TypeDescriptor {
+            id: t_vec_entry,
+            name: Some(s_vec),
+            kind: TypeKind::Adt {
+                def: def(31),
+                args: vec![t_entry],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                is_freeze: true,
+                ..JsFacts::plain(t_vec_entry)
+            },
+        });
+        interns.intern_type(mk_freeze(type_desc(
+            t_ref_vec_entry,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_vec_entry,
+            },
+            false,
+            false,
+        )));
+        interns.intern_type(TypeDescriptor {
+            id: t_owner,
+            name: Some(s_owner),
+            kind: TypeKind::Adt {
+                def: def(32),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_owner,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_fields),
+                        ty: t_vec_entry,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                is_freeze: true,
+                ..JsFacts::plain(t_owner)
+            },
+        });
+        interns.intern_type(mk_freeze(type_desc(
+            t_ref_owner,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_owner,
+            },
+            false,
+            false,
+        )));
+        interns.intern_type(mk_freeze(type_desc(
+            t_mut_owner,
+            TypeKind::Reference {
+                mutable: true,
+                pointee: t_owner,
+            },
+            false,
+            false,
+        )));
+
+        let mut b4d = FuncBuilder::new(
+            item(943),
+            Signature {
+                arguments: vec![
+                    t_ref_slice_entry,
+                    t_mut_slice_entry,
+                    t_ref_owner,
+                    t_mut_owner,
+                    t_u32,
+                ],
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+        );
+        let p_sl = b4d.param(t_ref_slice_entry, NO_ORIGIN);
+        let p_mut_sl = b4d.param(t_mut_slice_entry, NO_ORIGIN);
+        let p_own = b4d.param(t_ref_owner, NO_ORIGIN);
+        let p_mut_own = b4d.param(t_mut_owner, NO_ORIGIN);
+        let p_idx = b4d.param(t_u32, NO_ORIGIN);
+        let e4d = FuncBuilder::ENTRY;
+
+        // (i) Two separately bound `BorrowView(p_sl, [Deref, Index(p_idx)])` -> `Field(0)`
+        let elem_a = b4d.op(
+            e4d,
+            OpKind::BorrowView {
+                root: Root::Value(p_sl),
+                path: vec![Proj::Deref, Proj::Index(p_idx)],
+                mutable: false,
+            },
+            t_ref_entry,
+            NO_ORIGIN,
+        );
+        let str_a = b4d.op(
+            e4d,
+            OpKind::Field {
+                base: elem_a,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+        let elem_b = b4d.op(
+            e4d,
+            OpKind::BorrowView {
+                root: Root::Value(p_sl),
+                path: vec![Proj::Deref, Proj::Index(p_idx)],
+                mutable: false,
+            },
+            t_ref_entry,
+            NO_ORIGIN,
+        );
+        let str_b = b4d.op(
+            e4d,
+            OpKind::Field {
+                base: elem_b,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+
+        let s_vec_as_slice = interns.intern_str("vec_as_slice");
+        // (ii) Two separately bound `NativeVecAsSlice(&p_own.fields)` -> `Index(p_idx)` -> `Field(0)`
+        let vec_ref_a = b4d.op(
+            e4d,
+            OpKind::BorrowView {
+                root: Root::Value(p_own),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t_vec_entry,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_vec_entry,
+            NO_ORIGIN,
+        );
+        let sl_field_a = b4d.op(
+            e4d,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(40),
+                    link_name: s_vec_as_slice,
+                },
+                args: vec![vec_ref_a],
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+                track_caller: CallerLocation::None,
+            },
+            t_ref_slice_entry,
+            NO_ORIGIN,
+        );
+        let f_elem_a = b4d.op(
+            e4d,
+            OpKind::BorrowView {
+                root: Root::Value(sl_field_a),
+                path: vec![Proj::Deref, Proj::Index(p_idx)],
+                mutable: false,
+            },
+            t_ref_entry,
+            NO_ORIGIN,
+        );
+        let f_str_a = b4d.op(
+            e4d,
+            OpKind::Field {
+                base: f_elem_a,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+        let vec_ref_b = b4d.op(
+            e4d,
+            OpKind::BorrowView {
+                root: Root::Value(p_own),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t_vec_entry,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_vec_entry,
+            NO_ORIGIN,
+        );
+        let sl_field_b = b4d.op(
+            e4d,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(40),
+                    link_name: s_vec_as_slice,
+                },
+                args: vec![vec_ref_b],
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+                track_caller: CallerLocation::None,
+            },
+            t_ref_slice_entry,
+            NO_ORIGIN,
+        );
+        let f_elem_b = b4d.op(
+            e4d,
+            OpKind::BorrowView {
+                root: Root::Value(sl_field_b),
+                path: vec![Proj::Deref, Proj::Index(p_idx)],
+                mutable: false,
+            },
+            t_ref_entry,
+            NO_ORIGIN,
+        );
+        let f_str_b = b4d.op(
+            e4d,
+            OpKind::Field {
+                base: f_elem_b,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+
+        // (iii) Two `Offset(Cast(&[Entry] -> *const Entry), p_idx)` -> `Field(0)`
+        let ptr_a = b4d.op(
+            e4d,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: p_sl,
+                from: t_ref_slice_entry,
+                to: t_ptr_entry,
+            },
+            t_ptr_entry,
+            NO_ORIGIN,
+        );
+        let off_a = b4d.op(
+            e4d,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: ptr_a,
+                r: p_idx,
+                ty: t_ptr_entry,
+            },
+            t_ptr_entry,
+            NO_ORIGIN,
+        );
+        let ref_off_a = b4d.op(
+            e4d,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: off_a,
+                from: t_ptr_entry,
+                to: t_ref_entry,
+            },
+            t_ref_entry,
+            NO_ORIGIN,
+        );
+        let off_str_a = b4d.op(
+            e4d,
+            OpKind::Field {
+                base: ref_off_a,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+        let ptr_b = b4d.op(
+            e4d,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: p_sl,
+                from: t_ref_slice_entry,
+                to: t_ptr_entry,
+            },
+            t_ptr_entry,
+            NO_ORIGIN,
+        );
+        let off_b = b4d.op(
+            e4d,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: ptr_b,
+                r: p_idx,
+                ty: t_ptr_entry,
+            },
+            t_ptr_entry,
+            NO_ORIGIN,
+        );
+        let ref_off_b = b4d.op(
+            e4d,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: off_b,
+                from: t_ptr_entry,
+                to: t_ref_entry,
+            },
+            t_ref_entry,
+            NO_ORIGIN,
+        );
+        let off_str_b = b4d.op(
+            e4d,
+            OpKind::Field {
+                base: ref_off_b,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+
+        // (iv) Fail-closed negatives: `&mut [Entry]` and `&mut Owner`
+        let mut_elem = b4d.op(
+            e4d,
+            OpKind::BorrowView {
+                root: Root::Value(p_mut_sl),
+                path: vec![Proj::Deref, Proj::Index(p_idx)],
+                mutable: false,
+            },
+            t_ref_entry,
+            NO_ORIGIN,
+        );
+        let mut_str = b4d.op(
+            e4d,
+            OpKind::Field {
+                base: mut_elem,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+        let mut_vec_ref = b4d.op(
+            e4d,
+            OpKind::BorrowView {
+                root: Root::Value(p_mut_own),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t_vec_entry,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_vec_entry,
+            NO_ORIGIN,
+        );
+        let mut_sl_field = b4d.op(
+            e4d,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(40),
+                    link_name: s_vec_as_slice,
+                },
+                args: vec![mut_vec_ref],
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+                track_caller: CallerLocation::None,
+            },
+            t_ref_slice_entry,
+            NO_ORIGIN,
+        );
+        let mut_f_elem = b4d.op(
+            e4d,
+            OpKind::BorrowView {
+                root: Root::Value(mut_sl_field),
+                path: vec![Proj::Deref, Proj::Index(p_idx)],
+                mutable: false,
+            },
+            t_ref_entry,
+            NO_ORIGIN,
+        );
+        let mut_f_str = b4d.op(
+            e4d,
+            OpKind::Field {
+                base: mut_f_elem,
+                variant: None,
+                field: 0,
+            },
+            t_ref_str,
+            NO_ORIGIN,
+        );
+
+        b4d.terminate(e4d, RTerm::Return(None));
+        let func4d = b4d.finish();
+        let mut plan4d = Plan::default();
+        // Bind `str_a`, `str_b`, `f_str_a`, `f_str_b`, `off_str_a`, `off_str_b`, `elem_a`, `elem_b`
+        // (simulating real JS temp bindings like `O = i[e][0]; ... p = i[e][0]`).
+        for (v, name) in [
+            (p_sl, "sl"),
+            (p_mut_sl, "msl"),
+            (p_own, "own"),
+            (p_mut_own, "mown"),
+            (p_idx, "e"),
+            (elem_a, "ea"),
+            (elem_b, "eb"),
+            (str_a, "O"),
+            (str_b, "p"),
+            (sl_field_a, "sfa"),
+            (sl_field_b, "sfb"),
+            (f_elem_a, "fea"),
+            (f_elem_b, "feb"),
+            (f_str_a, "fO"),
+            (f_str_b, "fp"),
+            (off_str_a, "oO"),
+            (off_str_b, "op"),
+            (mut_str, "mO"),
+            (mut_f_str, "mfO"),
+        ] {
+            plan4d.names.insert(v, name.to_owned());
+        }
+        let plans4d = crate::lower::WholeProgramPlans::default();
+        let cx4d = JsCx::for_test(
+            &func4d,
+            &plan4d,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans4d,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let ka = canonical_bstr_out_key(&cx4d, str_a);
+        let kb = canonical_bstr_out_key(&cx4d, str_b);
+        assert!(
+            matches!(ka, Some(BstrOutKey::SharedSliceElemStr { slice_base, index, field: Some(0), .. }) if slice_base == p_sl && index == p_idx)
+                && ka == kb,
+            "4d: two bound BorrowView(sl, [Deref, Index(e)]) -> Field(0) reads must share ONE SharedSliceElemStr key: ka={ka:?}, kb={kb:?}"
+        );
+        let fka = canonical_bstr_out_key(&cx4d, f_str_a);
+        let fkb = canonical_bstr_out_key(&cx4d, f_str_b);
+        assert!(
+            matches!(fka, Some(BstrOutKey::SharedFieldSliceElemStr { base, base_field: 0, index, elem_field: Some(0), .. }) if base == p_own && index == p_idx)
+                && fka == fkb,
+            "4d: two bound NativeVecAsSlice(&self.fields) -> Index(e) -> Field(0) reads must share ONE SharedFieldSliceElemStr key: fka={fka:?}, fkb={fkb:?}"
+        );
+        let oka = canonical_bstr_out_key(&cx4d, off_str_a);
+        let okb = canonical_bstr_out_key(&cx4d, off_str_b);
+        assert!(
+            matches!(oka, Some(BstrOutKey::SharedProjectedPtrStr { ptr: ProjectedSharedPtr::OffsetBound { ptr_base, offset }, field: Some(0), .. }) if ptr_base == p_sl && offset == p_idx)
+                && oka == okb,
+            "4d: two bound Offset(Cast(sl), e) -> Field(0) reads must share ONE SharedProjectedPtrStr key: oka={oka:?}, okb={okb:?}"
+        );
+        let mka = canonical_bstr_out_key(&cx4d, mut_str);
+        assert!(
+            !matches!(
+                mka,
+                Some(
+                    BstrOutKey::SharedSliceElemStr { .. }
+                        | BstrOutKey::SharedFieldSliceElemStr { .. }
+                        | BstrOutKey::SharedProjectedPtrStr { .. }
+                )
+            ),
+            "4d: &mut [Entry] MUST fail closed and not collapse to a shared slice key: {mka:?}"
+        );
+        let mfka = canonical_bstr_out_key(&cx4d, mut_f_str);
+        assert!(
+            !matches!(
+                mfka,
+                Some(
+                    BstrOutKey::SharedSliceElemStr { .. }
+                        | BstrOutKey::SharedFieldSliceElemStr { .. }
+                        | BstrOutKey::SharedProjectedPtrStr { .. }
+                )
+            ),
+            "4d: &mut Owner.fields MUST fail closed and not collapse to a shared field-slice key: {mfka:?}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests cross-block Goto alias chain forwarding positive and 5 fail-closed negatives plus ty_needs_observable_drop_in_cx native-vec fix"
+    )]
+    fn wave7a_goto_chain_dead_temp_assign_and_drop_none_native_vec() {
+        use std::num::NonZeroU64;
+
+        use mires_jir_ssa::repr::{BlockTarget, SwitchCase};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::StrId;
+        use mires_object::jir::types::{
+            AdtKind, DropKind, FieldDescriptor, FieldIdx, FieldKey, HeapAllocator, IntWidth,
+            JsShape, NominalAbi, PinnedBoundary, PointerForm, StructCandidate, StructMeta,
+            TransparentField,
+        };
+
+        use crate::analysis::heap::RawAllocReach;
+
+        let mut interns = Interns::default();
+        let t_bool = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_str = TypeId(3);
+        let t_ref_str = TypeId(4);
+        let t_js = TypeId(5);
+        let t_wrap = TypeId(6);
+        let t_vec_u32 = TypeId(7);
+        let t_has_drop = TypeId(8);
+        let t_vec_drop = TypeId(9);
+        let t_clos_nodrop = TypeId(10);
+        let t_clos_drop = TypeId(11);
+
+        let def = |h: u64| DefinitionId {
+            crate_id: 2,
+            local_hash: h,
+        };
+        let item = |h: u64| ItemId {
+            definition: def(h),
+            instantiation: 0,
+        };
+        let sized = |s: u64, a: u64| LayoutFacts::sized(s, NonZeroU64::new(a).unwrap());
+
+        interns.intern_type(TypeDescriptor {
+            id: t_bool,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: sized(1, 1),
+            js: JsFacts::plain(t_bool),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: sized(4, 4),
+            js: JsFacts::plain(t_u32),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_str),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_str,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Str),
+                ..JsFacts::plain(t_ref_str)
+            },
+        });
+        let s_js = interns.intern_str("JsValue");
+        interns.intern_type(TypeDescriptor {
+            id: t_js,
+            name: Some(s_js),
+            kind: TypeKind::Adt {
+                def: def(1),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: s_js,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(4, 4),
+            js: JsFacts::plain(t_js),
+        });
+        let s_wrap = interns.intern_str("RestWrap");
+        let s_f0 = interns.intern_str("0");
+        interns.intern_type(TypeDescriptor {
+            id: t_wrap,
+            name: Some(s_wrap),
+            kind: TypeKind::Adt {
+                def: def(2),
+                args: Vec::new(),
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_wrap,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_js,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(4, 4),
+            js: JsFacts {
+                peeled: t_js,
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: t_js,
+                }),
+                ..JsFacts::plain(t_wrap)
+            },
+        });
+
+        let s_obj = interns.intern_str(HostIntrinsic::ObjLit.section_name());
+        let s_pset = interns.intern_str(HostIntrinsic::PropSet.section_name());
+        let s_to_js = interns.intern_str(HostIntrinsic::RawToJs.section_name());
+        let s_from_js = interns.intern_str(HostIntrinsic::RawFromJs.section_name());
+        let s_assign = interns.intern_str("ext$Object$assign");
+        let s_side = interns.intern_str("user$side_effect");
+        let k_id = interns.intern_str("data-k");
+        let b_assign = interns.intern_bytes(b"3.c-.-.0,13.Object.assign");
+
+        let mk_marker = |h: u64, section: StrId, args: Vec<ValueId>| OpKind::Call {
+            callee: RCallee::Direct {
+                item: item(h),
+                link_name: section,
+            },
+            args,
+            semantic: CallSemantic::Host(HostPayload::Marker {
+                section,
+                def: def(h),
+                helpers: Vec::new(),
+            }),
+            track_caller: CallerLocation::None,
+        };
+
+        #[derive(Clone, Copy)]
+        enum GotoCase {
+            ValidChain,
+            MergePredecessor,
+            BlockParam,
+            SideEffectBetween,
+            Cycle,
+            NonDominatingTargetAlias,
+        }
+
+        let run_goto_case = |case: GotoCase| -> Option<ValueId> {
+            let mut b = FuncBuilder::new(
+                item(50),
+                Signature {
+                    arguments: vec![t_bool, t_u32],
+                    result: t_js,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p_cond = b.param(t_bool, NO_ORIGIN);
+            let p_val = b.param(t_u32, NO_ORIGIN);
+            let bb1 = b.block();
+            let bb2 = b.block();
+            let bb3 = b.block();
+
+            // `target_root` (ObjLit {}) alone in `e`, inlined (not bound in `plan.names`).
+            let target_root = b.op(e, mk_marker(10, s_obj, Vec::new()), t_js, NO_ORIGIN);
+            let mut src_early: Option<ValueId> = None;
+            if matches!(case, GotoCase::NonDominatingTargetAlias) {
+                // Create `src` and write to it BEFORE `target_emit` is materialized in `bb2`.
+                let s0 = b.op(e, mk_marker(10, s_obj, Vec::new()), t_js, NO_ORIGIN);
+                let k = b.op(e, OpKind::Const(ConstTree::Str(k_id)), t_ref_str, NO_ORIGIN);
+                b.effect(e, mk_marker(11, s_pset, vec![s0, k, p_val]), NO_ORIGIN);
+                src_early = Some(s0);
+            }
+
+            let mut param_v = None;
+            match case {
+                GotoCase::MergePredecessor => {
+                    let bb_alt = b.block();
+                    b.terminate(
+                        e,
+                        RTerm::Switch {
+                            scrut: p_cond,
+                            scrut_ty: t_bool,
+                            cases: vec![SwitchCase::bare(1, bb1)],
+                            default: BlockTarget::bare(bb_alt),
+                        },
+                    );
+                    b.terminate(bb_alt, RTerm::Goto(BlockTarget::bare(bb1)));
+                }
+                GotoCase::BlockParam => {
+                    let bp = b.block_param(bb1, t_js, NO_ORIGIN);
+                    param_v = Some(bp);
+                    b.terminate(
+                        e,
+                        RTerm::Goto(BlockTarget {
+                            block: bb1,
+                            args: vec![target_root],
+                        }),
+                    );
+                }
+                _ => {
+                    b.terminate(e, RTerm::Goto(BlockTarget::bare(bb1)));
+                }
+            }
+
+            // `bb1`: transparent alias steps (`Aggregate -> Field -> RawToJs`).
+            let base_in_bb1 = param_v.unwrap_or(target_root);
+            let wrapped = b.op(
+                bb1,
+                OpKind::Aggregate {
+                    ty: t_wrap,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![base_in_bb1],
+                },
+                t_wrap,
+                NO_ORIGIN,
+            );
+            let unwrapped = b.op(
+                bb1,
+                OpKind::Field {
+                    base: wrapped,
+                    variant: None,
+                    field: 0,
+                },
+                t_js,
+                NO_ORIGIN,
+            );
+            if matches!(case, GotoCase::SideEffectBetween) {
+                b.effect(
+                    bb1,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: item(99),
+                            link_name: s_side,
+                        },
+                        args: Vec::new(),
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::None,
+                    },
+                    NO_ORIGIN,
+                );
+            }
+            let raw_js = b.op(
+                bb1,
+                mk_marker(12, s_to_js, vec![unwrapped]),
+                t_js,
+                NO_ORIGIN,
+            );
+            if matches!(case, GotoCase::Cycle) {
+                b.terminate(bb1, RTerm::Goto(BlockTarget::bare(bb1)));
+            } else {
+                b.terminate(bb1, RTerm::Goto(BlockTarget::bare(bb2)));
+            }
+
+            // `bb2`: bound alias `target_bound = RawFromJs(raw_js)`.
+            let target_bound = b.op(bb2, mk_marker(13, s_from_js, vec![raw_js]), t_js, NO_ORIGIN);
+            b.terminate(bb2, RTerm::Goto(BlockTarget::bare(bb3)));
+
+            // `bb3`: `src = ObjLit {}`, `PropSet`, `Object.assign(target_bound, src)`.
+            let src = if let Some(s0) = src_early {
+                s0
+            } else {
+                let s0 = b.op(bb3, mk_marker(10, s_obj, Vec::new()), t_js, NO_ORIGIN);
+                let k = b.op(
+                    bb3,
+                    OpKind::Const(ConstTree::Str(k_id)),
+                    t_ref_str,
+                    NO_ORIGIN,
+                );
+                b.effect(bb3, mk_marker(11, s_pset, vec![s0, k, p_val]), NO_ORIGIN);
+                s0
+            };
+            let assigned = b.op(
+                bb3,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(14),
+                        link_name: s_assign,
+                    },
+                    args: vec![target_bound, src],
+                    semantic: CallSemantic::Host(HostPayload::Extern(b_assign)),
+                    track_caller: CallerLocation::None,
+                },
+                t_js,
+                NO_ORIGIN,
+            );
+            b.terminate(bb3, RTerm::Return(Some(assigned)));
+
+            let func = b.finish();
+            let mut plan = Plan::default();
+            // Simulate JS planner: `target_root`, `wrapped`, `unwrapped`, `raw_js` are inlined;
+            // ONLY `target_bound` in `bb2` is bound to an SSA local (`d`), mirroring RSX spreads!
+            plan.inline.insert(target_root);
+            plan.inline.insert(wrapped);
+            plan.inline.insert(unwrapped);
+            plan.inline.insert(raw_js);
+            plan.names.insert(target_bound, "d".to_owned());
+            let opts = Opts::default().with_optimized();
+            let summary = empty_summary();
+            let plans = crate::lower::WholeProgramPlans::default();
+            let cx = JsCx::for_test(
+                &func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts,
+                &summary,
+                crate::lower::js::TestLowerConfig {
+                    plans: &plans,
+                    ..crate::lower::js::TestLowerConfig::default()
+                },
+            );
+            dead_temp_assign_target_for_obj_lit(&cx, src)
+        };
+
+        assert!(
+            run_goto_case(GotoCase::ValidChain).is_some(),
+            "2b: unconditional single-predecessor Goto alias chain must locate bound target alias"
+        );
+        assert!(
+            run_goto_case(GotoCase::MergePredecessor).is_none(),
+            "2b: merge block (preds > 1) along Goto alias chain MUST fail closed"
+        );
+        assert!(
+            run_goto_case(GotoCase::BlockParam).is_none(),
+            "2b: non-empty Goto block arguments along alias chain MUST fail closed"
+        );
+        assert!(
+            run_goto_case(GotoCase::SideEffectBetween).is_none(),
+            "2b: side-effecting call along Goto alias chain MUST fail closed"
+        );
+        assert!(
+            run_goto_case(GotoCase::Cycle).is_none(),
+            "2b: cyclic Goto chain MUST fail closed"
+        );
+        assert!(
+            run_goto_case(GotoCase::NonDominatingTargetAlias).is_none(),
+            "2b: src write occurring before target_emit_bb MUST fail closed (dominance)"
+        );
+
+        // --- 3b: ty_needs_observable_drop_in_cx skips FinalizationRegistry for Vec<NoDrop> under
+        // native_vec_enabled even when committed_collections is empty, !utf16_enabled, and
+        // non_rc_raw_alloc_reachable is true; still requires drop for Vec<HasDrop>. ---
+        let s_vec = interns.intern_str("Vec");
+        let s_drop = interns.intern_str("HasDrop");
+        interns.intern_type(TypeDescriptor {
+            id: t_has_drop,
+            name: Some(s_drop),
+            kind: TypeKind::Adt {
+                def: def(20),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_drop,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(4, 4).with_drop(DropKind::Own),
+            js: JsFacts::plain(t_has_drop),
+        });
+        let mk_vec_desc = |id: TypeId, elem: TypeId| TypeDescriptor {
+            id,
+            name: Some(s_vec),
+            kind: TypeKind::Adt {
+                def: def(21),
+                args: vec![elem],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(12, 4).with_drop(DropKind::Own),
+            js: JsFacts::plain(id),
+        };
+        interns.intern_type(mk_vec_desc(t_vec_u32, t_u32));
+        interns.intern_type(mk_vec_desc(t_vec_drop, t_has_drop));
+        interns.intern_type(TypeDescriptor {
+            id: t_clos_nodrop,
+            name: None,
+            kind: TypeKind::Closure {
+                def: def(22),
+                upvars: vec![t_vec_u32],
+                fn_pointer_shim: None,
+            },
+            layout: sized(12, 4).with_drop(DropKind::Structural),
+            js: JsFacts::plain(t_clos_nodrop),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_clos_drop,
+            name: None,
+            kind: TypeKind::Closure {
+                def: def(23),
+                upvars: vec![t_vec_drop],
+                fn_pointer_shim: None,
+            },
+            layout: sized(12, 4).with_drop(DropKind::Structural),
+            js: JsFacts::plain(t_clos_drop),
+        });
+
+        let mut b_drop = FuncBuilder::new(
+            item(51),
+            Signature {
+                arguments: Vec::new(),
+                result: t_u32,
+                abi: AbiSignature::default(),
+            },
+        );
+        let z = b_drop.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            NO_ORIGIN,
+        );
+        b_drop.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(z)));
+        let f_drop = b_drop.finish();
+        let plan_drop = Plan::default();
+        let opts_drop = Opts::default().with_optimized();
+        let summary_drop = empty_summary();
+        let heap_native_vec = crate::analysis::heap::HeapPlan::default()
+            .with_native_vec(true)
+            .with_raw_alloc_reach(RawAllocReach::General);
+        let plans_drop = crate::lower::WholeProgramPlans {
+            heap: &heap_native_vec,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let cx_drop = JsCx::for_test(
+            &f_drop,
+            &plan_drop,
+            &interns.types,
+            &interns,
+            &opts_drop,
+            &summary_drop,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans_drop,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        assert!(
+            !needs_observable_drop(&cx_drop, t_clos_nodrop),
+            "3b: closure capturing Vec<u32> under native_vec_enabled (empty committed_collections) must skip FinalizationRegistry drop"
+        );
+        assert!(
+            needs_observable_drop(&cx_drop, t_clos_drop),
+            "3b: closure capturing Vec<HasDrop> MUST keep observable drop"
+        );
+        let heap_no_native_vec = crate::analysis::heap::HeapPlan::default()
+            .with_native_vec(false)
+            .with_raw_alloc_reach(RawAllocReach::General);
+        let plans_no_nv = crate::lower::WholeProgramPlans {
+            heap: &heap_no_native_vec,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let cx_no_nv = JsCx::for_test(
+            &f_drop,
+            &plan_drop,
+            &interns.types,
+            &interns,
+            &opts_drop,
+            &summary_drop,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans_no_nv,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        assert!(
+            needs_observable_drop(&cx_no_nv, t_clos_nodrop),
+            "3b neg: closure capturing Vec<u32> without native_vec_enabled MUST keep observable drop under General raw alloc"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end JIR fixture testing Erase/Read identity hops in dead_temp_assign_target_for_obj_lit with positive and fail-closed negative cases"
+    )]
+    fn dead_temp_assign_forwards_through_erase_and_read_and_fails_closed() {
+        use std::num::NonZeroU64;
+
+        use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, RCallee, RTerm};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::{Interns, StrId};
+        use mires_object::jir::origin::CallerLocation;
+        use mires_object::jir::semantic::{
+            AbiSignature, CallSemantic, ConstTree, DefinitionId, HostPayload, ItemId, Signature,
+        };
+        use mires_object::jir::types::{
+            AdtKind, EnumBoundaryKind, EnumMeta, EnumTagLayout, FloatWidth, IntWidth, JsFacts,
+            JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructMeta,
+            TypeDescriptor, TypeKind, VariantDescriptor, WireEnumRepr,
+        };
+
+        let sized = |s: u64, a: u64| LayoutFacts::sized(s, NonZeroU64::new(a).unwrap());
+        let def = |h: u64| DefinitionId {
+            crate_id: 2,
+            local_hash: h,
+        };
+        let item = |h: u64| ItemId {
+            definition: def(h),
+            instantiation: 0,
+        };
+
+        let mut interns = Interns::default();
+        let t_u32 = TypeId(1);
+        let t_f32 = TypeId(2);
+        let t_zst = TypeId(3);
+        let t_str = TypeId(4);
+        let t_ref_str = TypeId(5);
+        let t_js = TypeId(6);
+        let t_opt_js = TypeId(7);
+
+        interns.intern_type(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: sized(4, 4),
+            js: JsFacts::plain(t_u32),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_f32,
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F32),
+            layout: sized(4, 4),
+            js: JsFacts::plain(t_f32),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_zst,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(t_zst),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_str),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_str,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Str),
+                ..JsFacts::plain(t_ref_str)
+            },
+        });
+        let s_js = interns.intern_str("JsObject");
+        interns.intern_type(TypeDescriptor {
+            id: t_js,
+            name: Some(s_js),
+            kind: TypeKind::Adt {
+                def: def(1),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: s_js,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(4, 4),
+            js: JsFacts::plain(t_js),
+        });
+        let s_opt = interns.intern_str("core::option::Option");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("0");
+        interns.intern_type(TypeDescriptor {
+            id: t_opt_js,
+            name: Some(s_opt),
+            kind: TypeKind::Adt {
+                def: def(2),
+                args: vec![t_js],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![
+                                mires_object::jir::types::FieldDescriptor {
+                                    key: mires_object::jir::types::FieldKey::Name(s_f0),
+                                    ty: t_js,
+                                    offset: 0,
+                                },
+                            ]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Option,
+                        ..EnumMeta::default()
+                    },
+                },
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(t_opt_js)
+            },
+        });
+
+        let s_obj = interns.intern_str(HostIntrinsic::ObjLit.section_name());
+        let s_pset = interns.intern_str(HostIntrinsic::PropSet.section_name());
+        let s_erase = interns.intern_str(HostIntrinsic::Erase.section_name());
+        let s_read = interns.intern_str(HostIntrinsic::Read.section_name());
+        let s_assign = interns.intern_str("ext$Object$assign");
+        let k_id = interns.intern_str("data-v");
+        let b_assign = interns.intern_bytes(b"3.c-.-.0,13.Object.assign");
+
+        let mk_marker = |h: u64, section: StrId, args: Vec<ValueId>| OpKind::Call {
+            callee: RCallee::Direct {
+                item: item(h),
+                link_name: section,
+            },
+            args,
+            semantic: CallSemantic::Host(HostPayload::Marker {
+                section,
+                def: def(h),
+                helpers: Vec::new(),
+            }),
+            track_caller: CallerLocation::None,
+        };
+
+        // Positive: `ObjLit -> Erase -> Read -> Erase -> PropSet -> Erase -> Read -> Erase -> Object.assign`
+        let mut b = FuncBuilder::new(
+            item(60),
+            Signature {
+                arguments: vec![t_u32],
+                result: t_js,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p_val = b.param(t_u32, NO_ORIGIN);
+        let bb1 = b.block();
+        let target_root = b.op(e, mk_marker(10, s_obj, Vec::new()), t_js, NO_ORIGIN);
+        let t_erased = b.op(
+            e,
+            mk_marker(11, s_erase, vec![target_root]),
+            t_js,
+            NO_ORIGIN,
+        );
+        let t_read = b.op(e, mk_marker(12, s_read, vec![t_erased]), t_js, NO_ORIGIN);
+        b.terminate(e, RTerm::Goto(BlockTarget::bare(bb1)));
+
+        let src_root = b.op(bb1, mk_marker(10, s_obj, Vec::new()), t_js, NO_ORIGIN);
+        let s_e1 = b.op(bb1, mk_marker(11, s_erase, vec![src_root]), t_js, NO_ORIGIN);
+        let s_r1 = b.op(bb1, mk_marker(12, s_read, vec![s_e1]), t_js, NO_ORIGIN);
+        let s_e2 = b.op(bb1, mk_marker(11, s_erase, vec![s_r1]), t_js, NO_ORIGIN);
+        let k = b.op(
+            bb1,
+            OpKind::Const(ConstTree::Str(k_id)),
+            t_ref_str,
+            NO_ORIGIN,
+        );
+        b.effect(bb1, mk_marker(13, s_pset, vec![s_e2, k, p_val]), NO_ORIGIN);
+        let s_e3 = b.op(bb1, mk_marker(11, s_erase, vec![s_r1]), t_js, NO_ORIGIN);
+        let s_r2 = b.op(bb1, mk_marker(12, s_read, vec![s_e3]), t_js, NO_ORIGIN);
+        let s_e4 = b.op(bb1, mk_marker(11, s_erase, vec![s_r2]), t_js, NO_ORIGIN);
+        let t_e2 = b.op(bb1, mk_marker(11, s_erase, vec![t_read]), t_js, NO_ORIGIN);
+        let assigned = b.op(
+            bb1,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(14),
+                    link_name: s_assign,
+                },
+                args: vec![t_e2, s_e4],
+                semantic: CallSemantic::Host(HostPayload::Extern(b_assign)),
+                track_caller: CallerLocation::None,
+            },
+            t_js,
+            NO_ORIGIN,
+        );
+        b.terminate(bb1, RTerm::Return(Some(assigned)));
+        let func = b.finish();
+
+        let mut plan = Plan::default();
+        plan.inline.insert(target_root);
+        plan.inline.insert(t_erased);
+        plan.names.insert(t_read, "dst".to_owned());
+        let opts = Opts::default().with_optimized();
+        let summary = empty_summary();
+        let plans = crate::lower::WholeProgramPlans::default();
+        let cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        assert_eq!(
+            dead_temp_assign_target_for_obj_lit(&cx, src_root),
+            Some(t_read),
+            "ObjLit forwarded through non-converting Erase/Read chains must resolve to bound target"
+        );
+
+        // Fail-closed negatives for pure_identity_host_transfer_src:
+        // f32 Read (fround), &str Erase/Read, Option<JsObject> Erase, ZST Erase.
+        let mut bn = FuncBuilder::new(
+            item(61),
+            Signature {
+                arguments: vec![t_js, t_ref_str, t_opt_js, t_zst],
+                result: t_js,
+                abi: AbiSignature {
+                    parameters: 4,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let ne = FuncBuilder::ENTRY;
+        let p_js = bn.param(t_js, NO_ORIGIN);
+        let p_str = bn.param(t_ref_str, NO_ORIGIN);
+        let p_opt = bn.param(t_opt_js, NO_ORIGIN);
+        let p_zst = bn.param(t_zst, NO_ORIGIN);
+        let v_f32_read = bn.op(ne, mk_marker(12, s_read, vec![p_js]), t_f32, NO_ORIGIN);
+        let v_str_erase = bn.op(ne, mk_marker(11, s_erase, vec![p_str]), t_js, NO_ORIGIN);
+        let v_str_read = bn.op(ne, mk_marker(12, s_read, vec![p_js]), t_ref_str, NO_ORIGIN);
+        let v_opt_erase = bn.op(ne, mk_marker(11, s_erase, vec![p_opt]), t_js, NO_ORIGIN);
+        let v_zst_erase = bn.op(ne, mk_marker(11, s_erase, vec![p_zst]), t_js, NO_ORIGIN);
+        bn.terminate(ne, RTerm::Return(Some(p_js)));
+        let func_neg = bn.finish();
+        let plan_neg = Plan::default();
+        let cx_neg = JsCx::for_test(
+            &func_neg,
+            &plan_neg,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        for (label, vid) in [
+            ("f32 Read (Math.fround)", v_f32_read),
+            ("&str Erase (string conversion)", v_str_erase),
+            ("&str Read (string conversion)", v_str_read),
+            ("Option<T> Erase (Some/None unwrap)", v_opt_erase),
+            ("ZST Erase", v_zst_erase),
+        ] {
+            let op = cx_neg.def_of(vid).expect("op present");
+            assert_eq!(
+                pure_identity_host_transfer_src(&cx_neg, op),
+                None,
+                "pure_identity_host_transfer_src MUST fail closed on {label}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end fixture testing inline HostIntrinsic::Try across Ok/Err/drop/unused-result and Node execution"
+    )]
+    fn inline_host_try_structured_try_catch_with_and_without_drop_and_unused_result() {
+        use crate::lower::js::call::Lowered;
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::types::{
+            EnumBoundaryKind, EnumMeta, EnumTagLayout, FieldDescriptor, JsShape, NominalAbi,
+            PinnedBoundary, VariantDescriptor, VariantIdx,
+        };
+        use test_node::Node;
+
+        const JS_VAL: TypeId = TypeId(700);
+        const RES_TY: TypeId = TypeId(701);
+        const CL_OK: TypeId = TypeId(702);
+        const CL_DROP: TypeId = TypeId(703);
+
+        let mut interns = Interns::default();
+        let s_ok = interns.intern_str("Ok");
+        let s_err = interns.intern_str("Err");
+        let s_try = interns.intern_str("mires.host.try");
+        let s_try_link = interns.intern_str("host_try");
+
+        let mut js_desc = type_desc(
+            JS_VAL,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            false,
+            false,
+        );
+        js_desc.js.shape = JsShape::Plain;
+        interns.intern_type(js_desc);
+
+        let mut res_desc = type_desc(
+            RES_TY,
+            TypeKind::Adt {
+                def: def(701),
+                args: vec![JS_VAL, JS_VAL],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: Some(VariantIdx(0)),
+                    tag_key: None,
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_ok,
+                            logical_discr: 0,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: JS_VAL,
+                                offset: 0,
+                            }]),
+                        },
+                        VariantDescriptor {
+                            name: s_err,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: JS_VAL,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Result,
+                        structural_eq: false,
+                    },
+                },
+            },
+            true,
+            false,
+        );
+        res_desc.js.peeled = RES_TY;
+        res_desc.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        interns.intern_type(res_desc);
+
+        interns.intern_type(type_desc(
+            CL_OK,
+            TypeKind::Closure {
+                def: def(702),
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+            true,
+            false,
+        ));
+        interns.intern_type(type_desc(
+            CL_DROP,
+            TypeKind::Closure {
+                def: def(703),
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+            true,
+            true,
+        ));
+
+        let mut items = ItemIndex::new();
+        items.insert(
+            ItemId {
+                definition: def(702),
+                instantiation: CL_OK.0,
+            },
+            ItemEntry {
+                name: "cl_ok".to_owned(),
+                params: Some(1),
+                result: Some(JS_VAL),
+                arguments: vec![CL_OK],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        items.insert(
+            ItemId {
+                definition: def(703),
+                instantiation: CL_DROP.0,
+            },
+            ItemEntry {
+                name: "cl_drop".to_owned(),
+                params: Some(1),
+                result: Some(JS_VAL),
+                arguments: vec![CL_DROP],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let mut drop_glue = DropGlueIndex::new();
+        drop_glue.insert(CL_DROP, "drop_cl".to_owned());
+
+        let plans = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: &drop_glue,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let summary = empty_summary();
+        let opt_opts = Opts::default().with_optimizer(OptimizerConfig::on());
+        let dev_opts = Opts::default();
+
+        // 1. Used drop-free `Try` + used droppable `Try` + unused `Try`
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![CL_OK, CL_DROP],
+            result: RES_TY,
+        };
+        let mut b = FuncBuilder::new(item(710), sig);
+        let p_ok = b.param(CL_OK, NO_ORIGIN);
+        let p_drop = b.param(CL_DROP, NO_ORIGIN);
+        let mk_try = |h: u64, cl: ValueId| OpKind::Call {
+            callee: RCallee::Direct {
+                item: item(h),
+                link_name: s_try_link,
+            },
+            args: vec![cl],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Host(HostPayload::Marker {
+                section: s_try,
+                def: def(h),
+                helpers: Vec::new(),
+            }),
+        };
+        let r_ok = b.op(FuncBuilder::ENTRY, mk_try(711, p_ok), RES_TY, NO_ORIGIN);
+        let r_drop = b.op(FuncBuilder::ENTRY, mk_try(712, p_drop), RES_TY, NO_ORIGIN);
+        let _r_unused = b.op(FuncBuilder::ENTRY, mk_try(713, p_ok), RES_TY, NO_ORIGIN);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r_ok)));
+        let func = b.finish();
+        let mut plan = Plan::default();
+        plan.names.insert(p_ok, "c_ok".to_owned());
+        plan.names.insert(p_drop, "c_drop".to_owned());
+        plan.names.insert(r_ok, "res_ok".to_owned());
+        plan.names.insert(r_drop, "res_drop".to_owned());
+
+        let mut cx_opt = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opt_opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let ops = &func.blocks[RBlockId(0)].plain_ops;
+        let lowered_ok = lower_call_lowered(&mut cx_opt, &ops[0]).expect("inline try ok");
+        let (ok_stmts, ok_val) = match lowered_ok {
+            Lowered::Value(stmts, val) => (stmts, val),
+            _ => panic!("expected Lowered::Value for used Try"),
+        };
+        let ok_js = jsast::program_to_string(&ok_stmts);
+        assert!(
+            ok_js.contains("try {")
+                && ok_js.contains("catch ($te)")
+                && ok_js.contains("cl_ok(c_ok)")
+                && !ok_js.contains("host_try")
+                && !ok_js.contains("=>"),
+            "optimized Try must inline structured try/catch without arrow or __rt.host_try:\n{ok_js}"
+        );
+
+        let lowered_drop = lower_call_lowered(&mut cx_opt, &ops[1]).expect("inline try drop");
+        let (drop_stmts, drop_val) = match lowered_drop {
+            Lowered::Value(stmts, val) => (stmts, val),
+            _ => panic!("expected Lowered::Value for droppable Try"),
+        };
+        let drop_js = jsast::program_to_string(&drop_stmts);
+        assert!(
+            drop_js.contains("try {")
+                && drop_js.contains("catch ($te)")
+                && drop_js.contains("drop_cl(c_drop)")
+                && !drop_js.contains("host_try")
+                && !drop_js.contains("=>"),
+            "droppable Try must inline try/catch and emit post-try drop call:\n{drop_js}"
+        );
+
+        let lowered_unused = lower_call_lowered(&mut cx_opt, &ops[2]).expect("inline try unused");
+        let unused_stmts = match lowered_unused {
+            Lowered::Done(stmts) => stmts,
+            _ => panic!("expected Lowered::Done for unused Try result"),
+        };
+        let unused_js = jsast::program_to_string(&unused_stmts);
+        assert!(
+            unused_js.contains("try {")
+                && unused_js.contains("cl_ok(c_ok)")
+                && !unused_js.contains("TAG")
+                && !unused_js.contains("host_try"),
+            "unused Try result must omit Ok/Err object allocation:\n{unused_js}"
+        );
+
+        // Dev mode keeps `__rt.host_try`.
+        let mut cx_dev = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &dev_opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let dev_lowered = lower_call_lowered(&mut cx_dev, &ops[0]).expect("dev try");
+        let dev_js = match dev_lowered {
+            Lowered::Value(_, e) => jsast::expr_to_string(&e),
+            _ => panic!("expected dev Lowered::Value"),
+        };
+        assert!(
+            dev_js.contains("__rt.host_try("),
+            "dev mode Try must keep __rt.host_try: {dev_js}"
+        );
+
+        // Behavioral Node execution check: Ok, Err, and post-try drop on both Ok and Err.
+        let ok_res_name = jsast::expr_to_string(&ok_val);
+        let drop_res_name = jsast::expr_to_string(&drop_val);
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             let drops = 0;\n\
+             function drop_cl(c) {{ drops += c.id; }}\n\
+             function cl_ok(c) {{ if (c.fail) throw c.err; return c.val; }}\n\
+             function cl_drop(c) {{ if (c.fail) throw c.err; return c.val; }}\n\
+             function run_ok(c_ok) {{ let {ok_res_name}; {ok_js} return {ok_res_name}; }}\n\
+             function run_drop(c_drop) {{ let {drop_res_name}; {drop_js} return {drop_res_name}; }}\n\
+             function run_unused(c_ok) {{ {unused_js} }}\n\
+             assert.deepStrictEqual(run_ok({{ val: 42 }}), {{ TAG: 'Ok', _0: 42 }});\n\
+             const boom = new Error('boom');\n\
+             const errRes = run_ok({{ fail: true, err: boom }});\n\
+             assert.strictEqual(errRes.TAG, 'Err');\n\
+             assert.strictEqual(errRes._0, boom);\n\
+             assert.deepStrictEqual(run_drop({{ id: 3, val: 9 }}), {{ TAG: 'Ok', _0: 9 }});\n\
+             assert.strictEqual(drops, 3);\n\
+             const errDrop = run_drop({{ id: 5, fail: true, err: boom }});\n\
+             assert.strictEqual(errDrop.TAG, 'Err');\n\
+             assert.strictEqual(errDrop._0, boom);\n\
+             assert.strictEqual(drops, 8);\n\
+             run_unused({{ fail: true, err: boom }});\n"
+        );
+        let out = test_node::run(Node::Stdin(&script)).expect("node");
+        assert!(
+            out.status.success(),
+            "inline HostIntrinsic::Try Node check failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end fixture testing identity JsMarshalFromJs elision and CallbackOnce NoopDropGlue pruning"
+    )]
+    fn identity_marshal_from_js_and_noop_drop_glue_callback_once() {
+        use mires_object::item::JsName;
+        use mires_object::jir::types::{
+            NominalAbi, PinnedBoundary, StructBoundaryKind, StructMeta,
+        };
+        use std::sync::Arc;
+
+        const JS_VAL: TypeId = TypeId(720);
+        const I32_TY: TypeId = TypeId(721);
+        const CL_NOOP: TypeId = TypeId(722);
+        const CL_REAL: TypeId = TypeId(723);
+
+        let mut interns = Interns::default();
+        let s_jsval = interns.intern_str("JsValue");
+        let s_id_fn = interns.intern_str("mires$marshal$id_jsval");
+        let s_other_fn = interns.intern_str("mires$marshal$non_id");
+        let s_cb_once = interns.intern_str("mires.host.callbackonce");
+        let s_cb_link = interns.intern_str("host_callback_once");
+
+        let mut js_desc = type_desc(
+            JS_VAL,
+            TypeKind::Adt {
+                def: def(720),
+                args: Vec::new(),
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: s_jsval,
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::HostAny,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            false,
+            false,
+        );
+        js_desc.js.peeled = JS_VAL;
+        interns.intern_type(js_desc);
+        interns.intern_type(type_desc(
+            I32_TY,
+            TypeKind::Integer {
+                signed: true,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(type_desc(
+            CL_NOOP,
+            TypeKind::Closure {
+                def: def(722),
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+            true,
+            true,
+        ));
+        interns.intern_type(type_desc(
+            CL_REAL,
+            TypeKind::Closure {
+                def: def(723),
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+            true,
+            true,
+        ));
+
+        let mut items = ItemIndex::new();
+        items.insert(
+            ItemId {
+                definition: def(722),
+                instantiation: CL_NOOP.0,
+            },
+            ItemEntry {
+                name: "cl_noop".to_owned(),
+                params: Some(1),
+                result: Some(JS_VAL),
+                arguments: vec![CL_NOOP],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        items.insert(
+            ItemId {
+                definition: def(723),
+                instantiation: CL_REAL.0,
+            },
+            ItemEntry {
+                name: "cl_real".to_owned(),
+                params: Some(1),
+                result: Some(JS_VAL),
+                arguments: vec![CL_REAL],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let mut drop_glue = DropGlueIndex::new();
+        drop_glue.insert(CL_NOOP, "drop_noop_cl".to_owned());
+        drop_glue.insert(CL_REAL, "drop_real_cl".to_owned());
+
+        let ro_set = Arc::new(BTreeSet::from([
+            crate::lower::js::host_box::HostBoxStreamlineKey::IdentityMarshal
+                .encode("mires$marshal$id_jsval"),
+            crate::lower::js::host_box::HostBoxStreamlineKey::NoopDropGlue.encode("drop_noop_cl"),
+        ]));
+        let plans = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: &drop_glue,
+            readonly_callees: Some(&ro_set),
+            ..crate::lower::WholeProgramPlans::default()
+        };
+
+        // Check `is_identity_marshal_from_js_body` directly.
+        let boundary = crate::lower::js::export_boundary::BoundaryCx {
+            table: &interns.types,
+            interns: &interns,
+            heap: &crate::analysis::heap::DEFAULT_HEAP_PLAN,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+        };
+        assert!(
+            is_identity_marshal_from_js_body(&boundary, JS_VAL, true),
+            "JsValue marshal_from_js must classify as identity"
+        );
+        assert!(
+            !is_identity_marshal_from_js_body(&boundary, I32_TY, true),
+            "checked i32 marshal_from_js validates input and must NOT classify as identity"
+        );
+
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 4,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![JS_VAL, I32_TY, CL_NOOP, CL_REAL],
+            result: JS_VAL,
+        };
+        let mut b = FuncBuilder::new(item(730), sig);
+        let p_js = b.param(JS_VAL, NO_ORIGIN);
+        let p_i32 = b.param(I32_TY, NO_ORIGIN);
+        let p_cl_noop = b.param(CL_NOOP, NO_ORIGIN);
+        let p_cl_real = b.param(CL_REAL, NO_ORIGIN);
+        let e = FuncBuilder::ENTRY;
+        let _r_id = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(731),
+                    link_name: s_id_fn,
+                },
+                args: vec![p_js],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            NO_ORIGIN,
+        );
+        let _r_non_id = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(732),
+                    link_name: s_other_fn,
+                },
+                args: vec![p_js],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            NO_ORIGIN,
+        );
+        let _r_wrong_arg = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(731),
+                    link_name: s_id_fn,
+                },
+                args: vec![p_i32],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            NO_ORIGIN,
+        );
+        let _r_cb_noop = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(733),
+                    link_name: s_cb_link,
+                },
+                args: vec![p_cl_noop],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_cb_once,
+                    def: def(733),
+                    helpers: Vec::new(),
+                }),
+            },
+            JS_VAL,
+            NO_ORIGIN,
+        );
+        let _r_cb_real = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(734),
+                    link_name: s_cb_link,
+                },
+                args: vec![p_cl_real],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_cb_once,
+                    def: def(734),
+                    helpers: Vec::new(),
+                }),
+            },
+            JS_VAL,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(p_js)));
+        let func = b.finish();
+        let mut plan = Plan::default();
+        plan.names.insert(p_js, "raw_x".to_owned());
+        plan.names.insert(p_i32, "raw_n".to_owned());
+        plan.names.insert(p_cl_noop, "c_noop".to_owned());
+        plan.names.insert(p_cl_real, "c_real".to_owned());
+
+        let summary = empty_summary();
+        let opt_opts = Opts::default().with_optimizer(OptimizerConfig::on());
+        let dev_opts = Opts::default();
+        let mut cx_opt = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opt_opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let ops = &func.blocks[e].plain_ops;
+        assert!(
+            intercepts(&cx_opt, &ops[0]),
+            "identity JsMarshalFromJs must intercept"
+        );
+        let lowered = lower_call_lowered(&mut cx_opt, &ops[0]).expect("lower id");
+        let crate::lower::js::call::Lowered::Value(pre, expr) = lowered else {
+            panic!("expected Lowered::Value");
+        };
+        assert!(pre.is_empty() && jsast::expr_to_string(&expr) == "raw_x");
+        assert!(
+            !intercepts(&cx_opt, &ops[1]),
+            "non-identity callee must NOT intercept"
+        );
+        assert!(
+            !intercepts(&cx_opt, &ops[2]),
+            "non-JsValue arg must NOT intercept"
+        );
+
+        // CallbackOnce with NoopDropGlue skips drop callback (1-arg __rt.cb_once); real drop keeps 2-arg.
+        let cb_noop_js = jsast::expr_to_string(&lower_call(&mut cx_opt, &ops[3]).unwrap());
+        let cb_real_js = jsast::expr_to_string(&lower_call(&mut cx_opt, &ops[4]).unwrap());
+        assert_eq!(cb_noop_js, "__rt.cb_once(() => cl_noop(c_noop))");
+        assert_eq!(
+            cb_real_js,
+            "__rt.cb_once(() => cl_real(c_real), () => drop_real_cl(c_real))"
+        );
+
+        // Dev mode must NOT intercept identity marshal.
+        let cx_dev = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &dev_opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        assert!(!intercepts(&cx_dev, &ops[0]));
+        let _ = JsName::new("check".to_owned());
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests discriminant-only $ht sentinel hoisting, inlined ReturnKind::Plain Result<JsValue, JsValue> lowering, fail-closed negatives, and Node execution"
+    )]
+    fn inline_host_try_hoists_discriminant_only_sentinels_and_lowers_inlined_plain_extern_result() {
+        use crate::descriptor::{Descriptor, IndexedRoot, JsOp, MemberRoot, ReturnKind};
+        use crate::item::JsName;
+        use crate::opts::{OptimizerConfig, Opts};
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, RCallee, RTerm};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, DefinitionId, InlineHint, ItemId, Signature,
+        };
+        use mires_object::jir::types::{
+            AdtKind, DropKind, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, JsFacts,
+            JsShape, LayoutFacts, NominalAbi, PinnedBoundary, StructMeta, TypeDescriptor, TypeKind,
+            VariantDescriptor, WireEnumRepr,
+        };
+        use std::num::NonZeroU64;
+
+        const NO_ORIGIN: OriginId = OriginId(0);
+        let nz1 = NonZeroU64::new(1).unwrap();
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let mut interns = Interns::new();
+        let s_jsval = interns.intern_str("JsValue");
+        let s_drop_val = interns.intern_str("DropVal");
+        let s_res = interns.intern_str("Result");
+        let s_ok = interns.intern_str("Ok");
+        let s_err = interns.intern_str("Err");
+        let s_assign_link = interns.intern_str("assign_property");
+        let s_method_link = interns.intern_str("call_foo");
+
+        let d_index_set = Descriptor {
+            op: JsOp::IndexSet {
+                root: IndexedRoot::Argument,
+            },
+            name: String::new(),
+            slots: BTreeMap::new(),
+        }
+        .encode();
+        let b_index_set = interns.intern_bytes(
+            d_index_set
+                .strip_prefix("mires.ext.")
+                .unwrap_or(&d_index_set)
+                .as_bytes(),
+        );
+        let d_method = Descriptor {
+            op: JsOp::Method {
+                root: MemberRoot::Argument,
+                return_kind: ReturnKind::Plain,
+                variadic: false,
+            },
+            name: "foo".to_owned(),
+            slots: BTreeMap::new(),
+        }
+        .encode();
+        let b_method = interns.intern_bytes(
+            d_method
+                .strip_prefix("mires.ext.")
+                .unwrap_or(&d_method)
+                .as_bytes(),
+        );
+
+        let t_u32 = TypeId(10);
+        let t_jsval = TypeId(11);
+        let t_drop_val = TypeId(12);
+        let t_res_js = TypeId(13);
+        let t_res_drop = TypeId(14);
+        let t_unit = TypeId(15);
+
+        let def_of = |h: u64| DefinitionId {
+            crate_id: 9,
+            local_hash: h,
+        };
+        let item_of = |h: u64| ItemId {
+            definition: def_of(h),
+            instantiation: 0,
+        };
+
+        interns.types.insert(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, nz1),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_u32),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_jsval,
+            name: Some(s_jsval),
+            kind: TypeKind::Adt {
+                def: def_of(1),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: s_jsval,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_jsval),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_drop_val,
+            name: Some(s_drop_val),
+            kind: TypeKind::Adt {
+                def: def_of(2),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: s_drop_val,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Structural),
+            js: JsFacts::plain(t_drop_val),
+        });
+        for (tid, ok_ty) in [(t_res_js, t_jsval), (t_res_drop, t_drop_val)] {
+            let mut js = JsFacts::plain(tid);
+            js.is_indirect = true;
+            js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: Some(s_res),
+                kind: TypeKind::Adt {
+                    def: def_of(3),
+                    args: vec![ok_ty, t_jsval],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: s_ok,
+                                logical_discr: 0,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: ok_ty,
+                                    offset: 0,
+                                }]),
+                            },
+                            VariantDescriptor {
+                                name: s_err,
+                                logical_discr: 1,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: t_jsval,
+                                    offset: 0,
+                                }]),
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::None,
+                        result_ok_variant: Some(mires_object::jir::types::VariantIdx(0)),
+                        tag_key: None,
+                        meta: mires_object::jir::types::EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(8, nz4),
+                js,
+            });
+        }
+
+        let mut items = ItemIndex::new();
+        items.insert(
+            item_of(100),
+            ItemEntry {
+                name: "dummy".to_owned(),
+                params: Some(0),
+                result: Some(t_unit),
+                arguments: Vec::new(),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let plans = crate::lower::WholeProgramPlans {
+            items: &items,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let opt_opts = Opts::default().with_optimizer(OptimizerConfig::on());
+        let summary = empty_summary();
+
+        let lower_case = |res_ty: TypeId,
+                          ext_bytes: mires_object::jir::interns::BytesId,
+                          ext_link: mires_object::jir::interns::StrId,
+                          is_method: bool,
+                          disc_only: bool|
+         -> (String, String, BTreeMap<JsName, String>) {
+            let args_tys = if is_method {
+                vec![t_jsval, t_jsval]
+            } else {
+                vec![t_jsval, t_jsval, t_jsval]
+            };
+            let ret_ty = if disc_only { t_u32 } else { res_ty };
+            let mut b = FuncBuilder::new(
+                item_of(200),
+                Signature {
+                    arguments: args_tys.clone(),
+                    result: ret_ty,
+                    abi: AbiSignature {
+                        parameters: args_tys.len() as u16,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p0 = b.param(t_jsval, NO_ORIGIN);
+            let p1 = b.param(t_jsval, NO_ORIGIN);
+            let call_args = if is_method {
+                vec![p0, p1]
+            } else {
+                let p2 = b.param(t_jsval, NO_ORIGIN);
+                vec![p0, p1, p2]
+            };
+            let call_res = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(201),
+                        link_name: ext_link,
+                    },
+                    args: call_args,
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Host(HostPayload::Extern(ext_bytes)),
+                },
+                res_ty,
+                NO_ORIGIN,
+            );
+            if disc_only {
+                let disc = b.op(e, OpKind::Discriminant(call_res), t_u32, NO_ORIGIN);
+                b.terminate(e, RTerm::Return(Some(disc)));
+            } else {
+                b.terminate(e, RTerm::Return(Some(call_res)));
+            }
+            let func = b.finish();
+            let mut plan = Plan::default();
+            plan.names.insert(p0, "obj".to_owned());
+            plan.names.insert(p1, "arg1".to_owned());
+            if !is_method {
+                plan.names.insert(func.params()[2], "arg2".to_owned());
+            }
+            plan.names.insert(call_res, "res".to_owned());
+            let mut cx = JsCx::for_test(
+                &func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opt_opts,
+                &summary,
+                crate::lower::js::TestLowerConfig {
+                    plans: &plans,
+                    ..crate::lower::js::TestLowerConfig::default()
+                },
+            );
+            let op = &func.blocks[e].plain_ops[0];
+            let crate::lower::js::call::Lowered::Value(stmts, expr) =
+                lower_call_lowered(&mut cx, op).expect("lower host extern try")
+            else {
+                panic!("expected Lowered::Value");
+            };
+            let stmts_js = stmts
+                .iter()
+                .map(jsast::stmt_to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let val_js = jsast::expr_to_string(&expr);
+            let hoisted = cx
+                .take_hoisted_consts()
+                .into_iter()
+                .map(|(k, v)| (k, jsast::expr_to_string(&v)))
+                .collect();
+            (stmts_js, val_js, hoisted)
+        };
+
+        // Positive 1: Discriminant-only IndexSet `Result<JsValue, JsValue>` hoists `$ht$h...` Ok/Err
+        // sentinels with ZERO inline object allocations in `try`/`catch`.
+        let (stmts_disc, val_disc, hoisted_disc) =
+            lower_case(t_res_js, b_index_set, s_assign_link, false, true);
+        assert_eq!(
+            hoisted_disc.len(),
+            2,
+            "expected hoisted Ok & Err $ht consts"
+        );
+        assert!(
+            stmts_disc.contains("try {")
+                && stmts_disc.contains("obj[arg1] = arg2;")
+                && stmts_disc.contains("$ht$h")
+                && !stmts_disc.contains("TAG:"),
+            "discriminant-only try must assign hoisted $ht sentinels without inline object allocs:\n{stmts_disc}"
+        );
+
+        // Positive 2: Returning IndexSet `Result<JsValue, JsValue>` (payload observable) MUST NOT
+        // hoist `$ht$h...` and MUST produce `Ok(void 0)` (not `Ok(arg2)`!) + `Err($te)`.
+        let (stmts_ret, val_ret, hoisted_ret) =
+            lower_case(t_res_js, b_index_set, s_assign_link, false, false);
+        assert!(hoisted_ret.is_empty());
+        assert!(
+            stmts_ret.contains("obj[arg1] = arg2;")
+                && stmts_ret.contains("{ TAG: \"Ok\", _0: undefined }")
+                && stmts_ret.contains("{ TAG: \"Err\", _0: $te }"),
+            "payload-observable IndexSet must yield Ok(undefined) / Err($te):\n{stmts_ret}"
+        );
+
+        // Positive 3: Returning value-producing Method `Result<JsValue, JsValue>` captures `obj.foo(arg1)`.
+        let (stmts_meth, _val_meth, hoisted_meth) =
+            lower_case(t_res_js, b_method, s_method_link, true, false);
+        assert!(hoisted_meth.is_empty());
+        assert!(
+            stmts_meth.contains("{ TAG: \"Ok\", _0: obj.foo(arg1) }")
+                && stmts_meth.contains("{ TAG: \"Err\", _0: $te }"),
+            "value-returning Method must wrap obj.foo(arg1) in Ok:\n{stmts_meth}"
+        );
+
+        // Negative (fail-closed): discriminant-only with drop-bearing `Ok` payload MUST NOT hoist.
+        let (stmts_drop, _val_drop, hoisted_drop) =
+            lower_case(t_res_drop, b_index_set, s_assign_link, false, true);
+        assert!(
+            hoisted_drop.is_empty() && stmts_drop.contains("TAG: \"Ok\""),
+            "drop-bearing Ok payload must fail closed and not hoist $ht sentinels:\n{stmts_drop}"
+        );
+
+        // Node execution check: verify normal & throwing paths for both hoisted & payload-observable forms.
+        let mut const_decls = String::new();
+        for (k, v) in &hoisted_disc {
+            const_decls.push_str(&format!("const {k} = {v};\n"));
+        }
+        let script = format!(
+            "{const_decls}\n\
+             function assign_is_ok(obj, arg1, arg2) {{\n\
+               let {val_disc};\n\
+               {stmts_disc}\n\
+               return {val_disc}.TAG === 'Ok';\n\
+             }}\n\
+             function assign_res(obj, arg1, arg2) {{\n\
+               let {val_ret};\n\
+               {stmts_ret}\n\
+               return {val_ret};\n\
+             }}\n\
+             const o = {{}};\n\
+             if (assign_is_ok(o, 'k', 99) !== true || o.k !== 99) throw new Error('ok path failed');\n\
+             const okRes = assign_res(o, 'm', 123);\n\
+             if (okRes.TAG !== 'Ok' || okRes._0 !== undefined || o.m !== 123) throw new Error('ok payload wrong');\n\
+             const ro = Object.defineProperty({{}}, 'bad', {{ set() {{ throw new TypeError('readonly'); }} }});\n\
+             if (assign_is_ok(ro, 'bad', 1) !== false) throw new Error('err is_ok failed');\n\
+             const errRes = assign_res(ro, 'bad', 1);\n\
+             if (errRes.TAG !== 'Err' || !(errRes._0 instanceof TypeError)) throw new Error('err payload wrong');\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node execution");
+        assert!(
+            out.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }

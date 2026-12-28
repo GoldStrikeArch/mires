@@ -56,9 +56,9 @@ pub(super) use key::{
     peeled_desc, OperandKey, PlaceRoot, ProjKey, StdReadOp,
 };
 pub(super) use memory::{
-    is_safe_ref_place, may_mutate_memory, normalize_place_path, places_provably_disjoint,
-    scan_defs_and_flags, DefsTable, FLAG_EXCLUDED, FLAG_MOVED, FLAG_MUTATED, FLAG_NON_PROJ_USE,
-    FLAG_WRITTEN,
+    is_freeze_shared_read_place, is_safe_ref_place, may_mutate_memory, normalize_place_path,
+    places_provably_disjoint, scan_defs_and_flags, DefsTable, FLAG_EXCLUDED, FLAG_MOVED,
+    FLAG_MUTATED, FLAG_NON_PROJ_USE, FLAG_WRITTEN,
 };
 
 /// Fast O(Ops), zero-allocation pre-check: returns `false` when `func` cannot possibly trigger
@@ -80,6 +80,7 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
     let mut has_slice_view = false;
     let mut has_ptr_metadata = false;
     let mut has_eq_ne = false;
+    let mut has_aggregate = false;
     let mut switches = 0u8;
     let mut asserts = 0u8;
 
@@ -96,8 +97,14 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
         for op in &block.plain_ops {
             match &op.kind {
                 OpKind::Assert { .. } => {
-                    asserts = 1;
-                    if switches >= 1 || has_eq_ne || host_preds >= 1 {
+                    asserts = asserts.saturating_add(1);
+                    if asserts >= 2 || switches >= 1 || has_eq_ne || host_preds >= 1 {
+                        return true;
+                    }
+                }
+                OpKind::Aggregate { .. } if op.result.is_some() => {
+                    has_aggregate = true;
+                    if place_loads >= 1 {
                         return true;
                     }
                 }
@@ -181,7 +188,7 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
                     if op.result.is_some() =>
                 {
                     place_loads += 1;
-                    if place_loads >= 2 {
+                    if place_loads >= 2 || has_aggregate {
                         return true;
                     }
                 }
@@ -207,6 +214,10 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
                                 | mires_jir_ssa::repr::NativeMapAction::Probe { .. }
                                 | mires_jir_ssa::repr::NativeMapAction::SlotIsHit { .. }
                                 | mires_jir_ssa::repr::NativeMapAction::SlotReadVal { .. }
+                                | mires_jir_ssa::repr::NativeMapAction::SlotReadRef {
+                                    mutable: false,
+                                    ..
+                                }
                                 | mires_jir_ssa::repr::NativeMapAction::Tier1Field { .. }
                         ) =>
                 {
@@ -401,9 +412,12 @@ pub(crate) fn run_tracked_with_field_effects(
         addr_taken_cells,
         exprs: ScopedMap::new(multi_block),
         loads: ScopedMap::new(multi_block),
+        diamond_exprs: ScopedMap::new(multi_block),
+        diamond_loads: ScopedMap::new(multi_block),
         thin_borrows: ScopedMap::new(multi_block),
         vec_slices: ScopedMap::new(multi_block),
         deref_alias: ScopedMap::new(multi_block),
+        known_asserts: ScopedMap::new(multi_block),
         known_val: ScopedDenseMap::new(n_values, multi_block),
         known_host_obj: ScopedDenseMap::new(n_values, multi_block),
         subst: ScopedDenseMap::new(n_values, multi_block),
@@ -450,7 +464,7 @@ enum LoadClearMode {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum BlockMutation {
+pub(super) enum BlockMutation {
     Clean,
     LocalCellsOnly(Vec<CellId>),
     General,
@@ -633,6 +647,7 @@ fn walk_dominator_tree(
                     state.record_known_value(func, scrut_key, bits, bytes);
                 }
                 state.unify_lockstep_iv_params(func, &cfg, bb);
+                state.try_cse_diamond_params(func, &cfg, &block_mutations, bb);
 
                 state.process_block(func, bb, witnesses);
 

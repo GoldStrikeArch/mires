@@ -249,6 +249,14 @@ impl<K: MapKey, V> HashMap<K, V> {
     #[inline(never)]
     #[must_use]
     pub fn iter(&self) -> Iter<'_, K, V> {
+        if raw::map_len(self.raw) == 0 {
+            return Iter {
+                keys: &[],
+                vals: &[],
+                index: 0,
+                marker: PhantomData,
+            };
+        }
         #[expect(
             unsafe_code,
             reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
@@ -275,6 +283,14 @@ impl<K: MapKey, V> HashMap<K, V> {
     #[inline(never)]
     #[must_use]
     pub fn iter_mut(&mut self) -> IterMut<'_, K, V> {
+        if raw::map_len(self.raw) == 0 {
+            return IterMut {
+                keys: &[],
+                vals: &[],
+                index: 0,
+                marker: PhantomData,
+            };
+        }
         #[expect(
             unsafe_code,
             reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
@@ -301,6 +317,13 @@ impl<K: MapKey, V> HashMap<K, V> {
     #[inline(never)]
     #[must_use]
     pub fn keys(&self) -> Keys<'_, K, V> {
+        if raw::map_len(self.raw) == 0 {
+            return Keys {
+                keys: &[],
+                index: 0,
+                marker: PhantomData,
+            };
+        }
         #[expect(
             unsafe_code,
             reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
@@ -319,6 +342,13 @@ impl<K: MapKey, V> HashMap<K, V> {
     #[inline(never)]
     #[must_use]
     pub fn values(&self) -> Values<'_, K, V> {
+        if raw::map_len(self.raw) == 0 {
+            return Values {
+                vals: &[],
+                index: 0,
+                marker: PhantomData,
+            };
+        }
         #[expect(
             unsafe_code,
             reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
@@ -337,6 +367,13 @@ impl<K: MapKey, V> HashMap<K, V> {
     #[inline(never)]
     #[must_use]
     pub fn values_mut(&mut self) -> ValuesMut<'_, K, V> {
+        if raw::map_len(self.raw) == 0 {
+            return ValuesMut {
+                vals: &[],
+                index: 0,
+                marker: PhantomData,
+            };
+        }
         #[expect(
             unsafe_code,
             reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
@@ -644,6 +681,11 @@ impl<K: MapKey, V> IntoIterator for HashMap<K, V> {
 
     #[inline(never)]
     fn into_iter(self) -> IntoIter<K, V> {
+        if raw::map_len(self.raw) == 0 {
+            return IntoIter {
+                inner: Vec::new().into_iter(),
+            };
+        }
         #[expect(
             unsafe_code,
             reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"

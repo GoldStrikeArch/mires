@@ -184,6 +184,12 @@ impl<'a> PtrSkipContext<'a> {
                     return heap.is_native_vec_ty(table, vec_ty);
                 }
             }
+            if std_op.is_native_rc_or_weak() {
+                return crate::analysis::heap::native_rc::classify_native_rc_call_target(
+                    func, table, op.result, std_op, args,
+                )
+                .is_some_and(|target| heap.is_native_rc_hook_target_active(table, target));
+            }
             if matches!(
                 std_op,
                 StandardOperation::RcAllocSlice | StandardOperation::ArcAllocSlice
@@ -294,6 +300,39 @@ fn classify_vec_std_op(op: StandardOperation) -> Option<VecOpSource> {
         | S::ManagedDealloc
         | S::DropInPlace
         | S::NoAllocShimMarker
+        | S::NativeRcNew
+        | S::NativeRcClone
+        | S::NativeRcDeref
+        | S::NativeRcDrop
+        | S::NativeRcStrongCount
+        | S::NativeRcWeakCount
+        | S::NativeRcDowngrade
+        | S::NativeRcGetMutUnchecked
+        | S::NativeRcIsUnique
+        | S::NativeRcDetachWeak
+        | S::NativeRcTryTake
+        | S::NativeRcFromVec
+        | S::NativeRcFromSliceCopy
+        | S::NativeRcFromStr
+        | S::NativeRcFromString
+        | S::NativeRcAsPtr
+        | S::NativeRcIntoRaw
+        | S::NativeRcFromRaw
+        | S::NativeRcIncStrong
+        | S::NativeRcDecStrong
+        | S::NativeRcNewCyclicAlloc
+        | S::NativeRcNewCyclicInit
+        | S::NativeRcDowncastUnchecked
+        | S::NativeWeakNew
+        | S::NativeWeakClone
+        | S::NativeWeakDrop
+        | S::NativeWeakUpgrade
+        | S::NativeWeakStrongCount
+        | S::NativeWeakWeakCount
+        | S::NativeWeakPtrEq
+        | S::NativeWeakAsPtr
+        | S::NativeWeakIntoRaw
+        | S::NativeWeakFromRaw
         | S::StringFmtWriteStr
         | S::StringFmtWriteChar
         | S::StringFmtWriteFmt

@@ -1439,6 +1439,123 @@ fn is_opaque_vec_container_only(
     true
 }
 
+/// Checks whether `sig_tys` (an opaque `repr_body`'s ABI signature, or `NativeMap` operands/result)
+/// mentions `cand_ty` ONLY strictly inside `Vec<cand_ty, Global>` OR strictly by value (directly,
+/// inside `Option`/`Result`/tuples/plain structs, or as a `HashMap`/`BTreeMap` value `args[1]`).
+///
+/// Fails closed if `cand_ty` appears anywhere under a reference (`&T`, `&mut T`, `Option<&T>`),
+/// raw pointer (`*const T`, `*mut T`), slice (`[T]`), array (`[T; N]`), `Box`/`Rc`/`Arc`/
+/// `UnsafeCell` indirection, or map/set key (`args[0]`), because `lower/js/soa.rs` uniformly
+/// represents `&T` / `&mut T` / `*const T` / `*mut T` as `{ $b: SoaCols, $o: off }`.
+pub(super) fn is_opaque_vec_or_by_value_sig_only(
+    types: &TypeTable,
+    interns: &Interns,
+    sig_tys: &[TypeId],
+    cand_ty: TypeId,
+) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut stack: Vec<(TypeId, bool)> = sig_tys.iter().map(|&ty| (ty, false)).collect();
+    while let Some((cur, under_ref)) = stack.pop() {
+        if !visited.insert((cur, under_ref)) {
+            continue;
+        }
+        if is_direct_global_vec_ty(types, cur)
+            && global_vec_elem_ty(types, cur).is_some_and(|e| types.peeled(e) == cand_ty)
+        {
+            continue;
+        }
+        if types.peeled(cur) == cand_ty {
+            if under_ref {
+                return false;
+            }
+            continue;
+        }
+        let Some(desc) = types.get(cur) else {
+            return false;
+        };
+        if desc.layout.is_zst() {
+            continue;
+        }
+        // `&HashMap<K, V>` / `&mut HashMap<K, V>` / `&BTreeMap<K, V>` / `&mut BTreeMap<K, V>`
+        // passes the container by reference without itself producing `&V` (any returned `&V` /
+        // `&mut V` is caught separately on the return type!). Unwrap the container reference
+        // without setting `under_ref`, then inspect key (must not mention `cand_ty`) and value
+        // (checked recursively so `HashMap<K, &T>` still fails closed!).
+        let is_map_container = |d: &mires_object::jir::types::TypeDescriptor| {
+            matches!(
+                d.boundary_kind(),
+                mires_object::jir::types::BoundaryKind::StdHashMap
+                    | mires_object::jir::types::BoundaryKind::HostHashMap
+                    | mires_object::jir::types::BoundaryKind::BTreeMap
+            ) || d.candidate() == RepresentationCandidate::BTreeMap
+        };
+        if let TypeKind::Reference { pointee, .. } = &desc.kind {
+            if let Some(target_desc) = types.get(types.peeled(*pointee)) {
+                if is_map_container(target_desc) {
+                    stack.push((*pointee, false));
+                    continue;
+                }
+            }
+            stack.push((*pointee, true));
+            continue;
+        }
+        if is_map_container(desc) {
+            let TypeKind::Adt { args, .. } = &desc.kind else {
+                return false;
+            };
+            if let Some(&key_ty) = args.first() {
+                let mut key_mentions = false;
+                visit_soa_meaningful_types(types, key_ty, &mut |t| {
+                    if types.peeled(t) == cand_ty {
+                        key_mentions = true;
+                    }
+                });
+                if key_mentions {
+                    return false;
+                }
+            }
+            if let Some(&val_ty) = args.get(1) {
+                stack.push((val_ty, under_ref));
+            }
+            continue;
+        }
+        let enters_ref_or_seq =
+            matches!(
+                desc.kind,
+                TypeKind::RawPointer { .. }
+                    | TypeKind::Slice { .. }
+                    | TypeKind::Array { .. }
+                    | TypeKind::Opaque
+                    | TypeKind::Foreign(_)
+                    | TypeKind::Dynamic { .. }
+                    | TypeKind::Closure { .. }
+                    | TypeKind::FnDef { .. }
+                    | TypeKind::FnPtr { .. }
+            ) || matches!(
+                desc.candidate(),
+                RepresentationCandidate::Box
+                    | RepresentationCandidate::Rc
+                    | RepresentationCandidate::Arc
+            ) || matches!(
+                desc.boundary_kind(),
+                mires_object::jir::types::BoundaryKind::StdHashSet
+                    | mires_object::jir::types::BoundaryKind::HostHashSet
+                    | mires_object::jir::types::BoundaryKind::BTreeSet
+            ) || crate::analysis::heap::is_unsafe_cell_descriptor(desc, interns);
+        let next_under_ref = under_ref || enters_ref_or_seq;
+        let child_mode =
+            if matches!(desc.kind, TypeKind::Adt { .. }) && !adt_may_type_erase_args(types, desc) {
+                ChildTypeMode::Structural
+            } else {
+                ChildTypeMode::Full
+            };
+        for_each_child_type(desc, Some(interns), child_mode, |child| {
+            stack.push((child, next_under_ref));
+        });
+    }
+    true
+}
+
 fn repr_body_semantic_allows_opaque_vec(semantic: Option<BodySemantic>) -> bool {
     match semantic {
         None | Some(BodySemantic::Ordinary) => true,
@@ -1500,16 +1617,29 @@ fn audit_repr_bodies_for_soa<'a, F: std::borrow::Borrow<Func>, V: ReprBodyAudit>
             }
             return None;
         };
-        let root_tys: Vec<TypeId> = if let Some(body) = item.jir.body() {
-            body_mentioned_types(body).into_iter().collect()
-        } else if let Some(Ok(func)) = inputs.funcs.get(name) {
-            func_referenced_types(func.borrow()).into_iter().collect()
-        } else {
-            if debug {
-                eprintln!("[soa] CLEAR ALL: repr_body lacks body/func metadata ({name})");
-            }
-            return None;
-        };
+        let (root_tys, sig_tys): (Vec<TypeId>, Option<Vec<TypeId>>) =
+            if let Some(body) = item.jir.body() {
+                let sig = match body {
+                    mires_object::jir::semantic::Body::Function(fn_body) => {
+                        let mut s = fn_body.signature.arguments.clone();
+                        s.push(fn_body.signature.result);
+                        Some(s)
+                    }
+                    mires_object::jir::semantic::Body::Static(_)
+                    | mires_object::jir::semantic::Body::Vtable(_) => None,
+                };
+                (body_mentioned_types(body).into_iter().collect(), sig)
+            } else if let Some(Ok(func)) = inputs.funcs.get(name) {
+                let f = func.borrow();
+                let mut sig = f.sig.arguments.clone();
+                sig.push(f.sig.result);
+                (func_referenced_types(f).into_iter().collect(), Some(sig))
+            } else {
+                if debug {
+                    eprintln!("[soa] CLEAR ALL: repr_body lacks body/func metadata ({name})");
+                }
+                return None;
+            };
         let types = &interns.types;
         let mut mentioned = BTreeSet::new();
         for &ty in &root_tys {
@@ -1524,11 +1654,61 @@ fn audit_repr_bodies_for_soa<'a, F: std::borrow::Borrow<Func>, V: ReprBodyAudit>
             && repr_body.referenced_idents().is_some()
             && repr_body_semantic_allows_opaque_vec(item.jir.semantic());
 
+        // For by-value signature acceptance (e.g. `HashMap<K, T>::insert` / `remove`), ensure the
+        // `NativeBody` does not call any table function whose own signature takes `&T`/`*mut T`
+        // (such as `T::clone(&T)` or `drop_in_place::<T>(*mut T)`), since a `NativeBody` passes
+        // canonical JS objects rather than SoA `{ $b, $o }` pointers.
+        let calls_ref_taking_table_fn = |cand_ty: TypeId| -> bool {
+            let Some(idents) = repr_body.referenced_idents() else {
+                return true;
+            };
+            idents.iter().any(|ident| {
+                if ident.as_str() == name.as_str() {
+                    return false;
+                }
+                let Some(callee_item) = inputs.table.get(ident.as_str()) else {
+                    return false;
+                };
+                let Some(callee_interns) = callee_item.jir.interns() else {
+                    return true;
+                };
+                let callee_sig: Vec<TypeId> = if let Some(b) = callee_item.jir.body() {
+                    match b {
+                        mires_object::jir::semantic::Body::Function(fn_body) => {
+                            let mut s = fn_body.signature.arguments.clone();
+                            s.push(fn_body.signature.result);
+                            s
+                        }
+                        mires_object::jir::semantic::Body::Static(_)
+                        | mires_object::jir::semantic::Body::Vtable(_) => return true,
+                    }
+                } else if let Some(Ok(f)) = inputs.funcs.get(ident.as_str()) {
+                    let f = f.borrow();
+                    let mut s = f.sig.arguments.clone();
+                    s.push(f.sig.result);
+                    s
+                } else {
+                    return true;
+                };
+                !is_opaque_vec_or_by_value_sig_only(
+                    &callee_interns.types,
+                    callee_interns,
+                    &callee_sig,
+                    cand_ty,
+                )
+            })
+        };
+
         let mut safe_for_this_fn = BTreeSet::new();
         for cand_ty in mentioned {
-            if body_structurally_opaque
-                && is_opaque_vec_container_only(types, interns, &root_tys, cand_ty)
-            {
+            let opaque_vec_only = body_structurally_opaque
+                && is_opaque_vec_container_only(types, interns, &root_tys, cand_ty);
+            let opaque_by_val_sig = body_structurally_opaque
+                && sig_tys.as_deref().is_some_and(|sig| {
+                    is_opaque_vec_or_by_value_sig_only(types, interns, sig, cand_ty)
+                })
+                && !calls_ref_taking_table_fn(cand_ty);
+            if opaque_vec_only || opaque_by_val_sig {
                 safe_for_this_fn.insert(cand_ty);
             } else {
                 if debug {
@@ -1969,9 +2149,11 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V: Re
         return;
     }
 
-    // 2d. Disqualify any candidate mentioned in `SliceSort` / `SliceSortCmp` bodies.
+    // 2d. Disqualify any candidate whose container/slice/array/pointer representation appears in
+    //     `SliceSort` / `SliceSortCmp` bodies. By-value `T` (e.g. an unrelated `(usize, usize)`
+    //     local inside a sort of `&mut [Other]`) keeps its canonical JS tuple/object shape.
     for (name, func, types) in slice_sort_fns {
-        state.disqualify_func_mentions(name, func, types, "slice_sort_body");
+        state.disqualify_func_container_or_ptr_mentions(name, func, types, "slice_sort_body");
         if state.candidates.is_empty() {
             return;
         }
@@ -3809,6 +3991,39 @@ fn call_vec_ty_source(operation: StandardOperation) -> VecTySource {
         | S::ManagedDealloc
         | S::DropInPlace
         | S::NoAllocShimMarker
+        | S::NativeRcNew
+        | S::NativeRcClone
+        | S::NativeRcDeref
+        | S::NativeRcDrop
+        | S::NativeRcStrongCount
+        | S::NativeRcWeakCount
+        | S::NativeRcDowngrade
+        | S::NativeRcGetMutUnchecked
+        | S::NativeRcIsUnique
+        | S::NativeRcDetachWeak
+        | S::NativeRcTryTake
+        | S::NativeRcFromVec
+        | S::NativeRcFromSliceCopy
+        | S::NativeRcFromStr
+        | S::NativeRcFromString
+        | S::NativeRcAsPtr
+        | S::NativeRcIntoRaw
+        | S::NativeRcFromRaw
+        | S::NativeRcIncStrong
+        | S::NativeRcDecStrong
+        | S::NativeRcNewCyclicAlloc
+        | S::NativeRcNewCyclicInit
+        | S::NativeRcDowncastUnchecked
+        | S::NativeWeakNew
+        | S::NativeWeakClone
+        | S::NativeWeakDrop
+        | S::NativeWeakUpgrade
+        | S::NativeWeakStrongCount
+        | S::NativeWeakWeakCount
+        | S::NativeWeakPtrEq
+        | S::NativeWeakAsPtr
+        | S::NativeWeakIntoRaw
+        | S::NativeWeakFromRaw
         | S::RcStrongCount
         | S::RcGetMut
         | S::RcMakeMut

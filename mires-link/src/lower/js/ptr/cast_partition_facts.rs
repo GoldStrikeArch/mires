@@ -1061,6 +1061,7 @@ mod tests {
                 peeled: id,
                 byte_element: false,
                 shape,
+                is_freeze: false,
             },
         }
     }

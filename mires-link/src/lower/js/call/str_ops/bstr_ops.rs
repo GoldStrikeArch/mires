@@ -3,19 +3,151 @@ use mires_jsast::jsast::{self, Expr, Stmt};
 use mires_object::jir::interns::StrId;
 use mires_object::jir::origin::CallerLocation;
 use mires_object::jir::semantic::{CastKind, ConstTree, ItemId, StandardOperation};
-use mires_object::jir::types::TypeKind;
+use mires_object::jir::types::{TypeId, TypeKind, TypeTable};
 use mires_runtime::rt_helper::ShimHelper;
 
+use crate::analysis::host_str_region::{
+    classify_host_str_byte_at, is_core_panic_fmt_link_name, match_host_div_panic_fmt_for_call,
+    HostStrByteAtKind,
+};
+use crate::jir::decline::OpClass;
 use crate::lower::js::byte_view::{
     is_byte_slice_array_eq_args, is_immutable_byte_array_ptr, is_immutable_byte_slice_pub,
     is_immutable_byte_slice_ref_ref, ByteViewMode,
 };
 use crate::lower::js::call::Lowered;
-use crate::lower::js::{shim_call, value, ByteView, JsCx, Res};
+use crate::lower::js::host::ItemIndex;
+use crate::lower::js::{decline, shim_call, value, ByteView, JsCx, Res};
 
 const INLINE_BYTE_CMP_MAX: usize = 12;
 
-use super::{guarded_str_affix, match_bstr_char_arg};
+use super::{guarded_str_affix, has_16_hex_hash, match_bstr_char_arg};
+
+/// Direction of an intercepted `core::str::<impl str>::trim{,_start,_end}_matches` call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TrimMatchesDir {
+    Both,
+    Start,
+    End,
+}
+
+/// Predicate form supported for direct `HostUtf16` `str::trim{,_start,_end}_matches` lowering.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum TrimMatchesPred {
+    /// `char` predicate (constant BMP, constant astral surrogate pair, or runtime `char`).
+    Char,
+    /// Zero-sized `FnDef` or non-capturing ZST `Closure` taking `(char) -> bool`.
+    ZstFn {
+        item_id: ItemId,
+        name: String,
+        has_env: bool,
+    },
+}
+
+/// Recognizes authenticated `core::str::<impl str>::trim{,_start,_end}_matches` helper link names.
+pub(crate) fn is_core_str_trim_matches_link_name(name: &str) -> Option<TrimMatchesDir> {
+    let rest = name.strip_prefix("core$str$impl_")?;
+    let digits_end = rest.bytes().position(|b| !b.is_ascii_digit())?;
+    if digits_end == 0 {
+        return None;
+    }
+    let after_digits = &rest[digits_end..];
+    for (prefix, dir) in [
+        ("_trim_matches$h", TrimMatchesDir::Both),
+        ("_trim_start_matches$h", TrimMatchesDir::Start),
+        ("_trim_end_matches$h", TrimMatchesDir::End),
+    ] {
+        if let Some(tail) = after_digits.strip_prefix(prefix) {
+            if has_16_hex_hash(tail) {
+                return Some(dir);
+            }
+        }
+    }
+    None
+}
+
+/// Classifies the predicate argument of `core::str::trim{,_start,_end}_matches` for direct
+/// `HostUtf16` lowering, failing closed on capturing/mutable closures, slices, `&str` patterns,
+/// tracked callers, or DCE'd predicates absent from `item_index`.
+pub(crate) fn classify_trim_matches_pred(
+    types: &TypeTable,
+    pred_ty: TypeId,
+    item_index: &ItemIndex,
+) -> Option<TrimMatchesPred> {
+    let peeled = types.peeled(pred_ty);
+    match value::kind(types, peeled)? {
+        TypeKind::Char => Some(TrimMatchesPred::Char),
+        TypeKind::FnDef { def, .. } if types.is_zst(pred_ty) => {
+            let item_id = ItemId {
+                definition: *def,
+                instantiation: peeled.0,
+            };
+            let entry = item_index.get(&item_id)?;
+            if entry.caller_location || entry.params != Some(1) || entry.arguments.len() != 1 {
+                return None;
+            }
+            let arg_is_char = matches!(
+                value::kind(types, types.peeled(entry.arguments[0])),
+                Some(TypeKind::Char)
+            );
+            let res_is_bool = entry.result.is_some_and(|r| {
+                matches!(value::kind(types, types.peeled(r)), Some(TypeKind::Bool))
+            });
+            (arg_is_char && res_is_bool).then(|| TrimMatchesPred::ZstFn {
+                item_id,
+                name: entry.name.clone(),
+                has_env: false,
+            })
+        }
+        TypeKind::Closure { def, upvars, .. } if upvars.is_empty() && types.is_zst(pred_ty) => {
+            let item_id = ItemId {
+                definition: *def,
+                instantiation: peeled.0,
+            };
+            let entry = item_index.get(&item_id)?;
+            if entry.caller_location || entry.params != Some(2) || entry.arguments.len() != 2 {
+                return None;
+            }
+            let user_arg_ty = entry.arguments[1];
+            let arg_is_char = match value::kind(types, types.peeled(user_arg_ty)) {
+                Some(TypeKind::Char) => true,
+                Some(TypeKind::Tuple(elems)) if elems.len() == 1 => {
+                    matches!(
+                        value::kind(types, types.peeled(elems[0])),
+                        Some(TypeKind::Char)
+                    )
+                }
+                _ => false,
+            };
+            let res_is_bool = entry.result.is_some_and(|r| {
+                matches!(value::kind(types, types.peeled(r)), Some(TypeKind::Bool))
+            });
+            (arg_is_char && res_is_bool).then(|| TrimMatchesPred::ZstFn {
+                item_id,
+                name: entry.name.clone(),
+                has_env: true,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Recognizes authenticated `core::slice::ascii::is_ascii{,::runtime,_simple}` helper link names
+/// emitted when `rustc` MIR-inlines `str::is_ascii` or `[u8]::is_ascii`.
+pub(crate) fn is_core_slice_is_ascii_link_name(name: &str) -> bool {
+    for prefix in [
+        "core$slice$ascii$is_ascii$runtime$h",
+        "core$slice$ascii$is_ascii$h",
+        "core$slice$ascii$is_ascii_simple$h",
+    ] {
+        if let Some(tail) = name.strip_prefix(prefix) {
+            if has_16_hex_hash(tail) {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 enum StrRange {
     Full,
@@ -81,7 +213,14 @@ impl JsCx<'_> {
             | StandardOperation::StrTrimAsciiEnd => {
                 self.lower_str_basic_call(operation, args, &mut prelude)
             }
-            StandardOperation::StrByteAt | StandardOperation::StrSliceUnchecked if is_bstr => {
+            StandardOperation::StrByteAt
+                if is_bstr
+                    || (self.is_host_utf16()
+                        && classify_host_str_byte_at(self.func, self.interns, args).is_some()) =>
+            {
+                self.lower_str_basic_call(operation, args, &mut prelude)
+            }
+            StandardOperation::StrSliceUnchecked if is_bstr => {
                 self.lower_str_basic_call(operation, args, &mut prelude)
             }
             StandardOperation::StrIsAscii | StandardOperation::SliceIsAscii => {
@@ -141,9 +280,109 @@ impl JsCx<'_> {
                 self.str_len(s)
             }
             (StandardOperation::StrByteAt, [s, index]) if self.is_str_val(*s)? => {
-                let s = self.hold_str_val(*s, prelude)?;
-                let index = self.hold_str_val(*index, prelude)?;
-                jsast::method_call(s, "charCodeAt", vec![index])
+                if self.is_host_utf16() {
+                    let Some(kind) = classify_host_str_byte_at(self.func, self.interns, args)
+                    else {
+                        return Ok(None);
+                    };
+                    let s_expr = self.hold_str_val(*s, prelude)?;
+                    match kind {
+                        HostStrByteAtKind::ConstAscii => {
+                            let idx_expr = self.hold_str_val(*index, prelude)?;
+                            jsast::method_call(s_expr, "charCodeAt", vec![idx_expr])
+                        }
+                        HostStrByteAtKind::FirstByte => {
+                            let first_cu =
+                                jsast::method_call(s_expr, "charCodeAt", vec![jsast::num(0)]);
+                            if self.is_known_ascii(*s) {
+                                first_cu
+                            } else {
+                                // Exact O(1) first UTF-8 byte of well-formed UTF-16:
+                                // u < 128 ? u
+                                //   : u < 2048 ? (192 | (u >> 6))
+                                //   : (u & 64512) === 55296 ? (240 | (((u & 1023) + 64) >> 8))
+                                //   : (224 | (u >> 12))
+                                let (bind_u, u) = self.temp(first_cu);
+                                prelude.push(bind_u);
+                                let b4 = jsast::binary(
+                                    jsast::BinOp::BitOr,
+                                    jsast::num(240),
+                                    jsast::binary(
+                                        jsast::BinOp::Shr,
+                                        jsast::binary(
+                                            jsast::BinOp::Add,
+                                            jsast::binary(
+                                                jsast::BinOp::BitAnd,
+                                                u.clone(),
+                                                jsast::num(1023),
+                                            ),
+                                            jsast::num(64),
+                                        ),
+                                        jsast::num(8),
+                                    ),
+                                );
+                                let b3 = jsast::binary(
+                                    jsast::BinOp::BitOr,
+                                    jsast::num(224),
+                                    jsast::binary(jsast::BinOp::Shr, u.clone(), jsast::num(12)),
+                                );
+                                let b2 = jsast::binary(
+                                    jsast::BinOp::BitOr,
+                                    jsast::num(192),
+                                    jsast::binary(jsast::BinOp::Shr, u.clone(), jsast::num(6)),
+                                );
+                                let is_high_surr = jsast::binary(
+                                    jsast::BinOp::StrictEq,
+                                    jsast::binary(
+                                        jsast::BinOp::BitAnd,
+                                        u.clone(),
+                                        jsast::num(64512),
+                                    ),
+                                    jsast::num(55296),
+                                );
+                                jsast::cond(
+                                    jsast::binary(jsast::BinOp::Lt, u.clone(), jsast::num(128)),
+                                    u.clone(),
+                                    jsast::cond(
+                                        jsast::binary(jsast::BinOp::Lt, u, jsast::num(2048)),
+                                        b2,
+                                        jsast::cond(is_high_surr, b4, b3),
+                                    ),
+                                )
+                            }
+                        }
+                        HostStrByteAtKind::LastByte => {
+                            let last_idx = jsast::binary(
+                                jsast::BinOp::Sub,
+                                jsast::member(s_expr.clone(), "length"),
+                                jsast::num(1),
+                            );
+                            let last_cu = jsast::method_call(s_expr, "charCodeAt", vec![last_idx]);
+                            if self.is_known_ascii(*s) {
+                                last_cu
+                            } else {
+                                // Exact O(1) last UTF-8 byte of well-formed UTF-16 (including
+                                // astral surrogate pairs, since `0xDC00 & 0x3F === 0`):
+                                // `u < 128 ? u : (128 | (u & 63))`.
+                                let (bind_u, u) = self.temp(last_cu);
+                                prelude.push(bind_u);
+                                jsast::cond(
+                                    jsast::binary(jsast::BinOp::Lt, u.clone(), jsast::num(128)),
+                                    u.clone(),
+                                    jsast::binary(
+                                        jsast::BinOp::BitOr,
+                                        jsast::num(128),
+                                        jsast::binary(jsast::BinOp::BitAnd, u, jsast::num(63)),
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    let s = self.hold_str_val(*s, prelude)?;
+                    let index = self.hold_str_val(*index, prelude)?;
+                    jsast::method_call(s, "charCodeAt", vec![index])
+                }
             }
             (StandardOperation::StrSliceUnchecked, [s, start, end]) if self.is_str_val(*s)? => {
                 let s = self.hold_str_val(*s, prelude)?;
@@ -216,9 +455,12 @@ impl JsCx<'_> {
     ) -> Res<Option<Lowered>> {
         let table = self.table;
         let value = match (operation, args) {
-            // A byte string is ASCII when every code unit is; `core`'s word-at-a-time scan would
-            // first build the string's byte array and then read it through scalar views.
-            (StandardOperation::StrIsAscii, [s]) if self.is_str_val(*s)? => {
+            // A byte string or HostUtf16 JS string is ASCII iff every UTF-16 code unit is <= 0x7f;
+            // `core`'s word-at-a-time scan would otherwise build a byte array and allocate a
+            // pointer object per word.
+            (StandardOperation::StrIsAscii, [s])
+                if self.str_repr.is_js_string() && self.is_str_val(*s)? =>
+            {
                 let expr = self.expr_of(*s)?;
                 if self.is_known_ascii(*s) {
                     if !jsast::is_droppable(&expr) {
@@ -232,43 +474,11 @@ impl JsCx<'_> {
                     )
                 }
             }
-            (StandardOperation::SliceIsAscii, [bytes])
-                if matches!(
-                    table.get(table.peeled(self.ty_of(*bytes)?)).map(|d| &d.kind),
-                    Some(TypeKind::Reference {
-                        pointee,
-                        mutable: false,
-                    }) if matches!(
-                        table.get(table.peeled(*pointee)).map(|d| &d.kind),
-                        Some(TypeKind::Slice(elem)) if table.byte_element(*elem)
-                    )
-                ) =>
-            {
-                if let Some(bv) = self.byte_view(*bytes) {
-                    if bv.is_slice() && bv.base_str().is_some_and(|b| self.is_known_ascii(b)) {
-                        let expr = self.expr_of(*bytes)?;
-                        if !jsast::is_droppable(&expr) {
-                            prelude.push(jsast::expr_stmt(expr));
-                        }
-                        Expr::Bool(true)
-                    } else {
-                        match bv {
-                            ByteView::FullSlice { .. } => {
-                                shim_call(ShimHelper::BstrIsAscii, vec![self.expr_of(*bytes)?])
-                            }
-                            ByteView::VarSlice { .. } => {
-                                let (base, off, len) =
-                                    self.extract_byte_view_var_slice(bv, *bytes, prelude)?;
-                                shim_call(ShimHelper::BstrIsAsciiRange, vec![base, off, len])
-                            }
-                            ByteView::ThinPtr { .. } => {
-                                shim_call(ShimHelper::BytesIsAscii, vec![self.expr_of(*bytes)?])
-                            }
-                        }
-                    }
-                } else {
-                    shim_call(ShimHelper::BytesIsAscii, vec![self.expr_of(*bytes)?])
-                }
+            (StandardOperation::SliceIsAscii, [bytes]) => {
+                let Some(expr) = self.lower_slice_is_ascii_expr(*bytes, prelude)? else {
+                    return Ok(None);
+                };
+                expr
             }
             (StandardOperation::StrIsCharBoundary, [s, index]) if self.is_str_val(*s)? => {
                 if self.is_const_zero_val(*index) {
@@ -314,6 +524,772 @@ impl JsCx<'_> {
             _ => return Ok(None),
         };
         Ok(Some(Lowered::Value(std::mem::take(prelude), value)))
+    }
+
+    /// Lowers an authenticated `core::slice::ascii::is_ascii{,::runtime,_simple}(bytes: &[u8]) -> bool`
+    /// call (emitted when `rustc` MIR-inlines `str::is_ascii` or `[u8]::is_ascii`) directly to
+    /// `_bstr_is_ascii` / `_bstr_is_ascii_range` / `bytes_is_ascii` without running `core`'s
+    /// word-at-a-time pointer loop.
+    pub(in super::super) fn try_lower_core_slice_is_ascii(
+        &mut self,
+        op: &Op,
+        callee: &RCallee,
+        args: &[ValueId],
+        track_caller: CallerLocation,
+    ) -> Res<Option<Lowered>> {
+        if self.is_host_utf16() {
+            if let Some(lowered) =
+                self.try_lower_host_div_panic_fmt(op, callee, args, track_caller)?
+            {
+                return Ok(Some(lowered));
+            }
+        }
+        if track_caller.is_tracked() {
+            return Ok(None);
+        }
+        let RCallee::Direct { item, link_name } = callee else {
+            return Ok(None);
+        };
+        if !self.plans.items.get(item).is_some_and(|e| e.is_core) {
+            return Ok(None);
+        }
+        if self.abi_plan().is_some_and(|abi| {
+            abi.call_signature(*item)
+                .is_some_and(|sig| sig.result.is_some())
+        }) {
+            return Ok(None);
+        }
+        let Some(sym) = self.interns.str(*link_name) else {
+            return Ok(None);
+        };
+        if self.is_host_utf16() {
+            if let Some(dir) = is_core_str_trim_matches_link_name(sym) {
+                return self.try_lower_host_str_trim_matches(op, *item, dir, args);
+            }
+        }
+        if !is_core_slice_is_ascii_link_name(sym) {
+            return Ok(None);
+        }
+        let ([bytes], Some(result)) = (args, op.result) else {
+            return Ok(None);
+        };
+        if !matches!(
+            value::kind(self.table, self.table.peeled(self.ty_of(result)?)),
+            Some(TypeKind::Bool)
+        ) {
+            return Ok(None);
+        }
+        let mut prelude = Vec::new();
+        let Some(expr) = self.lower_slice_is_ascii_expr(*bytes, &mut prelude)? else {
+            return Ok(None);
+        };
+        Ok(Some(Lowered::Value(prelude, expr)))
+    }
+
+    /// Bridges strictly block-local boxed `&str` cells to UTF-8 byte-strings via `__rt.bstr_in`
+    /// immediately before invoking a diverging formatted `core::panicking::panic_fmt` under
+    /// `HostUtf16`, matching `host_str_region::match_host_div_panic_fmt_for_call`.
+    fn try_lower_host_div_panic_fmt(
+        &mut self,
+        op: &Op,
+        callee: &RCallee,
+        args: &[ValueId],
+        track_caller: CallerLocation,
+    ) -> Res<Option<Lowered>> {
+        let RCallee::Direct { item, link_name } = callee else {
+            return Ok(None);
+        };
+        if !self.plans.items.get(item).is_some_and(|e| e.is_core) {
+            return Ok(None);
+        }
+        if !self
+            .interns
+            .str(*link_name)
+            .is_some_and(is_core_panic_fmt_link_name)
+        {
+            return Ok(None);
+        }
+        let Some(str_cells) =
+            match_host_div_panic_fmt_for_call(self.func, self.interns, Some(self.plans.items), op)
+        else {
+            return Ok(None);
+        };
+        let mut prelude = Vec::with_capacity(str_cells.len());
+        for cell in str_cells {
+            if !self.cell_boxed(cell) {
+                return Err(decline(
+                    OpClass::Call,
+                    format!(
+                        "diverging formatted panic_fmt &str cell {} is not boxed",
+                        cell.0
+                    ),
+                ));
+            }
+            let target = self.cell_target(cell)?;
+            let cur = self.cell_expr(cell)?;
+            prelude.push(jsast::assign_stmt(
+                target,
+                shim_call(ShimHelper::BstrIn, vec![cur]),
+            ));
+        }
+        let physical = self.abi_plan().and_then(|abi| abi.call_signature(*item));
+        let (arguments, _) = self.lower_call_arguments(callee, args, track_caller, physical)?;
+        let lowered = self.emit_direct_call(op, *item, *link_name, args, arguments, physical)?;
+        Ok(Some(match lowered {
+            Lowered::Done(stmts) => {
+                prelude.extend(stmts);
+                Lowered::Done(prelude)
+            }
+            Lowered::Value(stmts, expr) => {
+                prelude.extend(stmts);
+                Lowered::Value(prelude, expr)
+            }
+            Lowered::Virtual(stmts, expr) => {
+                prelude.extend(stmts);
+                Lowered::Virtual(prelude, expr)
+            }
+            Lowered::Pair(stmts, pair) => {
+                prelude.extend(stmts);
+                Lowered::Pair(prelude, pair)
+            }
+        }))
+    }
+
+    /// Lowers authenticated `core::str::<impl str>::trim{,_start,_end}_matches(s, pred)` directly
+    /// on well-formed UTF-16 JS strings under `HostUtf16`, handling both BMP and astral surrogate
+    /// pairs (`codePointAt`, advancing by `cp > 0xFFFF ? 2 : 1`) and preserving Rust's exact
+    /// predicate evaluation order and call count (never re-testing the first rejected char).
+    fn try_lower_host_str_trim_matches(
+        &mut self,
+        op: &Op,
+        callee_item: ItemId,
+        dir: TrimMatchesDir,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        let ([s_v, pred_v], Some(result)) = (args, op.result) else {
+            return Ok(None);
+        };
+        if self
+            .abi_plan()
+            .is_some_and(|abi| abi.call_signature(callee_item).is_some())
+        {
+            return Ok(None);
+        }
+        let s_ty = self.ty_of(*s_v)?;
+        let res_ty = self.ty_of(result)?;
+        if !self.is_str_val(*s_v)?
+            || !self.is_str_val(result)?
+            || self
+                .table
+                .get(s_ty)
+                .is_some_and(|d| d.js.transparent.is_some())
+            || self
+                .table
+                .get(res_ty)
+                .is_some_and(|d| d.js.transparent.is_some())
+        {
+            return Ok(None);
+        }
+        let pred_ty = self.ty_of(*pred_v)?;
+        let Some(pred) = classify_trim_matches_pred(self.table, pred_ty, self.plans.items) else {
+            return Ok(None);
+        };
+        if let TrimMatchesPred::ZstFn { item_id, .. } = &pred {
+            if self
+                .abi_plan()
+                .is_some_and(|abi| abi.call_signature(*item_id).is_some())
+            {
+                return Ok(None);
+            }
+        }
+
+        let mut prelude = Vec::new();
+        let s_expr = self.hold_str_val(*s_v, &mut prelude)?;
+        let pred_const_char = match &pred {
+            TrimMatchesPred::Char => self.const_char_value(*pred_v),
+            TrimMatchesPred::ZstFn { .. } => None,
+        };
+        let pred_expr = match &pred {
+            TrimMatchesPred::Char if pred_const_char.is_some() => {
+                let raw = self.expr_of(*pred_v)?;
+                if !jsast::is_droppable(&raw) {
+                    prelude.push(jsast::expr_stmt(raw));
+                }
+                None
+            }
+            TrimMatchesPred::Char => Some(self.hold_str_val(*pred_v, &mut prelude)?),
+            TrimMatchesPred::ZstFn { .. } => {
+                let raw = self.expr_of(*pred_v)?;
+                if !jsast::is_droppable(&raw) {
+                    prelude.push(jsast::expr_stmt(raw));
+                }
+                None
+            }
+        };
+
+        let s_len = jsast::member(s_expr.clone(), "length");
+
+        // Fast path for constant `char` predicate (pure, zero calls, exact surrogate-pair match).
+        if let Some(ch) = pred_const_char {
+            let code = ch as u32;
+            if code <= 0xFFFF {
+                let cu = jsast::num(f64::from(code));
+                return Ok(Some(
+                    self.lower_trim_const_bmp_char(dir, s_expr, s_len, cu, prelude),
+                ));
+            }
+            let mut units = [0u16; 2];
+            ch.encode_utf16(&mut units);
+            return Ok(Some(self.lower_trim_const_astral_char(
+                dir,
+                s_expr,
+                s_len,
+                jsast::num(f64::from(units[0])),
+                jsast::num(f64::from(units[1])),
+                prelude,
+            )));
+        }
+
+        let make_match_expr = |cp: Expr| -> Expr {
+            match &pred {
+                TrimMatchesPred::Char => jsast::binary(
+                    jsast::BinOp::StrictEq,
+                    cp,
+                    pred_expr
+                        .clone()
+                        .expect("runtime char predicate held above"),
+                ),
+                TrimMatchesPred::ZstFn { name, has_env, .. } => {
+                    let call_args = if *has_env {
+                        vec![jsast::undefined(), cp]
+                    } else {
+                        vec![cp]
+                    };
+                    jsast::call(jsast::id(name.clone()), call_args)
+                }
+            }
+        };
+
+        let (bind_hi, hi_name) = self.temp_var(s_len.clone());
+        let hi_id = jsast::id(hi_name.clone());
+
+        match dir {
+            TrimMatchesDir::Start => {
+                let (bind_lo, lo_name) = self.temp_var(jsast::num(0));
+                let lo_id = jsast::id(lo_name.clone());
+                let (bind_cp, cp_id) = self.temp(jsast::method_call(
+                    s_expr.clone(),
+                    "codePointAt",
+                    vec![lo_id.clone()],
+                ));
+                let step = jsast::cond(
+                    jsast::binary(jsast::BinOp::Gt, cp_id.clone(), jsast::num(65535)),
+                    jsast::num(2),
+                    jsast::num(1),
+                );
+                prelude.push(bind_lo);
+                prelude.push(bind_hi);
+                prelude.push(jsast::while_(
+                    jsast::binary(jsast::BinOp::Lt, lo_id.clone(), hi_id),
+                    vec![
+                        bind_cp,
+                        jsast::if_(jsast::not(make_match_expr(cp_id)), vec![Stmt::Break(None)]),
+                        jsast::expr_stmt(jsast::compound_assign(
+                            jsast::CompoundOp::Add,
+                            jsast::AssignTarget::ident(lo_name),
+                            step,
+                        )),
+                    ],
+                ));
+                let res = jsast::cond(
+                    jsast::binary(jsast::BinOp::StrictEq, lo_id.clone(), jsast::num(0)),
+                    s_expr.clone(),
+                    jsast::method_call(s_expr, "slice", vec![lo_id]),
+                );
+                Ok(Some(Lowered::Value(prelude, res)))
+            }
+            TrimMatchesDir::End => {
+                prelude.push(bind_hi);
+                let back_loop =
+                    self.build_trim_back_loop(&s_expr, &hi_name, jsast::num(0), &make_match_expr);
+                prelude.push(back_loop);
+                let res = jsast::cond(
+                    jsast::binary(jsast::BinOp::StrictEq, hi_id.clone(), s_len),
+                    s_expr.clone(),
+                    jsast::method_call(s_expr, "slice", vec![jsast::num(0), hi_id]),
+                );
+                Ok(Some(Lowered::Value(prelude, res)))
+            }
+            TrimMatchesDir::Both => {
+                let (bind_lo, lo_name) = self.temp_var(jsast::num(0));
+                let lo_id = jsast::id(lo_name.clone());
+                let (bind_fe, fe_name) = self.temp_var(jsast::num(0));
+                let fe_id = jsast::id(fe_name.clone());
+                let (bind_cp, cp_id) = self.temp(jsast::method_call(
+                    s_expr.clone(),
+                    "codePointAt",
+                    vec![lo_id.clone()],
+                ));
+                let (bind_st, st_id) = self.temp(jsast::cond(
+                    jsast::binary(jsast::BinOp::Gt, cp_id.clone(), jsast::num(65535)),
+                    jsast::num(2),
+                    jsast::num(1),
+                ));
+                prelude.push(bind_lo);
+                prelude.push(bind_hi);
+                prelude.push(bind_fe);
+                prelude.push(jsast::while_(
+                    jsast::binary(jsast::BinOp::Lt, lo_id.clone(), hi_id.clone()),
+                    vec![
+                        bind_cp,
+                        bind_st,
+                        jsast::if_(
+                            jsast::not(make_match_expr(cp_id)),
+                            vec![
+                                jsast::assign_stmt(
+                                    jsast::AssignTarget::ident(fe_name),
+                                    jsast::binary(jsast::BinOp::Add, lo_id.clone(), st_id.clone()),
+                                ),
+                                Stmt::Break(None),
+                            ],
+                        ),
+                        jsast::expr_stmt(jsast::compound_assign(
+                            jsast::CompoundOp::Add,
+                            jsast::AssignTarget::ident(lo_name.clone()),
+                            st_id,
+                        )),
+                    ],
+                ));
+                let back_loop =
+                    self.build_trim_back_loop(&s_expr, &hi_name, fe_id.clone(), &make_match_expr);
+                prelude.push(jsast::if_else(
+                    jsast::binary(jsast::BinOp::StrictEq, fe_id, jsast::num(0)),
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident(lo_name),
+                        hi_id.clone(),
+                    )],
+                    vec![back_loop],
+                ));
+                let res = jsast::cond(
+                    jsast::binary(
+                        jsast::BinOp::And,
+                        jsast::binary(jsast::BinOp::StrictEq, lo_id.clone(), jsast::num(0)),
+                        jsast::binary(jsast::BinOp::StrictEq, hi_id.clone(), s_len),
+                    ),
+                    s_expr.clone(),
+                    jsast::method_call(s_expr, "slice", vec![lo_id, hi_id]),
+                );
+                Ok(Some(Lowered::Value(prelude, res)))
+            }
+        }
+    }
+
+    fn build_trim_back_loop(
+        &mut self,
+        s_expr: &Expr,
+        hi_name: &str,
+        bound: Expr,
+        make_match_expr: &impl Fn(Expr) -> Expr,
+    ) -> Stmt {
+        let hi_id = jsast::id(hi_name.to_owned());
+        let hi_m1 = jsast::binary(jsast::BinOp::Sub, hi_id.clone(), jsast::num(1));
+        let hi_m2 = jsast::binary(jsast::BinOp::Sub, hi_id.clone(), jsast::num(2));
+        let (bind_u, u_id) = self.temp(jsast::method_call(
+            s_expr.clone(),
+            "charCodeAt",
+            vec![hi_m1],
+        ));
+        let is_low_surr = jsast::binary(
+            jsast::BinOp::And,
+            jsast::binary(
+                jsast::BinOp::StrictEq,
+                jsast::binary(jsast::BinOp::BitAnd, u_id.clone(), jsast::num(64512)),
+                jsast::num(56320),
+            ),
+            jsast::binary(jsast::BinOp::Ge, hi_m2.clone(), bound.clone()),
+        );
+        let (bind_step, step_id) =
+            self.temp(jsast::cond(is_low_surr, jsast::num(2), jsast::num(1)));
+        let (bind_cp, cp_id) = self.temp(jsast::cond(
+            jsast::binary(jsast::BinOp::StrictEq, step_id.clone(), jsast::num(2)),
+            jsast::method_call(s_expr.clone(), "codePointAt", vec![hi_m2]),
+            u_id,
+        ));
+        jsast::while_(
+            jsast::binary(jsast::BinOp::Gt, hi_id, bound),
+            vec![
+                bind_u,
+                bind_step,
+                bind_cp,
+                jsast::if_(jsast::not(make_match_expr(cp_id)), vec![Stmt::Break(None)]),
+                jsast::expr_stmt(jsast::compound_assign(
+                    jsast::CompoundOp::Sub,
+                    jsast::AssignTarget::ident(hi_name.to_owned()),
+                    step_id,
+                )),
+            ],
+        )
+    }
+
+    fn lower_trim_const_bmp_char(
+        &mut self,
+        dir: TrimMatchesDir,
+        s_expr: Expr,
+        s_len: Expr,
+        cu: Expr,
+        mut prelude: Vec<Stmt>,
+    ) -> Lowered {
+        let (bind_hi, hi_name) = self.temp_var(s_len.clone());
+        let hi_id = jsast::id(hi_name.clone());
+        match dir {
+            TrimMatchesDir::Start => {
+                let (bind_lo, lo_name) = self.temp_var(jsast::num(0));
+                let lo_id = jsast::id(lo_name.clone());
+                prelude.push(bind_lo);
+                prelude.push(bind_hi);
+                prelude.push(jsast::while_(
+                    jsast::binary(
+                        jsast::BinOp::And,
+                        jsast::binary(jsast::BinOp::Lt, lo_id.clone(), hi_id),
+                        jsast::binary(
+                            jsast::BinOp::StrictEq,
+                            jsast::method_call(s_expr.clone(), "charCodeAt", vec![lo_id.clone()]),
+                            cu,
+                        ),
+                    ),
+                    vec![jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Add,
+                        jsast::AssignTarget::ident(lo_name),
+                        jsast::num(1),
+                    ))],
+                ));
+                let res = jsast::cond(
+                    jsast::binary(jsast::BinOp::StrictEq, lo_id.clone(), jsast::num(0)),
+                    s_expr.clone(),
+                    jsast::method_call(s_expr, "slice", vec![lo_id]),
+                );
+                Lowered::Value(prelude, res)
+            }
+            TrimMatchesDir::End => {
+                prelude.push(bind_hi);
+                prelude.push(jsast::while_(
+                    jsast::binary(
+                        jsast::BinOp::And,
+                        jsast::binary(jsast::BinOp::Gt, hi_id.clone(), jsast::num(0)),
+                        jsast::binary(
+                            jsast::BinOp::StrictEq,
+                            jsast::method_call(
+                                s_expr.clone(),
+                                "charCodeAt",
+                                vec![jsast::binary(
+                                    jsast::BinOp::Sub,
+                                    hi_id.clone(),
+                                    jsast::num(1),
+                                )],
+                            ),
+                            cu,
+                        ),
+                    ),
+                    vec![jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Sub,
+                        jsast::AssignTarget::ident(hi_name),
+                        jsast::num(1),
+                    ))],
+                ));
+                let res = jsast::cond(
+                    jsast::binary(jsast::BinOp::StrictEq, hi_id.clone(), s_len),
+                    s_expr.clone(),
+                    jsast::method_call(s_expr, "slice", vec![jsast::num(0), hi_id]),
+                );
+                Lowered::Value(prelude, res)
+            }
+            TrimMatchesDir::Both => {
+                let (bind_lo, lo_name) = self.temp_var(jsast::num(0));
+                let lo_id = jsast::id(lo_name.clone());
+                prelude.push(bind_lo);
+                prelude.push(bind_hi);
+                prelude.push(jsast::while_(
+                    jsast::binary(
+                        jsast::BinOp::And,
+                        jsast::binary(jsast::BinOp::Lt, lo_id.clone(), hi_id.clone()),
+                        jsast::binary(
+                            jsast::BinOp::StrictEq,
+                            jsast::method_call(s_expr.clone(), "charCodeAt", vec![lo_id.clone()]),
+                            cu.clone(),
+                        ),
+                    ),
+                    vec![jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Add,
+                        jsast::AssignTarget::ident(lo_name),
+                        jsast::num(1),
+                    ))],
+                ));
+                prelude.push(jsast::while_(
+                    jsast::binary(
+                        jsast::BinOp::And,
+                        jsast::binary(jsast::BinOp::Gt, hi_id.clone(), lo_id.clone()),
+                        jsast::binary(
+                            jsast::BinOp::StrictEq,
+                            jsast::method_call(
+                                s_expr.clone(),
+                                "charCodeAt",
+                                vec![jsast::binary(
+                                    jsast::BinOp::Sub,
+                                    hi_id.clone(),
+                                    jsast::num(1),
+                                )],
+                            ),
+                            cu,
+                        ),
+                    ),
+                    vec![jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Sub,
+                        jsast::AssignTarget::ident(hi_name),
+                        jsast::num(1),
+                    ))],
+                ));
+                let res = jsast::cond(
+                    jsast::binary(
+                        jsast::BinOp::And,
+                        jsast::binary(jsast::BinOp::StrictEq, lo_id.clone(), jsast::num(0)),
+                        jsast::binary(jsast::BinOp::StrictEq, hi_id.clone(), s_len),
+                    ),
+                    s_expr.clone(),
+                    jsast::method_call(s_expr, "slice", vec![lo_id, hi_id]),
+                );
+                Lowered::Value(prelude, res)
+            }
+        }
+    }
+
+    fn lower_trim_const_astral_char(
+        &mut self,
+        dir: TrimMatchesDir,
+        s_expr: Expr,
+        s_len: Expr,
+        hi_u: Expr,
+        lo_u: Expr,
+        mut prelude: Vec<Stmt>,
+    ) -> Lowered {
+        let (bind_hi, hi_name) = self.temp_var(s_len.clone());
+        let hi_id = jsast::id(hi_name.clone());
+        let pair_at = |idx: Expr, hu: Expr, lu: Expr| {
+            jsast::binary(
+                jsast::BinOp::And,
+                jsast::binary(
+                    jsast::BinOp::StrictEq,
+                    jsast::method_call(s_expr.clone(), "charCodeAt", vec![idx.clone()]),
+                    hu,
+                ),
+                jsast::binary(
+                    jsast::BinOp::StrictEq,
+                    jsast::method_call(
+                        s_expr.clone(),
+                        "charCodeAt",
+                        vec![jsast::binary(jsast::BinOp::Add, idx, jsast::num(1))],
+                    ),
+                    lu,
+                ),
+            )
+        };
+        match dir {
+            TrimMatchesDir::Start => {
+                let (bind_lo, lo_name) = self.temp_var(jsast::num(0));
+                let lo_id = jsast::id(lo_name.clone());
+                prelude.push(bind_lo);
+                prelude.push(bind_hi);
+                prelude.push(jsast::while_(
+                    jsast::binary(
+                        jsast::BinOp::And,
+                        jsast::binary(
+                            jsast::BinOp::Lt,
+                            jsast::binary(jsast::BinOp::Add, lo_id.clone(), jsast::num(1)),
+                            hi_id,
+                        ),
+                        pair_at(lo_id.clone(), hi_u, lo_u),
+                    ),
+                    vec![jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Add,
+                        jsast::AssignTarget::ident(lo_name),
+                        jsast::num(2),
+                    ))],
+                ));
+                let res = jsast::cond(
+                    jsast::binary(jsast::BinOp::StrictEq, lo_id.clone(), jsast::num(0)),
+                    s_expr.clone(),
+                    jsast::method_call(s_expr, "slice", vec![lo_id]),
+                );
+                Lowered::Value(prelude, res)
+            }
+            TrimMatchesDir::End => {
+                prelude.push(bind_hi);
+                let hi_m2 = jsast::binary(jsast::BinOp::Sub, hi_id.clone(), jsast::num(2));
+                prelude.push(jsast::while_(
+                    jsast::binary(
+                        jsast::BinOp::And,
+                        jsast::binary(jsast::BinOp::Ge, hi_m2.clone(), jsast::num(0)),
+                        pair_at(hi_m2, hi_u, lo_u),
+                    ),
+                    vec![jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Sub,
+                        jsast::AssignTarget::ident(hi_name),
+                        jsast::num(2),
+                    ))],
+                ));
+                let res = jsast::cond(
+                    jsast::binary(jsast::BinOp::StrictEq, hi_id.clone(), s_len),
+                    s_expr.clone(),
+                    jsast::method_call(s_expr, "slice", vec![jsast::num(0), hi_id]),
+                );
+                Lowered::Value(prelude, res)
+            }
+            TrimMatchesDir::Both => {
+                let (bind_lo, lo_name) = self.temp_var(jsast::num(0));
+                let lo_id = jsast::id(lo_name.clone());
+                prelude.push(bind_lo);
+                prelude.push(bind_hi);
+                prelude.push(jsast::while_(
+                    jsast::binary(
+                        jsast::BinOp::And,
+                        jsast::binary(
+                            jsast::BinOp::Lt,
+                            jsast::binary(jsast::BinOp::Add, lo_id.clone(), jsast::num(1)),
+                            hi_id.clone(),
+                        ),
+                        pair_at(lo_id.clone(), hi_u.clone(), lo_u.clone()),
+                    ),
+                    vec![jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Add,
+                        jsast::AssignTarget::ident(lo_name),
+                        jsast::num(2),
+                    ))],
+                ));
+                let hi_m2 = jsast::binary(jsast::BinOp::Sub, hi_id.clone(), jsast::num(2));
+                prelude.push(jsast::while_(
+                    jsast::binary(
+                        jsast::BinOp::And,
+                        jsast::binary(jsast::BinOp::Ge, hi_m2.clone(), lo_id.clone()),
+                        pair_at(hi_m2, hi_u, lo_u),
+                    ),
+                    vec![jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Sub,
+                        jsast::AssignTarget::ident(hi_name),
+                        jsast::num(2),
+                    ))],
+                ));
+                let res = jsast::cond(
+                    jsast::binary(
+                        jsast::BinOp::And,
+                        jsast::binary(jsast::BinOp::StrictEq, lo_id.clone(), jsast::num(0)),
+                        jsast::binary(jsast::BinOp::StrictEq, hi_id.clone(), s_len),
+                    ),
+                    s_expr.clone(),
+                    jsast::method_call(s_expr, "slice", vec![lo_id, hi_id]),
+                );
+                Lowered::Value(prelude, res)
+            }
+        }
+    }
+
+    /// Peels local `Copy`/`Move`/`Cast(Subtype)` hops and a `&str -> &[u8]` `Transmute`/`PtrToPtr`
+    /// cast (from inlined `str::is_ascii` -> `self.as_bytes().is_ascii()`) when reading the
+    /// underlying `&str` directly cannot duplicate side effects.
+    fn peel_str_as_bytes_for_ascii(&self, bytes: ValueId) -> Option<ValueId> {
+        if !self.str_repr.is_js_string() {
+            return None;
+        }
+        let mut cur = bytes;
+        let mut all_hops_inline = true;
+        for _ in 0..8 {
+            all_hops_inline &= self.is_inline(cur);
+            let def = self.def_of(cur)?;
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    ..
+                } if *src != cur => {
+                    cur = *src;
+                }
+                OpKind::Cast {
+                    kind: CastKind::Transmute | CastKind::PtrToPtr,
+                    v: src,
+                    from,
+                    ..
+                } if value::is_const_str_ptr(self.table, *from) => {
+                    if self.is_str_val(*src).ok()? && (all_hops_inline || !self.is_inline(*src)) {
+                        return Some(*src);
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn lower_slice_is_ascii_expr(
+        &mut self,
+        bytes: ValueId,
+        prelude: &mut Vec<Stmt>,
+    ) -> Res<Option<Expr>> {
+        let table = self.table;
+        let is_byte_slice = matches!(
+            table.get(table.peeled(self.ty_of(bytes)?)).map(|d| &d.kind),
+            Some(TypeKind::Reference {
+                pointee,
+                mutable: false,
+            }) if matches!(
+                table.get(table.peeled(*pointee)).map(|d| &d.kind),
+                Some(TypeKind::Slice(elem)) if table.byte_element(*elem)
+            )
+        );
+        if !is_byte_slice {
+            return Ok(None);
+        }
+        if let Some(src_str) = self.peel_str_as_bytes_for_ascii(bytes) {
+            let expr = self.expr_of(src_str)?;
+            if self.is_known_ascii(src_str) {
+                if !jsast::is_droppable(&expr) {
+                    prelude.push(jsast::expr_stmt(expr));
+                }
+                return Ok(Some(Expr::Bool(true)));
+            }
+            return Ok(Some(shim_call(
+                ShimHelper::BstrIsAscii,
+                vec![self.hold_str_atom(expr, prelude)],
+            )));
+        }
+        if self.str_repr.is_js_string() {
+            if let Some(bv) = self.byte_view(bytes) {
+                if bv.is_slice() && bv.base_str().is_some_and(|b| self.is_known_ascii(b)) {
+                    let expr = self.expr_of(bytes)?;
+                    if !jsast::is_droppable(&expr) {
+                        prelude.push(jsast::expr_stmt(expr));
+                    }
+                    return Ok(Some(Expr::Bool(true)));
+                }
+                return Ok(Some(match bv {
+                    ByteView::FullSlice { .. } => {
+                        shim_call(ShimHelper::BstrIsAscii, vec![self.expr_of(bytes)?])
+                    }
+                    ByteView::VarSlice { .. } => {
+                        let (base, off, len) =
+                            self.extract_byte_view_var_slice(bv, bytes, prelude)?;
+                        shim_call(ShimHelper::BstrIsAsciiRange, vec![base, off, len])
+                    }
+                    ByteView::ThinPtr { .. } => {
+                        shim_call(ShimHelper::BytesIsAscii, vec![self.expr_of(bytes)?])
+                    }
+                }));
+            }
+        }
+        Ok(Some(shim_call(
+            ShimHelper::BytesIsAscii,
+            vec![self.expr_of(bytes)?],
+        )))
     }
 
     fn lower_str_search_call(
@@ -1958,6 +2934,7 @@ mod tests {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         }
     }

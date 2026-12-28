@@ -17,13 +17,13 @@ use crate::jir::types::{TypeId, TypeTable};
 use super::cost::CostPolicy;
 use super::driver::{CallSiteAbi, InternsResolver, SiteLookup};
 use super::eligibility::{
-    callee_has_call_free_fast_path, callee_has_host_boundary, callee_has_loop,
-    callee_has_only_noop_invokes, callee_invoke_safe, callee_is_closure,
-    callee_is_tiny_for_recursive_caller, callee_is_tiny_sole_mutual_helper,
-    callee_retargets_collide, callee_total_ops, count_direct_sites, count_item_refs,
-    directly_calls_self, has_non_baseline_carrier, has_origin_sensitive_slice_align_cast,
-    is_const_char_arg, is_core_encode_utf8_const_link_name, is_direct_alloc_call,
-    is_host_boundary_op, is_intercepted_native_vec_method_call,
+    callee_has_call_free_fast_path, callee_has_fast_exit_closure_path, callee_has_host_boundary,
+    callee_has_loop, callee_has_only_noop_invokes, callee_invoke_safe, callee_is_closure,
+    callee_is_inline_leaf, callee_is_tiny_for_recursive_caller, callee_is_tiny_sole_mutual_helper,
+    callee_retargets_collide, callee_takes_closure_param, callee_total_ops, count_direct_sites,
+    count_item_refs, directly_calls_self, has_non_baseline_carrier,
+    has_origin_sensitive_slice_align_cast, is_const_char_arg, is_core_encode_utf8_const_link_name,
+    is_direct_alloc_call, is_host_boundary_op, is_intercepted_native_vec_method_call,
     is_intercepted_native_vec_method_site, is_post_repr_dropping_elem_vec_drop_glue,
     is_protected_core_slice_standard_op, is_ta_vec_resize_receiver, is_u16_utf16_str_op_site,
     location_param_fields, unused_caller_location,
@@ -322,7 +322,11 @@ impl SiteCollector<'_> {
             callee,
             has_track_caller: track_caller.is_tracked()
                 || (callee_func.sig.abi.caller_location && unused_caller_location(callee_func)),
-            host_boundary: callee_has_host_boundary(callee_func, callee_interns, speed),
+            host_boundary: callee_has_host_boundary(
+                callee_func,
+                callee_interns,
+                speed || self.config.allow_std_post_repr,
+            ),
         }))
     }
 
@@ -500,9 +504,14 @@ impl SiteCollector<'_> {
         }
         let callee_bytes = self.config.sizes.get(callee).copied().unwrap_or(u64::MAX);
         let direct_sites = cx.direct_site_counts.get(name).copied().unwrap_or(0);
+        let fast_exit_closure = !callee_has_loop(cf)
+            && callee_takes_closure_param(cf, view.base_types())
+            && callee_has_fast_exit_closure_path(cf);
         if (self.config.sole_referrer)(callee, cx.caller) && !self.is_mutual_callee_inlined(callee)
         {
-            let max_sole = if (cx.is_looping(block_id) && !callee_has_loop(cf))
+            let max_sole = if fast_exit_closure {
+                super::SPEED_SOLE_CLOSURE_HELPER_FOOTPRINT
+            } else if (cx.is_looping(block_id) && !callee_has_loop(cf))
                 || cf.sig.abi.inline.wants_inline()
                 || callee_is_closure(cf, view.base_types())
             {
@@ -536,23 +545,31 @@ impl SiteCollector<'_> {
                 .unwrap_or(u64::MAX);
             let max_bytes = if in_loop {
                 super::SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT
+            } else if fast_exit_closure {
+                super::SPEED_FAST_EXIT_CLOSURE_HELPER_FOOTPRINT
             } else {
                 super::SPEED_INTRA_SCC_SMALL_FOOTPRINT
             };
             let max_ops = if in_loop {
                 super::SPEED_INTRA_SCC_LOOP_MAX_OPS
+            } else if fast_exit_closure {
+                super::SPEED_FAST_EXIT_CLOSURE_INTRA_SCC_MAX_OPS
             } else {
                 super::SPEED_INTRA_SCC_SMALL_MAX_OPS
             };
-            let max_caller = if in_loop {
+            let max_caller = if in_loop || fast_exit_closure {
                 super::SPEED_RECURSIVE_LOOP_CALLER_CAP
             } else {
                 super::SPEED_RECURSIVE_CALLER_CAP
             };
+            let small_in_loop_leaf = in_loop
+                && !callee_has_loop(cf)
+                && callee_bytes <= super::SPEED_SMALL_IN_LOOP_LEAF_FOOTPRINT
+                && callee_is_inline_leaf(cf);
             return !callee_has_loop(cf)
                 && callee_bytes <= max_bytes
                 && callee_total_ops(cf) <= max_ops
-                && caller_bytes <= max_caller
+                && (small_in_loop_leaf || caller_bytes <= max_caller)
                 && (caller_bytes, cx.caller.as_str()) > (callee_bytes, callee.as_str());
         }
         let in_loop = cx.is_looping(block_id);
@@ -561,6 +578,8 @@ impl SiteCollector<'_> {
             super::SPEED_FAST_PATH_SCC_LOOP_FOOTPRINT
         } else if in_loop {
             super::SPEED_LOOP_SCC_WRAPPER_FOOTPRINT
+        } else if fast_exit_closure {
+            super::SPEED_FAST_EXIT_CLOSURE_HELPER_FOOTPRINT
         } else if cf.sig.abi.inline.is_always() {
             super::SPEED_INLINE_ALWAYS_FOOTPRINT
         } else if cf.sig.abi.inline.is_hint() {
@@ -641,9 +660,17 @@ impl SiteCollector<'_> {
         let is_origin_sensitive_align_to = origins_omitted
             && (effective_standard == Some(crate::jir::semantic::StandardOperation::SliceAlignTo)
                 || has_origin_sensitive_slice_align_cast(callee_func, callee_interns));
+        let is_protected_core_is_ascii = !callee_func.sig.abi.caller_location
+            && self
+                .config
+                .items
+                .get(&callee_func.item)
+                .is_some_and(|e| e.is_core)
+            && crate::lower::js::call::str_ops::is_core_slice_is_ascii_link_name(callee.as_str());
         is_protected_drop_glue
             || is_pre_repr_map_callee
             || is_origin_sensitive_align_to
+            || is_protected_core_is_ascii
             || self.is_static_protected_standard_callee(
                 callee_func,
                 callee_interns,
@@ -808,7 +835,9 @@ impl SiteCollector<'_> {
             || (caller_caller_location && site_track_caller.is_none());
         let site_is_not_tracked = site_track_caller.is_not_tracked();
 
-        if callee.has_invoke() && !(speed && callee_has_only_noop_invokes(callee)) {
+        if callee.has_invoke()
+            && !((speed || config.allow_std_post_repr) && callee_has_only_noop_invokes(callee))
+        {
             return Some(InlineDecline::ExceptionalControlFlow);
         }
         let expected_params = if callee.sig.abi.caller_location {
@@ -876,7 +905,13 @@ impl SiteCollector<'_> {
                     (!ok).then_some(InlineDecline::TrackCallerUnavailable)
                 }
                 // Host and template lowering may own item-local bindings and observable ordering.
-                _ if !allow_host_boundary && is_host_boundary_op(&op.kind, interns, speed) => {
+                _ if !allow_host_boundary
+                    && is_host_boundary_op(
+                        &op.kind,
+                        interns,
+                        speed || config.allow_std_post_repr,
+                    ) =>
+                {
                     Some(InlineDecline::HostBoundary)
                 }
                 // Do not inline bodies that call the raw global allocator directly: splicing a

@@ -2746,3 +2746,192 @@ fn fuses_hoisted_slot_aliases_across_sibling_escape_and_folds_slice_offset_terna
         "unknown param `$o` (could be string field key) must fail closed:\n{without_slice_js}"
     );
 }
+
+#[test]
+fn dead_const_empty_slice_calls_are_stripped_and_non_empty_or_invalid_align_preserved() {
+    let local_names: HashSet<String> = ["f".to_owned(), "p".to_owned(), "x".to_owned()]
+        .into_iter()
+        .collect();
+    let rt_call = |name: &str, args: Vec<Expr>| {
+        Expr::Call(
+            Box::new(jsast::member(jsast::id("__rt"), name)),
+            args.into_iter().map(ArgOrElem::Value).collect(),
+        )
+    };
+    let mut body = vec![
+        // Dead constant empty dangling slices (2-arg sfp, 2-arg slice_from_parts, 3-arg byte=1) -> stripped!
+        Stmt::ExprStmt(rt_call("sfp", vec![jsast::num(4.0), jsast::num(0.0)])),
+        Stmt::ExprStmt(rt_call(
+            "slice_from_parts",
+            vec![jsast::num(8.0), jsast::num(0.0)],
+        )),
+        Stmt::ExprStmt(rt_call(
+            "slice_from_parts",
+            vec![jsast::num(1.0), jsast::num(0.0), jsast::num(1.0)],
+        )),
+        // Pure dead sfp inside Seq -> stripped, leaving f()!
+        Stmt::ExprStmt(Expr::Seq(vec![
+            rt_call("sfp", vec![jsast::num(4.0), jsast::num(0.0)]),
+            jsast::call(jsast::id("f"), vec![]),
+        ])),
+        // Negative (fail closed): non-zero length, dynamic pointer, out-of-range alignment (>= 4096), negative alignment!
+        Stmt::ExprStmt(rt_call("sfp", vec![jsast::num(4.0), jsast::num(1.0)])),
+        Stmt::ExprStmt(rt_call("sfp", vec![jsast::id("p"), jsast::num(0.0)])),
+        Stmt::ExprStmt(rt_call(
+            "slice_from_parts",
+            vec![jsast::num(4096.0), jsast::num(0.0)],
+        )),
+        Stmt::ExprStmt(rt_call(
+            "slice_from_parts",
+            vec![jsast::num(-4.0), jsast::num(0.0)],
+        )),
+    ];
+    assert!(super::drop_dead_pure_expr_stmts(&mut body, &local_names));
+    let rendered = jsast::stmt_to_string(&Stmt::Block(body));
+    assert!(
+        !rendered.contains("__rt.sfp(4, 0)")
+            && !rendered.contains("__rt.slice_from_parts(8, 0)")
+            && !rendered.contains("__rt.slice_from_parts(1, 0, 1)")
+            && rendered.contains("f();"),
+        "dead constant empty slice calls must be stripped while preserving f():\n{rendered}"
+    );
+    assert!(
+        rendered.contains("__rt.sfp(4, 1)")
+            && rendered.contains("__rt.sfp(p, 0)")
+            && rendered.contains("__rt.slice_from_parts(4096, 0)")
+            && rendered.contains("__rt.slice_from_parts(-4, 0)"),
+        "non-empty, dynamic-ptr, or out-of-range-align slice calls MUST fail closed:\n{rendered}"
+    );
+}
+
+#[test]
+fn non_escaping_str_slice_elides_and_folds_linear_char_code_scan_to_index_of() {
+    // Positive: `b = b0 >>> 0; if (b > Q.length) return -1; S = (Q.length - b) | 0; ab = Q.slice(b, (b + S) | 0);`
+    // followed by linear `n = 0; for (;;) { if (n === S) { r = -1; break; } if (ab.charCodeAt(n) === p) { r = n; break; } n = (n + 1) | 0; }`
+    // MUST eliminate `Q.slice(...)` AND fold the scan into `Q.indexOf(String.fromCharCode(p), b)`!
+    let mut fn_pos = Stmt::FunctionDecl {
+        name: "find_u16".to_owned(),
+        params: vec!["Q".to_owned(), "b0".to_owned(), "p".to_owned()],
+        body: vec![
+            Stmt::Lets(vec![
+                (
+                    "b".to_owned(),
+                    Some(jsast::binary(BinOp::UShr, jsast::id("b0"), jsast::num(0.0))),
+                ),
+                ("S".to_owned(), None),
+                ("ab".to_owned(), None),
+                ("n".to_owned(), None),
+                ("r".to_owned(), None),
+            ]),
+            jsast::if_(
+                jsast::binary(
+                    BinOp::Gt,
+                    jsast::id("b"),
+                    jsast::member(jsast::id("Q"), "length"),
+                ),
+                vec![Stmt::Return(Some(jsast::num(-1.0)))],
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("S"),
+                jsast::binary(
+                    BinOp::BitOr,
+                    jsast::binary(
+                        BinOp::Sub,
+                        jsast::member(jsast::id("Q"), "length"),
+                        jsast::id("b"),
+                    ),
+                    jsast::num(0.0),
+                ),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("ab"),
+                jsast::method_call(
+                    jsast::id("Q"),
+                    "slice",
+                    vec![
+                        jsast::id("b"),
+                        jsast::binary(
+                            BinOp::BitOr,
+                            jsast::binary(BinOp::Add, jsast::id("b"), jsast::id("S")),
+                            jsast::num(0.0),
+                        ),
+                    ],
+                ),
+            ),
+            jsast::assign_stmt(AssignTarget::ident("n"), jsast::num(0.0)),
+            Stmt::LoopForever(vec![
+                jsast::if_(
+                    jsast::binary(BinOp::StrictEq, jsast::id("n"), jsast::id("S")),
+                    vec![
+                        jsast::assign_stmt(AssignTarget::ident("r"), jsast::num(-1.0)),
+                        Stmt::Break(None),
+                    ],
+                ),
+                jsast::if_(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::method_call(jsast::id("ab"), "charCodeAt", vec![jsast::id("n")]),
+                        jsast::id("p"),
+                    ),
+                    vec![
+                        jsast::assign_stmt(AssignTarget::ident("r"), jsast::id("n")),
+                        Stmt::Break(None),
+                    ],
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("n"),
+                    jsast::binary(
+                        BinOp::BitOr,
+                        jsast::binary(BinOp::Add, jsast::id("n"), jsast::num(1.0)),
+                        jsast::num(0.0),
+                    ),
+                ),
+            ]),
+            Stmt::Return(Some(jsast::id("r"))),
+        ],
+    };
+    let empty_slices = HashSet::new();
+    super::super::run_speed_post_opts_with_mode(
+        &mut fn_pos,
+        super::super::PostOptMode::SpeedFirst,
+        &empty_slices,
+        None,
+    );
+    let pos_js = jsast::stmt_to_string(&fn_pos);
+    assert!(
+        !pos_js.contains(".slice(")
+            && !pos_js.contains("charCodeAt")
+            && pos_js.contains(".indexOf(String.fromCharCode(p)"),
+        "non-escaping suffix .slice + linear charCodeAt scan must elide .slice and fold to indexOf:\n{pos_js}"
+    );
+
+    // Negative (fail closed): escaping `ab` returned from function MUST preserve `Q.slice(...)`.
+    let mut fn_neg = Stmt::FunctionDecl {
+        name: "escape_slice".to_owned(),
+        params: vec!["Q".to_owned()],
+        body: vec![
+            Stmt::Let("ab".to_owned(), None),
+            jsast::assign_stmt(
+                AssignTarget::ident("ab"),
+                jsast::method_call(jsast::id("Q"), "slice", vec![jsast::num(1.0)]),
+            ),
+            Stmt::ExprStmt(jsast::method_call(
+                jsast::id("ab"),
+                "charCodeAt",
+                vec![jsast::num(0.0)],
+            )),
+            Stmt::Return(Some(jsast::id("ab"))),
+        ],
+    };
+    super::super::run_speed_post_opts_with_mode(
+        &mut fn_neg,
+        super::super::PostOptMode::SpeedFirst,
+        &empty_slices,
+        None,
+    );
+    let neg_js = jsast::stmt_to_string(&fn_neg);
+    assert!(
+        neg_js.contains("Q.slice(1)"),
+        "escaping string slice MUST fail closed:\n{neg_js}"
+    );
+}

@@ -12,14 +12,14 @@ use mires_object::jir::semantic::{
     StaticStep, Terminator, TypeId, Unwind,
 };
 use mires_object::jir::types::{
-    AdtKind, BoundaryKind, FieldKey, IntWidth, IteratorIdentity, PinnedBoundary, TypeDescriptor,
-    TypeKind, TypeTable, WireEnumRepr,
+    AdtKind, AllocatorIdentity, BoundaryKind, FieldKey, IntWidth, IteratorIdentity, NominalAbi,
+    PinnedBoundary, PointerForm, TypeDescriptor, TypeKind, TypeTable, WireEnumRepr,
 };
 use mires_object::object::ItemKind;
 
 use crate::analysis::type_escape::{
     child_escape_flags, descriptor_escape_flags, for_each_child_type, is_js_boundary_item,
-    lookup_desc, peel_global, ChildTypeMode, TypeEscapeAudit, TypeEscapeFlags,
+    lookup_desc, peel_global, ChildTypeMode, TypeCycleGuard, TypeEscapeAudit, TypeEscapeFlags,
 };
 use crate::item::{JsName, LinkItem};
 use crate::opt::pass_config::PassConfig;
@@ -179,6 +179,66 @@ pub(super) fn collect_interns_map_entry_options(
             out.insert((val_ty, field.ty));
         }
     }
+}
+
+/// Returns the inner payload `TypeId` when `host_payload` is a valid `#[js(nullable)]` extern
+/// descriptor (`ReturnKind::Nullable`) whose destination peels to a standard 2-variant
+/// `Option<T>` (`BoundaryKind::Option` with `"Some"` and `"None"` variants).
+///
+/// `lower::js::host::nullable_with_guarantee` constructs the outer `Option<T>` through
+/// `value::enum_value` (which supports `NullNiche`, `ZeroNicheU32`, and `Tag`) and only passes
+/// the inner payload `T` through `boundary_value_with_guarantee`. Therefore the outer `Option<T>`
+/// only needs `EXPORTED` (allowing `NullNiche`/`ZeroNicheU32` when `T` is eligible) while `T`
+/// itself receives the full `HOST_BOUNDARY` closure. Any non-`Nullable` descriptor, malformed
+/// descriptor, or non-`Option` destination returns `None` so callers fail closed to
+/// `HOST_BOUNDARY`.
+pub(super) fn nullable_extern_option_inner(
+    host_payload: Option<&HostPayload>,
+    dest_ty: TypeId,
+    local: &TypeTable,
+    global_types: &BTreeMap<TypeId, TypeDescriptor>,
+    interns: &Interns,
+) -> Option<TypeId> {
+    let Some(HostPayload::Extern(bytes_id)) = host_payload else {
+        return None;
+    };
+    let raw = interns.bytes(*bytes_id)?;
+    let text = std::str::from_utf8(raw).ok()?;
+    let desc = crate::descriptor::Descriptor::decode(text).ok()?;
+    if desc.return_kind() != crate::descriptor::ReturnKind::Nullable {
+        return None;
+    }
+    let mut peeled = dest_ty;
+    let mut guard = TypeCycleGuard::default();
+    while guard.insert(peeled) {
+        let td = lookup_desc(peeled, local, global_types)?;
+        if let Some(inner) = td.js.transparent {
+            peeled = inner.ty;
+        } else {
+            break;
+        }
+    }
+    let td = lookup_desc(peeled, local, global_types)?;
+    if td.boundary_kind() != BoundaryKind::Option {
+        return None;
+    }
+    let TypeKind::Adt {
+        args,
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &td.kind
+    else {
+        return None;
+    };
+    if variants.len() != 2 {
+        return None;
+    }
+    let has_some = variants.iter().any(|v| interns.str(v.name) == Some("Some"));
+    let has_none = variants.iter().any(|v| interns.str(v.name) == Some("None"));
+    if !has_some || !has_none {
+        return None;
+    }
+    args.first().copied()
 }
 
 /// Bitmask summarizing single-payload `"_0"` JS key shape for a 2-variant
@@ -343,6 +403,448 @@ pub(super) fn is_host_opaque_boundary(desc: &TypeDescriptor) -> bool {
         || (desc.boundary_kind() == BoundaryKind::Opaque
             && desc.boundary() == PinnedBoundary::Host
             && desc.js.transparent.is_some())
+}
+
+/// Whether `item` is a non-exported, compiler-lowered JS codec/marshal body
+/// (`#[derive(ToJs, FromJs)]` or `mires.export.{tojs,fromjs}.v1`) whose entire JS body is
+/// synthesized directly by `export_boundary` from the active `TypeTable`.
+///
+/// Such items always convert `BoundaryKind::Option` via `option_rust_to_js` / `option_js_to_rust`
+/// (`enum_variant_test` / `value::enum_value`), so seeding `EXPORTED` without `HOST_BOUNDARY`
+/// keeps containing structs/newtypes/other enums pinned while letting internal `Option<T>` still
+/// specialize to `NullNiche` / `ZeroNicheU32`.
+#[inline]
+pub(super) fn is_compiler_codec_only_item(
+    item: &LinkItem,
+    body: &Body,
+    item_is_offered: bool,
+) -> bool {
+    item_is_offered
+        && !item.linkage.is_exported()
+        && item.kind != ItemKind::Import
+        && item.dts.is_none()
+        && matches!(
+            body.semantic(),
+            Some(
+                BodySemantic::JsCodecToJs
+                    | BodySemantic::JsCodecFromJs
+                    | BodySemantic::JsMarshalToJs
+                    | BodySemantic::JsMarshalFromJs
+            )
+        )
+}
+
+/// Whether `item` is an offered `#[js_export]` / `#[js_export(unchecked)]` function whose JS
+/// boundary facade is synthesized by `link::facades` via `export_boundary`.
+///
+/// Matches the exact eligibility predicate in `link/facades.rs`: every argument and return
+/// subtree that `export_boundary` actively marshals converts `BoundaryKind::Option` against the
+/// active `TypeTable` (including `NullNiche` / `ZeroNicheU32`), so those subtrees only need
+/// `EXPORTED` (not `HOST_BOUNDARY`). Any unmarshaled subtree (such as `&Option<T>`, `&mut T`,
+/// raw pointers, incoming `StdHashMap`, `BTreeMap`, `JsCallback`, `Union`, `#[repr(C)]`, etc.)
+/// still receives `HOST_BOUNDARY` via [`collect_unmarshaled_js_export_roots`], and the function's
+/// MIR body is still scanned normally.
+#[inline]
+pub(super) fn is_marshaled_js_export_item(
+    item: &LinkItem,
+    body: &Body,
+    item_is_offered: bool,
+) -> bool {
+    let Some(fn_body) = body.as_fn() else {
+        return false;
+    };
+    let sig = &fn_body.signature;
+    let expected_params = sig.arguments.len() + usize::from(sig.abi.caller_location);
+    item_is_offered
+        && item.linkage.is_exported()
+        && item.kind != ItemKind::Import
+        && fn_body.semantic.is_js_export()
+        && sig.abi.spread.is_none()
+        && usize::from(sig.abi.parameters) == expected_params
+}
+
+/// Whether `item` is a non-exported, compiler-lowered `BodySemantic::JsExportOut` async return
+/// helper whose entire JS body is synthesized by `lower_export_out_body` (`export_boundary`
+/// `RustToJs` on its single argument).
+#[inline]
+pub(super) fn is_marshaled_js_export_out_item(
+    item: &LinkItem,
+    body: &Body,
+    item_is_offered: bool,
+) -> bool {
+    let Some(fn_body) = body.as_fn() else {
+        return false;
+    };
+    let sig = &fn_body.signature;
+    item_is_offered
+        && !item.linkage.is_exported()
+        && item.kind != ItemKind::Import
+        && item.dts.is_none()
+        && fn_body.semantic == BodySemantic::JsExportOut
+        && sig.abi.spread.is_none()
+        && sig.arguments.len() == 1
+}
+
+fn is_boundary_string_key_ty(local: &TypeTable, ty: TypeId) -> bool {
+    let Some(desc) = local.get(ty) else {
+        return false;
+    };
+    if desc.boundary_kind() == BoundaryKind::String {
+        return true;
+    }
+    let peeled = local.peeled(ty);
+    match local.get(peeled).map(|d| &d.kind) {
+        Some(TypeKind::Str) => true,
+        Some(TypeKind::Reference {
+            pointee,
+            mutable: false,
+        }) => {
+            local.pointer_form(peeled) == Some(PointerForm::Str)
+                || local
+                    .get(local.peeled(*pointee))
+                    .is_some_and(|d| d.kind == TypeKind::Str)
+        }
+        _ => false,
+    }
+}
+
+/// True when `&pointee` is guaranteed to remain `PointerForm::Thin` even after `enum_repr`
+/// specialization so `export_boundary::classify::canonical_key_for` always peels it.
+fn thin_ref_pointee_stays_indirect(local: &TypeTable, pointee: TypeId) -> bool {
+    let peeled = local.peeled(pointee);
+    let Some(desc) = local.get(peeled) else {
+        return false;
+    };
+    if !desc.js.is_indirect || desc.js.transparent.is_some() || desc.abi() == NominalAbi::C {
+        return false;
+    }
+    if matches!(
+        desc.boundary_kind(),
+        BoundaryKind::String
+            | BoundaryKind::Vec
+            | BoundaryKind::HostHashMap
+            | BoundaryKind::HostHashSet
+            | BoundaryKind::StdHashMap
+            | BoundaryKind::StdHashSet
+    ) {
+        return true;
+    }
+    match &desc.kind {
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => fields.iter().filter(|f| !local.is_zst(f.ty)).count() >= 2,
+        TypeKind::Tuple(elems) => elems.iter().filter(|&&e| !local.is_zst(e)).count() >= 2,
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Str
+        | TypeKind::Never
+        | TypeKind::Array { .. }
+        | TypeKind::Slice(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::Adt { .. }
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => false,
+    }
+}
+
+/// Walks a `#[js_export]` signature type in direction `rust_to_js` and collects every subtree root
+/// that `export_boundary` leaves as `MarshalPlan::Identity` (or cannot guarantee to convert
+/// recursively), so callers can fail closed by seeding `HOST_BOUNDARY` on those subtrees.
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive TypeKind and ADT boundary classification mirroring export_boundary::plan_type"
+)]
+pub(super) fn collect_unmarshaled_boundary_roots(
+    root_ty: TypeId,
+    rust_to_js: bool,
+    local: &TypeTable,
+    out: &mut Vec<TypeId>,
+) {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root_ty];
+    while let Some(ty) = stack.pop() {
+        if !visited.insert(ty) {
+            continue;
+        }
+        let Some(desc) = local.get(ty) else {
+            out.push(ty);
+            continue;
+        };
+        if desc.layout.is_zst() {
+            continue;
+        }
+        if is_host_opaque_boundary(desc) {
+            continue;
+        }
+        if desc.js.crosses_transparent_union || desc.abi() == NominalAbi::C {
+            out.push(ty);
+            continue;
+        }
+        match desc.boundary_kind() {
+            BoundaryKind::Option => {
+                if let TypeKind::Adt {
+                    kind: AdtKind::Enum { variants, .. },
+                    ..
+                } = &desc.kind
+                {
+                    if variants.len() == 2 {
+                        let mut unit_count = 0usize;
+                        let mut payload_ty = None;
+                        for v in variants {
+                            let mut non_zst = v.fields.iter().filter(|f| !local.is_zst(f.ty));
+                            match (non_zst.next(), non_zst.next()) {
+                                (None, _) => unit_count += 1,
+                                (Some(only), None) => payload_ty = Some(only.ty),
+                                _ => {}
+                            }
+                        }
+                        if unit_count == 1 {
+                            if let Some(p) = payload_ty {
+                                stack.push(p);
+                                continue;
+                            }
+                        }
+                    }
+                }
+                out.push(ty);
+                continue;
+            }
+            BoundaryKind::Vec => {
+                if desc.allocator() == AllocatorIdentity::Global {
+                    if let TypeKind::Adt { args, .. } = &desc.kind {
+                        if let Some(&elem) = args.first() {
+                            stack.push(elem);
+                            continue;
+                        }
+                    }
+                }
+                out.push(ty);
+                continue;
+            }
+            BoundaryKind::Box => {
+                if desc.allocator() == AllocatorIdentity::Global {
+                    if let TypeKind::Adt { args, .. } = &desc.kind {
+                        if let Some(&inner) = args.first() {
+                            let inner_peeled = local.peeled(inner);
+                            if let Some(inner_desc) = local.get(inner_peeled) {
+                                match &inner_desc.kind {
+                                    TypeKind::Str => continue,
+                                    TypeKind::Slice(elem) => {
+                                        stack.push(*elem);
+                                        continue;
+                                    }
+                                    TypeKind::Bool
+                                    | TypeKind::Char
+                                    | TypeKind::Integer { .. }
+                                    | TypeKind::Float(_)
+                                    | TypeKind::Never
+                                    | TypeKind::Tuple(_)
+                                    | TypeKind::Array { .. }
+                                    | TypeKind::Reference { .. }
+                                    | TypeKind::RawPointer { .. }
+                                    | TypeKind::Adt { .. }
+                                    | TypeKind::Pattern(_)
+                                    | TypeKind::Opaque
+                                    | TypeKind::FnDef { .. }
+                                    | TypeKind::FnPtr { .. }
+                                    | TypeKind::Dynamic { .. }
+                                    | TypeKind::Closure { .. }
+                                    | TypeKind::Coroutine(_)
+                                    | TypeKind::CoroutineClosure { .. }
+                                    | TypeKind::Foreign(_) => {
+                                        if inner_desc.layout.is_sized() {
+                                            stack.push(inner);
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                out.push(ty);
+                continue;
+            }
+            BoundaryKind::String
+            | BoundaryKind::JsString
+            | BoundaryKind::JsObject
+            | BoundaryKind::JsArray
+            | BoundaryKind::JsUint8Array => continue,
+            BoundaryKind::HostHashMap
+            | BoundaryKind::JsMapEntries
+            | BoundaryKind::JsBTreeMapEntries => {
+                if let TypeKind::Adt { args, .. } = &desc.kind {
+                    if args.len() >= 2 && is_boundary_string_key_ty(local, args[0]) {
+                        stack.push(args[1]);
+                        continue;
+                    }
+                }
+                out.push(ty);
+                continue;
+            }
+            BoundaryKind::HostHashSet
+            | BoundaryKind::JsSetEntries
+            | BoundaryKind::JsBTreeSetEntries => {
+                if let TypeKind::Adt { args, .. } = &desc.kind {
+                    if args
+                        .first()
+                        .is_some_and(|&k| is_boundary_string_key_ty(local, k))
+                    {
+                        continue;
+                    }
+                }
+                out.push(ty);
+                continue;
+            }
+            BoundaryKind::StdHashMap => {
+                if rust_to_js {
+                    if let TypeKind::Adt { args, .. } = &desc.kind {
+                        if args.len() >= 2 && is_boundary_string_key_ty(local, args[0]) {
+                            stack.push(args[1]);
+                            continue;
+                        }
+                    }
+                }
+                out.push(ty);
+                continue;
+            }
+            BoundaryKind::StdHashSet => {
+                if rust_to_js {
+                    if let TypeKind::Adt { args, .. } = &desc.kind {
+                        if args
+                            .first()
+                            .is_some_and(|&k| is_boundary_string_key_ty(local, k))
+                        {
+                            continue;
+                        }
+                    }
+                }
+                out.push(ty);
+                continue;
+            }
+            BoundaryKind::BTreeMap
+            | BoundaryKind::BTreeSet
+            | BoundaryKind::HostAny
+            | BoundaryKind::Promise
+            | BoundaryKind::TypedPromise
+            | BoundaryKind::JsFn
+            | BoundaryKind::DisposableCallback
+            | BoundaryKind::JsCallback
+            | BoundaryKind::Opaque
+            | BoundaryKind::HostBox => {
+                out.push(ty);
+                continue;
+            }
+            BoundaryKind::None | BoundaryKind::Result => {}
+        }
+        if desc.boundary() == PinnedBoundary::Host {
+            out.push(ty);
+            continue;
+        }
+        if let TypeKind::Pattern(inner) = desc.kind {
+            stack.push(inner);
+            continue;
+        }
+        if let Some(tr) = desc.js.transparent {
+            stack.push(tr.ty);
+            continue;
+        }
+        match &desc.kind {
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Never
+            | TypeKind::Str => {}
+            TypeKind::Reference {
+                pointee,
+                mutable: false,
+            } => match local.pointer_form(ty) {
+                Some(PointerForm::Str) => {}
+                Some(PointerForm::FatSlice) => {
+                    if let Some(TypeKind::Slice(elem)) =
+                        local.get(local.peeled(*pointee)).map(|d| &d.kind)
+                    {
+                        stack.push(*elem);
+                    } else {
+                        out.push(ty);
+                    }
+                }
+                Some(PointerForm::Thin) if thin_ref_pointee_stays_indirect(local, *pointee) => {
+                    stack.push(*pointee);
+                }
+                _ => out.push(ty),
+            },
+            TypeKind::Tuple(elems) => {
+                for &elem in elems {
+                    stack.push(elem);
+                }
+            }
+            TypeKind::Array { element, .. } => stack.push(*element),
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => {
+                for field in fields {
+                    stack.push(field.ty);
+                }
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } => {
+                if matches!(desc.js.enum_repr(), Some(WireEnumRepr::State) | None) {
+                    out.push(ty);
+                } else {
+                    for v in variants {
+                        for field in &v.fields {
+                            stack.push(field.ty);
+                        }
+                    }
+                }
+            }
+            TypeKind::Reference { mutable: true, .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Coroutine { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Foreign(_)
+            | TypeKind::Opaque
+            | TypeKind::Pattern(_)
+            | TypeKind::Adt {
+                kind: AdtKind::Union { .. } | AdtKind::Opaque,
+                ..
+            } => out.push(ty),
+        }
+    }
+}
+
+/// Collects all unmarshaled signature subtree roots for a marshaled `#[js_export]` function.
+pub(super) fn collect_unmarshaled_js_export_roots(
+    fn_body: &FnBody,
+    local: &TypeTable,
+) -> Vec<TypeId> {
+    let mut out = Vec::new();
+    for &arg in &fn_body.signature.arguments {
+        collect_unmarshaled_boundary_roots(arg, false, local, &mut out);
+    }
+    collect_unmarshaled_boundary_roots(fn_body.signature.result, true, local, &mut out);
+    out
 }
 
 /// Propagates `seeds` transitively across `global_types` AND `fn_sig_edges`, populating both
@@ -873,7 +1375,34 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
 
         // 2. Exported / imported / DTS-bearing / async export-out items cross the JS boundary.
         let item_is_offered = self.ctx.offered_set.contains(item.name.as_str());
-        if is_js_boundary_item(item) {
+        if is_compiler_codec_only_item(item, body, item_is_offered) {
+            self.seed_signature_closure(body, TypeEscapeFlags::EXPORTED, interns);
+            return;
+        }
+        if is_marshaled_js_export_out_item(item, body, item_is_offered) {
+            self.seed_signature_closure(body, TypeEscapeFlags::EXPORTED, interns);
+            if let Some(fn_body) = body.as_fn() {
+                let mut unmarshaled = Vec::new();
+                collect_unmarshaled_boundary_roots(
+                    fn_body.signature.arguments[0],
+                    true,
+                    local,
+                    &mut unmarshaled,
+                );
+                for ty in unmarshaled {
+                    self.out.seed_closure(ty, TypeEscapeFlags::HOST_BOUNDARY);
+                }
+            }
+            return;
+        }
+        if is_marshaled_js_export_item(item, body, item_is_offered) {
+            self.seed_signature_closure(body, TypeEscapeFlags::EXPORTED, interns);
+            if let Some(fn_body) = body.as_fn() {
+                for ty in collect_unmarshaled_js_export_roots(fn_body, local) {
+                    self.out.seed_closure(ty, TypeEscapeFlags::HOST_BOUNDARY);
+                }
+            }
+        } else if is_js_boundary_item(item) {
             self.walk_signature_exported(body, interns);
         } else if !item_is_offered {
             self.walk_signature_excluded(body, interns);
@@ -1364,7 +1893,26 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
             for arg in &call.arguments {
                 self.walk_both(arg.ty, interns);
             }
-            self.walk_both(call.destination.ty, interns);
+            if item_is_offered {
+                if let Some(inner) = nullable_extern_option_inner(
+                    host_payload,
+                    call.destination.ty,
+                    local,
+                    self.ctx.global_types,
+                    interns,
+                ) {
+                    self.record_sig_edges(interns);
+                    self.out
+                        .mark_direct(call.destination.ty, TypeEscapeFlags::EXPORTED);
+                    let peeled = peel_global(call.destination.ty, self.ctx.global_types);
+                    self.out.mark_direct(peeled, TypeEscapeFlags::EXPORTED);
+                    self.walk_both(inner, interns);
+                } else {
+                    self.walk_both(call.destination.ty, interns);
+                }
+            } else {
+                self.walk_both(call.destination.ty, interns);
+            }
             if let Some(host) = host_payload {
                 for (_, helper) in host.helpers() {
                     if let Some(&helper_name) = self.ctx.items_by_id.get(&helper.item) {

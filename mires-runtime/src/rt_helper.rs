@@ -605,6 +605,25 @@ define_runtime_registry! {
         T1Reserve => ("t1_reserve", READ_WRITE_ALLOC_THROW, true, arity!(4)),
         T1Clone => ("t1_clone", READ_WRITE_ALLOC_THROW, true, arity!(3..=4)),
         T1NextSlot => ("t1_next_slot", READ, true, arity!(2)),
+        BtNew => ("bt_new", ALLOC, true, arity!(0..=1)),
+        BtHas => ("bt_has", READ_THROW, true, arity!(3)),
+        BtFind => ("bt_find", READ_WRITE_THROW, true, arity!(3)),
+        BtGet => ("bt_get", READ_THROW, true, arity!(3)),
+        BtSet => ("bt_set", READ_WRITE_ALLOC_THROW, true, arity!(4..=5)),
+        BtDel => ("bt_del", READ_WRITE_ALLOC_THROW, true, arity!(3)),
+        BtFirst => ("bt_first", READ_WRITE, true, arity!(1)),
+        BtLast => ("bt_last", READ_WRITE, true, arity!(1)),
+        BtPopFirst => ("bt_pop_first", READ_WRITE_ALLOC, true, arity!(1)),
+        BtPopLast => ("bt_pop_last", READ_WRITE_ALLOC, true, arity!(1)),
+        BtIter => ("bt_iter", READ_ALLOC, true, arity!(1)),
+        BtRange => ("bt_range", READ_ALLOC_THROW.union(DIVERGE), true, arity!(6)),
+        BtNext => ("bt_next", READ_WRITE, true, arity!(1)),
+        BtNextBack => ("bt_next_back", READ_WRITE, true, arity!(1)),
+        BtIterClone => ("bt_iter_clone", READ_ALLOC, true, arity!(1)),
+        BtIterEmpty => ("bt_iter_empty", ALLOC, true, arity!(0)),
+        BtIterDrop => ("bt_iter_drop", READ_WRITE_THROW.union(DIVERGE), true, arity!(1..=3)),
+        BtClone => ("bt_clone", READ_WRITE_ALLOC_THROW, true, arity!(1..=3)),
+        BtClear => ("bt_clear", READ_WRITE_ALLOC_THROW.union(DIVERGE), true, arity!(1..=3)),
         BstrBoundary => ("bstr_boundary", READ, false, arity!(2)),
         BstrGet => ("bstr_get", READ_ALLOC, true, arity!(3)),
         BstrGetFrom => ("bstr_get_from", READ_ALLOC, true, arity!(2)),
@@ -761,6 +780,7 @@ define_runtime_registry! {
         HostTask => ("host_task", ALLOC_THROW, false, arity!(1)),
         Settled => ("settled", WRITE_ALLOC_THROW, false, arity!(2)),
         CbFn => ("cb_fn", WRITE_ALLOC_THROW, false, arity!(1..=2)),
+        CbReplace => ("cb_replace", READ_WRITE_ALLOC_THROW, false, arity!(2)),
         CbMut => ("cb_mut", ALLOC_THROW, false, arity!(1)),
         CbOnce => ("cb_once", ALLOC_THROW, false, arity!(1..=2)),
         CbDisposable => ("cb_disposable", ALLOC_THROW, false, arity!(1..=2)),
@@ -785,6 +805,8 @@ define_runtime_registry! {
         PtrBitop => ("ptr_bitop", READ_WRITE_ALLOC, true, arity!(4)),
         RcStrFromRaw => ("rc_str_from_raw", READ_ALLOC_DIVERGE, true, arity!(1)),
         RcStrToRaw => ("rc_str_to_raw", READ_ALLOC_DIVERGE, true, arity!(1)),
+        RcRawMap => ("rc_raw_map", ALLOC, true, arity!(0)),
+        RcDeadCell => ("rc_dead_cell", ALLOC, true, arity!(0)),
         W2Alloc => ("w2_alloc", WRITE_ALLOC_DIVERGE, true, arity!(2)),
         W2AllocZeroed => ("w2_alloc_zeroed", WRITE_ALLOC_DIVERGE, true, arity!(2)),
         W2Static => ("w2_static", READ_WRITE_ALLOC_DIVERGE, true, arity!(2)),
@@ -858,6 +880,7 @@ define_runtime_registry! {
         Boxes => ("_boxes", READ, false, arity!(none)),
         BsubOf => ("_bsub_of", READ_WRITE, false, arity!(none)),
         BsubProp => ("_bsub_prop", READ_WRITE, false, arity!(none)),
+        BtRes => ("_bt_r", READ_WRITE, true, arity!(none)),
         Bv => ("_bv", READ_WRITE, false, arity!(none)),
         BvEnable => ("_bv_enable", READ_WRITE_ALLOC, false, arity!(none)),
         ChunkViewOf => ("_chunk_view_of", READ_WRITE, false, arity!(none)),
@@ -921,6 +944,513 @@ define_runtime_registry! {
         MathExpm1 => ("__mires_math_expm1", "expm1", 1..=1),
         MathLog1p => ("__mires_math_log1p", "log1p", 1..=1),
         MathHypot => ("__mires_math_hypot", "hypot", 2..=2),
+    }
+}
+
+impl ShimHelper {
+    /// Returns `true` iff calling `__rt.<name>(...)` is guaranteed never to invoke arbitrary
+    /// user Rust/JS callbacks or mutate compiler scratch globals (`$r1..$rN`, `$__mires_i64_*`)
+    /// when returning normally.
+    ///
+    /// Exhaustively matches every [`ShimHelper`] variant (no wildcard) so adding a new runtime
+    /// helper forces an explicit soundness classification. Fails closed (`false`) on all
+    /// non-callable tables/hooks, diverging aborts (handled separately by `is_diverging_call`),
+    /// callback/closure-invoking helpers, and host/boundary helpers.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive match over all ShimHelper variants without a wildcard arm"
+    )]
+    #[must_use]
+    pub const fn is_scratch_safe_leaf(self) -> bool {
+        match self {
+            // Core allocator & abort/unwind metadata helpers (zero callbacks).
+            Self::Alloc
+            | Self::AllocRawU8
+            | Self::AllocRawU8Zeroed
+            | Self::Dealloc
+            | Self::Realloc
+            | Self::AllocZeroed
+            | Self::AbortError
+            | Self::IsAbort
+            | Self::IsPanic
+            | Self::UnwindEnter
+            | Self::UnwindExit
+            | Self::JsUnwindDepth
+            | Self::JsSetUnwindDepth
+            // Memory, byte-buffer, float libm, slot-write, and array-repeat leaf helpers.
+            // (`Copy`, `CopyNonoverlapping`, and `WriteBytes` only accept compiler-generated
+            // pure JS clone/zero closures that never touch `$rK` or `$__mires_i64_*`.)
+            | Self::Copy
+            | Self::CopyNonoverlapping
+            | Self::WriteBytes
+            | Self::CompareBytes
+            | Self::Scalbn
+            | Self::Scalbnf
+            | Self::Ilogb
+            | Self::Ilogbf
+            | Self::Strlen
+            | Self::Overwrite
+            | Self::Put
+            | Self::PutTracked
+            | Self::TrackElem
+            | Self::TrackField
+            | Self::Box
+            | Self::ArrRepeat
+            // Zero-callback pointer, slot, view, projection, POD, and address leaf helpers.
+            | Self::Prefix
+            | Self::Unproject
+            | Self::NotePrefix
+            | Self::FieldPtr
+            | Self::UnprojectField
+            | Self::PodWindowSlot
+            | Self::PodEnumPayload
+            | Self::PodFieldUnwrap
+            | Self::PodFieldByte
+            | Self::PodInitRef
+            | Self::PodInitSlot
+            | Self::PodByteView
+            | Self::PodUnbyteView
+            | Self::PodByteArrayView
+            | Self::PodByteArraySlice
+            | Self::PodByteArrayRef
+            | Self::PodUnbyteRef
+            | Self::PodElemView
+            | Self::PodUnelemView
+            | Self::PodElemArrayView
+            | Self::PodElemArraySlice
+            | Self::PodElemArrayRef
+            | Self::PodUnelemRef
+            | Self::UnionField
+            | Self::Erase
+            | Self::EraseIndirect
+            | Self::EraseArray
+            | Self::Unref
+            | Self::UnscalePodScalar
+            | Self::DynFromRaw
+            | Self::ScaleScalar
+            | Self::ByteSign
+            | Self::ReadByte
+            | Self::WriteByte
+            | Self::ReadByteAt
+            | Self::WriteByteAt
+            | Self::Offset
+            | Self::OffsetFrom
+            | Self::PtrEq
+            | Self::SlicePtrEq
+            | Self::FatPtrEq
+            | Self::PtrCmp
+            | Self::SlicePtrCmp
+            | Self::FatPtrCmp
+            | Self::Addr
+            | Self::AddrDiff
+            | Self::PtrAlignMask
+            | Self::ResolveAddr
+            | Self::ResolveFnAddr
+            | Self::PtrIsNull
+            | Self::SliceFromParts
+            | Self::Sfp
+            | Self::ChunkSlice
+            | Self::Thin
+            | Self::TailRaw
+            | Self::TailRef
+            | Self::TailSlice
+            | Self::TailSliceRaw
+            | Self::ReadArray
+            | Self::ArrayRef
+            | Self::WriteArray
+            | Self::Unwindow
+            | Self::UnwindowSlice
+            | Self::ByteSliceRef
+            // Zero-callback string, formatting, parsing, Tier-1, and non-callback BTree helpers.
+            | Self::DetachStrMemo
+            | Self::NstrWithCap
+            | Self::NstrGrow
+            | Self::NstrPush
+            | Self::NstrReserve
+            | Self::NstrIntoVec
+            | Self::NstrIntoNvec
+            | Self::NstrAsciiLower
+            | Self::NstrAsciiUpper
+            | Self::NstrRepeat
+            | Self::BstrCmpRange
+            | Self::BstrEqArr
+            | Self::BstrCmpPtr
+            | Self::PtrCmpBstr
+            | Self::BstrCopyTo
+            | Self::BstrFindChar
+            | Self::BstrRfindChar
+            | Self::BstrFindStr
+            | Self::BstrRfindStr
+            | Self::BstrIn
+            | Self::BstrOut
+            | Self::FstrOut
+            | Self::HstrIn
+            | Self::HstrTrim
+            | Self::HstrTrimStart
+            | Self::HstrTrimEnd
+            | Self::HstrCmp
+            | Self::Utf8ByteLen
+            | Self::Utf8CmpUtf16
+            | Self::HstrFromUtf16
+            | Self::BstrFromUtf16
+            | Self::HstrFromUtf16Lossy
+            | Self::BstrFromUtf16Lossy
+            | Self::StrEqIgnoreAsciiCase
+            | Self::StrTrimAscii
+            | Self::StrTrimAsciiStart
+            | Self::StrTrimAsciiEnd
+            | Self::HstrReplace
+            | Self::HstrCharsNext
+            | Self::HstrCharsNextBack
+            | Self::HstrCharsCount
+            | Self::BstrSliceIndexOf
+            | Self::BstrSliceContains
+            | Self::BstrSliceStartsWith
+            | Self::BstrSliceEndsWith
+            | Self::SliceIndexOfU8
+            | Self::BstrPopNonAscii
+            | Self::HstrIsWellFormed
+            | Self::HstrToWellFormed
+            | Self::UstrReverse
+            | Self::HstrToU16Vec
+            | Self::BstrToU16Vec
+            | Self::HstrExtendU16Vec
+            | Self::BstrExtendU16Vec
+            | Self::BstrChar
+            | Self::BstrBytes
+            | Self::BstrBytesConst
+            | Self::BstrBytesMut
+            | Self::BstrOf
+            | Self::U16Key
+            | Self::T1New
+            | Self::T1FindU32
+            | Self::T1FindI32
+            | Self::T1FindF64
+            | Self::T1PutU32
+            | Self::T1PutI32
+            | Self::T1PutF64
+            | Self::T1DelU32
+            | Self::T1DelI32
+            | Self::T1DelF64
+            | Self::T1Clear
+            | Self::T1Reserve
+            | Self::T1NextSlot
+            | Self::BtNew
+            | Self::BtFirst
+            | Self::BtLast
+            | Self::BtPopFirst
+            | Self::BtPopLast
+            | Self::BtIter
+            | Self::BtNext
+            | Self::BtNextBack
+            | Self::BtIterClone
+            | Self::BtIterEmpty
+            | Self::BstrBoundary
+            | Self::BstrGet
+            | Self::BstrGetFrom
+            | Self::BstrGetTo
+            | Self::BstrSlice
+            | Self::BytesIsAscii
+            | Self::BstrTrim
+            | Self::BstrTrimStart
+            | Self::BstrTrimEnd
+            | Self::BstrToLowercase
+            | Self::BstrToUppercase
+            | Self::HostStrToLowercase
+            | Self::HostStrToUppercase
+            | Self::F64DisplayStr
+            | Self::F32DisplayStr
+            | Self::NativeF64ToString
+            | Self::NativeF32ToString
+            | Self::FmtFloatFixed
+            | Self::FmtIntHex
+            | Self::FmtIntDec
+            | Self::MiresFmtFloatParts
+            | Self::MiresFmtF64Parts
+            | Self::MiresFmtF32Parts
+            | Self::ParseF64
+            | Self::ParseF32
+            | Self::SyncBoxes
+            | Self::SliceSortStr
+            // Strictly pure numeric conversions and FMA helpers.
+            | Self::F2i
+            | Self::F2iBig
+            | Self::I2f32Big
+            | Self::Fmaf32
+            | Self::Fmaf64
+            // Compact constant-table decoders.
+            | Self::HexU8
+            | Self::HexU8Tuples
+            | Self::HexU64
+            | Self::Av46Pairs
+            // Zero-callback typed heap and NativeVec helpers.
+            | Self::TBoxNewTracked
+            | Self::TBoxNewBlk
+            | Self::TBoxNewBlkTracked
+            | Self::TAllocTaBlk
+            | Self::TAllocArrBlk
+            | Self::TReallocTa
+            | Self::TReallocTaChecked
+            | Self::TReallocArr
+            | Self::TReallocArrChecked
+            | Self::TDeallocMaybe
+            | Self::NvGrowU8
+            | Self::NvGrowI8
+            | Self::NvGrowU16
+            | Self::NvGrowI16
+            | Self::NvGrowU32
+            | Self::NvGrowI32
+            | Self::NvGrowF32
+            | Self::NvGrowF64
+            | Self::NvWithCapU8
+            | Self::NvWithCapI8
+            | Self::NvWithCapU16
+            | Self::NvWithCapI16
+            | Self::NvWithCapU32
+            | Self::NvWithCapI32
+            | Self::NvWithCapF32
+            | Self::NvWithCapF64
+            | Self::NvZeroedU8
+            | Self::NvZeroedI8
+            | Self::NvZeroedU16
+            | Self::NvZeroedI16
+            | Self::NvZeroedU32
+            | Self::NvZeroedI32
+            | Self::NvZeroedF32
+            | Self::NvZeroedF64
+            | Self::NvReserveU8
+            | Self::NvReserveI8
+            | Self::NvReserveU16
+            | Self::NvReserveI16
+            | Self::NvReserveU32
+            | Self::NvReserveI32
+            | Self::NvReserveF32
+            | Self::NvReserveF64
+            | Self::NvZeroedArrP
+            | Self::NvWithCapArr
+            | Self::NvZeroedArr
+            | Self::NvBoxTrackArr
+            | Self::NvBoxTrackSlot
+            | Self::NvFromRawTa
+            | Self::NvFromRawArr
+            | Self::NvGrowOneArr
+            | Self::NvReserveArr
+            | Self::NvTryReserveTa
+            | Self::NvTryReserveArr
+            | Self::NvShrinkTa
+            | Self::NvShrinkArr
+            // Pointer bitops, Rc<str> recovery, and World-2 fixed-length linear heap helpers.
+            | Self::PtrMask
+            | Self::PtrBitop
+            | Self::RcStrFromRaw
+            | Self::RcStrToRaw
+            | Self::RcRawMap
+            | Self::RcDeadCell
+            | Self::W2Alloc
+            | Self::W2AllocZeroed
+            | Self::W2Static
+            | Self::W2Realloc
+            | Self::W2Dealloc
+            | Self::W2CheckLive
+            | Self::W2LoadI8
+            | Self::W2LoadU8
+            | Self::W2LoadI16
+            | Self::W2LoadU16
+            | Self::W2LoadI32
+            | Self::W2LoadU32
+            | Self::W2LoadF32
+            | Self::W2LoadF64
+            | Self::W2LoadI64
+            | Self::W2LoadU64
+            | Self::W2StoreI8
+            | Self::W2StoreI16
+            | Self::W2StoreI32
+            | Self::W2StoreF32
+            | Self::W2StoreF64
+            | Self::W2StoreI64
+            | Self::W2Halloc
+            | Self::W2Hget
+            | Self::W2Hset
+            | Self::W2Hdrop
+            | Self::W2Slice
+            | Self::W2SpPush
+            | Self::W2SpPop
+            | Self::W2SpMark
+            | Self::W2SetAllRaw
+            // Zero-callback internal (`_*`) callable runtime helpers.
+            | Self::AddrMint
+            | Self::AddrResolve
+            | Self::BlkGet
+            | Self::BstrIsAscii
+            | Self::BstrIsAsciiRange
+            | Self::Bytes
+            | Self::Dangling
+            | Self::ElementView
+            | Self::ExtractFieldBack
+            | Self::FieldView
+            | Self::FlattenView
+            | Self::HeapBlock
+            | Self::NvEa
+            | Self::NvEt
+            | Self::PodElemViewInternal
+            | Self::Register
+            | Self::ScalarView
+            | Self::UnscaleRefuseView => true,
+
+            // Diverging aborts (handled separately by `verify_ast::is_diverging_call`).
+            Self::AllocError
+            | Self::JsAbort
+            // Closure/callback-invoking helpers (fail closed).
+            | Self::ArrRepeatFn
+            | Self::PodUnprojectOr
+            | Self::UnprojectFieldOr
+            | Self::PodStrideView
+            | Self::PodView
+            | Self::UninitCast
+            | Self::Scale
+            | Self::Unscale
+            | Self::UnscaleScalar
+            | Self::UnscaleUninit
+            | Self::Unscale1Ind
+            | Self::Retype
+            | Self::RetypeRc
+            | Self::TAllocArr
+            | Self::TAllocZ
+            | Self::CopySlow
+            | Self::OpaqueCopy
+            | Self::RetypeInternal
+            | Self::SplitInit
+            | Self::T1Clone
+            | Self::BtHas
+            | Self::BtFind
+            | Self::BtGet
+            | Self::BtSet
+            | Self::BtDel
+            | Self::BtRange
+            | Self::BtIterDrop
+            | Self::BtClone
+            | Self::BtClear
+            | Self::SliceSortVal
+            | Self::SliceSortInd
+            | Self::NvZeroedArrFnP
+            | Self::NvZeroedArrFnTrackedP
+            | Self::NvZeroedArrFn
+            | Self::NvZeroedArrFnTracked
+            | Self::BstrSub
+            | Self::BstrSubFrom
+            | Self::BstrSubTo
+            // Host, I/O, JS-boundary, catchable-throwing, callback-bridge, and HostBox helpers.
+            | Self::MapKeys
+            | Self::MapValues
+            | Self::U8ArrayFromBytes
+            | Self::JsNowMs
+            | Self::JsEpochMs
+            | Self::JsGetrandomBytes
+            | Self::JsRofsOp
+            | Self::JsRofsTake
+            | Self::JsLogI32
+            | Self::JsLogI64
+            | Self::JsLogF64
+            | Self::JsLogBool
+            | Self::JsLogStr
+            | Self::JsEprintStr
+            | Self::CapOverflow
+            | Self::JsPanicError
+            | Self::JsCatchUnwind
+            | Self::BstrUtf8Bytes
+            | Self::BstrStrIn
+            | Self::FstrStrIn
+            | Self::BstrRef
+            | Self::BstrRefIn
+            | Self::U8ArrayLength
+            | Self::U8ArrayIntoBytes
+            | Self::HostAdd
+            | Self::HostSpawn
+            | Self::HostTry
+            | Self::HostFuturePromise
+            | Self::HostIsError
+            | Self::HostBadRead
+            | Self::HostLocalWaker
+            | Self::HostTask
+            | Self::Settled
+            | Self::CbFn
+            | Self::CbReplace
+            | Self::CbMut
+            | Self::CbOnce
+            | Self::CbDisposable
+            | Self::CbScoped
+            | Self::CbScopedMut
+            | Self::CbScopedOnce
+            | Self::BoxNew
+            | Self::BoxReplace
+            | Self::BoxRef
+            | Self::BoxMut
+            | Self::BoxVal
+            | Self::BoxValNstr
+            | Self::BoxTake
+            | Self::BoxDrop
+            | Self::BoxAlive
+            | Self::NvToArr
+            // Non-callable tables and hooks.
+            | Self::Addrs
+            | Self::AddrNext
+            | Self::AddrOnGrow
+            | Self::AddrOnTransfer
+            | Self::BcF32
+            | Self::BcF64
+            | Self::BcI32
+            | Self::BcU32
+            | Self::Blocks
+            | Self::Boxes
+            | Self::BsubOf
+            | Self::BsubProp
+            | Self::BtRes
+            | Self::Bv
+            | Self::BvEnable
+            | Self::ChunkViewOf
+            | Self::ElementViewOf
+            | Self::FieldViewOf
+            | Self::FlattenViewOf
+            | Self::FnAddrs
+            | Self::FmOf
+            | Self::FreshBlks
+            | Self::InstallDevtoolsFormatters
+            | Self::LiveAddrs
+            | Self::NvAliasOf
+            | Self::Offset0Of
+            | Self::Op
+            | Self::OpaqueBytes
+            | Self::PodByteViews
+            | Self::PodDv
+            | Self::PodElemViewOf
+            | Self::PodUnbyteOf
+            | Self::PodUnelemOf
+            | Self::PodViewOf
+            | Self::RegionOf
+            | Self::Rg
+            | Self::ScalarViewOf
+            | Self::SignViewOf
+            | Self::SplitOf
+            | Self::StrMemoTag
+            | Self::UnbyteElemOf
+            | Self::UnelemElemOf
+            | Self::UninitBlocks
+            | Self::UninitOwner
+            | Self::UnscaleRefuseOf
+            | Self::UnwindPanic
+            | Self::W2Enable
+            | Self::W2State
+            | Self::W2U8
+            | Self::W2I8
+            | Self::W2I16
+            | Self::W2U16
+            | Self::W2I32
+            | Self::W2U32
+            | Self::W2F32
+            | Self::W2F64
+            | Self::W2Dv
+            | Self::W2Live => false,
+        }
     }
 }
 
@@ -1436,5 +1966,262 @@ mod tests {
         assert!(ShimHelper::BstrSlice.is_repr_opaque());
         assert_eq!(ShimHelper::BstrSlice.arity(), Some(2..=3));
         assert!(is_non_throwing_sysroot_member("bstr_slice"));
+    }
+
+    type LexToken<'a> = (TokenKind, &'a str);
+    type ParsedShimFn<'a> = (Vec<&'a str>, &'a [LexToken<'a>]);
+
+    /// Parses `(formal_params, body_tokens)` for a top-level `globalThis.__rt.<name> = <rhs>`
+    /// arrow or IIFE-returned arrow in `runtime/shim.js`.
+    fn parse_shim_params_and_body<'a>(tokens: &'a [LexToken<'a>]) -> Option<ParsedShimFn<'a>> {
+        let eq_idx = tokens
+            .iter()
+            .position(|&(kind, text)| kind == TokenKind::Punct && text == "=")?;
+        let rhs = &tokens[eq_idx + 1..];
+        parse_arrow_params_and_body(rhs).or_else(|| parse_iife_params_and_body(rhs))
+    }
+
+    fn parse_arrow_params_and_body<'a>(tokens: &'a [LexToken<'a>]) -> Option<ParsedShimFn<'a>> {
+        let mut idx = 0;
+        if tokens.get(idx) == Some(&(TokenKind::Ident, "async")) {
+            idx += 1;
+        }
+        match *tokens.get(idx)? {
+            (TokenKind::Ident, name) => {
+                if tokens.get(idx + 1) == Some(&(TokenKind::Punct, "=>")) {
+                    Some((vec![name], &tokens[idx + 2..]))
+                } else {
+                    None
+                }
+            }
+            (TokenKind::Punct, "(") => {
+                let close = find_matching_paren(tokens, idx)?;
+                if tokens.get(close + 1) != Some(&(TokenKind::Punct, "=>")) {
+                    return None;
+                }
+                let inner = &tokens[idx + 1..close];
+                let mut params = Vec::new();
+                let mut depth = 0usize;
+                let mut expect_param = true;
+                for &(kind, text) in inner {
+                    if kind == TokenKind::Punct {
+                        match text {
+                            "(" | "[" | "{" => depth += 1,
+                            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                            "," if depth == 0 => expect_param = true,
+                            "=" if depth == 0 => expect_param = false,
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    if depth == 0 && expect_param && kind == TokenKind::Ident {
+                        params.push(text);
+                        expect_param = false;
+                    }
+                }
+                Some((params, &tokens[close + 2..]))
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_iife_params_and_body<'a>(tokens: &'a [LexToken<'a>]) -> Option<ParsedShimFn<'a>> {
+        if tokens.first() != Some(&(TokenKind::Punct, "(")) {
+            return None;
+        }
+        let outer_close = find_matching_paren(tokens, 0)?;
+        if tokens.get(outer_close + 1) != Some(&(TokenKind::Punct, "(")) {
+            return None;
+        }
+        let inner = &tokens[1..outer_close];
+        let mut idx = 0;
+        if inner.get(idx) == Some(&(TokenKind::Punct, "(")) {
+            idx = find_matching_paren(inner, idx)? + 1;
+        } else if matches!(inner.get(idx), Some(&(TokenKind::Ident, _))) {
+            idx += 1;
+        } else {
+            return None;
+        }
+        if inner.get(idx) != Some(&(TokenKind::Punct, "=>"))
+            || inner.get(idx + 1) != Some(&(TokenKind::Punct, "{"))
+        {
+            return None;
+        }
+        let body = &inner[idx + 2..];
+        let mut brace_depth = 0usize;
+        let mut paren_depth = 0usize;
+        for (i, &(kind, text)) in body.iter().enumerate() {
+            if kind == TokenKind::Punct {
+                match text {
+                    "{" => brace_depth += 1,
+                    "}" => {
+                        if brace_depth == 0 {
+                            break;
+                        }
+                        brace_depth -= 1;
+                    }
+                    "(" => paren_depth += 1,
+                    ")" => paren_depth = paren_depth.saturating_sub(1),
+                    _ => {}
+                }
+                continue;
+            }
+            if brace_depth == 0 && paren_depth == 0 && kind == TokenKind::Ident && text == "return"
+            {
+                return parse_arrow_params_and_body(&body[i + 1..]);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn scratch_safe_leaf_lockstep_and_fail_closed_invariants() {
+        let shim = runtime_shim::shim();
+        // Compiler-generated clone/zero closure helpers audited to never invoke user Rust code or
+        // mutate `$r1..$rN` / `$__mires_i64_*`.
+        const ALLOWED_COMPILER_CLOSURE_HELPERS: &[ShimHelper] = &[
+            ShimHelper::Copy,
+            ShimHelper::CopyNonoverlapping,
+            ShimHelper::WriteBytes,
+        ];
+        // Internal runtime helpers that dispatch user callbacks or re-enter Rust code.
+        const FORBIDDEN_CALLBACK_DISPATCHERS: &[&str] = &[
+            "_bt_cmp",
+            "_bt_bs",
+            "bt_iter_drop",
+            "js_catch_unwind",
+            "host_try",
+            "host_spawn",
+            "host_future_promise",
+        ];
+
+        for &helper in ShimHelper::ALL {
+            if !helper.is_scratch_safe_leaf() {
+                continue;
+            }
+            let name = helper.js_name();
+            assert!(
+                helper.is_callable(),
+                "ShimHelper::{helper:?} (`{name}`) is scratch_safe_leaf but non-callable"
+            );
+            let stmt = shim.members.get(name).unwrap_or_else(|| {
+                panic!("ShimHelper::{helper:?} (`{name}`) missing from runtime/shim.js")
+            });
+            let mut tokens: Vec<(TokenKind, &str)> = Vec::new();
+            jslex::for_each_non_trivia_token(stmt, |tok, text| {
+                tokens.push((tok.kind, text));
+            });
+            let (params, body) = parse_shim_params_and_body(&tokens).unwrap_or_else(|| {
+                panic!(
+                    "ShimHelper::{helper:?} (`{name}`) could not parse params/body from runtime/shim.js"
+                )
+            });
+            let param_set: BTreeSet<&str> = params.into_iter().collect();
+            let allow_param_call = ALLOWED_COMPILER_CLOSURE_HELPERS.contains(&helper);
+
+            for i in 0..body.len() {
+                let (kind, text) = body[i];
+                if kind != TokenKind::Ident {
+                    continue;
+                }
+                assert!(
+                    !FORBIDDEN_CALLBACK_DISPATCHERS.contains(&text),
+                    "ShimHelper::{helper:?} (`{name}`) is marked is_scratch_safe_leaf, \
+                     but references callback dispatcher `{text}` in runtime/shim.js"
+                );
+                if allow_param_call || !param_set.contains(text) {
+                    continue;
+                }
+                let prev_is_dot = i > 0 && body[i - 1] == (TokenKind::Punct, ".");
+                if prev_is_dot {
+                    continue;
+                }
+                let direct_call = body.get(i + 1) == Some(&(TokenKind::Punct, "("));
+                let method_call = body.get(i + 1) == Some(&(TokenKind::Punct, "."))
+                    && matches!(body.get(i + 2), Some(&(TokenKind::Ident, "call" | "apply")))
+                    && body.get(i + 3) == Some(&(TokenKind::Punct, "("));
+                assert!(
+                    !direct_call && !method_call,
+                    "ShimHelper::{helper:?} (`{name}`) is marked is_scratch_safe_leaf, \
+                     but invokes formal parameter `{text}` in runtime/shim.js"
+                );
+            }
+        }
+
+        // Spot-check key leaf slot/pointer/linear-memory helpers that must be scratch-safe.
+        for safe in [
+            ShimHelper::Put,
+            ShimHelper::PutTracked,
+            ShimHelper::Overwrite,
+            ShimHelper::TrackElem,
+            ShimHelper::TrackField,
+            ShimHelper::Prefix,
+            ShimHelper::Unproject,
+            ShimHelper::NotePrefix,
+            ShimHelper::FieldPtr,
+            ShimHelper::Offset,
+            ShimHelper::PtrEq,
+            ShimHelper::WriteArray,
+            ShimHelper::W2LoadI32,
+            ShimHelper::W2StoreI32,
+            ShimHelper::Box,
+            ShimHelper::Sfp,
+            ShimHelper::T1New,
+            ShimHelper::T1PutU32,
+            ShimHelper::Alloc,
+            ShimHelper::Copy,
+            ShimHelper::CopyNonoverlapping,
+            ShimHelper::WriteBytes,
+            ShimHelper::SyncBoxes,
+        ] {
+            assert!(
+                safe.is_scratch_safe_leaf(),
+                "expected ShimHelper::{safe:?} (`{}`) to be scratch-safe leaf",
+                safe.js_name()
+            );
+        }
+
+        // Spot-check callback-invoking, diverging, host-boundary, and non-callable helpers that
+        // MUST fail closed (`false`).
+        for unsafe_helper in [
+            ShimHelper::AllocError,
+            ShimHelper::JsAbort,
+            ShimHelper::ArrRepeatFn,
+            ShimHelper::BtHas,
+            ShimHelper::BtFind,
+            ShimHelper::BtGet,
+            ShimHelper::BtSet,
+            ShimHelper::BtDel,
+            ShimHelper::BtRange,
+            ShimHelper::BtIterDrop,
+            ShimHelper::BtClone,
+            ShimHelper::BtClear,
+            ShimHelper::SliceSortVal,
+            ShimHelper::SliceSortInd,
+            ShimHelper::T1Clone,
+            ShimHelper::NvZeroedArrFn,
+            ShimHelper::NvZeroedArrFnTracked,
+            ShimHelper::JsCatchUnwind,
+            ShimHelper::HostTry,
+            ShimHelper::HostSpawn,
+            ShimHelper::HostFuturePromise,
+            ShimHelper::BoxMut,
+            ShimHelper::BoxRef,
+            ShimHelper::BoxDrop,
+            ShimHelper::CbFn,
+            ShimHelper::PodView,
+            ShimHelper::BstrSub,
+            ShimHelper::JsLogI32,
+            ShimHelper::JsRofsOp,
+            ShimHelper::Boxes,
+            ShimHelper::Blocks,
+            ShimHelper::BtRes,
+        ] {
+            assert!(
+                !unsafe_helper.is_scratch_safe_leaf(),
+                "ShimHelper::{unsafe_helper:?} (`{}`) MUST fail closed (not scratch-safe leaf)",
+                unsafe_helper.js_name()
+            );
+        }
     }
 }

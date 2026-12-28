@@ -12,7 +12,9 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_object::jir::semantic::DefinitionId;
-use mires_object::jir::types::{AdtKind, TypeId, TypeKind, TypeTable};
+use mires_object::jir::types::{
+    AdtKind, BoundaryKind, RepresentationCandidate, TypeId, TypeKind, TypeTable,
+};
 
 use crate::analysis::byte_views::ByteViewPlan;
 use crate::lower::js::value;
@@ -29,13 +31,178 @@ pub(super) use field_refs::{
     apply_pending_field_slot_borrows, canonicalize_field_ref_deps, compute_safe_field_ref_params,
     extract_func_field_ref_param_summaries, solve_safe_field_ref_params_from_summaries,
     FieldRefCallDep, FieldRefParamSummary, FieldRefUse, FieldSlotKey, FnRefUses,
-    PendingFieldSlotBorrow,
+    PendingFieldSlotBorrow, SlotArgKey,
 };
 #[cfg(test)]
 pub(super) use scanner::scan_func_for_boxes;
 pub(super) use scanner::{
     scan_func_for_boxes_partition, scan_func_for_boxes_with_tails, BoxScanEnv,
 };
+
+/// Transitive inline-embedded ADT relationships recorded per boxed/identity ADT at scan time so
+/// [`BoxScanAcc::finalize`] can verify that unrelated boxed ADTs cannot inline-embed an
+/// `identity_map_key_ptrs` ADT without requiring a `TypeTable` during ThinLTO solving.
+///
+/// Always fails closed: any container ADT missing from `known` or listed in `opaque` is assumed to
+/// potentially embed every ADT.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct AdtInlineEmbeds {
+    pub(super) known: BTreeMap<DefinitionId, BTreeSet<DefinitionId>>,
+    pub(super) opaque: BTreeSet<DefinitionId>,
+}
+
+impl AdtInlineEmbeds {
+    pub(super) fn is_empty(&self) -> bool {
+        self.known.is_empty() && self.opaque.is_empty()
+    }
+
+    pub(super) fn merge_ref(&mut self, other: &Self) {
+        for (&def, embedded) in &other.known {
+            self.known
+                .entry(def)
+                .or_default()
+                .extend(embedded.iter().copied());
+        }
+        self.opaque.extend(other.opaque.iter().copied());
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        for (def, embedded) in other.known {
+            self.known.entry(def).or_default().extend(embedded);
+        }
+        self.opaque.extend(other.opaque);
+    }
+
+    /// Walks inline by-value fields of `root_peeled` (which must be `TypeKind::Adt { def, .. }`)
+    /// without crossing heap-indirected containers (`Box`, `Vec`, `String`, `Rc`, `Arc`, maps/sets)
+    /// or pointer/reference indirections. Records all transitively embedded ADT `DefinitionId`s,
+    /// or marks `def` in `opaque` if any inline field is opaque/unknown.
+    pub(super) fn record(
+        &mut self,
+        table: &TypeTable,
+        root_def: DefinitionId,
+        root_peeled: TypeId,
+    ) {
+        let mut visited = BTreeSet::new();
+        let mut stack = Vec::new();
+        let mut embedded = BTreeSet::new();
+        let mut is_opaque = false;
+
+        let push_adt_fields = |desc: &mires_object::jir::types::TypeDescriptor,
+                               stack: &mut Vec<TypeId>,
+                               is_opaque: &mut bool| {
+            if matches!(
+                desc.candidate(),
+                RepresentationCandidate::Box
+                    | RepresentationCandidate::Vec
+                    | RepresentationCandidate::String
+                    | RepresentationCandidate::Rc
+                    | RepresentationCandidate::Arc
+                    | RepresentationCandidate::BTreeMap
+            ) || matches!(
+                desc.boundary_kind(),
+                BoundaryKind::StdHashMap
+                    | BoundaryKind::StdHashSet
+                    | BoundaryKind::HostHashMap
+                    | BoundaryKind::HostHashSet
+                    | BoundaryKind::BTreeMap
+                    | BoundaryKind::BTreeSet
+            ) {
+                return;
+            }
+            if let TypeKind::Adt { kind, .. } = &desc.kind {
+                match kind {
+                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                        stack.extend(fields.iter().map(|f| f.ty));
+                    }
+                    AdtKind::Enum { variants, .. } => {
+                        for v in variants {
+                            stack.extend(v.fields.iter().map(|f| f.ty));
+                        }
+                    }
+                    AdtKind::Opaque => {
+                        *is_opaque = true;
+                    }
+                }
+            }
+        };
+
+        visited.insert(root_peeled);
+        let Some(root_desc) = table.get(root_peeled) else {
+            self.opaque.insert(root_def);
+            return;
+        };
+        push_adt_fields(root_desc, &mut stack, &mut is_opaque);
+
+        while let Some(ty) = stack.pop() {
+            if is_opaque {
+                break;
+            }
+            if !visited.insert(ty) {
+                continue;
+            }
+            let Some(desc) = table.get(ty) else {
+                is_opaque = true;
+                break;
+            };
+            if let Some(tf) = desc.js.transparent {
+                if tf.ty != ty {
+                    stack.push(tf.ty);
+                }
+            }
+            match &desc.kind {
+                TypeKind::Adt { def, .. } => {
+                    embedded.insert(*def);
+                    push_adt_fields(desc, &mut stack, &mut is_opaque);
+                }
+                TypeKind::Tuple(elems) => stack.extend(elems.iter().copied()),
+                TypeKind::Array { element, .. }
+                | TypeKind::Slice(element)
+                | TypeKind::Pattern(element) => stack.push(*element),
+                TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                    stack.extend(upvars.iter().copied());
+                }
+                TypeKind::Coroutine(cd) => {
+                    stack.extend(cd.upvars.iter().copied());
+                    stack.extend(cd.saved_locals.iter().map(|l| l.ty));
+                }
+                TypeKind::Opaque => {
+                    is_opaque = true;
+                }
+                TypeKind::Bool
+                | TypeKind::Char
+                | TypeKind::Integer { .. }
+                | TypeKind::Float(_)
+                | TypeKind::Str
+                | TypeKind::Never
+                | TypeKind::Reference { .. }
+                | TypeKind::RawPointer { .. }
+                | TypeKind::FnDef { .. }
+                | TypeKind::FnPtr { .. }
+                | TypeKind::Dynamic { .. }
+                | TypeKind::Foreign(_) => {}
+            }
+        }
+
+        if is_opaque {
+            self.opaque.insert(root_def);
+        } else {
+            self.known.entry(root_def).or_default().extend(embedded);
+        }
+    }
+
+    /// Returns `true` when `container` may inline-embed `target` (fail-closed when unknown/opaque).
+    #[inline]
+    pub(super) fn may_embed(&self, container: DefinitionId, target: DefinitionId) -> bool {
+        if container == target || self.opaque.contains(&container) {
+            return true;
+        }
+        match self.known.get(&container) {
+            Some(embedded) => embedded.contains(&target),
+            None => true,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct BoxedSet {
@@ -79,7 +246,13 @@ impl BoxedSet {
         self.all_adts_boxed |= other.all_adts_boxed;
     }
 
-    fn record(&mut self, table: &TypeTable, pod_flat: Option<&PodFlatPlan>, ty: TypeId) {
+    pub(super) fn record(
+        &mut self,
+        table: &TypeTable,
+        pod_flat: Option<&PodFlatPlan>,
+        ty: TypeId,
+        embeds: &mut AdtInlineEmbeds,
+    ) {
         let peeled = table.peeled(ty);
         if !table.is_indirect(peeled) || !value::is_slot_pointee(table, peeled) {
             return;
@@ -103,6 +276,7 @@ impl BoxedSet {
         match &desc.kind {
             TypeKind::Adt { def, .. } => {
                 self.boxed_defs.insert(*def);
+                embeds.record(table, *def, peeled);
             }
             TypeKind::Dynamic { .. } => {
                 // Dynamic pointee itself doesn't name a concrete ADT; concrete sources are recorded
@@ -211,20 +385,40 @@ fn peel_unsize_pointee(table: &TypeTable, mut ty: TypeId) -> Option<(TypeId, boo
 }
 
 pub(crate) fn target_is_dynamic(table: &TypeTable, ty: TypeId) -> bool {
-    let Some((pointee, _)) = peel_unsize_pointee(table, ty) else {
-        return false;
-    };
-    if matches!(
-        table.get(pointee).map(|d| &d.kind),
-        Some(TypeKind::Dynamic { .. })
-    ) {
-        return true;
+    dyn_principal_of_target(table, ty).is_some()
+}
+
+/// Extracts `Some(principal)` when `ty` targets a trait object (either directly as `&dyn Tr` /
+/// `Box<dyn Tr>` / `Rc<dyn Tr>` / `*const dyn Tr` or via an unsized DST tail `Struct<dyn Tr>`),
+/// where inner `Some(def)` is the principal trait's [`DefinitionId`] and inner `None` represents
+/// a principal-less/auto-trait-only `dyn Send` (fail-closed opaque). Returns `None` when `ty`
+/// does not target a trait object.
+pub(super) fn dyn_principal_of_target(
+    table: &TypeTable,
+    ty: TypeId,
+) -> Option<Option<DefinitionId>> {
+    let (pointee, _) = peel_unsize_pointee(table, ty)?;
+    dyn_principal_of_pointee(table, pointee)
+}
+
+/// Extracts `Some(principal)` when pointee `ty` is a `TypeKind::Dynamic` or has a `Dynamic`
+/// unsized tail; `None` if `ty` is not dynamic.
+pub(super) fn dyn_principal_of_pointee(
+    table: &TypeTable,
+    ty: TypeId,
+) -> Option<Option<DefinitionId>> {
+    let peeled = table.peeled(ty);
+    if let Some(TypeKind::Dynamic { principal, .. }) = table.get(peeled).map(|d| &d.kind) {
+        return Some(*principal);
     }
-    table.unsized_tail(pointee).is_some_and(|tail| {
-        matches!(
-            table.get(table.peeled(tail.ty)).map(|d| &d.kind),
-            Some(TypeKind::Dynamic { .. })
-        )
+    table.unsized_tail(peeled).and_then(|tail| {
+        if let Some(TypeKind::Dynamic { principal, .. }) =
+            table.get(table.peeled(tail.ty)).map(|d| &d.kind)
+        {
+            Some(*principal)
+        } else {
+            None
+        }
     })
 }
 
@@ -278,9 +472,27 @@ pub(super) struct BoxScanAcc {
     pub(super) boxed: BoxedSet,
     pub(super) copy_one_boxed: BoxedSet,
     pub(super) tail_adts: BoxedSet,
+    /// Concrete types unsized to principal-less/opaque `dyn` (merged when `any_opaque_dyn_unref`).
     pub(super) dyn_unsized: BoxedSet,
     pub(super) dyn_unsized_zsts: TrackedSet<ZstKey>,
-    pub(super) any_dyn_unref: bool,
+    /// Concrete types unsized to a specific principal trait `DefinitionId`, isolated per principal
+    /// so `unref` on e.g. `dyn Any` does not box types unsized to `dyn Fn` / `dyn Display`.
+    pub(super) dyn_unsized_by_principal: BTreeMap<DefinitionId, BoxedSet>,
+    pub(super) dyn_unsized_zsts_by_principal: BTreeMap<DefinitionId, TrackedSet<ZstKey>>,
+    /// Principal traits observed in a reachable `dyn` `unref` / raw-cast hazard.
+    pub(super) dyn_unref_principals: BTreeSet<DefinitionId>,
+    /// Trait-object supertrait upcast edges `(from_principal, to_principal)`: `unref` on `to`
+    /// propagates backward to `from`.
+    pub(super) dyn_upcast_edges: BTreeSet<(DefinitionId, DefinitionId)>,
+    /// Fail-closed fallback when an opaque/principal-less `dyn` undergoes `unref` or upcast.
+    pub(super) any_opaque_dyn_unref: bool,
+    /// True whenever a pointer-identity-only immutable `from_ref` was elided from `boxed`: keeps
+    /// `plain_box_only = false` so `__rt.box(x)` retains `_boxed` identity caching while avoiding
+    /// `_track_field`/`_track_elem` over-emission.
+    pub(super) has_identity_only_raw_ptrs: bool,
+    /// Indirect ADTs whose immutable `from_ref(&T)` flows strictly to `HashMap`/`HashSet` keys
+    /// (elided from `boxed` iff no other type in the program is boxed).
+    pub(super) identity_map_key_ptrs: BoxedSet,
     pub(super) zst_erased_refs: BTreeMap<ZstKey, BoxedSet>,
     pub(super) zst_ptr_edges: BTreeSet<(ZstKey, ZstKey)>,
     pub(super) observed_zst_ptrs: BTreeSet<ZstKey>,
@@ -293,6 +505,7 @@ pub(super) struct BoxScanAcc {
     pub(super) ref_to_raw_slot_ptrs: BTreeSet<FieldSlotKey>,
     pub(super) needs_weakmap_box: BTreeSet<DefinitionId>,
     pub(super) raw_field_projected: BoxedSet,
+    pub(super) adt_inline_embeds: AdtInlineEmbeds,
 }
 
 pub(super) struct BoxFinalizeCtx {
@@ -303,13 +516,25 @@ pub(super) struct BoxFinalizeCtx {
 }
 
 impl BoxScanAcc {
+    #[inline]
+    #[cfg(test)]
+    pub(super) fn has_any_dyn_unref(&self) -> bool {
+        self.any_opaque_dyn_unref || !self.dyn_unref_principals.is_empty()
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.boxed.is_empty()
             && self.copy_one_boxed.is_empty()
             && self.tail_adts.is_empty()
             && self.dyn_unsized.is_empty()
             && self.dyn_unsized_zsts.is_empty()
-            && !self.any_dyn_unref
+            && self.dyn_unsized_by_principal.is_empty()
+            && self.dyn_unsized_zsts_by_principal.is_empty()
+            && self.dyn_unref_principals.is_empty()
+            && self.dyn_upcast_edges.is_empty()
+            && !self.any_opaque_dyn_unref
+            && !self.has_identity_only_raw_ptrs
+            && self.identity_map_key_ptrs.is_empty()
             && self.zst_erased_refs.is_empty()
             && self.zst_ptr_edges.is_empty()
             && self.observed_zst_ptrs.is_empty()
@@ -322,6 +547,7 @@ impl BoxScanAcc {
             && self.ref_to_raw_slot_ptrs.is_empty()
             && self.needs_weakmap_box.is_empty()
             && self.raw_field_projected.is_empty()
+            && self.adt_inline_embeds.is_empty()
     }
 
     pub(super) fn mark_all_boxed(&mut self) {
@@ -336,7 +562,26 @@ impl BoxScanAcc {
         self.tail_adts.merge_ref(&other.tail_adts);
         self.dyn_unsized.merge_ref(&other.dyn_unsized);
         self.dyn_unsized_zsts.merge(other.dyn_unsized_zsts.clone());
-        self.any_dyn_unref |= other.any_dyn_unref;
+        for (&principal, set) in &other.dyn_unsized_by_principal {
+            self.dyn_unsized_by_principal
+                .entry(principal)
+                .or_default()
+                .merge_ref(set);
+        }
+        for (&principal, zsts) in &other.dyn_unsized_zsts_by_principal {
+            self.dyn_unsized_zsts_by_principal
+                .entry(principal)
+                .or_default()
+                .merge(zsts.clone());
+        }
+        self.dyn_unref_principals
+            .extend(other.dyn_unref_principals.iter().copied());
+        self.dyn_upcast_edges
+            .extend(other.dyn_upcast_edges.iter().copied());
+        self.any_opaque_dyn_unref |= other.any_opaque_dyn_unref;
+        self.has_identity_only_raw_ptrs |= other.has_identity_only_raw_ptrs;
+        self.identity_map_key_ptrs
+            .merge_ref(&other.identity_map_key_ptrs);
         for (key, set) in &other.zst_erased_refs {
             self.zst_erased_refs.entry(*key).or_default().merge_ref(set);
         }
@@ -370,6 +615,7 @@ impl BoxScanAcc {
             .extend(other.needs_weakmap_box.iter().copied());
         self.raw_field_projected
             .merge_ref(&other.raw_field_projected);
+        self.adt_inline_embeds.merge_ref(&other.adt_inline_embeds);
     }
 
     pub(super) fn merge(&mut self, other: BoxScanAcc) {
@@ -378,7 +624,24 @@ impl BoxScanAcc {
         self.tail_adts.merge(other.tail_adts);
         self.dyn_unsized.merge(other.dyn_unsized);
         self.dyn_unsized_zsts.merge(other.dyn_unsized_zsts);
-        self.any_dyn_unref |= other.any_dyn_unref;
+        for (principal, set) in other.dyn_unsized_by_principal {
+            self.dyn_unsized_by_principal
+                .entry(principal)
+                .or_default()
+                .merge(set);
+        }
+        for (principal, zsts) in other.dyn_unsized_zsts_by_principal {
+            self.dyn_unsized_zsts_by_principal
+                .entry(principal)
+                .or_default()
+                .merge(zsts);
+        }
+        self.dyn_unref_principals.extend(other.dyn_unref_principals);
+        self.dyn_upcast_edges.extend(other.dyn_upcast_edges);
+        self.any_opaque_dyn_unref |= other.any_opaque_dyn_unref;
+        self.has_identity_only_raw_ptrs |= other.has_identity_only_raw_ptrs;
+        self.identity_map_key_ptrs
+            .merge(other.identity_map_key_ptrs);
         for (key, set) in other.zst_erased_refs {
             self.zst_erased_refs.entry(key).or_default().merge(set);
         }
@@ -400,10 +663,15 @@ impl BoxScanAcc {
         self.ref_to_raw_slot_ptrs.extend(other.ref_to_raw_slot_ptrs);
         self.needs_weakmap_box.extend(other.needs_weakmap_box);
         self.raw_field_projected.merge(other.raw_field_projected);
+        self.adt_inline_embeds.merge(other.adt_inline_embeds);
     }
 
     /// Closes ZST / direct-field-slot observation edges backward, prunes WeakMap-unobserved
     /// identity-free ADTs under Tier A, and yields the finalized `_boxes` / ZST tracking sets.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "finalizes box-tracking closures across dyn_unref, ZST erasures, FieldSlotKey Ptr* splits, identity-free pruning, and narrowed sole_adt_only"
+    )]
     pub(super) fn finalize(mut self, ctx: BoxFinalizeCtx) -> FinalizedBoxes {
         let BoxFinalizeCtx {
             typed_heap_enabled,
@@ -424,10 +692,38 @@ impl BoxScanAcc {
         if raw_alloc_reachable {
             self.boxed.merge(self.tail_adts);
         }
-        if self.any_dyn_unref {
+        // Close `dyn_unref_principals` backward along `DynUpcast` edges (`Sub -> Super`).
+        loop {
+            let mut changed = false;
+            for &(from_p, to_p) in &self.dyn_upcast_edges {
+                if self.dyn_unref_principals.contains(&to_p)
+                    && self.dyn_unref_principals.insert(from_p)
+                {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let any_dyn_unref = !self.dyn_unref_principals.is_empty() || self.any_opaque_dyn_unref;
+        if self.any_opaque_dyn_unref {
             self.needs_weakmap_box
                 .extend(self.dyn_unsized.boxed_defs.iter().copied());
             self.boxed.merge(self.dyn_unsized);
+            for (_, set) in std::mem::take(&mut self.dyn_unsized_by_principal) {
+                self.needs_weakmap_box
+                    .extend(set.boxed_defs.iter().copied());
+                self.boxed.merge(set);
+            }
+        } else {
+            for principal in &self.dyn_unref_principals {
+                if let Some(set) = self.dyn_unsized_by_principal.remove(principal) {
+                    self.needs_weakmap_box
+                        .extend(set.boxed_defs.iter().copied());
+                    self.boxed.merge(set);
+                }
+            }
         }
         // Close observed ZST pointer types backward along `*const Z1 -> *const Z2` casts.
         loop {
@@ -471,8 +767,17 @@ impl BoxScanAcc {
                     .collect(),
             )
         };
-        if self.any_dyn_unref {
+        if self.any_opaque_dyn_unref {
             observed_zst_fields.merge(self.dyn_unsized_zsts);
+            for (_, zsts) in std::mem::take(&mut self.dyn_unsized_zsts_by_principal) {
+                observed_zst_fields.merge(zsts);
+            }
+        } else {
+            for principal in &self.dyn_unref_principals {
+                if let Some(zsts) = self.dyn_unsized_zsts_by_principal.remove(principal) {
+                    observed_zst_fields.merge(zsts);
+                }
+            }
         }
         for (zkey, set) in std::mem::take(&mut self.zst_field_containers) {
             if observed_zst_fields.contains(&zkey) {
@@ -491,9 +796,11 @@ impl BoxScanAcc {
         }
         loop {
             let mut changed = false;
+            let ptr_opaque_obs = self.observed_slot_ptrs.contains(&FieldSlotKey::PtrOpaque);
             for &(from_k, to_k) in &self.slot_ptr_edges {
-                if self.observed_slot_ptrs.contains(&to_k) && self.observed_slot_ptrs.insert(from_k)
-                {
+                let to_obs =
+                    self.observed_slot_ptrs.contains(&to_k) || (to_k.is_ptr() && ptr_opaque_obs);
+                if to_obs && self.observed_slot_ptrs.insert(from_k) {
                     changed = true;
                 }
             }
@@ -513,9 +820,14 @@ impl BoxScanAcc {
                     .collect::<Vec<_>>(),
             );
         }
+        let ptr_opaque_obs = self.observed_slot_ptrs.contains(&FieldSlotKey::PtrOpaque);
+        let ptr_opaque_r2r = self.ref_to_raw_slot_ptrs.contains(&FieldSlotKey::PtrOpaque);
         for (fkey, set) in std::mem::take(&mut self.field_slot_containers) {
-            if self.observed_slot_ptrs.contains(&fkey) && self.ref_to_raw_slot_ptrs.contains(&fkey)
-            {
+            let is_obs =
+                self.observed_slot_ptrs.contains(&fkey) || (fkey.is_ptr() && ptr_opaque_obs);
+            let is_r2r =
+                self.ref_to_raw_slot_ptrs.contains(&fkey) || (fkey.is_ptr() && ptr_opaque_r2r);
+            if is_obs && is_r2r {
                 self.needs_weakmap_box
                     .extend(set.boxed_defs.iter().copied());
                 self.boxed.merge(set);
@@ -525,51 +837,179 @@ impl BoxScanAcc {
             .extend(self.raw_field_projected.boxed_defs.iter().copied());
 
         // Per-ADT identity-free plain-struct pruning is sound under Tier A (`!eff_non_rc_raw_alloc`),
-        // including `RawAllocReach::RcOnly`: unsized-tail `RcInner`/`ArcInner` ADTs are already in
-        // `needs_weakmap_box` and retained in `boxed_defs`, while `plain_box_only` (which rewrites
-        // global `__rt.box` to skip `_boxes` entirely) still requires `!raw_alloc_reachable`.
+        // including `RawAllocReach::RcOnly`: unsized-tail `RcInner`/`ArcInner` ADTs and any
+        // principal-scoped `dyn_unref` concrete ADTs are already in `needs_weakmap_box` and
+        // retained in `boxed_defs`, while `plain_box_only` (which rewrites global `__rt.box` to
+        // skip `_boxes` entirely) still requires `!raw_alloc_reachable && !has_identity_only_raw_ptrs`.
+        // Prune identity-free plain structs before evaluating `identity_map_key_ptrs` so pruned
+        // structs never spuriously block map-key-only ADT elision.
         let can_prune_identity_free_defs = typed_heap_enabled
             && !eff_non_rc_raw_alloc
             && byte_views.elide_scale_scalar()
             && !has_fallback_fn
-            && !self.any_dyn_unref
+            && !self.any_opaque_dyn_unref
             && !any_observed_zst_erasure
             && !self.boxed.all_adts_boxed
             && !self.boxed.all_non_adt_boxed
             && self.boxed.boxed_non_adt_keys.is_empty();
-        let mut plain_box_only = false;
         if can_prune_identity_free_defs {
             self.boxed
                 .boxed_defs
                 .retain(|def| self.needs_weakmap_box.contains(def));
-            if !raw_alloc_reachable && self.boxed.boxed_defs.is_empty() {
-                plain_box_only = true;
+        }
+
+        // Map-key-only immutable `from_ref(&T)`: every concrete type unsized to a principal in
+        // `self.dyn_unref_principals` is already merged into `self.boxed` above. When an indirect
+        // ADT `T` in `identity_map_key_ptrs` is not in `self.boxed` / `self.needs_weakmap_box`,
+        // cannot be inline-embedded inside any remaining boxed ADT, boxed array element, boxed
+        // non-ADT key, `raw_field_projected` ADT, or peer `identity_map_key_ptrs` ADT, and no
+        // opaque/wildcard box hazard exists, no parent container can ever have its address
+        // compared against `&Parent.t` or overwrite `T` through a boxed parent slot, so
+        // `_track_field`/`_track_elem` is unnecessary for `T` (while keeping
+        // `plain_box_only = false` so `__rt.box(x)` preserves object identity). Otherwise fail
+        // closed and merge the conflicting entries into `boxed`.
+        if !self.identity_map_key_ptrs.is_empty() {
+            let env_clean = !self.any_opaque_dyn_unref
+                && !any_observed_zst_erasure
+                && !has_fallback_fn
+                && !self.boxed.all_adts_boxed
+                && !self.boxed.all_non_adt_boxed
+                && !self.boxed.all_arrays_boxed
+                && !self.identity_map_key_ptrs.all_adts_boxed
+                && !self.identity_map_key_ptrs.all_non_adt_boxed
+                && !self.identity_map_key_ptrs.all_arrays_boxed
+                && self.identity_map_key_ptrs.boxed_non_adt_keys.is_empty()
+                && self.identity_map_key_ptrs.boxed_array_elems.is_empty();
+            if env_clean {
+                let id_defs = std::mem::take(&mut self.identity_map_key_ptrs.boxed_defs);
+                let mut elided_any = false;
+                for &t_def in &id_defs {
+                    let conflicts_with_boxed =
+                        self.boxed.boxed_defs.contains(&t_def)
+                            || self.needs_weakmap_box.contains(&t_def)
+                            || self
+                                .boxed
+                                .boxed_defs
+                                .iter()
+                                .any(|&u_def| self.adt_inline_embeds.may_embed(u_def, t_def))
+                            || self
+                                .raw_field_projected
+                                .boxed_defs
+                                .iter()
+                                .any(|&u_def| self.adt_inline_embeds.may_embed(u_def, t_def))
+                            || self.boxed.boxed_array_elems.iter().any(|elem| {
+                                elem_key_may_embed(&self.adt_inline_embeds, elem, t_def)
+                            })
+                            || self.boxed.boxed_non_adt_keys.iter().any(|key| {
+                                non_adt_key_may_embed(&self.adt_inline_embeds, key, t_def)
+                            });
+                    let conflicts_with_peer = id_defs.len() > 1
+                        && id_defs.iter().any(|&other| {
+                            other != t_def
+                                && (self.adt_inline_embeds.may_embed(other, t_def)
+                                    || self.adt_inline_embeds.may_embed(t_def, other))
+                        });
+                    if conflicts_with_boxed || conflicts_with_peer {
+                        self.needs_weakmap_box.insert(t_def);
+                        self.boxed.boxed_defs.insert(t_def);
+                    } else {
+                        elided_any = true;
+                    }
+                }
+                if elided_any {
+                    self.has_identity_only_raw_ptrs = true;
+                }
+            } else {
+                self.needs_weakmap_box
+                    .extend(self.identity_map_key_ptrs.boxed_defs.iter().copied());
+                self.boxed.merge(self.identity_map_key_ptrs);
             }
         }
+
+        let plain_box_only = can_prune_identity_free_defs
+            && !raw_alloc_reachable
+            && !self.has_identity_only_raw_ptrs
+            && self.boxed.boxed_defs.is_empty();
         let any_boxed = self.boxed.any_boxed();
         if debug_enabled() {
             eprintln!(
-                "[heap.box] any_boxed={} plain_box_only={} all_adts={} all_non_adt={} boxed_defs={} dyn_unref={} zst_obs={} weakmap_defs={}",
+                "[heap.box] any_boxed={} plain_box_only={} all_adts={} all_non_adt={} boxed_defs={} dyn_unref={} dyn_unref_principals={} zst_obs={} weakmap_defs={}",
                 any_boxed,
                 plain_box_only,
                 self.boxed.all_adts_boxed,
                 self.boxed.all_non_adt_boxed,
                 self.boxed.boxed_defs.len(),
-                self.any_dyn_unref,
+                any_dyn_unref,
+                self.dyn_unref_principals.len(),
                 any_observed_zst_erasure,
                 self.needs_weakmap_box.len(),
             );
         }
         let (boxed_defs, boxed_non_adt_keys, boxed_array_elems) = self.boxed.into_tracked();
+        let mut raw_field_projected_defs = self.raw_field_projected.boxed_defs;
+        // Mirror boxed `NonAdtBoxKey::Tuple` keys into `raw_field_projected_defs` under the
+        // reserved synthetic `TUPLE_BOX_DEF_CRATE_ID` namespace so `solve_unboxed_box_types`
+        // stays fail-closed for `Box<Tuple, Global>` identically in Monolithic and ThinLTO.
+        if boxed_non_adt_keys.is_all() {
+            raw_field_projected_defs.insert(super::unboxed_box::ALL_NON_ADT_BOXED_SENTINEL_DEF);
+        } else if let Some(keys) = boxed_non_adt_keys.exact() {
+            for key in keys {
+                if matches!(key, NonAdtBoxKey::Tuple(_)) {
+                    raw_field_projected_defs.insert(super::unboxed_box::tuple_box_pointee_def(key));
+                }
+            }
+        }
         FinalizedBoxes {
             boxed_defs,
             boxed_non_adt_keys,
             boxed_array_elems,
-            raw_field_projected_defs: self.raw_field_projected.boxed_defs,
+            raw_field_projected_defs,
             raw_field_projected_non_adt_keys: self.raw_field_projected.boxed_non_adt_keys,
             observed_zst_fields,
             plain_box_only,
         }
+    }
+}
+
+/// Fail-closed check whether a boxed array element key can inline-embed `target`.
+fn elem_key_may_embed(
+    embeds: &AdtInlineEmbeds,
+    elem: &NonAdtElemKey,
+    target: DefinitionId,
+) -> bool {
+    match elem {
+        NonAdtElemKey::Bool
+        | NonAdtElemKey::Char
+        | NonAdtElemKey::Int(..)
+        | NonAdtElemKey::Float(_)
+        | NonAdtElemKey::Str
+        | NonAdtElemKey::Ref
+        | NonAdtElemKey::Raw => false,
+        NonAdtElemKey::Adt(elem_def) => embeds.may_embed(*elem_def, target),
+        NonAdtElemKey::Array(_)
+        | NonAdtElemKey::Slice
+        | NonAdtElemKey::Tuple(_)
+        | NonAdtElemKey::Closure(_)
+        | NonAdtElemKey::Coroutine(_)
+        | NonAdtElemKey::CoroutineClosure(_)
+        | NonAdtElemKey::Other => true,
+    }
+}
+
+/// Fail-closed check whether a boxed non-ADT structural key can inline-embed `target`.
+fn non_adt_key_may_embed(
+    embeds: &AdtInlineEmbeds,
+    key: &NonAdtBoxKey,
+    target: DefinitionId,
+) -> bool {
+    match key {
+        NonAdtBoxKey::Tuple(elems) => elems
+            .iter()
+            .any(|elem| elem_key_may_embed(embeds, elem, target)),
+        NonAdtBoxKey::Closure(_)
+        | NonAdtBoxKey::Coroutine(_)
+        | NonAdtBoxKey::CoroutineClosure(_)
+        | NonAdtBoxKey::Other => true,
     }
 }
 
@@ -581,4 +1021,118 @@ pub(super) struct FinalizedBoxes {
     pub(super) raw_field_projected_non_adt_keys: BTreeSet<NonAdtBoxKey>,
     pub(super) observed_zst_fields: TrackedSet<ZstKey>,
     pub(super) plain_box_only: bool,
+}
+
+#[cfg(test)]
+mod wave9a_map_key_tests {
+    use super::*;
+    use mires_object::jir::types::IntWidth;
+
+    #[test]
+    fn identity_map_key_elides_despite_unrelated_non_adt_and_fails_closed_on_embedding() {
+        let schema_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 10,
+        };
+        let other_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 20,
+        };
+        let wrap_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 30,
+        };
+        let closure_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 40,
+        };
+
+        let mk_ctx = || BoxFinalizeCtx {
+            typed_heap_enabled: true,
+            raw_alloc_reach: RawAllocReach::None,
+            byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+            has_fallback_fn: false,
+        };
+
+        let mk_base = || {
+            let mut acc = BoxScanAcc::default();
+            acc.identity_map_key_ptrs.boxed_defs.insert(schema_def);
+            acc.adt_inline_embeds
+                .known
+                .insert(schema_def, BTreeSet::new());
+            acc.adt_inline_embeds
+                .known
+                .insert(other_def, BTreeSet::new());
+            acc.adt_inline_embeds
+                .known
+                .insert(wrap_def, BTreeSet::from([schema_def]));
+            acc
+        };
+
+        // 1. Positive: unrelated primitive boxed array (`[u8; N]`), unrelated ADT array
+        //    (`[Other; N]`), and unrelated primitive tuple `(u32, &T)` MUST NOT box `Schema`.
+        let mut acc_ok = mk_base();
+        acc_ok
+            .boxed
+            .boxed_array_elems
+            .insert(NonAdtElemKey::Int(false, IntWidth::W8));
+        acc_ok
+            .boxed
+            .boxed_array_elems
+            .insert(NonAdtElemKey::Adt(other_def));
+        acc_ok
+            .boxed
+            .boxed_non_adt_keys
+            .insert(NonAdtBoxKey::Tuple(vec![
+                NonAdtElemKey::Int(false, IntWidth::W32),
+                NonAdtElemKey::Ref,
+                NonAdtElemKey::Adt(other_def),
+            ]));
+        let fin_ok = acc_ok.finalize(mk_ctx());
+        assert!(
+            !fin_ok.boxed_defs.contains(&schema_def),
+            "unrelated primitive/non-embedding array & tuple keys must not force map-key Schema into boxed_defs"
+        );
+        assert!(
+            !fin_ok.plain_box_only,
+            "elided identity_map_key_ptrs must keep plain_box_only = false"
+        );
+
+        // 2. Fail-closed: boxed array of `Schema` or `Wrap(Schema)` MUST box `Schema`.
+        for elem in [NonAdtElemKey::Adt(schema_def), NonAdtElemKey::Adt(wrap_def)] {
+            let mut acc = mk_base();
+            acc.boxed.boxed_array_elems.insert(elem);
+            let fin = acc.finalize(mk_ctx());
+            assert!(
+                fin.boxed_defs.contains(&schema_def),
+                "boxed array element {elem:?} embedding Schema MUST fail closed into boxed_defs"
+            );
+        }
+
+        // 3. Fail-closed: boxed tuple containing `Wrap(Schema)` or boxed closure MUST box `Schema`.
+        for key in [
+            NonAdtBoxKey::Tuple(vec![
+                NonAdtElemKey::Int(false, IntWidth::W32),
+                NonAdtElemKey::Adt(wrap_def),
+            ]),
+            NonAdtBoxKey::Closure(closure_def),
+        ] {
+            let mut acc = mk_base();
+            acc.boxed.boxed_non_adt_keys.insert(key.clone());
+            let fin = acc.finalize(mk_ctx());
+            assert!(
+                fin.boxed_defs.contains(&schema_def),
+                "boxed non-ADT key {key:?} MUST fail closed into boxed_defs"
+            );
+        }
+
+        // 4. Fail-closed: `raw_field_projected` ADT embedding `Schema` MUST box `Schema`.
+        let mut acc_rfp = mk_base();
+        acc_rfp.raw_field_projected.boxed_defs.insert(wrap_def);
+        let fin_rfp = acc_rfp.finalize(mk_ctx());
+        assert!(
+            fin_rfp.boxed_defs.contains(&schema_def),
+            "raw_field_projected Wrap embedding Schema MUST fail closed into boxed_defs"
+        );
+    }
 }

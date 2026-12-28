@@ -54,8 +54,12 @@ use crate::fast_hash::{LookupMap, LookupSet};
 
 use crate::item::{ItemKind, ItemMap, JsName, LinkItem, LinkJir};
 use crate::jir::conflict::{self, ConflictRecord, ConflictRelation};
-use crate::jir::summary::{merge_aliases, MergeDecision, Side};
-use crate::opt::pass_config::PassConfig;
+use crate::jir::summary::{
+    merge_aliases, MergeDecision, PhysicalValueFacts, Side, ThinFlags, PHYSICAL_SUMMARY_FORMAT,
+};
+use crate::jir::types::TypeId;
+use crate::jslex::{Lexer, Token, TokenKind};
+use crate::opt::pass_config::{LinkDedupMode, PassConfig};
 
 /// Identity hasher for keys that are already well-mixed 64-bit body digests.
 #[derive(Default)]
@@ -419,12 +423,1037 @@ impl CallerGraph {
     }
 }
 
+/// Shape-compatibility equivalence class used by [`LinkDedupMode::ShapeSafe`] (`ReleaseSpeed`).
+///
+/// Two live functions with identical normalized JS bodies may merge under `ShapeSafe` iff their
+/// `ShapeClass` values are equal. Keeping `Universal` (cold or IC-oblivious) disjoint from
+/// `ExactTypes` (hot shape-sensitive) guarantees that cold distinct-shape functions can merge with
+/// each other without ever polluting a hot function's monomorphic V8 inline caches.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum ShapeClass {
+    /// Cold (diverging, non-loop drop glue, or cold-only callers) or provably free of
+    /// parameter/allocation/IC-sensitive operations: merges freely with body-identical twins in
+    /// this class.
+    Universal,
+    /// Hot shape-sensitive function keyed by its exact Rust semantic type signature
+    /// (`PhysicalSummary` parameters + result `TypeId`s, eliding a provably unused `RustCall`
+    /// closure environment parameter).
+    ExactTypes { params: Vec<TypeId>, result: TypeId },
+    /// Hot shape-sensitive function without a valid `PhysicalSummary`: fails closed by keying
+    /// uniquely on its own [`LiveId`].
+    Unique(LiveId),
+}
+
+/// Call-site execution context for one outgoing reference from a live caller.
+///
+/// Ordered `Cold < Normal < Loop` so taking the maximum over multiple occurrences of the same
+/// callee inside one caller merges contexts soundly.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum RefContext {
+    /// Referenced only inside `catch` handlers or `throw <expr>` statements.
+    Cold,
+    /// Referenced on a normal (non-loop, non-cold) execution path.
+    Normal,
+    /// Referenced inside a `for`/`while`/`do` loop (outside `catch`/`throw`).
+    Loop,
+}
+
+/// Compact lexical IC/allocation summary of one JS function body for [`LinkDedupMode::ShapeSafe`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct JsBodyIcProfile {
+    /// Whether the body unconditionally throws at top level (no `return`, no loops).
+    always_throws: bool,
+    /// Whether the body performs any operation whose V8 IC or `AllocationSite` could become
+    /// polymorphic across distinct caller parameter/return types.
+    has_shape_sensitive_ic: bool,
+}
+
+/// Whole-program coldness/hotness context for [`LinkDedupMode::ShapeSafe`], paired with a lazy
+/// per-function [`ShapeClass`] cache populated only for functions in multi-member duplicate
+/// buckets.
+struct ShapeSafeContext {
+    may_be_hot: IndexVec<LiveId, bool>,
+    cache: LookupMap<LiveId, ShapeClass>,
+}
+
+impl ShapeSafeContext {
+    fn build(
+        live_items: &IndexVec<LiveId, &LinkItem>,
+        items: &IndexVec<LiveId, LiveItemState<'_>>,
+        pinned: &BTreeSet<JsName>,
+        extra_roots: &LookupSet<&str>,
+    ) -> Self {
+        let _prof = crate::profile::scope("link.dedup.shape_safe");
+        let n = live_items.len();
+        let mut name_to_id: LookupMap<&str, LiveId> = LookupMap::with_capacity(n);
+        for (id, st) in items.iter_enumerated() {
+            name_to_id.insert(st.name.as_str(), id);
+        }
+
+        let mut is_diverging = IndexVec::from_elem(false, n);
+        let mut is_drop_glue = IndexVec::from_elem(false, n);
+        for (id, &item) in live_items.iter_enumerated() {
+            if item.kind != ItemKind::Fn {
+                continue;
+            }
+            let thin = item.jir.summary().and_then(|summary| summary.thin());
+            is_diverging[id] = match thin {
+                Some(t) => t.flags.contains(ThinFlags::IS_DIVERGING),
+                None => item.code().contains("throw") && analyze_js_body_ic(item).always_throws,
+            };
+            is_drop_glue[id] = thin.is_some_and(|t| t.drop_glue_ty().is_some());
+        }
+
+        let caller_refs = scan_all_caller_ref_contexts(live_items, &name_to_id);
+
+        // Propagate loop reachability iteratively along non-cold edges of non-diverging items so
+        // drop glues invoked inside (or transitively from) a loop stay protected as hot.
+        let mut in_loop = IndexVec::from_elem(false, n);
+        let mut loop_worklist: Vec<LiveId> = Vec::new();
+        for (u, refs) in caller_refs.iter_enumerated() {
+            if is_diverging[u] {
+                continue;
+            }
+            for &(v, ctx) in refs {
+                if ctx == RefContext::Loop && !is_diverging[v] && !in_loop[v] {
+                    in_loop[v] = true;
+                    loop_worklist.push(v);
+                }
+            }
+        }
+        while let Some(u) = loop_worklist.pop() {
+            for &(v, ctx) in &caller_refs[u] {
+                if ctx != RefContext::Cold && !is_diverging[v] && !in_loop[v] {
+                    in_loop[v] = true;
+                    loop_worklist.push(v);
+                }
+            }
+        }
+
+        let mut inherently_cold = IndexVec::from_elem(false, n);
+        for (id, &item) in live_items.iter_enumerated() {
+            inherently_cold[id] = is_diverging[id]
+                || (is_drop_glue[id]
+                    && !in_loop[id]
+                    && !crate::minify::js_contains_loop_keyword(item.code()));
+        }
+
+        let mut in_degree = IndexVec::from_elem(0u32, n);
+        for (u, &item) in live_items.iter_enumerated() {
+            for referenced in &item.refs {
+                if let Some(&v) = name_to_id.get(referenced.as_str()) {
+                    if v != u {
+                        in_degree[v] = in_degree[v].saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        // Forward reachability of potentially non-cold items from external roots, exports, pinned
+        // items, and unreferenced entries; anything unreached is provably cold-only.
+        let mut may_be_hot = IndexVec::from_elem(false, n);
+        let mut hot_worklist: Vec<LiveId> = Vec::new();
+        for (id, &item) in live_items.iter_enumerated() {
+            if inherently_cold[id] {
+                continue;
+            }
+            let name = items[id].name;
+            let is_root = !item.linkage.is_internal()
+                || pinned.contains(name)
+                || extra_roots.contains(name.as_str())
+                || in_degree[id] == 0;
+            if is_root {
+                may_be_hot[id] = true;
+                hot_worklist.push(id);
+            }
+        }
+        if hot_worklist.is_empty() {
+            // Fail closed on unrooted synthetic cycles: treat all non-inherently-cold items as hot.
+            for id in live_items.indices() {
+                if !inherently_cold[id] {
+                    may_be_hot[id] = true;
+                    hot_worklist.push(id);
+                }
+            }
+        }
+        while let Some(u) = hot_worklist.pop() {
+            for &(v, ctx) in &caller_refs[u] {
+                if ctx != RefContext::Cold && !inherently_cold[v] && !may_be_hot[v] {
+                    may_be_hot[v] = true;
+                    hot_worklist.push(v);
+                }
+            }
+        }
+
+        Self {
+            may_be_hot,
+            cache: LookupMap::default(),
+        }
+    }
+
+    fn shape_class(&mut self, id: LiveId, item: &LinkItem) -> &ShapeClass {
+        self.cache.entry(id).or_insert_with(|| {
+            if !self.may_be_hot[id] {
+                return ShapeClass::Universal;
+            }
+            let ic = analyze_js_body_ic(item);
+            if ic.always_throws || !ic.has_shape_sensitive_ic {
+                return ShapeClass::Universal;
+            }
+            exact_types_shape_class(id, item)
+        })
+    }
+}
+
+fn physical_value_has_mir_use(facts: &PhysicalValueFacts) -> bool {
+    facts.field_reads > 0
+        || facts.field_writes > 0
+        || facts.whole_forwards > 0
+        || facts.escapes
+        || facts.retained
+        || facts.identity_observed
+        || facts.address_observed
+}
+
+fn exact_types_shape_class(id: LiveId, item: &LinkItem) -> ShapeClass {
+    let Some(summary) = item.jir.summary() else {
+        return ShapeClass::Unique(id);
+    };
+    let Some(phys) = summary.physical().filter(|phys| {
+        phys.format == PHYSICAL_SUMMARY_FORMAT
+            && Some(phys.semantic_hash) == summary.semantic_hash()
+    }) else {
+        return ShapeClass::Unique(id);
+    };
+    // Non-capturing `RustCall` closures have a unique anonymous closure-env `TypeId` in
+    // `parameters[0]` even when the environment is completely unused in MIR (every capture read in
+    // MIR projects through `parameters[0]` and increments `field_reads`/`field_writes`). Drop that
+    // unused env `TypeId` and key on the spread argument tuple `TypeId` + result `TypeId`.
+    let skip_unused_closure_env = summary.abi().is_some_and(|abi| abi.spread.is_some())
+        && phys.parameters.len() == 2
+        && !physical_value_has_mir_use(&phys.parameters[0]);
+    let params = if skip_unused_closure_env {
+        vec![phys.parameters[1].ty]
+    } else {
+        phys.parameters.iter().map(|p| p.ty).collect()
+    };
+    ShapeClass::ExactTypes {
+        params,
+        result: phys.result.ty,
+    }
+}
+
+fn scan_all_caller_ref_contexts(
+    live_items: &IndexVec<LiveId, &LinkItem>,
+    name_to_id: &LookupMap<&str, LiveId>,
+) -> IndexVec<LiveId, Vec<(LiveId, RefContext)>> {
+    let n = live_items.len();
+    let workers = crate::par::num_threads();
+    let raw: Vec<_> = if n > 256 && workers > 1 {
+        let n_chunks = (workers * 4).clamp(1, n);
+        let chunk_size = n.div_ceil(n_chunks).max(1);
+        let chunks: Vec<&[&LinkItem]> = live_items.as_slice().chunks(chunk_size).collect();
+        crate::par::map(&chunks, |chunk| {
+            chunk
+                .iter()
+                .map(|&item| scan_item_ref_contexts(item, name_to_id))
+                .collect::<Vec<_>>()
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+    } else {
+        live_items
+            .iter()
+            .map(|&item| scan_item_ref_contexts(item, name_to_id))
+            .collect()
+    };
+    IndexVec::from(raw)
+}
+
+fn normal_ref_contexts(
+    item: &LinkItem,
+    name_to_id: &LookupMap<&str, LiveId>,
+) -> Vec<(LiveId, RefContext)> {
+    item.refs
+        .iter()
+        .filter_map(|referenced| {
+            name_to_id
+                .get(referenced.as_str())
+                .map(|&id| (id, RefContext::Normal))
+        })
+        .collect()
+}
+
+fn scan_item_ref_contexts(
+    item: &LinkItem,
+    name_to_id: &LookupMap<&str, LiveId>,
+) -> Vec<(LiveId, RefContext)> {
+    if item.refs.is_empty() {
+        return Vec::new();
+    }
+    if item.kind != ItemKind::Fn {
+        return normal_ref_contexts(item, name_to_id);
+    }
+    let code = item.code();
+    // Fast path: if none of the loop/cold keywords (or Unicode escapes) appear anywhere in the
+    // function source, every outgoing reference is unconditionally in `RefContext::Normal`.
+    if !code.contains("for")
+        && !code.contains("while")
+        && !code.contains("do")
+        && !code.contains("catch")
+        && !code.contains("throw")
+        && !code.contains("\\u")
+    {
+        return normal_ref_contexts(item, name_to_id);
+    }
+    scan_fn_ref_contexts(item, code, name_to_id)
+        .unwrap_or_else(|| normal_ref_contexts(item, name_to_id))
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ScopeEntry {
+    Normal,
+    Obj,
+    Loop,
+    DoLoop,
+    Catch,
+    NestedFn,
+}
+
+fn current_ref_context(
+    scope_stack: &[ScopeEntry],
+    throw_stmt_depth: Option<(usize, usize)>,
+    in_nested_arrow_expr: bool,
+    in_loop_header: bool,
+    braceless_loops: &[(usize, usize)],
+) -> RefContext {
+    if !in_nested_arrow_expr {
+        let mut nested_fn_seen = false;
+        for &entry in scope_stack.iter().rev() {
+            match entry {
+                ScopeEntry::NestedFn => {
+                    nested_fn_seen = true;
+                    break;
+                }
+                ScopeEntry::Catch => return RefContext::Cold,
+                ScopeEntry::Normal | ScopeEntry::Obj | ScopeEntry::Loop | ScopeEntry::DoLoop => {}
+            }
+        }
+        if !nested_fn_seen && throw_stmt_depth.is_some() {
+            return RefContext::Cold;
+        }
+    }
+    if in_loop_header
+        || !braceless_loops.is_empty()
+        || scope_stack
+            .iter()
+            .any(|e| matches!(e, ScopeEntry::Loop | ScopeEntry::DoLoop))
+    {
+        RefContext::Loop
+    } else {
+        RefContext::Normal
+    }
+}
+
+fn collect_code_tokens_with_newlines(code: &str) -> Vec<(Token, bool)> {
+    let mut tokens = Vec::new();
+    let mut saw_newline = false;
+    for tok in Lexer::new(code) {
+        if tok.kind == TokenKind::Newline {
+            saw_newline = true;
+            continue;
+        }
+        if tok.is_trivia() {
+            continue;
+        }
+        tokens.push((tok, saw_newline));
+        saw_newline = false;
+    }
+    tokens
+}
+
+fn parse_fn_body_span<'a>(
+    tokens: &[(Token, bool)],
+    code: &'a str,
+    name: &str,
+) -> Option<(Vec<&'a str>, usize, usize)> {
+    if tokens.len() < 5 {
+        return None;
+    }
+    if tokens[0].0.kind != TokenKind::Ident || tokens[0].0.text(code) != "function" {
+        return None;
+    }
+    if tokens[1].0.kind != TokenKind::Ident || tokens[1].0.text(code) != name {
+        return None;
+    }
+    if tokens[2].0.kind != TokenKind::Punct || tokens[2].0.text(code) != "(" {
+        return None;
+    }
+    let mut params = Vec::new();
+    let mut i = 3;
+    let mut expect_param = true;
+    while i < tokens.len() {
+        let tok = tokens[i].0;
+        let text = tok.text(code);
+        if tok.kind == TokenKind::Punct && text == ")" {
+            i += 1;
+            break;
+        }
+        if expect_param {
+            if tok.kind != TokenKind::Ident {
+                return None;
+            }
+            params.push(text);
+            expect_param = false;
+        } else if tok.kind == TokenKind::Punct && text == "," {
+            expect_param = true;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let open = tokens.get(i)?.0;
+    let close = tokens.last()?.0;
+    if open.kind != TokenKind::Punct
+        || open.text(code) != "{"
+        || close.kind != TokenKind::Punct
+        || close.text(code) != "}"
+        || i + 1 >= tokens.len()
+    {
+        return None;
+    }
+    Some((params, i + 1, tokens.len() - 1))
+}
+
+fn prev_is_member_dot(body: &[(Token, bool)], idx: usize, code: &str) -> bool {
+    idx > 0
+        && body[idx - 1].0.kind == TokenKind::Punct
+        && matches!(body[idx - 1].0.text(code), "." | "?.")
+}
+
+fn is_object_literal_brace(
+    body: &[(Token, bool)],
+    idx: usize,
+    code: &str,
+    in_obj_or_paren: bool,
+) -> bool {
+    if idx == 0 {
+        return false;
+    }
+    let prev = body[idx - 1].0;
+    let prev_text = prev.text(code);
+    match prev.kind {
+        TokenKind::Punct if matches!(prev_text, ")" | "{" | "}" | ";") => false,
+        TokenKind::Ident if matches!(prev_text, "else" | "try" | "finally" | "do") => false,
+        TokenKind::Punct if prev_text == ":" => {
+            if in_obj_or_paren || idx < 2 || body[idx - 2].0.kind != TokenKind::Ident {
+                return true;
+            }
+            if idx == 2 {
+                return false;
+            }
+            let before_label = body[idx - 3].0;
+            let before_text = before_label.text(code);
+            let is_stmt_label = (before_label.kind == TokenKind::Punct
+                && matches!(before_text, "{" | "}" | ";" | ":" | ")"))
+                || (before_label.kind == TokenKind::Ident && matches!(before_text, "else" | "do"));
+            !is_stmt_label
+        }
+        _ => true,
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PendingHeader {
+    None,
+    Loop,
+    DoWhile,
+    Catch,
+    NestedFn,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PendingBody {
+    None,
+    Loop,
+    DoLoop,
+    Catch,
+    NestedFn,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum HeaderParenKind {
+    Loop,
+    DoWhile,
+    Catch,
+    NestedFn,
+}
+
+struct RefContextScanner {
+    scope_stack: Vec<ScopeEntry>,
+    paren_depth: usize,
+    pending_header: PendingHeader,
+    header_paren: Option<(HeaderParenKind, usize)>,
+    pending_body: PendingBody,
+    braceless_loops: Vec<(usize, usize)>,
+    nested_arrow_expr_depth: Option<(usize, usize)>,
+    throw_stmt: Option<(usize, usize, usize)>,
+}
+
+impl RefContextScanner {
+    fn new() -> Self {
+        Self {
+            scope_stack: Vec::new(),
+            paren_depth: 0,
+            pending_header: PendingHeader::None,
+            header_paren: None,
+            pending_body: PendingBody::None,
+            braceless_loops: Vec::new(),
+            nested_arrow_expr_depth: None,
+            throw_stmt: None,
+        }
+    }
+
+    fn current_context(&self) -> RefContext {
+        let in_loop_header = matches!(
+            self.header_paren,
+            Some((HeaderParenKind::Loop | HeaderParenKind::DoWhile, _))
+        );
+        current_ref_context(
+            &self.scope_stack,
+            self.throw_stmt.map(|(bd, pd, _)| (bd, pd)),
+            self.nested_arrow_expr_depth.is_some(),
+            in_loop_header,
+            &self.braceless_loops,
+        )
+    }
+
+    fn settle_pending_before_token(&mut self, i: usize, tok: Token, text: &str, newline: bool) {
+        if let Some((t_bd, t_pd, throw_idx)) = self.throw_stmt {
+            if newline
+                && i > throw_idx + 1
+                && self.scope_stack.len() == t_bd
+                && self.paren_depth == t_pd
+            {
+                self.throw_stmt = None;
+            }
+        }
+        if let Some((a_bd, a_pd)) = self.nested_arrow_expr_depth {
+            if self.scope_stack.len() == a_bd
+                && self.paren_depth == a_pd
+                && tok.kind == TokenKind::Punct
+                && matches!(text, "," | ";" | ")" | "]" | "}")
+            {
+                self.nested_arrow_expr_depth = None;
+            }
+        }
+        let is_lbrace = tok.kind == TokenKind::Punct && text == "{";
+        match self.pending_body {
+            PendingBody::Loop | PendingBody::DoLoop if !is_lbrace => {
+                self.braceless_loops
+                    .push((self.scope_stack.len(), self.paren_depth));
+                self.pending_body = PendingBody::None;
+            }
+            PendingBody::NestedFn if !is_lbrace => {
+                self.nested_arrow_expr_depth = Some((self.scope_stack.len(), self.paren_depth));
+                self.pending_body = PendingBody::None;
+            }
+            PendingBody::Catch if !is_lbrace => {
+                self.pending_body = PendingBody::None;
+            }
+            _ => {}
+        }
+        if self.pending_header == PendingHeader::Catch
+            && !(tok.kind == TokenKind::Punct && matches!(text, "(" | "{"))
+        {
+            self.pending_header = PendingHeader::None;
+        }
+    }
+
+    fn handle_punct(&mut self, body: &[(Token, bool)], i: usize, code: &str, text: &str) {
+        let in_obj_brace = matches!(self.scope_stack.last(), Some(ScopeEntry::Obj));
+        match text {
+            "(" => {
+                if self.header_paren.is_none() {
+                    let kind = match self.pending_header {
+                        PendingHeader::Loop => Some(HeaderParenKind::Loop),
+                        PendingHeader::DoWhile => Some(HeaderParenKind::DoWhile),
+                        PendingHeader::Catch => Some(HeaderParenKind::Catch),
+                        PendingHeader::NestedFn => Some(HeaderParenKind::NestedFn),
+                        PendingHeader::None => None,
+                    };
+                    if let Some(kind) = kind {
+                        self.header_paren = Some((kind, self.paren_depth));
+                        self.pending_header = PendingHeader::None;
+                    }
+                }
+                self.paren_depth += 1;
+            }
+            ")" => {
+                self.paren_depth = self.paren_depth.saturating_sub(1);
+                if let Some((kind, depth)) = self.header_paren {
+                    if depth == self.paren_depth {
+                        self.header_paren = None;
+                        self.pending_body = match kind {
+                            HeaderParenKind::Loop => PendingBody::Loop,
+                            HeaderParenKind::DoWhile => PendingBody::None,
+                            HeaderParenKind::Catch => PendingBody::Catch,
+                            HeaderParenKind::NestedFn => PendingBody::NestedFn,
+                        };
+                    }
+                }
+            }
+            "=>" => {
+                self.pending_body = PendingBody::NestedFn;
+            }
+            "{" => {
+                let entry = if self.pending_body == PendingBody::Catch
+                    || self.pending_header == PendingHeader::Catch
+                {
+                    self.pending_body = PendingBody::None;
+                    self.pending_header = PendingHeader::None;
+                    ScopeEntry::Catch
+                } else if self.pending_body == PendingBody::DoLoop {
+                    self.pending_body = PendingBody::None;
+                    ScopeEntry::DoLoop
+                } else if self.pending_body == PendingBody::Loop {
+                    self.pending_body = PendingBody::None;
+                    ScopeEntry::Loop
+                } else if self.pending_body == PendingBody::NestedFn {
+                    self.pending_body = PendingBody::None;
+                    ScopeEntry::NestedFn
+                } else if is_object_literal_brace(
+                    body,
+                    i,
+                    code,
+                    in_obj_brace || self.paren_depth > 0,
+                ) {
+                    ScopeEntry::Obj
+                } else {
+                    ScopeEntry::Normal
+                };
+                self.scope_stack.push(entry);
+            }
+            "}" => {
+                let closed = self.scope_stack.pop();
+                let cur_bd = self.scope_stack.len();
+                if closed == Some(ScopeEntry::DoLoop)
+                    && body.get(i + 1).is_some_and(|(next, _)| {
+                        next.kind == TokenKind::Ident && next.text(code) == "while"
+                    })
+                {
+                    self.pending_header = PendingHeader::DoWhile;
+                }
+                if let Some((t_bd, t_pd, _)) = self.throw_stmt {
+                    if cur_bd < t_bd || (cur_bd == t_bd && self.paren_depth == t_pd) {
+                        self.throw_stmt = None;
+                    }
+                }
+                if let Some((a_bd, _)) = self.nested_arrow_expr_depth {
+                    if cur_bd < a_bd {
+                        self.nested_arrow_expr_depth = None;
+                    }
+                }
+                self.pop_finished_braceless_loops(body, i, code, closed != Some(ScopeEntry::Obj));
+            }
+            ";" => {
+                let cur_bd = self.scope_stack.len();
+                if let Some((t_bd, t_pd, _)) = self.throw_stmt {
+                    if cur_bd == t_bd && self.paren_depth == t_pd {
+                        self.throw_stmt = None;
+                    }
+                }
+                self.pop_finished_braceless_loops(body, i, code, true);
+            }
+            _ => {}
+        }
+    }
+
+    fn pop_finished_braceless_loops(
+        &mut self,
+        body: &[(Token, bool)],
+        i: usize,
+        code: &str,
+        can_finish_at_same_depth: bool,
+    ) {
+        let cur_bd = self.scope_stack.len();
+        let next_continues = body.get(i + 1).is_some_and(|(next, _)| {
+            next.kind == TokenKind::Ident
+                && matches!(next.text(code), "else" | "catch" | "finally" | "while")
+        });
+        while let Some(&(bd, pd)) = self.braceless_loops.last() {
+            if cur_bd < bd
+                || (can_finish_at_same_depth
+                    && cur_bd == bd
+                    && self.paren_depth == pd
+                    && !next_continues)
+            {
+                self.braceless_loops.pop();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn scan_fn_ref_contexts(
+    item: &LinkItem,
+    code: &str,
+    name_to_id: &LookupMap<&str, LiveId>,
+) -> Option<Vec<(LiveId, RefContext)>> {
+    let tokens = collect_code_tokens_with_newlines(code);
+    let (_, body_start, body_end) = parse_fn_body_span(&tokens, code, item.name.as_str())?;
+    let body = &tokens[body_start..body_end];
+
+    let mut out: BTreeMap<LiveId, RefContext> = BTreeMap::new();
+    let mut scanner = RefContextScanner::new();
+
+    for (i, &(tok, preceded_by_newline)) in body.iter().enumerate() {
+        let text = tok.text(code);
+        scanner.settle_pending_before_token(i, tok, text, preceded_by_newline);
+
+        let is_prop_name = prev_is_member_dot(body, i, code);
+        let in_obj_brace = matches!(scanner.scope_stack.last(), Some(ScopeEntry::Obj));
+        let is_obj_key = in_obj_brace
+            && tok.kind == TokenKind::Ident
+            && body
+                .get(i + 1)
+                .is_some_and(|(next, _)| next.kind == TokenKind::Punct && next.text(code) == ":");
+
+        if tok.kind == TokenKind::Ident && !is_prop_name && !is_obj_key {
+            match text {
+                "for" => scanner.pending_header = PendingHeader::Loop,
+                "while" => {
+                    if scanner.pending_header != PendingHeader::DoWhile {
+                        scanner.pending_header = PendingHeader::Loop;
+                    }
+                }
+                "do" => scanner.pending_body = PendingBody::DoLoop,
+                "catch" => scanner.pending_header = PendingHeader::Catch,
+                "function" => scanner.pending_header = PendingHeader::NestedFn,
+                "throw" => {
+                    if scanner.throw_stmt.is_none() {
+                        scanner.throw_stmt =
+                            Some((scanner.scope_stack.len(), scanner.paren_depth, i));
+                    }
+                }
+                _ => {
+                    if item.refs.contains(text) {
+                        if let Some(&callee_id) = name_to_id.get(text) {
+                            let ctx = scanner.current_context();
+                            out.entry(callee_id)
+                                .and_modify(|prev| *prev = (*prev).max(ctx))
+                                .or_insert(ctx);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if tok.kind == TokenKind::Punct {
+            scanner.handle_punct(body, i, code, text);
+        }
+    }
+
+    Some(out.into_iter().collect())
+}
+
+fn is_fixed_singleton_receiver(name: &str) -> bool {
+    matches!(
+        name,
+        "__rt" | "Math" | "BigInt" | "Number" | "Object" | "Array"
+    )
+}
+
+fn is_safe_singleton_method(receiver: &str, method: &str) -> bool {
+    match receiver {
+        "__rt" | "Math" | "Number" => true,
+        "BigInt" => matches!(method, "asIntN" | "asUintN"),
+        "Object" => method == "is",
+        "Array" => method == "isArray",
+        _ => false,
+    }
+}
+
+fn is_direct_builtin_callee(name: &str) -> bool {
+    matches!(
+        name,
+        "BigInt" | "Number" | "Boolean" | "String" | "isNaN" | "isFinite"
+    )
+}
+
+fn is_non_call_keyword_before_paren(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "while"
+            | "for"
+            | "switch"
+            | "catch"
+            | "with"
+            | "return"
+            | "throw"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "case"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "else"
+            | "do"
+            | "yield"
+            | "await"
+            | "of"
+    )
+}
+
+fn is_array_literal_bracket(body: &[(Token, bool)], idx: usize, code: &str) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    let prev = body[idx - 1].0;
+    let prev_text = prev.text(code);
+    match prev.kind {
+        TokenKind::Number
+        | TokenKind::String
+        | TokenKind::TemplateNoSub
+        | TokenKind::TemplateTail
+        | TokenKind::Regex => false,
+        TokenKind::Punct => !matches!(prev_text, ")" | "]" | "}"),
+        TokenKind::Ident => is_non_call_keyword_before_paren(prev_text),
+        _ => true,
+    }
+}
+
+fn is_oddball_equality(body: &[(Token, bool)], idx: usize, code: &str) -> bool {
+    let is_nullish_ident = |pos: usize| -> bool {
+        body.get(pos).is_some_and(|(tok, _)| {
+            tok.kind == TokenKind::Ident
+                && matches!(tok.text(code), "null" | "undefined")
+                && !prev_is_member_dot(body, pos, code)
+        })
+    };
+    let is_void_zero = |start: usize| -> bool {
+        body.get(start).is_some_and(|(t0, _)| {
+            t0.kind == TokenKind::Ident
+                && t0.text(code) == "void"
+                && !prev_is_member_dot(body, start, code)
+        }) && body
+            .get(start + 1)
+            .is_some_and(|(t1, _)| t1.kind == TokenKind::Number && t1.text(code) == "0")
+    };
+    (idx > 0 && is_nullish_ident(idx - 1))
+        || is_nullish_ident(idx + 1)
+        || is_void_zero(idx + 1)
+        || (idx >= 2 && is_void_zero(idx - 2))
+}
+
+fn is_fixed_singleton_dot(
+    body: &[(Token, bool)],
+    dot_idx: usize,
+    code: &str,
+    params: &[&str],
+) -> Option<&'static str> {
+    if dot_idx == 0 {
+        return None;
+    }
+    let recv_tok = body[dot_idx - 1].0;
+    if recv_tok.kind != TokenKind::Ident {
+        return None;
+    }
+    if dot_idx >= 2
+        && body[dot_idx - 2].0.kind == TokenKind::Punct
+        && matches!(body[dot_idx - 2].0.text(code), "." | "?." | ")" | "]")
+    {
+        return None;
+    }
+    let recv_text = recv_tok.text(code);
+    if params.contains(&recv_text) || !is_fixed_singleton_receiver(recv_text) {
+        return None;
+    }
+    let prop_tok = body.get(dot_idx + 1)?.0;
+    if prop_tok.kind != TokenKind::Ident {
+        return None;
+    }
+    match recv_text {
+        "__rt" => Some("__rt"),
+        "Math" => Some("Math"),
+        "BigInt" => Some("BigInt"),
+        "Number" => Some("Number"),
+        "Object" => Some("Object"),
+        "Array" => Some("Array"),
+        _ => None,
+    }
+}
+
+/// Classifies a JS function body for V8 IC / `AllocationSite` sensitivity under
+/// [`LinkDedupMode::ShapeSafe`]. Fails closed (`has_shape_sensitive_ic = true`) on any syntax
+/// outside ordinary `function NAME(p0, p1, ...) { ... }` declarations.
+fn analyze_js_body_ic(item: &LinkItem) -> JsBodyIcProfile {
+    let code = item.code();
+    let tokens = collect_code_tokens_with_newlines(code);
+    let Some((params, body_start, body_end)) =
+        parse_fn_body_span(&tokens, code, item.name.as_str())
+    else {
+        return JsBodyIcProfile {
+            always_throws: false,
+            has_shape_sensitive_ic: true,
+        };
+    };
+    let body = &tokens[body_start..body_end];
+    let has_params = !params.is_empty();
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum OpenKind {
+        Paren,
+        StmtBrace,
+        ObjBrace,
+    }
+
+    let mut open_stack: Vec<OpenKind> = Vec::new();
+    let mut has_loop = false;
+    let mut has_return = false;
+    let mut has_top_level_unconditional_throw = false;
+    let mut has_shape_sensitive_ic = false;
+
+    for (i, &(tok, _)) in body.iter().enumerate() {
+        let text = tok.text(code);
+        let is_prop_name = prev_is_member_dot(body, i, code);
+        let is_obj_key = matches!(open_stack.last(), Some(OpenKind::ObjBrace))
+            && tok.kind == TokenKind::Ident
+            && body
+                .get(i + 1)
+                .is_some_and(|(next, _)| next.kind == TokenKind::Punct && next.text(code) == ":");
+
+        if tok.kind == TokenKind::Ident && !is_prop_name && !is_obj_key {
+            match text {
+                "for" | "while" | "do" => has_loop = true,
+                "return" => has_return = true,
+                "throw" => {
+                    let top_level_stmt = open_stack.is_empty()
+                        && (i == 0
+                            || (body[i - 1].0.kind == TokenKind::Punct
+                                && matches!(body[i - 1].0.text(code), ";" | "}")));
+                    if top_level_stmt {
+                        has_top_level_unconditional_throw = true;
+                    }
+                }
+                "new" | "function" | "class" | "arguments" | "this" | "eval" | "with" | "super"
+                | "yield" | "await" => {
+                    has_shape_sensitive_ic = true;
+                }
+                "typeof" | "instanceof" | "in" | "delete" if has_params => {
+                    has_shape_sensitive_ic = true;
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        if tok.kind != TokenKind::Punct {
+            continue;
+        }
+
+        match text {
+            "[" => {
+                if has_params || is_array_literal_bracket(body, i, code) {
+                    has_shape_sensitive_ic = true;
+                }
+            }
+            "=>" => {
+                has_shape_sensitive_ic = true;
+            }
+            "{" => {
+                let in_obj_or_paren = matches!(
+                    open_stack.last(),
+                    Some(OpenKind::ObjBrace | OpenKind::Paren)
+                );
+                if is_object_literal_brace(body, i, code, in_obj_or_paren) {
+                    has_shape_sensitive_ic = true;
+                    open_stack.push(OpenKind::ObjBrace);
+                } else {
+                    open_stack.push(OpenKind::StmtBrace);
+                }
+            }
+            "}" => {
+                open_stack.pop();
+            }
+            "(" => {
+                if has_params && i > 0 {
+                    let prev = body[i - 1].0;
+                    let prev_text = prev.text(code);
+                    if prev.kind == TokenKind::Punct && matches!(prev_text, ")" | "]" | "}") {
+                        has_shape_sensitive_ic = true;
+                    } else if prev.kind == TokenKind::Ident
+                        && !is_non_call_keyword_before_paren(prev_text)
+                    {
+                        if prev_is_member_dot(body, i - 1, code) {
+                            let safe_member = i >= 2
+                                && body[i - 2].0.text(code) == "."
+                                && is_fixed_singleton_dot(body, i - 2, code, &params)
+                                    .is_some_and(|recv| is_safe_singleton_method(recv, prev_text));
+                            if !safe_member {
+                                has_shape_sensitive_ic = true;
+                            }
+                        } else {
+                            let is_direct = !params.contains(&prev_text)
+                                && (prev_text == item.name.as_str()
+                                    || item.refs.contains(prev_text)
+                                    || is_direct_builtin_callee(prev_text));
+                            if !is_direct {
+                                has_shape_sensitive_ic = true;
+                            }
+                        }
+                    }
+                }
+                open_stack.push(OpenKind::Paren);
+            }
+            ")" => {
+                if matches!(open_stack.last(), Some(OpenKind::Paren)) {
+                    open_stack.pop();
+                }
+            }
+            "?." => {
+                if has_params {
+                    has_shape_sensitive_ic = true;
+                }
+            }
+            "." => {
+                if has_params && is_fixed_singleton_dot(body, i, code, &params).is_none() {
+                    has_shape_sensitive_ic = true;
+                }
+            }
+            "===" | "!==" | "==" | "!=" if has_params => {
+                if !is_oddball_equality(body, i, code) {
+                    has_shape_sensitive_ic = true;
+                }
+            }
+            "<" | "<=" | ">" | ">=" | "+" | "+=" | "-" | "-=" | "*" | "*=" | "/" | "/=" | "%"
+            | "%=" | "**" | "**=" | "&" | "&=" | "|" | "|=" | "^" | "^=" | "<<" | "<<=" | ">>"
+            | ">>=" | ">>>" | ">>>=" | "~" | "++" | "--"
+                if has_params =>
+            {
+                has_shape_sensitive_ic = true;
+            }
+            _ => {}
+        }
+    }
+
+    JsBodyIcProfile {
+        always_throws: has_top_level_unconditional_throw && !has_return && !has_loop,
+        has_shape_sensitive_ic,
+    }
+}
+
 /// Stateful incremental deduplication session owning live-item state, body-hash buckets, and the
 /// reverse caller graph across merge rounds.
 struct DedupState<'a> {
     items: IndexVec<LiveId, LiveItemState<'a>>,
     hash_buckets: IdentityMap<BucketEntry>,
     caller_graph: CallerGraph,
+    shape_ctx: Option<ShapeSafeContext>,
     cur_gen: u32,
     dirty_hashes: Vec<u64>,
 }
@@ -435,6 +1464,7 @@ impl<'a> DedupState<'a> {
         reachable: &'a [JsName],
         pinned: &BTreeSet<JsName>,
         extra_roots: &[String],
+        mode: LinkDedupMode,
     ) -> Option<(Self, Vec<IdGroup>)> {
         let _prof = crate::profile::scope("link.dedup.index");
         let mut reach_map: LookupMap<&str, &'a JsName> = LookupMap::with_capacity(reachable.len());
@@ -489,9 +1519,23 @@ impl<'a> DedupState<'a> {
             return None;
         }
 
-        let groups = groups_from_buckets(&dirty_hashes, &mut hash_buckets, &items, |id, _| {
-            Some(live_items[id])
-        });
+        let mut shape_ctx = match mode {
+            LinkDedupMode::ShapeSafe => Some(ShapeSafeContext::build(
+                &live_items,
+                &items,
+                pinned,
+                &extra_roots_set,
+            )),
+            LinkDedupMode::Full | LinkDedupMode::Off => None,
+        };
+
+        let groups = groups_from_buckets(
+            &dirty_hashes,
+            &mut hash_buckets,
+            &items,
+            shape_ctx.as_mut(),
+            |id, _| Some(live_items[id]),
+        );
         if groups.is_empty() {
             return None;
         }
@@ -503,6 +1547,7 @@ impl<'a> DedupState<'a> {
                 items,
                 hash_buckets,
                 caller_graph,
+                shape_ctx,
                 cur_gen: 0,
                 dirty_hashes,
             },
@@ -769,6 +1814,7 @@ impl<'a> DedupState<'a> {
             &self.dirty_hashes,
             &mut self.hash_buckets,
             &self.items,
+            self.shape_ctx.as_mut(),
             |_, name| table.get(name),
         )
     }
@@ -906,11 +1952,13 @@ pub(crate) fn merge_duplicates(
     mut conflicts: Option<&mut Vec<ConflictRecord>>,
 ) -> DedupSummary {
     let mut summary = DedupSummary::default();
-    if !PassConfig::from_opts(opts).link_dedup() || reachable.len() < 2 {
+    let mode = PassConfig::from_opts(opts).link_dedup_mode();
+    if mode == LinkDedupMode::Off || reachable.len() < 2 {
         return summary;
     }
 
-    let Some((mut state, mut groups)) = DedupState::build(table, reachable, pinned, opts.roots())
+    let Some((mut state, mut groups)) =
+        DedupState::build(table, reachable, pinned, opts.roots(), mode)
     else {
         return summary;
     };
@@ -944,10 +1992,15 @@ pub(crate) fn merge_duplicates(
 
 /// Resolves exact body groups for every hash bucket in `dirty_hashes`, returning groups sorted
 /// deterministically by ascending `winner` ID (`JsName` order).
+///
+/// When `shape_ctx` is `Some` (`LinkDedupMode::ShapeSafe`), each duplicate body bucket is further
+/// partitioned by [`ShapeClass`] so hot functions operating on distinct V8 object shapes remain
+/// monomorphic while cold, IC-oblivious, and same-shape functions merge cleanly.
 fn groups_from_buckets<'a>(
     dirty_hashes: &[u64],
     hash_buckets: &mut IdentityMap<BucketEntry>,
     items: &IndexVec<LiveId, LiveItemState<'_>>,
+    mut shape_ctx: Option<&mut ShapeSafeContext>,
     mut get_item: impl FnMut(LiveId, &JsName) -> Option<&'a LinkItem>,
 ) -> Vec<IdGroup> {
     let mut groups = Vec::new();
@@ -962,6 +2015,55 @@ fn groups_from_buckets<'a>(
         if !ids.windows(2).all(|w| w[0] < w[1]) {
             ids.sort_unstable();
         }
+        if let Some(ctx) = shape_ctx.as_deref_mut() {
+            let mut views: Vec<(LiveId, BodyView<'a>, ShapeClass)> = Vec::with_capacity(ids.len());
+            for &id in ids.iter() {
+                let st = &items[id];
+                if let Some(item) = get_item(id, st.name) {
+                    let view = body_view(item, st.is_fast_body());
+                    let shape = ctx.shape_class(id, item).clone();
+                    views.push((id, view, shape));
+                }
+            }
+            if views.len() < 2 {
+                continue;
+            }
+            let all_equal = views[1..]
+                .iter()
+                .all(|(_, view, shape)| view == &views[0].1 && shape == &views[0].2);
+            if all_equal {
+                let winner = views[0].0;
+                let victims: Vec<LiveId> = views[1..]
+                    .iter()
+                    .map(|&(id, _, _)| id)
+                    .filter(|&id| items[id].mergeable())
+                    .collect();
+                if !victims.is_empty() {
+                    groups.push(IdGroup { winner, victims });
+                }
+                continue;
+            }
+            let mut exact: BTreeMap<(BodyView<'a>, ShapeClass), Vec<LiveId>> = BTreeMap::new();
+            for (id, view, shape) in views {
+                exact.entry((view, shape)).or_default().push(id);
+            }
+            for members in exact.into_values() {
+                if members.len() < 2 {
+                    continue;
+                }
+                let winner = members[0];
+                let victims: Vec<LiveId> = members[1..]
+                    .iter()
+                    .copied()
+                    .filter(|&id| items[id].mergeable())
+                    .collect();
+                if !victims.is_empty() {
+                    groups.push(IdGroup { winner, victims });
+                }
+            }
+            continue;
+        }
+
         let mut views: Vec<(LiveId, BodyView<'a>)> = Vec::with_capacity(ids.len());
         for &id in ids.iter() {
             let st = &items[id];
@@ -2042,5 +3144,655 @@ mod tests {
                 "selections mismatch for {name}"
             );
         }
+    }
+
+    fn make_phys_val(ty: u128) -> PhysicalValueFacts {
+        PhysicalValueFacts {
+            ty: TypeId(ty),
+            field_reads: 0,
+            field_writes: 0,
+            whole_forwards: 0,
+            escapes: false,
+            retained: false,
+            identity_observed: false,
+            address_observed: false,
+            mutability: crate::jir::summary::MutabilityFacts::Immutable,
+            sequence: crate::jir::summary::SequenceShape::None,
+        }
+    }
+
+    fn with_summary(
+        mut it: LinkItem,
+        param_tys: &[u128],
+        result_ty: u128,
+        flags: ThinFlags,
+        drop_glue_ty: Option<u128>,
+        spread_arity: Option<u16>,
+    ) -> LinkItem {
+        use crate::jir::hash::Hash128;
+        use crate::jir::semantic::{
+            AbiSignature, DefinitionId, InlineHint, ItemId, LocalId, SpreadArgument,
+        };
+        use crate::jir::summary::{
+            ItemSummary, PhysicalBoundaryFacts, PhysicalSummary, ThinFnSummary, ThinSummary,
+            ThinSummaryKind,
+        };
+
+        let id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 1,
+            },
+            instantiation: 0,
+        };
+        let hash = Hash128 { lo: 1, hi: 0 };
+        let abi = AbiSignature {
+            parameters: spread_arity.map_or(param_tys.len() as u16, |arity| arity + 1),
+            spread: spread_arity.map(|arity| SpreadArgument {
+                local: LocalId(2),
+                arity,
+            }),
+            caller_location: false,
+            inline: InlineHint::None,
+        };
+        let phys = PhysicalSummary {
+            format: PHYSICAL_SUMMARY_FORMAT,
+            item: id,
+            semantic_hash: hash,
+            parameters: param_tys.iter().copied().map(make_phys_val).collect(),
+            result: make_phys_val(result_ty),
+            calls: Vec::new(),
+            boundary: PhysicalBoundaryFacts::default(),
+        };
+        let thin = ThinSummary::new(
+            flags,
+            it.js.len() as u32,
+            ThinSummaryKind::Function(ThinFnSummary {
+                inline_hint: InlineHint::None,
+                block_count: 1,
+                op_count: 1,
+                param_count: param_tys.len() as u8,
+                call_edges: Vec::new(),
+                dyn_disqualified_traits: Vec::new(),
+                enum_escape_types: Vec::new(),
+                drop_glue_ty: drop_glue_ty.map(TypeId),
+            }),
+        );
+        let summary = ItemSummary::synthetic_available(it.name.clone(), Some(id))
+            .with_hashes(hash, hash)
+            .with_abi(Some(abi))
+            .with_physical(Some(phys))
+            .with_thin(Some(thin));
+        it.jir = LinkJir::from_summary(summary);
+        it
+    }
+
+    #[test]
+    fn release_speed_keeps_distinct_hidden_class_hot_accessors_separate_while_release_size_merges()
+    {
+        let mut entry = item(
+            "entry$h0",
+            "function entry$h0(p, r, s1, s2, f1, f2, x) {\n  return sum_point$h1(p) + sum_rect$h2(r) + slot_u32$h3(s1) + slot_node$h4(s2) + vec_i32$h5().length + vec_node$h6().length + apply_a$h7(f1, x) + apply_b$h8(f2, x) + raw_a$h9(p) + raw_b$ha(r);\n}\n",
+        );
+        entry.linkage = Linkage::exported(JsName::new("entry$h0".to_owned()));
+
+        let base_items = vec![
+            entry,
+            // Distinct struct HiddenClasses (`Point2D { x, y }` vs `Rect { x, y, w, h }`).
+            with_summary(
+                item(
+                    "sum_point$h1",
+                    "function sum_point$h1(a){return a.x+a.y|0;}\n",
+                ),
+                &[101],
+                10,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            with_summary(
+                item(
+                    "sum_rect$h2",
+                    "function sum_rect$h2(a){return a.x+a.y|0;}\n",
+                ),
+                &[102],
+                10,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            // Distinct slot backing ElementsKinds (`*const u32` vs `*const Node`).
+            with_summary(
+                item(
+                    "slot_u32$h3",
+                    "function slot_u32$h3(a){return a.$b[a.$o];}\n",
+                ),
+                &[201],
+                10,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            with_summary(
+                item(
+                    "slot_node$h4",
+                    "function slot_node$h4(a){return a.$b[a.$o];}\n",
+                ),
+                &[202],
+                20,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            // Distinct AllocationSite return types (`Vec<i32>::new` vs `Vec<Node>::new`).
+            with_summary(
+                item("vec_i32$h5", "function vec_i32$h5(){return [];}\n"),
+                &[],
+                301,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            with_summary(
+                item("vec_node$h6", "function vec_node$h6(){return [];}\n"),
+                &[],
+                302,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            // Distinct indirect CallIC targets (`FnOnce` / `fn` wrappers).
+            with_summary(
+                item("apply_a$h7", "function apply_a$h7(f,x){return f(x);}\n"),
+                &[401, 10],
+                10,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            with_summary(
+                item("apply_b$h8", "function apply_b$h8(f,x){return f(x);}\n"),
+                &[402, 10],
+                10,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            // Summary-less hot property accessors must fail closed under `ReleaseSpeed`.
+            item("raw_a$h9", "function raw_a$h9(a){return a.z;}\n"),
+            item("raw_b$ha", "function raw_b$ha(a){return a.z;}\n"),
+        ];
+
+        // Under `ReleaseSpeed` (`ShapeSafe`): ZERO distinct-shape hot pairs merge.
+        let mut speed_tbl = table(base_items.clone());
+        let speed_reach: Vec<JsName> = speed_tbl.keys().cloned().collect();
+        let speed_opts = crate::opts::Opts::for_profile(crate::opts::Profile::ReleaseSpeed);
+        let speed_summary = merge_duplicates(
+            &mut speed_tbl,
+            &speed_reach,
+            &BTreeSet::new(),
+            &speed_opts,
+            None,
+        );
+        assert!(
+            !speed_summary.references_changed(),
+            "distinct-shape hot functions must stay monomorphic under ReleaseSpeed: {:?}",
+            speed_summary.records().collect::<Vec<_>>()
+        );
+
+        // Under `ReleaseSize` (`Full`): ALL 5 identical-body pairs still merge aggressively.
+        let mut size_tbl = table(base_items);
+        let size_reach: Vec<JsName> = size_tbl.keys().cloned().collect();
+        let size_opts = crate::opts::Opts::for_profile(crate::opts::Profile::ReleaseSize);
+        let size_summary = merge_duplicates(
+            &mut size_tbl,
+            &size_reach,
+            &BTreeSet::new(),
+            &size_opts,
+            None,
+        );
+        assert_eq!(size_summary.records().count(), 5);
+    }
+
+    #[test]
+    fn release_speed_merges_same_shape_hot_functions_and_non_capturing_closures() {
+        let mut entry = item(
+            "entry$h0",
+            "function entry$h0(p, r) {\n  return same_a$h1(p) + same_b$h2(p) + clos_same_a$h3(p) + clos_same_b$h4(p) + clos_diff_c$h5(r);\n}\n",
+        );
+        entry.linkage = Linkage::exported(JsName::new("entry$h0".to_owned()));
+
+        let mut tbl = table(vec![
+            entry,
+            // Same concrete Rust parameter + return TypeIds (`&Point2D -> i32`).
+            with_summary(
+                item("same_a$h1", "function same_a$h1(a){return a.x+a.y|0;}\n"),
+                &[101],
+                10,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            with_summary(
+                item("same_b$h2", "function same_b$h2(a){return a.x+a.y|0;}\n"),
+                &[101],
+                10,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            // Two non-capturing `RustCall` closures with distinct closure-env TypeIds (901 vs 902)
+            // but identical spread argument tuple TypeId (501 = `(&Point2D,)`) -> MERGE!
+            with_summary(
+                item(
+                    "clos_same_a$h3",
+                    "function clos_same_a$h3(a){return a.id;}\n",
+                ),
+                &[901, 501],
+                10,
+                ThinFlags::EMPTY,
+                None,
+                Some(1),
+            ),
+            with_summary(
+                item(
+                    "clos_same_b$h4",
+                    "function clos_same_b$h4(a){return a.id;}\n",
+                ),
+                &[902, 501],
+                10,
+                ThinFlags::EMPTY,
+                None,
+                Some(1),
+            ),
+            // Non-capturing `RustCall` closure over a DIFFERENT spread argument tuple (`(&Rect,)`).
+            with_summary(
+                item(
+                    "clos_diff_c$h5",
+                    "function clos_diff_c$h5(a){return a.id;}\n",
+                ),
+                &[903, 502],
+                10,
+                ThinFlags::EMPTY,
+                None,
+                Some(1),
+            ),
+        ]);
+        let reachable: Vec<JsName> = tbl.keys().cloned().collect();
+        let speed_opts = crate::opts::Opts::for_profile(crate::opts::Profile::ReleaseSpeed);
+        let summary = merge_duplicates(&mut tbl, &reachable, &BTreeSet::new(), &speed_opts, None);
+
+        let winners: Vec<(&str, Vec<&str>)> = summary
+            .records()
+            .map(|rec| {
+                (
+                    rec.winner.as_str(),
+                    rec.merged.iter().map(JsName::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            winners,
+            vec![
+                ("clos_same_a$h3", vec!["clos_same_b$h4"]),
+                ("same_a$h1", vec!["same_b$h2"]),
+            ]
+        );
+        // `clos_diff_c$h5` (`&Rect`) stays distinct from `clos_same_a$h3` (`&Point2D`).
+        let entry_js = &tbl[&JsName::new("entry$h0".to_owned())].js;
+        assert!(entry_js.contains("clos_diff_c$h5(r)"), "{entry_js}");
+        assert!(!entry_js.contains("clos_same_b$h4"), "{entry_js}");
+    }
+
+    #[test]
+    fn release_speed_merges_cold_drops_panics_and_transitive_cold_helpers_but_protects_hot_loops() {
+        let mut entry = item(
+            "entry$h0",
+            "function entry$h0(a, b, c, d, n) {\n  if (!a) { panic_a$h1(a); }\n  if (!b) { panic_b$h2(b); }\n  drop_rc_a$h3(a);\n  drop_rc_b$h4(b);\n  for (let i = 0; i < n; i++) {\n    try {\n      drop_hot_a$h7(c);\n      drop_hot_b$h8(d);\n      drop_loop_a$h9(c);\n      drop_loop_b$ha(d);\n    } catch (e) {\n      unwind_a$hb(a);\n      unwind_b$hc(b);\n      throw e;\n    }\n  }\n  return hot_x$hd(a) + throw_a$hf(a) + throw_b$h10(b) + cond_throw_a$h11(a) + cond_throw_b$h12(b);\n}\n",
+        );
+        entry.linkage = Linkage::exported(JsName::new("entry$h0".to_owned()));
+
+        let mut tbl = table(vec![
+            entry,
+            // 1. `IS_DIVERGING` panic wrappers over distinct error TypeIds -> MERGE.
+            with_summary(
+                item(
+                    "panic_a$h1",
+                    "function panic_a$h1(a){__rt.panic_fmt(a.msg);}\n",
+                ),
+                &[11],
+                0,
+                ThinFlags::IS_DIVERGING,
+                None,
+                None,
+            ),
+            with_summary(
+                item(
+                    "panic_b$h2",
+                    "function panic_b$h2(a){__rt.panic_fmt(a.msg);}\n",
+                ),
+                &[12],
+                0,
+                ThinFlags::IS_DIVERGING,
+                None,
+                None,
+            ),
+            // 2. Cold (non-loop) `DropGlue`s calling `drop_slow_a` / `drop_slow_b`:
+            //    Round 0 merges `drop_slow_*` (transitive cold), Round 1 merges `drop_rc_*`!
+            with_summary(
+                item(
+                    "drop_rc_a$h3",
+                    "function drop_rc_a$h3(a){if(--a.$c===0)drop_slow_a$h5(a);}\n",
+                ),
+                &[21],
+                0,
+                ThinFlags::EMPTY,
+                Some(21),
+                None,
+            ),
+            with_summary(
+                item(
+                    "drop_rc_b$h4",
+                    "function drop_rc_b$h4(a){if(--a.$c===0)drop_slow_b$h6(a);}\n",
+                ),
+                &[22],
+                0,
+                ThinFlags::EMPTY,
+                Some(22),
+                None,
+            ),
+            with_summary(
+                item(
+                    "drop_slow_a$h5",
+                    "function drop_slow_a$h5(a){a.$v=null;__rt.dealloc(a);}\n",
+                ),
+                &[21],
+                0,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            with_summary(
+                item(
+                    "drop_slow_b$h6",
+                    "function drop_slow_b$h6(a){a.$v=null;__rt.dealloc(a);}\n",
+                ),
+                &[22],
+                0,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            // 3. Hot loop-called `DropGlue`s over distinct TypeIds -> MUST NOT MERGE.
+            with_summary(
+                item("drop_hot_a$h7", "function drop_hot_a$h7(a){a.x=0;}\n"),
+                &[31],
+                0,
+                ThinFlags::EMPTY,
+                Some(31),
+                None,
+            ),
+            with_summary(
+                item("drop_hot_b$h8", "function drop_hot_b$h8(a){a.x=0;}\n"),
+                &[32],
+                0,
+                ThinFlags::EMPTY,
+                Some(32),
+                None,
+            ),
+            // 4. Self-looping `DropGlue`s (`drop_in_place::<[T]>`) -> MUST NOT MERGE.
+            with_summary(
+                item(
+                    "drop_loop_a$h9",
+                    "function drop_loop_a$h9(a){for(let i=0;i<a.$l;i++)a.$b[i].x=0;}\n",
+                ),
+                &[41],
+                0,
+                ThinFlags::EMPTY,
+                Some(41),
+                None,
+            ),
+            with_summary(
+                item(
+                    "drop_loop_b$ha",
+                    "function drop_loop_b$ha(a){for(let i=0;i<a.$l;i++)a.$b[i].x=0;}\n",
+                ),
+                &[42],
+                0,
+                ThinFlags::EMPTY,
+                Some(42),
+                None,
+            ),
+            // 5. Helpers ONLY called inside `catch` unwind pads inside a hot loop -> MERGE.
+            with_summary(
+                item("unwind_a$hb", "function unwind_a$hb(a){a.clean=1;}\n"),
+                &[51],
+                0,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            with_summary(
+                item("unwind_b$hc", "function unwind_b$hc(a){a.clean=1;}\n"),
+                &[52],
+                0,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            // 6. Cold twin (`cold_x$he`, called only from `panic_a`) must NEVER pollute hot twin
+            //    (`hot_x$hd`) that shares the exact same `.val` body over a different TypeId.
+            with_summary(
+                item("hot_x$hd", "function hot_x$hd(a){return a.val;}\n"),
+                &[61],
+                10,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            with_summary(
+                item("cold_x$he", "function cold_x$he(a){return a.val;}\n"),
+                &[62],
+                10,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            // 7. Summary-less unconditional top-level `throw` -> MERGE, whereas conditional `if`
+            //    `throw` (which can return `undefined` on the fast path) -> MUST NOT MERGE.
+            item(
+                "throw_a$hf",
+                "function throw_a$hf(a){const e=a.err;throw e;}\n",
+            ),
+            item(
+                "throw_b$h10",
+                "function throw_b$h10(a){const e=a.err;throw e;}\n",
+            ),
+            item(
+                "cond_throw_a$h11",
+                "function cond_throw_a$h11(a){if(a.bad)throw a.err;}\n",
+            ),
+            item(
+                "cond_throw_b$h12",
+                "function cond_throw_b$h12(a){if(a.bad)throw a.err;}\n",
+            ),
+        ]);
+        // Wire `panic_a` -> `cold_x` so `cold_x` is reachable only from a diverging caller.
+        let panic_a = tbl.get_mut(&JsName::new("panic_a$h1".to_owned())).unwrap();
+        panic_a.js = "function panic_a$h1(a){__rt.panic_fmt(cold_x$he(a));}\n".to_owned();
+        panic_a.refs.insert(JsName::new("cold_x$he".to_owned()));
+        let panic_b = tbl.get_mut(&JsName::new("panic_b$h2".to_owned())).unwrap();
+        panic_b.js = "function panic_b$h2(a){__rt.panic_fmt(cold_x$he(a));}\n".to_owned();
+        panic_b.refs.insert(JsName::new("cold_x$he".to_owned()));
+
+        let reachable: Vec<JsName> = tbl.keys().cloned().collect();
+        let speed_opts = crate::opts::Opts::for_profile(crate::opts::Profile::ReleaseSpeed);
+        let summary = merge_duplicates(&mut tbl, &reachable, &BTreeSet::new(), &speed_opts, None);
+
+        let winners: Vec<(&str, Vec<&str>)> = summary
+            .records()
+            .map(|rec| {
+                (
+                    rec.winner.as_str(),
+                    rec.merged.iter().map(JsName::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            winners,
+            vec![
+                ("drop_rc_a$h3", vec!["drop_rc_b$h4"]),
+                ("drop_slow_a$h5", vec!["drop_slow_b$h6"]),
+                ("panic_a$h1", vec!["panic_b$h2"]),
+                ("throw_a$hf", vec!["throw_b$h10"]),
+                ("unwind_a$hb", vec!["unwind_b$hc"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn release_speed_merges_ic_oblivious_functions_even_when_hot_and_respects_opt_out() {
+        let mut entry = item(
+            "entry$h0",
+            "function entry$h0(a, b, n) {\n  let s = 0;\n  for (let i = 0; i < n; i++) {\n    noop_a$h1(a); noop_b$h2(b);\n    id_a$h3(a); id_b$h4(b);\n    null_a$h5(a); null_b$h6(b);\n    fwd_a$h7(a); fwd_b$h8(b);\n    rt_a$h9(a); rt_b$ha(b);\n    s += const_a$hb() + const_b$hc();\n  }\n  return s;\n}\n",
+        );
+        entry.linkage = Linkage::exported(JsName::new("entry$h0".to_owned()));
+
+        let base_items = vec![
+            entry,
+            item("shared$hz", "function shared$hz(x){return x;}\n"),
+            with_summary(
+                item("noop_a$h1", "function noop_a$h1(a){}\n"),
+                &[101],
+                0,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            with_summary(
+                item("noop_b$h2", "function noop_b$h2(a){}\n"),
+                &[102],
+                0,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            with_summary(
+                item("id_a$h3", "function id_a$h3(a){return a;}\n"),
+                &[201],
+                201,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            with_summary(
+                item("id_b$h4", "function id_b$h4(a){return a;}\n"),
+                &[202],
+                202,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            with_summary(
+                item("null_a$h5", "function null_a$h5(a){return a!==null;}\n"),
+                &[301],
+                1,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            with_summary(
+                item("null_b$h6", "function null_b$h6(a){return a!==null;}\n"),
+                &[302],
+                1,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            with_summary(
+                item("fwd_a$h7", "function fwd_a$h7(a){return shared$hz(a);}\n"),
+                &[401],
+                401,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            with_summary(
+                item("fwd_b$h8", "function fwd_b$h8(a){return shared$hz(a);}\n"),
+                &[402],
+                402,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            with_summary(
+                item(
+                    "rt_a$h9",
+                    "function rt_a$h9(a){return __rt.dealloc(a,16,4);}\n",
+                ),
+                &[501],
+                0,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            with_summary(
+                item(
+                    "rt_b$ha",
+                    "function rt_b$ha(a){return __rt.dealloc(a,16,4);}\n",
+                ),
+                &[502],
+                0,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            with_summary(
+                item("const_a$hb", "function const_a$hb(){return 16;}\n"),
+                &[],
+                601,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            with_summary(
+                item("const_b$hc", "function const_b$hc(){return 16;}\n"),
+                &[],
+                602,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+        ];
+
+        // All 6 IC-oblivious pairs merge under `ReleaseSpeed` even inside a hot loop.
+        let mut speed_tbl = table(base_items.clone());
+        let speed_reach: Vec<JsName> = speed_tbl.keys().cloned().collect();
+        let speed_opts = crate::opts::Opts::for_profile(crate::opts::Profile::ReleaseSpeed);
+        let speed_summary = merge_duplicates(
+            &mut speed_tbl,
+            &speed_reach,
+            &BTreeSet::new(),
+            &speed_opts,
+            None,
+        );
+        assert_eq!(speed_summary.records().count(), 6);
+
+        // Explicit `-link-dedup` on top of `ReleaseSpeed` disables deduplication completely.
+        let mut raw = speed_opts.to_raw();
+        raw.optimizer_passes = raw
+            .optimizer_passes
+            .without(crate::opts::OptimizerPass::LinkDedup);
+        let opt_out_opts = raw.validate().unwrap();
+        let mut opt_out_tbl = table(base_items);
+        let opt_out_reach: Vec<JsName> = opt_out_tbl.keys().cloned().collect();
+        let opt_out_summary = merge_duplicates(
+            &mut opt_out_tbl,
+            &opt_out_reach,
+            &BTreeSet::new(),
+            &opt_out_opts,
+            None,
+        );
+        assert!(!opt_out_summary.references_changed());
     }
 }

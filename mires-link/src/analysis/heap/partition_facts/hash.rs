@@ -11,7 +11,8 @@ use crate::analysis::byte_views::ByteViewPlan;
 use crate::item::JsName;
 
 use super::wire::{encode_float_width, encode_int_width};
-use super::PartitionHeapFacts;
+use super::{PartRcHookTarget, PartitionHeapFacts};
+use crate::analysis::heap::native_rc::NativeRcPlan;
 use crate::analysis::heap::{
     AddrFreeRefParams, HeapPlan, HeapPlanExt, NonAdtBoxKey, NonAdtElemKey, TrackedSet,
     TypedHeapMode, ZstKey,
@@ -91,6 +92,11 @@ fn hash_symbol_param_slices(
                 }
                 for &r in &item.item_refs {
                     seen[r as usize] = true;
+                }
+            }
+            for edges in facts.item_rc_call_edges.values() {
+                for edge in edges {
+                    seen[edge.callee as usize] = true;
                 }
             }
             seen
@@ -198,6 +204,113 @@ fn hash_symbol_param_slices(
     }
 }
 
+fn collect_partition_rel_rc_tys(facts: &PartitionHeapFacts) -> BTreeSet<TypeId> {
+    let mut rel_rc_tys: BTreeSet<TypeId> = facts.referenced_adt_types.iter().copied().collect();
+    for &(tail_ty, elem_ty) in facts.item_rc_slice_tys.values() {
+        rel_rc_tys.insert(tail_ty);
+        if let Some(e) = elem_ty {
+            rel_rc_tys.insert(e);
+        }
+    }
+    for tys in facts.rc_retype_types.values() {
+        rel_rc_tys.extend(tys.iter().copied());
+    }
+    for entries in &facts.rc_tables {
+        for e in entries {
+            rel_rc_tys.insert(e.handle_ty);
+            rel_rc_tys.insert(e.peeled_pointee_ty);
+        }
+    }
+    for hook in facts.item_rc_hooks.values() {
+        match hook.target {
+            PartRcHookTarget::Handle(h) => {
+                rel_rc_tys.insert(h);
+            }
+            PartRcHookTarget::Pointee {
+                pointee_ty,
+                peeled_pointee_ty,
+                ..
+            } => {
+                rel_rc_tys.insert(pointee_ty);
+                rel_rc_tys.insert(peeled_pointee_ty);
+            }
+        }
+    }
+    for edges in facts.item_rc_call_edges.values() {
+        for edge in edges {
+            match edge.target {
+                PartRcHookTarget::Handle(h) => {
+                    rel_rc_tys.insert(h);
+                }
+                PartRcHookTarget::Pointee {
+                    pointee_ty,
+                    peeled_pointee_ty,
+                    ..
+                } => {
+                    rel_rc_tys.insert(pointee_ty);
+                    rel_rc_tys.insert(peeled_pointee_ty);
+                }
+            }
+        }
+    }
+    for audit in facts.native_rc_audit.values() {
+        rel_rc_tys.extend(audit.handles.iter().copied());
+        rel_rc_tys.extend(audit.from_vec_deps.iter().map(|&(_, r)| r));
+        rel_rc_tys.extend(audit.from_string_deps.iter().copied());
+        rel_rc_tys.extend(audit.raw_map_handles.iter().copied());
+        rel_rc_tys.extend(audit.count_obs_handles.iter().copied());
+        rel_rc_tys.extend(audit.intrusive_disq_handles.iter().copied());
+        rel_rc_tys.extend(audit.intrusive_disq_pointees.iter().copied());
+    }
+    rel_rc_tys
+}
+
+/// Hashes the partition-relevant slice of [`NativeRcPlan`] (`raw_map_handles` and
+/// `count_observed_handles`) into `hasher` so changes to an unrelated crate's `Rc` family never
+/// invalidate this partition's Stage 2 cache key.
+pub(super) fn hash_native_rc_plan_slice(
+    hasher: &mut Hasher128,
+    facts: &PartitionHeapFacts,
+    plan: Option<&NativeRcPlan>,
+) {
+    hasher.write(&[15]);
+    let Some(plan) = plan else {
+        hasher.write(&[0]);
+        return;
+    };
+    hasher.write(&[
+        1,
+        u8::from(plan.raw_map_handles.is_all()),
+        u8::from(plan.count_observed_handles.is_all()),
+    ]);
+    let raw_exact = plan.raw_map_handles.exact().filter(|s| !s.is_empty());
+    let obs_exact = plan
+        .count_observed_handles
+        .exact()
+        .filter(|s| !s.is_empty());
+    if raw_exact.is_some() || obs_exact.is_some() {
+        let rel_rc_tys = collect_partition_rel_rc_tys(facts);
+        if let Some(exact) = raw_exact {
+            for &ty in &rel_rc_tys {
+                if exact.contains(&ty) {
+                    hasher.write(&[1]);
+                    hasher.write(&ty.0.to_le_bytes());
+                }
+            }
+        }
+        hasher.write(&[0]);
+        if let Some(exact) = obs_exact {
+            for &ty in &rel_rc_tys {
+                if exact.contains(&ty) {
+                    hasher.write(&[1]);
+                    hasher.write(&ty.0.to_le_bytes());
+                }
+            }
+        }
+        hasher.write(&[0]);
+    }
+}
+
 fn hash_ext_slice(hasher: &mut Hasher128, facts: &PartitionHeapFacts, ext: Option<&HeapPlanExt>) {
     // Section 11: Narrow partition-referenced extended per-type container, box-array, and
     // PtrWorldPlan state (so unrelated partitions never bust this partition's cache key).
@@ -253,16 +366,7 @@ fn hash_ext_slice(hasher: &mut Hasher128, facts: &PartitionHeapFacts, ext: Optio
     }
     hasher.write(&[0]);
     if let Some(exact) = ext.rc_retyped.exact().filter(|s| !s.is_empty()) {
-        let mut rel_rc_tys: BTreeSet<TypeId> = facts.referenced_adt_types.iter().copied().collect();
-        for &(tail_ty, elem_ty) in facts.item_rc_slice_tys.values() {
-            rel_rc_tys.insert(tail_ty);
-            if let Some(e) = elem_ty {
-                rel_rc_tys.insert(e);
-            }
-        }
-        for tys in facts.rc_retype_types.values() {
-            rel_rc_tys.extend(tys.iter().copied());
-        }
+        let rel_rc_tys = collect_partition_rel_rc_tys(facts);
         for &ty in &rel_rc_tys {
             if exact.contains(&ty) {
                 hasher.write(&[1]);
@@ -377,6 +481,7 @@ pub(crate) fn hash_partition_heap_slice(
         u8::from(flags.has(HeapPlanFlags::NATIVE_STRING)),
         u8::from(flags.has(HeapPlanFlags::STRING_CAPACITY_OBSERVED)),
         u8::from(flags.has(HeapPlanFlags::NATIVE_VEC)),
+        u8::from(flags.has(HeapPlanFlags::NATIVE_RC)),
         u8::from(flags.has(HeapPlanFlags::UTF16_STR)),
         u8::from(flags.has(HeapPlanFlags::RC_RETYPE_REACHABLE)),
         u8::from(raw_alloc_reach.any()),
@@ -508,6 +613,61 @@ pub(crate) fn hash_partition_heap_slice(
             if bare_arr_vec_types.contains(&ty) {
                 hasher.write(&[1]);
                 hasher.write(&ty.0.to_le_bytes());
+            }
+        }
+    }
+
+    // Section 15: Partition-referenced `NativeRcPlan` (`raw_map_handles`, `count_observed_handles`).
+    if flags.has(HeapPlanFlags::NATIVE_RC) {
+        hash_native_rc_plan_slice(hasher, facts, heap.native_rc_plan());
+    } else {
+        hasher.write(&[15, 0]);
+    }
+
+    // Section 16: Partition-referenced closed-world `noop_drop_dyn_principals` &
+    // `noop_drop_dyn_tys`.
+    hasher.write(&[16]);
+    if let Some(ext) = ext.as_deref() {
+        if !ext.noop_drop_dyn_principals.is_empty() && !facts.referenced_dyn_principals.is_empty() {
+            for &def in dedup_sorted(&facts.referenced_dyn_principals).as_ref() {
+                if ext.noop_drop_dyn_principals.contains(&def) {
+                    hasher.write(&[1]);
+                    hash_def_id(hasher, def);
+                }
+            }
+        }
+        hasher.write(&[0]);
+        if !ext.noop_drop_dyn_tys.is_empty() && !facts.referenced_dyn_tys.is_empty() {
+            for &ty in dedup_sorted(&facts.referenced_dyn_tys).as_ref() {
+                if ext.noop_drop_dyn_tys.contains(&ty) {
+                    hasher.write(&[2]);
+                    hasher.write(&ty.0.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    // Section 17: Partition-referenced intrusive `NativeRc` handle and payload pointee sets.
+    hasher.write(&[17]);
+    if flags.has(HeapPlanFlags::NATIVE_RC) {
+        if let Some(ext) = ext.as_deref() {
+            if !ext.intrusive_native_rc_types.is_empty()
+                || !ext.intrusive_native_rc_pointees.is_empty()
+            {
+                let rel_rc_tys = collect_partition_rel_rc_tys(facts);
+                for &ty in &rel_rc_tys {
+                    if ext.intrusive_native_rc_types.contains(&ty) {
+                        hasher.write(&[1]);
+                        hasher.write(&ty.0.to_le_bytes());
+                    }
+                }
+                hasher.write(&[0]);
+                for &ty in &rel_rc_tys {
+                    if ext.intrusive_native_rc_pointees.contains(&ty) {
+                        hasher.write(&[2]);
+                        hasher.write(&ty.0.to_le_bytes());
+                    }
+                }
             }
         }
     }

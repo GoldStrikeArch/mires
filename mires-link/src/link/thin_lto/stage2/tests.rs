@@ -1212,24 +1212,11 @@ fn thin_lto_enum_repr_and_pod_flat_end_to_end_cold_warm_and_unrelated_edit() {
                     }],
                     terminator: Terminator::Goto(BlockId(3)),
                 },
-                // bb3: check Discriminant(outer) and also construct IntTag + PodFlat
+                // bb3: pass `outer` to `#[inline(never)]` `disc_outer$h2` so `SentinelNiche` `$sn`
+                // escapes PEA and genuinely lowers across the call boundary, then branch on it.
                 BasicBlock {
                     cleanup: false,
                     statements: vec![
-                        Statement {
-                            kind: StatementKind::Assign {
-                                destination: Place {
-                                    local: LocalId(6),
-                                    projection: Vec::new(),
-                                    ty: U8,
-                                },
-                                value: Rvalue::Discriminant(Place {
-                                    local: LocalId(5),
-                                    projection: Vec::new(),
-                                    ty: OPT_OPT_U32,
-                                }),
-                            },
-                        },
                         Statement {
                             kind: StatementKind::Assign {
                                 destination: Place {
@@ -1322,18 +1309,29 @@ fn thin_lto_enum_repr_and_pod_flat_end_to_end_cold_warm_and_unrelated_edit() {
                             },
                         },
                     ],
-                    terminator: Terminator::Switch {
-                        discriminant: Operand {
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Direct(DirectItemRef {
+                            item: fn_item_id(21, 3),
+                            link_name: interns.intern_str("disc_outer$h2"),
+                        }),
+                        semantic: CallSemantic::Ordinary,
+                        arguments: vec![Operand {
                             kind: OperandKind::Copy(Place {
-                                local: LocalId(6),
+                                local: LocalId(5),
                                 projection: Vec::new(),
-                                ty: U8,
+                                ty: OPT_OPT_U32,
                             }),
+                            ty: OPT_OPT_U32,
+                        }],
+                        destination: Place {
+                            local: LocalId(6),
+                            projection: Vec::new(),
                             ty: U8,
                         },
-                        targets: vec![(0, BlockId(4))],
-                        otherwise: BlockId(5),
-                    },
+                        target: Some(BlockId(6)),
+                        unwind: Unwind::Unreachable,
+                        track_caller: CallerLocation::None,
+                    }),
                 },
                 // bb4: None branch -> return byte_u32
                 BasicBlock {
@@ -1383,6 +1381,23 @@ fn thin_lto_enum_repr_and_pod_flat_end_to_end_cold_warm_and_unrelated_edit() {
                         },
                     }],
                     terminator: Terminator::Return,
+                },
+                // bb6: switch on discriminant returned by `disc_outer$h2`
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Switch {
+                        discriminant: Operand {
+                            kind: OperandKind::Copy(Place {
+                                local: LocalId(6),
+                                projection: Vec::new(),
+                                ty: U8,
+                            }),
+                            ty: U8,
+                        },
+                        targets: vec![(0, BlockId(4))],
+                        otherwise: BlockId(5),
+                    },
                 },
             ]),
             semantic: BodySemantic::Ordinary,
@@ -1454,10 +1469,67 @@ fn thin_lto_enum_repr_and_pod_flat_end_to_end_cold_warm_and_unrelated_edit() {
         });
         let entry_origins = make_origins(entry_path, &entry_body);
 
+        let disc_path = interns.intern_str("crate_repr::ops::disc_outer");
+        let disc_body = Body::Function(FnBody {
+            item: fn_item_id(21, 3),
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: U8,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: OPT_OPT_U32,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: U8,
+                        },
+                        value: Rvalue::Discriminant(Place {
+                            local: LocalId(1),
+                            projection: Vec::new(),
+                            ty: OPT_OPT_U32,
+                        }),
+                    },
+                }],
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![OPT_OPT_U32],
+                result: U8,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::Never,
+                },
+            },
+        });
+        let disc_origins = make_origins(disc_path, &disc_body);
+
+        let disc_item = mires_object::item::JsItem::new_jir(
+            JsName::new("disc_outer$h2".to_owned()),
+            ItemKind::Fn,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::internal(),
+            "crate_repr::ops::disc_outer".to_owned(),
+            mires_object::item::JsItemPayload::encoded(JirItem {
+                body: disc_body,
+                origins: disc_origins,
+            }),
+        );
         let work_item = mires_object::item::JsItem::new_jir(
             JsName::new("repr_work$h1".to_owned()),
             ItemKind::Fn,
-            BTreeSet::new(),
+            BTreeSet::from([JsName::new("disc_outer$h2".to_owned())]),
             Vec::new(),
             Linkage::internal(),
             "crate_repr::ops::repr_work".to_owned(),
@@ -1479,7 +1551,7 @@ fn thin_lto_enum_repr_and_pod_flat_end_to_end_cold_warm_and_unrelated_edit() {
             }),
         );
         write_object(
-            &[entry_item, work_item],
+            &[entry_item, work_item, disc_item],
             "crate_repr",
             &ObjectIdentity::default(),
             interns,

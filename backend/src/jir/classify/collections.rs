@@ -837,26 +837,80 @@ fn is_global_rc_or_arc_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     ) && super::sync_cell::rc_global_payload(tcx, ty).is_some()
 }
 
+fn peel_single_field_struct_to<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    mut ty: Ty<'tcx>,
+    pred: impl Fn(TyCtxt<'tcx>, Ty<'tcx>) -> bool,
+) -> bool {
+    for _ in 0..=4 {
+        if ty.has_non_region_param()
+            || ty.has_infer()
+            || ty.has_placeholders()
+            || ty.references_error()
+        {
+            return false;
+        }
+        ty = crate::value::peel_pattern(
+            tcx.normalize_erasing_regions(typing_env(), ty::Unnormalized::new_wip(ty)),
+        );
+        if pred(tcx, ty) {
+            return true;
+        }
+        let ty::Adt(def, args) = ty.kind() else {
+            return false;
+        };
+        if !def.is_struct()
+            || def.has_dtor(tcx)
+            || def.async_destructor(tcx).is_some()
+            || !ty.is_sized(tcx, typing_env())
+            || crate::value::is_zst(tcx, ty)
+        {
+            return false;
+        }
+        let Some((_, inner)) = crate::value::single_non_zst_field(tcx, def, args) else {
+            return false;
+        };
+        if inner == ty {
+            return false;
+        }
+        ty = inner;
+    }
+    false
+}
+
 /// Whether `ty` is eligible for `StandardOperation::{VecClone, SliceToVec, VecExtendFromSlice}`
 /// classification: primitive copy scalars (`bool`, `char`, integers, floats), global-allocator
-/// `Rc<T>`/`Arc<T>` (sized, `[T]`, or `str`), or `Option<Rc<T>>`/`Option<Arc<T>>`.
+/// `Rc<T>`/`Arc<T>` (sized, `[T]`, or `str`), single-non-ZST-field drop-free-header struct
+/// newtypes wrapping those (up to 4 layers, e.g. `struct Node(Rc<NodeData>)`), or `Option<...>`
+/// wrapping a global-allocator `Rc<T>`/`Arc<T>` (directly or through up to 4 single-non-ZST-field
+/// struct newtype layers).
 ///
 /// Link-time lowering (`lower/js/call/native_vec.rs::classify_fast_vec_clone_elem`) gates the
-/// `Rc`/`Arc`/`Option` fast paths on committed direct `rcfree` or `rc_counted` representation
-/// and falls back cleanly to the Rust body if `rc_cell` declines the type.
+/// newtype fast paths on MIR-verified `MapInlineOp::PureTransparentClone` proofs and committed
+/// direct `rcfree` or `rc_counted` representation, falling back cleanly to the Rust body if
+/// `Clone` is impure or `rc_cell` declines the type.
 fn is_fast_clone_vec_elem_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     if is_trivial_clone_primitive_ty(ty) || is_global_rc_or_arc_ty(tcx, ty) {
         return true;
     }
+    if peel_single_field_struct_to(tcx, ty, |tcx, t| {
+        is_trivial_clone_primitive_ty(t) || is_global_rc_or_arc_ty(tcx, t)
+    }) {
+        return true;
+    }
+    if ty.has_non_region_param() || ty.has_infer() || ty.has_placeholders() || ty.references_error()
+    {
+        return false;
+    }
+    let ty = tcx.normalize_erasing_regions(typing_env(), ty::Unnormalized::new_wip(ty));
     let ty::Adt(def, args) = ty.kind() else {
         return false;
     };
-    (tcx.lang_items().option_type() == Some(def.did())
-        || tcx.is_diagnostic_item(sym::Option, def.did()))
+    is_core_option_def(tcx, def.did())
         && args
             .types()
             .next()
-            .is_some_and(|inner| is_global_rc_or_arc_ty(tcx, inner))
+            .is_some_and(|inner| peel_single_field_struct_to(tcx, inner, is_global_rc_or_arc_ty))
 }
 
 pub(super) fn vec_elem_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {

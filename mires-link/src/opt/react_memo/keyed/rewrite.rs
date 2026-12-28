@@ -30,8 +30,8 @@ use super::super::eq_synth::{
 use super::discover::find_cache_alloc_in_func;
 use super::{
     AccumKind, CacheAllocLoc, ExtractedOp, KeyedCalleeCachePlan, KeyedDep, KeyedSiteKind,
-    KeyedSubScope, KeyedSubScopeKind, ListOwnerSite, NestedListPlan, NestedVecSrc,
-    PlannedKeyedSite, SunkGuardedRegion, MAX_TOTAL_SLOTS,
+    KeyedSubScope, KeyedSubScopeKind, ListOwnerSite, NestedListPlan, NestedListTarget,
+    NestedVecSrc, PlannedKeyedSite, SunkGuardedRegion, MAX_TOTAL_SLOTS,
 };
 
 #[derive(Clone, Copy)]
@@ -1406,10 +1406,14 @@ pub(super) fn apply_keyed_callee_cache(
     let origin = plan
         .nested
         .as_ref()
-        .and_then(|np| {
-            candidate.blocks[np.list_call_block]
-                .op(np.list_call_oi)
-                .map(|o| o.origin)
+        .and_then(|np| match &np.target {
+            NestedListTarget::CalleeCall { block, op_idx, .. } => {
+                candidate.blocks[*block].op(*op_idx).map(|o| o.origin)
+            }
+            NestedListTarget::InlineLoop { header, .. } => candidate.blocks[*header]
+                .plain_ops
+                .first()
+                .map(|o| o.origin),
         })
         .or_else(|| {
             candidate.blocks[RBlockId(0)]
@@ -1547,28 +1551,229 @@ struct NestedListEmitter<'a> {
 
 impl<'a> NestedListEmitter<'a> {
     fn emit(mut self) -> Option<()> {
-        let (check_bb, cont_bb, after_ops, orig_term) = self.emit_frame_push_and_call()?;
-        let fast_ret_bb = self.emit_vec_and_dep_checks(check_bb, cont_bb)?;
-        self.candidate.blocks[cont_bb].plain_ops = after_ops;
-        self.candidate.blocks[cont_bb].term = orig_term;
-        self.intercept_returns(fast_ret_bb);
-        Some(())
+        match &self.plan.target {
+            NestedListTarget::CalleeCall {
+                block,
+                op_idx,
+                is_invoke,
+            } => {
+                let (check_bb, cont_bb, after_ops, orig_term) =
+                    self.emit_frame_push_and_call(*block, *op_idx, *is_invoke)?;
+                let fast_ret_bb = self.emit_vec_and_dep_checks(check_bb, cont_bb, &[])?;
+                self.candidate.blocks[cont_bb].plain_ops = after_ops;
+                self.candidate.blocks[cont_bb].term = orig_term;
+                self.intercept_returns(fast_ret_bb);
+                Some(())
+            }
+            NestedListTarget::InlineLoop {
+                header,
+                loop_blocks,
+                exit_bb,
+            } => {
+                let header = *header;
+                let loop_blocks = loop_blocks.clone();
+                let exit_bb = *exit_bb;
+                let (check_bb, cont_bb, post_loop_params) =
+                    self.emit_inline_loop_frame_and_exit(header, &loop_blocks, exit_bb)?;
+                let fast_ret_bb =
+                    self.emit_vec_and_dep_checks(check_bb, cont_bb, &post_loop_params)?;
+                self.candidate.blocks[cont_bb].term = RTerm::Goto(BlockTarget {
+                    block: exit_bb,
+                    args: post_loop_params,
+                });
+                self.intercept_returns(fast_ret_bb);
+                Some(())
+            }
+        }
     }
 
-    fn emit_frame_push_and_call(&mut self) -> Option<(RBlockId, RBlockId, Vec<Op>, RTerm)> {
+    fn emit_inline_loop_frame_and_exit(
+        &mut self,
+        header: RBlockId,
+        loop_blocks: &BTreeSet<RBlockId>,
+        exit_bb: RBlockId,
+    ) -> Option<(RBlockId, RBlockId, Vec<ValueId>)> {
         let ids = self.ctx.ids;
         let origin = self.box_env.origin;
-        let lc_bb = self.plan.list_call_block;
-        let lc_oi = if lc_bb == RBlockId(0) {
-            self.plan.list_call_oi + self.box_env.entry_prefix_len
-        } else {
-            self.plan.list_call_oi
-        };
+        if header == RBlockId(0) || !loop_blocks.contains(&header) || loop_blocks.contains(&exit_bb)
+        {
+            return None;
+        }
+        let cfg = Cfg::of(self.candidate);
+        let outside_preds: Vec<RBlockId> = cfg
+            .reachable_preds(header)
+            .filter(|p| !loop_blocks.contains(p))
+            .collect();
+        if outside_preds.is_empty()
+            || !cfg
+                .reachable_preds(exit_bb)
+                .all(|p| loop_blocks.contains(&p))
+        {
+            return None;
+        }
 
-        let (lc_extracted, after_ops, orig_term) =
-            split_call_op_out(self.candidate, lc_bb, lc_oi, self.plan.list_call_is_invoke)?;
+        let can_reach_ret = super::super::common::can_reach_return(self.candidate);
+        let mut exit_edges: Vec<(RBlockId, RBlockId, bool)> = Vec::new();
+        for &lb in loop_blocks {
+            match &self.candidate.blocks[lb].term {
+                RTerm::Invoke { normal, unwind, .. } => {
+                    if !loop_blocks.contains(&normal.block) {
+                        if normal.block == exit_bb {
+                            exit_edges.push((lb, normal.block, false));
+                        } else if !can_reach_ret[normal.block.0 as usize] {
+                            exit_edges.push((lb, normal.block, true));
+                        } else {
+                            return None;
+                        }
+                    }
+                    if !loop_blocks.contains(&unwind.block) {
+                        exit_edges.push((lb, unwind.block, true));
+                    }
+                }
+                term => {
+                    let mut bad = false;
+                    term.for_each_target(|t| {
+                        if !loop_blocks.contains(&t.block) {
+                            if t.block == exit_bb {
+                                exit_edges.push((lb, t.block, false));
+                            } else if !can_reach_ret[t.block.0 as usize] {
+                                exit_edges.push((lb, t.block, true));
+                            } else {
+                                bad = true;
+                            }
+                        }
+                    });
+                    if bad {
+                        return None;
+                    }
+                }
+            }
+        }
+        exit_edges.sort_unstable();
+        exit_edges.dedup();
+        if !exit_edges.iter().any(|&(_, _, is_u)| !is_u) {
+            return None;
+        }
 
-        let saved_kc0 = emit_slot_get(self.candidate, lc_bb, ids, self.box_env.kc_cell, 0, origin);
+        // Redirect all outside edges targeting `header` to `pre_bb` (preserving header params).
+        let header_param_tys: Vec<TypeId> = self.candidate.blocks[header]
+            .params
+            .iter()
+            .map(|&v| self.candidate.values[v].ty)
+            .collect();
+        let pre_bb = push_empty_block(self.candidate);
+        let mut pre_params = Vec::with_capacity(header_param_tys.len());
+        for pty in header_param_tys {
+            let pv = self.candidate.push_value(pty, Carrier::Baseline, origin);
+            self.candidate.blocks[pre_bb].params.push(pv);
+            pre_params.push(pv);
+        }
+        for &op_bb in &outside_preds {
+            self.candidate.blocks[op_bb].term.for_each_target_mut(|t| {
+                if t.block == header {
+                    t.block = pre_bb;
+                }
+            });
+        }
+
+        let (saved_kc0, run_bb, run_state_param, run_gen_param) =
+            self.emit_slot_box_frame_push(pre_bb);
+        self.candidate.blocks[run_bb].term = RTerm::Goto(BlockTarget {
+            block: header,
+            args: pre_params,
+        });
+
+        // Redirect normal exit edges -> `post_loop_bb`, and unwind exit edges -> restore trampoline.
+        let exit_param_tys: Vec<TypeId> = self.candidate.blocks[exit_bb]
+            .params
+            .iter()
+            .map(|&v| self.candidate.values[v].ty)
+            .collect();
+        let post_loop_bb = push_empty_block(self.candidate);
+        let mut post_loop_params = Vec::with_capacity(exit_param_tys.len());
+        for pty in exit_param_tys {
+            let pv = self.candidate.push_value(pty, Carrier::Baseline, origin);
+            self.candidate.blocks[post_loop_bb].params.push(pv);
+            post_loop_params.push(pv);
+        }
+
+        let mut unwind_tramps: BTreeMap<RBlockId, RBlockId> = BTreeMap::new();
+        for &(lb, tb, is_unwind) in &exit_edges {
+            if is_unwind {
+                let tramp = *unwind_tramps.entry(tb).or_insert_with(|| {
+                    let t_param_tys: Vec<TypeId> = self.candidate.blocks[tb]
+                        .params
+                        .iter()
+                        .map(|&v| self.candidate.values[v].ty)
+                        .collect();
+                    let tr = push_empty_block(self.candidate);
+                    let mut tr_params = Vec::with_capacity(t_param_tys.len());
+                    for pty in t_param_tys {
+                        let pv = self.candidate.push_value(pty, Carrier::Baseline, origin);
+                        self.candidate.blocks[tr].params.push(pv);
+                        tr_params.push(pv);
+                    }
+                    emit_slot_set(
+                        self.candidate,
+                        tr,
+                        ids,
+                        self.box_env.kc_cell,
+                        0,
+                        saved_kc0,
+                        origin,
+                    );
+                    self.candidate.blocks[tr].term = RTerm::Goto(BlockTarget {
+                        block: tb,
+                        args: tr_params,
+                    });
+                    tr
+                });
+                self.candidate.blocks[lb].term.for_each_target_mut(|t| {
+                    if t.block == tb {
+                        t.block = tramp;
+                    }
+                });
+            } else {
+                match &mut self.candidate.blocks[lb].term {
+                    RTerm::Invoke { normal, .. } => {
+                        if normal.block == exit_bb {
+                            normal.block = post_loop_bb;
+                        }
+                    }
+                    term => {
+                        term.for_each_target_mut(|t| {
+                            if t.block == exit_bb {
+                                t.block = post_loop_bb;
+                            }
+                        });
+                    }
+                }
+            }
+        }
+
+        let (check_bb, cont_bb) = self.emit_slot_box_frame_pop_and_sweep(
+            post_loop_bb,
+            saved_kc0,
+            run_state_param,
+            run_gen_param,
+        );
+        Some((check_bb, cont_bb, post_loop_params))
+    }
+
+    fn emit_slot_box_frame_push(
+        &mut self,
+        entry_bb: RBlockId,
+    ) -> (ValueId, RBlockId, ValueId, ValueId) {
+        let ids = self.ctx.ids;
+        let origin = self.box_env.origin;
+        let saved_kc0 = emit_slot_get(
+            self.candidate,
+            entry_bb,
+            ids,
+            self.box_env.kc_cell,
+            0,
+            origin,
+        );
         let push_bb = push_empty_block(self.candidate);
         let cold_bb = push_empty_block(self.candidate);
         let ready_bb = push_empty_block(self.candidate);
@@ -1589,9 +1794,9 @@ impl<'a> NestedListEmitter<'a> {
         self.candidate.blocks[run_bb].params.push(run_state_param);
         self.candidate.blocks[run_bb].params.push(run_gen_param);
 
-        let u_nostate = emit_undefined(self.candidate, lc_bb, ids, origin);
-        let z_nogen = emit_const_f64(self.candidate, lc_bb, ids, 0.0, origin);
-        self.candidate.blocks[lc_bb].term = RTerm::Switch {
+        let u_nostate = emit_undefined(self.candidate, entry_bb, ids, origin);
+        let z_nogen = emit_const_f64(self.candidate, entry_bb, ids, 0.0, origin);
+        self.candidate.blocks[entry_bb].term = RTerm::Switch {
             scrut: self.box_env.has_no_box,
             scrut_ty: ids.base.bool_ty,
             cases: vec![SwitchCase {
@@ -1693,6 +1898,70 @@ impl<'a> NestedListEmitter<'a> {
             block: run_bb,
             args: vec![state_ready_param, next_gen],
         });
+        (saved_kc0, run_bb, run_state_param, run_gen_param)
+    }
+
+    fn emit_slot_box_frame_pop_and_sweep(
+        &mut self,
+        post_bb: RBlockId,
+        saved_kc0: ValueId,
+        run_state_param: ValueId,
+        run_gen_param: ValueId,
+    ) -> (RBlockId, RBlockId) {
+        let ids = self.ctx.ids;
+        let origin = self.box_env.origin;
+        emit_slot_set(
+            self.candidate,
+            post_bb,
+            ids,
+            self.box_env.kc_cell,
+            0,
+            saved_kc0,
+            origin,
+        );
+        let sweep_bb = push_empty_block(self.candidate);
+        let check_bb = push_empty_block(self.candidate);
+        let cont_bb = push_empty_block(self.candidate);
+        emit_branch_bool(
+            self.candidate,
+            post_bb,
+            ids,
+            self.box_env.has_no_box,
+            cont_bb,
+            sweep_bb,
+        );
+        emit_nested_bulk_clear_or_sweep(
+            self.candidate,
+            ids,
+            sweep_bb,
+            self.box_env.slot_box,
+            run_state_param,
+            run_gen_param,
+            check_bb,
+            origin,
+        );
+        (check_bb, cont_bb)
+    }
+
+    fn emit_frame_push_and_call(
+        &mut self,
+        lc_bb: RBlockId,
+        raw_lc_oi: usize,
+        is_invoke: bool,
+    ) -> Option<(RBlockId, RBlockId, Vec<Op>, RTerm)> {
+        let ids = self.ctx.ids;
+        let origin = self.box_env.origin;
+        let lc_oi = if lc_bb == RBlockId(0) {
+            raw_lc_oi + self.box_env.entry_prefix_len
+        } else {
+            raw_lc_oi
+        };
+
+        let (lc_extracted, after_ops, orig_term) =
+            split_call_op_out(self.candidate, lc_bb, lc_oi, is_invoke)?;
+
+        let (saved_kc0, run_bb, run_state_param, run_gen_param) =
+            self.emit_slot_box_frame_push(lc_bb);
 
         let post_lc_bb = push_empty_block(self.candidate);
         match lc_extracted {
@@ -1720,35 +1989,11 @@ impl<'a> NestedListEmitter<'a> {
             }
         }
 
-        emit_slot_set(
-            self.candidate,
+        let (check_bb, cont_bb) = self.emit_slot_box_frame_pop_and_sweep(
             post_lc_bb,
-            ids,
-            self.box_env.kc_cell,
-            0,
             saved_kc0,
-            origin,
-        );
-        let sweep_bb = push_empty_block(self.candidate);
-        let check_bb = push_empty_block(self.candidate);
-        let cont_bb = push_empty_block(self.candidate);
-        emit_branch_bool(
-            self.candidate,
-            post_lc_bb,
-            ids,
-            self.box_env.has_no_box,
-            cont_bb,
-            sweep_bb,
-        );
-        emit_nested_bulk_clear_or_sweep(
-            self.candidate,
-            ids,
-            sweep_bb,
-            self.box_env.slot_box,
             run_state_param,
             run_gen_param,
-            check_bb,
-            origin,
         );
         Some((check_bb, cont_bb, after_ops, orig_term))
     }
@@ -1757,6 +2002,7 @@ impl<'a> NestedListEmitter<'a> {
         &mut self,
         check_bb: RBlockId,
         cont_bb: RBlockId,
+        exit_params: &[ValueId],
     ) -> Option<RBlockId> {
         let ids = self.ctx.ids;
         let origin = self.box_env.origin;
@@ -1764,6 +2010,7 @@ impl<'a> NestedListEmitter<'a> {
 
         let cur_vec_val = match self.plan.vec_src {
             NestedVecSrc::Value(v) => v,
+            NestedVecSrc::ExitParam(pos) => *exit_params.get(pos)?,
             NestedVecSrc::Cell(c) => {
                 let loaded = self
                     .candidate

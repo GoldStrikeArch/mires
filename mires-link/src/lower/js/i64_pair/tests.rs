@@ -916,6 +916,7 @@ mod workstream_b_tests {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         }
     }

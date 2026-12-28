@@ -131,6 +131,17 @@ impl ExternBuilderLayout<'_> {
                 ParamSlot::Required { .. } => None,
             })
     }
+
+    /// True when no declared prop uses a `data-*` or `aria-*` JS key. Mixin setters already
+    /// exclude all declared JS keys, so `__mires_extra_obj` keys are statically disjoint from
+    /// declared prop keys and declared props can be written directly onto `__mires_extra_obj`
+    /// without allocating a second props object + calling `Object.assign`.
+    fn extra_keys_disjoint(&self) -> bool {
+        self.item.params.iter().all(|p| {
+            let k = p.js_key(self.rename_mode);
+            !k.starts_with("data-") && !k.starts_with("aria-")
+        })
+    }
 }
 
 fn emit_extern_spread_method(layout: &ExternBuilderLayout<'_>) -> TokenStream {
@@ -151,6 +162,27 @@ fn emit_extern_spread_method(layout: &ExternBuilderLayout<'_>) -> TokenStream {
             }
         }
     });
+    let init_spread_obj = if layout.extra_keys_disjoint() {
+        quote! {
+            let __mires_obj = self
+                .__mires_extra_obj
+                .take()
+                .unwrap_or_else(::mires_react::__private::props_new);
+            #(#req_spread_flushes)*
+            #(#opt_spread_flushes)*
+            __mires_obj
+        }
+    } else {
+        quote! {
+            let __mires_obj = ::mires_react::__private::props_new();
+            #(#req_spread_flushes)*
+            #(#opt_spread_flushes)*
+            if let ::core::option::Option::Some(__mires_ex) = self.__mires_extra_obj.take() {
+                ::mires_react::__private::props_assign_obj(&__mires_obj, __mires_ex);
+            }
+            __mires_obj
+        }
+    };
     let spread_where = if layout.has_required() {
         let req_tps = layout.req_type_params();
         quote! { where #(#req_tps: #slot_trait_ident,)* }
@@ -159,7 +191,7 @@ fn emit_extern_spread_method(layout: &ExternBuilderLayout<'_>) -> TokenStream {
     };
     quote! {
         #[doc(hidden)]
-        #[inline]
+        #[inline(always)]
         #[allow(
             dead_code,
             reason = "called by rsx! {...spread} expansion on external components"
@@ -173,13 +205,7 @@ fn emit_extern_spread_method(layout: &ExternBuilderLayout<'_>) -> TokenStream {
             let __mires_sp = match self.__mires_spread_obj {
                 ::core::option::Option::Some(__mires_obj) => __mires_obj,
                 ::core::option::Option::None => {
-                    let __mires_obj = ::mires_react::__private::props_new();
-                    #(#req_spread_flushes)*
-                    #(#opt_spread_flushes)*
-                    if let ::core::option::Option::Some(__mires_ex) = self.__mires_extra_obj.take() {
-                        ::mires_react::__private::props_assign(&__mires_obj, __mires_ex);
-                    }
-                    __mires_obj
+                    #init_spread_obj
                 }
             };
             ::mires_react::__private::props_assign(&__mires_sp, __mires_extra);
@@ -690,13 +716,42 @@ fn emit_extern_build_impl(layout: &ExternBuilderLayout<'_>) -> TokenStream {
             };
             (__mires_props, false)
         }
+    } else if layout.extra_keys_disjoint() {
+        let all_req_sets_ex = req_fields.iter().map(|(fid, js_key)| {
+            quote! {
+                ::mires_react::__private::prop_set(&__mires_ex, #js_key, self.#fid);
+            }
+        });
+        let all_opt_sets_ex = opt_fields.iter().map(|(fid, js_key)| {
+            quote! {
+                if let ::core::option::Option::Some(__mires_ov) = self.#fid {
+                    ::mires_react::__private::prop_set(&__mires_ex, #js_key, __mires_ov);
+                }
+            }
+        });
+        quote! {
+            let __mires_props = match self.__mires_extra_obj {
+                ::core::option::Option::Some(__mires_ex) => {
+                    #(#all_req_sets_ex)*
+                    #(#all_opt_sets_ex)*
+                    __mires_ex
+                }
+                ::core::option::Option::None => {
+                    let __mires_props = ::mires_react::__private::#obj_fn(#(#inline_obj_args),*);
+                    #(#overflow_req_sets)*
+                    #(#opt_sets)*
+                    __mires_props
+                }
+            };
+            (__mires_props, false)
+        }
     } else {
         quote! {
             let __mires_props = ::mires_react::__private::#obj_fn(#(#inline_obj_args),*);
             #(#overflow_req_sets)*
             #(#opt_sets)*
             if let ::core::option::Option::Some(__mires_ex) = self.__mires_extra_obj {
-                ::mires_react::__private::props_assign(&__mires_props, __mires_ex);
+                ::mires_react::__private::props_assign_obj(&__mires_props, __mires_ex);
             }
             (__mires_props, false)
         }

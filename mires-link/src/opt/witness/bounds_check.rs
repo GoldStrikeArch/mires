@@ -147,7 +147,16 @@ pub(super) fn check_bounds(
             elem_def,
             sentinel,
             source,
-        } => check_bounds_arena(cx, arena_facts, block, elem_def, sentinel, source),
+        } => check_bounds_arena(
+            cx,
+            arena_facts,
+            block,
+            index,
+            length,
+            elem_def,
+            sentinel,
+            source,
+        ),
         BoundsFact::LocalBoundedVec {
             vec_root,
             load_val,
@@ -1171,10 +1180,16 @@ impl ChainVerifier<'_> {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verifies MonotoneArena and NonEmptySliceField bounds facts against ProgramBoundsFacts"
+)]
 fn check_bounds_arena(
     cx: &WitnessCheckCx<'_>,
     arena_facts: Option<&ProgramBoundsFacts>,
     block: RBlockId,
+    index: ValueId,
+    length: ValueId,
     elem_def: DefinitionId,
     sentinel: Option<SentinelGuard>,
     source: ArenaIndexSource,
@@ -1224,6 +1239,20 @@ fn check_bounds_arena(
                         .def_use()
                         .param_site(param)
                         .is_some_and(|(b, _)| b.0 != 0)
+            }
+            ArenaIndexSource::NonEmptySliceField { variant, field } => {
+                sentinel.is_none()
+                    && facts
+                        .nonempty_adt_slice_fields
+                        .contains(&(elem_def, variant, field))
+                    && witness_upper_bound_at(cx, arena_facts, block, index) == Some(0)
+                    && crate::analysis::arena::adt_slice_field_of_len(
+                        cx.func,
+                        cx.table,
+                        cx.interns,
+                        &|v| cx.def_kind(v),
+                        length,
+                    ) == Some((elem_def, variant, field))
             }
         };
     ok.then_some(()).ok_or(WitnessFailure::BoundsInvalid(
@@ -1277,4 +1306,240 @@ fn check_bounds_local_vec(
         cx.check_dominating_guard("local vec sub-offset", guard, block)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod nonempty_slice_field_witness_tests {
+    use super::*;
+    use crate::jir::repr::{FuncBuilder, Proj, RTerm};
+    use crate::jir::semantic::{AbiSignature, ConstTree, ItemId, Signature, UnaryOp};
+    use crate::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts,
+        NominalAbi, PinnedBoundary, PointerForm, StructMeta, TypeDescriptor,
+    };
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::OriginId;
+    use std::num::NonZeroU64;
+
+    #[test]
+    fn nonempty_slice_field_witness_accepts_zero_index_and_rejects_bad_index_or_field() {
+        let mut interns = Interns::new();
+        let s_node = interns.intern_str("Node");
+        let s_f0 = interns.intern_str("a");
+        let s_f1 = interns.intern_str("b");
+
+        let u16_ty = TypeId(1);
+        let usize_ty = TypeId(2);
+        let slice_u16 = TypeId(3);
+        let ref_slice_u16 = TypeId(4);
+        let node_ty = TypeId(5);
+        let ref_node_ty = TypeId(6);
+        let node_def = DefinitionId {
+            crate_id: 9,
+            local_hash: 777,
+        };
+
+        let mk = |id, kind, int: Option<IntFacts>, size, ptr: Option<PointerForm>| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: match size {
+                Some(s) => LayoutFacts::sized(s, NonZeroU64::MIN),
+                None => LayoutFacts::unknown(false),
+            },
+            js: JsFacts {
+                shape: if let Some(i) = int {
+                    JsShape::Int(i)
+                } else if let Some(p) = ptr {
+                    JsShape::Pointer(p)
+                } else {
+                    JsShape::Plain
+                },
+                ..JsFacts::plain(id)
+            },
+        };
+        interns.types.insert(mk(
+            u16_ty,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16,
+            },
+            Some(IntFacts {
+                signed: false,
+                width: IntWidth::W16,
+            }),
+            Some(2),
+            None,
+        ));
+        interns.types.insert(mk(
+            usize_ty,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            Some(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            Some(4),
+            None,
+        ));
+        interns
+            .types
+            .insert(mk(slice_u16, TypeKind::Slice(u16_ty), None, None, None));
+        interns.types.insert(mk(
+            ref_slice_u16,
+            TypeKind::Reference {
+                pointee: slice_u16,
+                mutable: false,
+            },
+            None,
+            Some(8),
+            Some(PointerForm::FatSlice),
+        ));
+        interns.types.insert(mk(
+            node_ty,
+            TypeKind::Adt {
+                def: node_def,
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_node,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: ref_slice_u16,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_f1),
+                            ty: ref_slice_u16,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            None,
+            Some(16),
+            None,
+        ));
+        interns.types.insert(mk(
+            ref_node_ty,
+            TypeKind::Reference {
+                pointee: node_ty,
+                mutable: false,
+            },
+            None,
+            Some(4),
+            Some(PointerForm::Thin),
+        ));
+
+        let o = OriginId(0);
+        let mut fb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 778,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![ref_node_ty],
+                result: usize_ty,
+            },
+        );
+        let p = fb.param(ref_node_ty, o);
+        let e = FuncBuilder::ENTRY;
+        let f0_ref = fb.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(p),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: ref_slice_u16,
+                    },
+                ],
+                mutable: false,
+            },
+            ref_slice_u16,
+            o,
+        );
+        let len0 = fb.op(
+            e,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: f0_ref,
+                ty: ref_slice_u16,
+            },
+            usize_ty,
+            o,
+        );
+        let zero = fb.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            usize_ty,
+            o,
+        );
+        let one = fb.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            usize_ty,
+            o,
+        );
+        fb.terminate(e, RTerm::Return(Some(len0)));
+        let func = fb.finish();
+        let cx = WitnessCheckCx::new(&func, &interns.types, Some(&interns));
+
+        let mut facts = ProgramBoundsFacts::default();
+        facts.nonempty_adt_slice_fields.insert((node_def, 0, 0));
+
+        let good_fact = BoundsFact::MonotoneArena {
+            elem_def: node_def,
+            sentinel: None,
+            source: ArenaIndexSource::NonEmptySliceField {
+                variant: 0,
+                field: 0,
+            },
+        };
+        assert!(
+            check_bounds(&cx, Some(&facts), e, zero, len0, &good_fact).is_ok(),
+            "valid NonEmptySliceField witness (index == 0, matching field 0) must verify"
+        );
+        assert!(
+            check_bounds(&cx, Some(&facts), e, one, len0, &good_fact).is_err(),
+            "NonEmptySliceField with non-zero index MUST fail witness verification"
+        );
+        let wrong_field_fact = BoundsFact::MonotoneArena {
+            elem_def: node_def,
+            sentinel: None,
+            source: ArenaIndexSource::NonEmptySliceField {
+                variant: 0,
+                field: 1,
+            },
+        };
+        facts.nonempty_adt_slice_fields.insert((node_def, 0, 1));
+        assert!(
+            check_bounds(&cx, Some(&facts), e, zero, len0, &wrong_field_fact).is_err(),
+            "NonEmptySliceField pointing to mismatched field index MUST fail witness verification"
+        );
+        assert!(
+            check_bounds(&cx, None, e, zero, len0, &good_fact).is_err(),
+            "NonEmptySliceField without ProgramBoundsFacts MUST fail witness verification"
+        );
+    }
 }

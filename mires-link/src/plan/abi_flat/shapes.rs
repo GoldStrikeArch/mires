@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use crate::analysis::heap::is_unsafe_cell_descriptor;
-use crate::fast_hash::LookupSet;
+use crate::fast_hash::{LookupMap, LookupSet};
 use crate::jir::interns::Interns;
 use crate::jir::repr::{Func, Op, OpKind, RCallee, ValueId};
 use crate::jir::semantic::{ConstTree, TypeId};
@@ -162,6 +162,26 @@ impl ClosureNode {
     }
 }
 
+/// Physical descriptor for a non-reassigned `Option<&T>` (`NullNiche`) parameter rewritten to
+/// pass `Option<T>` (`opt_owned_ty`, `NullNiche`) directly as a bare nullable JS handle (`null` or
+/// `T`), eliminating `{ $b, $o }` slot allocation at the caller without taking ownership or
+/// running drops in the callee.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OptDirectRefShape {
+    pub opt_owned_ty: TypeId,
+    pub pointee_ty: TypeId,
+    pub ref_ty: TypeId,
+    pub discr_ty: TypeId,
+    pub discr_width: IntWidth,
+    pub none_variant: u32,
+    pub some_variant: u32,
+    pub none_discr: u128,
+    pub some_field: u32,
+    pub owned_none_variant: u32,
+    pub owned_some_variant: u32,
+    pub owned_some_field: u32,
+}
+
 /// Exclusive physical representation of a flattened parameter.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FlatParamKind {
@@ -190,6 +210,10 @@ pub enum FlatParamKind {
     /// where `T` is a committed `rc_direct` `Rc<U>` / `Arc<U>` or a `PointerForm::Thin` indirect
     /// reference (`&U` / `&mut U`), passed directly as `T` with zero copy-back.
     DirectRef { mutable: bool },
+    /// A 1-lane `Option<&T>` (`NullNiche`) where `&T` is an immutable [`Self::DirectRef`]
+    /// pointee, passed directly as `Option<T>` (`NullNiche`: `null` or bare `T`) with zero
+    /// slot wrapper allocation and zero copy-back.
+    OptDirectRef(OptDirectRefShape),
     /// A `&mut Enum` (`EnumRepr::Tag | IntTag`, 2..=4 variants) passed as `(tag, payload_lanes...)`
     /// and copied back at `Return` iff `written`.
     MutEnum {
@@ -292,6 +316,13 @@ impl FlatParam {
         Self {
             ty,
             kind: FlatParamKind::DirectRef { mutable },
+        }
+    }
+
+    pub(crate) fn opt_direct_ref(ty: TypeId, shape: OptDirectRefShape) -> Self {
+        Self {
+            ty,
+            kind: FlatParamKind::OptDirectRef(shape),
         }
     }
 
@@ -442,6 +473,19 @@ impl FlatParam {
         matches!(self.kind, FlatParamKind::DirectRef { .. })
     }
 
+    /// Whether this parameter is a flattened 1-lane `Option<&T>` -> `Option<T>` bare-handle param.
+    pub fn is_opt_direct_ref(&self) -> bool {
+        matches!(self.kind, FlatParamKind::OptDirectRef(_))
+    }
+
+    /// Returns the [`OptDirectRefShape`] when this parameter is [`FlatParamKind::OptDirectRef`].
+    pub fn opt_direct_ref_shape(&self) -> Option<&OptDirectRefShape> {
+        match &self.kind {
+            FlatParamKind::OptDirectRef(shape) => Some(shape),
+            _ => None,
+        }
+    }
+
     /// Whether this parameter is a flattened `&mut Enum`.
     pub fn is_mut_enum(&self) -> bool {
         matches!(self.kind, FlatParamKind::MutEnum { .. })
@@ -535,7 +579,9 @@ impl FlatParam {
                 i64_pair_lanes,
                 ..
             } => lanes.len() as u32 + i64_pair_lanes.count_ones(),
-            FlatParamKind::ScalarRef { .. } | FlatParamKind::DirectRef { .. } => 1,
+            FlatParamKind::ScalarRef { .. }
+            | FlatParamKind::DirectRef { .. }
+            | FlatParamKind::OptDirectRef(_) => 1,
             FlatParamKind::Slice { zero_offset, .. } => {
                 if *zero_offset {
                     2
@@ -562,6 +608,7 @@ impl FlatParam {
             FlatParamKind::ClosureFlat { lanes, .. } => lanes.len(),
             FlatParamKind::ScalarRef { .. }
             | FlatParamKind::DirectRef { .. }
+            | FlatParamKind::OptDirectRef(_)
             | FlatParamKind::Slice { .. }
             | FlatParamKind::ByteStr { .. }
             | FlatParamKind::I64Pair
@@ -1502,6 +1549,7 @@ impl FlatSig {
                         FlatParamKind::Aggregate { .. }
                         | FlatParamKind::ScalarRef { .. }
                         | FlatParamKind::DirectRef { .. }
+                        | FlatParamKind::OptDirectRef(_)
                         | FlatParamKind::MutEnum { .. }
                         | FlatParamKind::I64Pair => false,
                     },
@@ -1696,6 +1744,7 @@ pub(crate) fn signature_shape(sig: &FlatSig) -> String {
             FlatParamKind::MutEnum { .. } => "mut-enum",
             FlatParamKind::ScalarRef { .. } => "scalar-ref",
             FlatParamKind::DirectRef { .. } => "direct-ref",
+            FlatParamKind::OptDirectRef(_) => "opt-direct-ref",
             FlatParamKind::ClosureFlat { .. } => "closure-flat",
             FlatParamKind::Recursive(_) => "recursive-product",
             FlatParamKind::Aggregate { .. } => "product",
@@ -1740,12 +1789,24 @@ pub(super) fn flat_param_with(
     flat_param_with_opaque(func, table, ty, written, None)
 }
 
+#[cfg(test)]
 pub(super) fn flat_param_with_opaque(
     func: Option<&Func>,
     table: &TypeTable,
     ty: TypeId,
     written: bool,
     opaque_types: Option<&BTreeSet<TypeId>>,
+) -> Option<FlatParam> {
+    flat_param_with_opaque_and_opt(func, table, ty, written, opaque_types, None)
+}
+
+pub(super) fn flat_param_with_opaque_and_opt(
+    func: Option<&Func>,
+    table: &TypeTable,
+    ty: TypeId,
+    written: bool,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+    opt_owned_map: Option<&OptDirectOwnedMap>,
 ) -> Option<FlatParam> {
     let unpeeled_desc = table.get(ty)?;
     let (aggregate, by_ref, mutable) = match (
@@ -1830,8 +1891,17 @@ pub(super) fn flat_param_with_opaque(
             kind: AdtKind::Enum { .. },
             ..
         } => {
-            let tagged = tagged_shape_with_opaque(table, aggregate, opaque_types)?;
-            Some(FlatParam::tagged_param(aggregate, tagged))
+            if let Some(tagged) = tagged_shape_with_opaque(table, aggregate, opaque_types) {
+                return Some(FlatParam::tagged_param(aggregate, tagged));
+            }
+            let opt = opt_direct_ref_shape_with_opaque(
+                func,
+                table,
+                aggregate,
+                opaque_types,
+                opt_owned_map,
+            )?;
+            Some(FlatParam::opt_direct_ref(aggregate, opt))
         }
         TypeKind::Tuple(_)
         | TypeKind::Array { .. }
@@ -2936,9 +3006,51 @@ fn product_node_with_opaque(
         || descriptor.candidate().is_special_repr()
         || descriptor.boundary_kind() != BoundaryKind::None
         || is_opaque_native_type(opaque_types, table, ty)
-        || descriptor.js.transparent.is_some()
         || descriptor.js.unsized_tail().is_some()
     {
+        return None;
+    }
+    if descriptor.js.transparent.is_some() {
+        // At `depth > 0`, allow transparent single-value direct scalar newtypes (e.g.
+        // `struct MatchId(u32)` inside `struct ContentMatch<'a> { schema: &'a Rc<Schema>, id: MatchId }`)
+        // to ride as a single `LaneComponent::Value` leaf so the enclosing product flattens.
+        if depth > 0
+            && !descriptor.js.is_indirect
+            && !descriptor.js.needs_clone
+            && !descriptor.js.crosses_transparent_union
+        {
+            let peeled = table.peeled(ty);
+            if let Some(peeled_desc) = table.get(peeled) {
+                if peeled_desc.layout.is_sized()
+                    && !peeled_desc.layout.is_zst()
+                    && !peeled_desc.layout.needs_drop()
+                    && !peeled_desc.js.is_indirect
+                    && !peeled_desc.js.needs_clone
+                    && peeled_desc.js.pointer_form().is_none()
+                    && (matches!(
+                        peeled_desc.kind,
+                        TypeKind::Bool
+                            | TypeKind::Char
+                            | TypeKind::Integer { .. }
+                            | TypeKind::Float(_)
+                            | TypeKind::Str
+                            | TypeKind::FnPtr { .. }
+                    ) || table.is_primitive_enum(peeled)
+                        || matches!(
+                            table.enum_repr(peeled),
+                            Some(EnumRepr::Specialized(
+                                SpecializedEnumRepr::ZeroNicheU32 { .. }
+                                    | SpecializedEnumRepr::TaggedInt(_)
+                            ))
+                        ))
+                {
+                    return Some(ProductNode::Leaf {
+                        ty,
+                        components: vec![LaneComponent::Value],
+                    });
+                }
+            }
+        }
         return None;
     }
     if !matches!(
@@ -3320,6 +3432,9 @@ pub(super) fn shape_agrees_with_ref_check(
         }
         FlatParamKind::ScalarRef { .. } => is_flattenable_scalar(types, shape.ty),
         FlatParamKind::DirectRef { .. } => is_flattenable_direct_ref(types, shape.ty, opaque_types),
+        FlatParamKind::OptDirectRef(opt_shape) => {
+            opt_direct_ref_shape_matches(types, shape.ty, opt_shape, opaque_types)
+        }
         FlatParamKind::MutEnum { field_tys, .. } => {
             mut_enum_shape(None, types, shape.ty, Some(field_tys)).is_some()
         }
@@ -3392,28 +3507,288 @@ pub(super) fn is_flattenable_direct_ref(
     {
         return false;
     }
-    if is_direct_rc_ty(table, ty) && is_opaque_native_type(opaque_types, table, ty) {
-        return true;
+    if let Some(rc_ty) = find_direct_rc_ty(table, ty) {
+        if is_opaque_native_type(opaque_types, table, ty)
+            || opaque_types.is_some_and(|set| set.contains(&rc_ty))
+        {
+            return true;
+        }
     }
     is_thin_indirect_ref_ty(table, ty)
 }
 
-/// Whether `ty` is a direct-represented (`!is_indirect`) `Rc<U, Global>` / `Arc<U, Global>`.
+/// Resolves `ty` (or a chain of `#[repr(transparent)]` newtypes wrapping it) to the underlying
+/// direct-represented (`!is_indirect`) `Rc<U, Global>` / `Arc<U, Global>` `TypeId`.
+///
+/// Stops as soon as `Rc`/`Arc` is reached so an `Rc` whose own transparent field peels further to
+/// internal `NonNull`/`*const` is never misclassified as a raw pointer.
+pub(super) fn find_direct_rc_ty(table: &TypeTable, mut ty: TypeId) -> Option<TypeId> {
+    for _ in 0..16 {
+        let desc = table.get(ty)?;
+        if desc.js.is_indirect
+            || !desc.layout.is_sized()
+            || desc.layout.is_zst()
+            || desc.js.crosses_transparent_union
+            || desc.boundary() != PinnedBoundary::None
+            || desc.abi() == NominalAbi::C
+        {
+            return None;
+        }
+        if desc.abi() == NominalAbi::Rust
+            && desc.allocator() == mires_object::jir::types::AllocatorIdentity::Global
+            && matches!(
+                desc.candidate(),
+                mires_object::jir::types::RepresentationCandidate::Rc
+                    | mires_object::jir::types::RepresentationCandidate::Arc
+            )
+        {
+            return Some(ty);
+        }
+        let next = desc.js.transparent?.ty;
+        if next == ty {
+            return None;
+        }
+        ty = next;
+    }
+    None
+}
+
+/// Whether `ty` is a direct-represented (`!is_indirect`) `Rc<U, Global>` / `Arc<U, Global>`
+/// (including `#[repr(transparent)]` newtypes around one).
 pub(super) fn is_direct_rc_ty(table: &TypeTable, ty: TypeId) -> bool {
-    let Some(outer) = table.get(ty) else {
+    find_direct_rc_ty(table, ty).is_some()
+}
+
+/// Key indexing `NullNiche` 2-variant owned option enums (`Option<T>`) in one [`TypeTable`] so
+/// `Option<&T>` -> `Option<T>` lookup runs in O(1) per parameter.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct OptDirectOwnedKey {
+    pointee_ty: TypeId,
+    none_variant: u32,
+    some_variant: u32,
+    none_discr: i128,
+    some_discr: i128,
+}
+
+pub(super) type OptDirectOwnedMap = LookupMap<OptDirectOwnedKey, (TypeId, u32)>;
+
+fn inspect_null_niche_option(
+    table: &TypeTable,
+    ty: TypeId,
+) -> Option<(u32, u32, i128, i128, u32, TypeId)> {
+    let desc = table.get(ty)?;
+    if !desc.layout.is_sized()
+        || desc.layout.is_zst()
+        || desc.js.is_indirect
+        || desc.js.needs_clone
+        || desc.js.crosses_transparent_union
+        || desc.abi() == NominalAbi::C
+        || desc.boundary() != PinnedBoundary::None
+        || desc.js.transparent.is_some()
+        || desc.js.unsized_tail().is_some()
+    {
+        return None;
+    }
+    let Some(EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
+        none_variant,
+        some_variant,
+    })) = table.enum_repr(ty)
+    else {
+        return None;
+    };
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if variants.len() != 2 {
+        return None;
+    }
+    let none_v = variants.get(none_variant)?;
+    if !none_v.fields.is_empty() {
+        return None;
+    }
+    let some_v = variants.get(some_variant)?;
+    if some_v.fields.len() != 1 {
+        return None;
+    }
+    let field = &some_v.fields[mires_object::jir::types::FieldIdx(0)];
+    if field.key == FieldKey::Transparent
+        || table.is_zst(field.ty)
+        || crate::lower::js::value::is_uninhabited(table, field.ty)
+    {
+        return None;
+    }
+    Some((
+        none_variant.as_u32(),
+        some_variant.as_u32(),
+        none_v.logical_discr,
+        some_v.logical_discr,
+        0,
+        field.ty,
+    ))
+}
+
+/// Builds a per-[`TypeTable`] map from `(pointee_ty, variant indices, logical discriminants)` to
+/// an owned `NullNiche` `Option<T>` type id and payload field index.
+pub(super) fn build_opt_direct_owned_map(table: &TypeTable) -> OptDirectOwnedMap {
+    let mut map = OptDirectOwnedMap::new();
+    for desc in table.iter() {
+        let Some((none_v, some_v, none_d, some_d, some_f, payload_ty)) =
+            inspect_null_niche_option(table, desc.id)
+        else {
+            continue;
+        };
+        let key = OptDirectOwnedKey {
+            pointee_ty: payload_ty,
+            none_variant: none_v,
+            some_variant: some_v,
+            none_discr: none_d,
+            some_discr: some_d,
+        };
+        map.entry(key).or_insert((desc.id, some_f));
+    }
+    map
+}
+
+/// Discovers an [`OptDirectRefShape`] for an `Option<&T>` (`NullNiche`) parameter where `&T` is an
+/// immutable `PointerForm::Slot` reference to a [`is_flattenable_direct_ref`] pointee `T` and a
+/// matching owned `NullNiche` `Option<T>` exists in `table`.
+pub(super) fn opt_direct_ref_shape_with_opaque(
+    func: Option<&Func>,
+    table: &TypeTable,
+    ty: TypeId,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+    opt_owned_map: Option<&OptDirectOwnedMap>,
+) -> Option<OptDirectRefShape> {
+    let (none_variant, some_variant, none_discr, some_discr, some_field, ref_ty) =
+        inspect_null_niche_option(table, ty)?;
+    let ref_desc = table.get(ref_ty)?;
+    if ref_desc.boundary() != PinnedBoundary::None
+        || ref_desc.js.transparent.is_some()
+        || ref_desc.js.pointer_form() != Some(PointerForm::Slot)
+    {
+        return None;
+    }
+    let TypeKind::Reference {
+        pointee: pointee_ty,
+        mutable: false,
+    } = ref_desc.kind
+    else {
+        return None;
+    };
+    if !is_flattenable_direct_ref(table, pointee_ty, opaque_types) {
+        return None;
+    }
+    let key = OptDirectOwnedKey {
+        pointee_ty,
+        none_variant,
+        some_variant,
+        none_discr,
+        some_discr,
+    };
+    let (opt_owned_ty, owned_some_field) = match opt_owned_map {
+        Some(map) => *map.get(&key)?,
+        None => table.iter().find_map(|desc| {
+            let (nv, sv, nd, sd, sf, payload_ty) = inspect_null_niche_option(table, desc.id)?;
+            (payload_ty == pointee_ty
+                && nv == none_variant
+                && sv == some_variant
+                && nd == none_discr
+                && sd == some_discr)
+                .then_some((desc.id, sf))
+        })?,
+    };
+    let discr_variants = [
+        MutEnumVariant {
+            logical_discr: none_discr,
+            field_tys: Vec::new(),
+        },
+        MutEnumVariant {
+            logical_discr: some_discr,
+            field_tys: Vec::new(),
+        },
+    ];
+    let (discr_ty, discr_width) = enum_discr_type(func, table, ty, &discr_variants)?;
+    Some(OptDirectRefShape {
+        opt_owned_ty,
+        pointee_ty,
+        ref_ty,
+        discr_ty,
+        discr_width,
+        none_variant,
+        some_variant,
+        none_discr: discr_width.truncate(none_discr as u128),
+        some_field,
+        owned_none_variant: none_variant,
+        owned_some_variant: some_variant,
+        owned_some_field,
+    })
+}
+
+/// Verifies in O(1) that `table` agrees on both `ty` (`Option<&T>`) and `shape.opt_owned_ty`
+/// (`Option<T>`).
+pub(super) fn opt_direct_ref_shape_matches(
+    table: &TypeTable,
+    ty: TypeId,
+    shape: &OptDirectRefShape,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+) -> bool {
+    let Some((nv, sv, nd, sd, sf, ref_ty)) = inspect_null_niche_option(table, ty) else {
         return false;
     };
-    !outer.js.is_indirect
-        && outer.layout.is_sized()
-        && !outer.layout.is_zst()
-        && outer.boundary() == PinnedBoundary::None
-        && outer.abi() == NominalAbi::Rust
-        && outer.allocator() == mires_object::jir::types::AllocatorIdentity::Global
-        && matches!(
-            outer.candidate(),
-            mires_object::jir::types::RepresentationCandidate::Rc
-                | mires_object::jir::types::RepresentationCandidate::Arc
+    if nv != shape.none_variant
+        || sv != shape.some_variant
+        || sf != shape.some_field
+        || ref_ty != shape.ref_ty
+    {
+        return false;
+    }
+    let Some(ref_desc) = table.get(ref_ty) else {
+        return false;
+    };
+    if ref_desc.boundary() != PinnedBoundary::None
+        || ref_desc.js.transparent.is_some()
+        || ref_desc.js.pointer_form() != Some(PointerForm::Slot)
+        || !matches!(
+            ref_desc.kind,
+            TypeKind::Reference {
+                pointee,
+                mutable: false,
+            } if pointee == shape.pointee_ty
         )
+        || !is_flattenable_direct_ref(table, shape.pointee_ty, opaque_types)
+    {
+        return false;
+    }
+    let Some((onv, osv, ond, osd, osf, owned_payload)) =
+        inspect_null_niche_option(table, shape.opt_owned_ty)
+    else {
+        return false;
+    };
+    if onv != shape.owned_none_variant
+        || osv != shape.owned_some_variant
+        || osf != shape.owned_some_field
+        || ond != nd
+        || osd != sd
+        || owned_payload != shape.pointee_ty
+    {
+        return false;
+    }
+    let discr_variants = [
+        MutEnumVariant {
+            logical_discr: nd,
+            field_tys: Vec::new(),
+        },
+        MutEnumVariant {
+            logical_discr: sd,
+            field_tys: Vec::new(),
+        },
+    ];
+    fits_discr_ty(table, shape.discr_ty, &discr_variants) == Some(shape.discr_width)
+        && shape.discr_width.truncate(nd as u128) == shape.none_discr
 }
 
 /// Whether `ty` is a non-Drop `PointerForm::Thin` reference (`&U` / `&mut U`) to a sized indirect

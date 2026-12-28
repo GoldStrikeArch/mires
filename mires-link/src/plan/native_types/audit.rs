@@ -5,18 +5,20 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{
-    Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, SwitchCase, ValueId,
+    CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, SwitchCase, ValueId,
 };
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
     BinaryOp, Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue,
-    GlobalReference, HostPayload, StandardOperation, UnaryOp, VtableMethod,
+    GlobalReference, HostPayload, StandardOperation, StaticBody, StaticRef, StaticStep, UnaryOp,
+    VtableMethod,
 };
 use mires_object::jir::types::{
     AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, PinnedBoundary,
     RepresentationCandidate, SpecializedEnumRepr, TypeDescriptor, TypeId, TypeKind, TypeTable,
-    TypeWalk,
+    TypeWalk, WireEnumRepr,
 };
+use mires_object::object::ItemKind;
 
 use crate::analysis::byte_views::{build_vtable_ref_map, collect_unsize_vtables_with};
 use crate::analysis::intrinsic::IntrinsicId;
@@ -25,12 +27,14 @@ use crate::item::{JsName, LinkItem};
 use crate::lower::semantic_ops;
 use crate::lower::semantic_ops::map::{
     self, HashAuxOp, HashIterFamily, MapOp, MapProofs, NativeCollectionKind, NewtypeKeyLayout,
+    ObjIdRawPtrMode, ValueClonePlan,
 };
 use crate::ptr_key::TypeTableKey;
 
 use super::{
-    btree_map_op_of, log_disqualify, repr_debug, CollectionItemOp, MapPlanEntry, NativeBody,
-    ReprCx, SupportedMapItem,
+    btree_map_op_of, log_disqualify, repr_debug, resolve_retain_plan, resolve_value_clone_plan,
+    BTreeExtIterFamily, BTreeExtOp, CollectionItemOp, MapPlanEntry, NativeBody, ReprCx,
+    SupportedMapItem,
 };
 
 #[derive(Default)]
@@ -50,12 +54,17 @@ pub(super) struct TypeAudit {
     /// `HostHashMap` TypeIds observed through inlined raw `mires.map.*` ops (`new`/`len`/`has`),
     /// which assume JS `Map` representation and therefore must stay on Tier-2 (never Tier-1).
     pub(super) maps_with_inlined_raw_map: BTreeSet<TypeId>,
-    /// Map TypeIds whose native iterator appears in `OpKind::Deref` or a multi-use `OpKind::Copy`,
-    /// requiring snapshot `{ a, i }` iterators so shallow copies remain independent cursors.
-    pub(super) maps_with_iter_copy: BTreeSet<TypeId>,
+    /// Active auxiliary iterator `TypeId`s appearing in an aliased `OpKind::Deref`, a same-path
+    /// multi-use `OpKind::Copy`, or `NativeMapAction::SlotReadVal`, requiring snapshot `{ a, i }`
+    /// cursors for that specific iterator family so shallow copies remain independent.
+    pub(super) copied_iter_types: BTreeSet<TypeId>,
     /// `NativeMapMeta` already baked into reachable caller functions by an earlier pre-Phase-O
     /// `plan_and_commit` + Phase O inlining pass (`None` marks conflicting metas for the same map).
     pub(super) baked_native_map_meta: BTreeMap<TypeId, Option<mires_jir_ssa::repr::NativeMapMeta>>,
+    /// `BTreeMap` TypeIds whose `Values::{next, next_back}` results may escape, be pointer-compared,
+    /// or remain live across a subsequent call/effect, so every `.next()` must allocate a fresh
+    /// `{ $b, $o }` slot object for direct values.
+    pub(super) maps_with_values_next_reuse_unsafe: BTreeSet<TypeId>,
 }
 
 fn candidate_of(table: &TypeTable, ty: TypeId) -> Option<(RepresentationCandidate, TypeId)> {
@@ -88,8 +97,10 @@ fn deref_candidate(table: &TypeTable, ty: TypeId) -> Option<(RepresentationCandi
 #[derive(Default)]
 pub(super) struct AuditTypeMemo<'a> {
     all_maps: HashMap<TypeTableKey<'a>, HashSet<TypeId>>,
+    raw_view_maps: HashMap<TypeTableKey<'a>, HashSet<TypeId>>,
     all_boxes: HashMap<TypeTableKey<'a>, HashSet<TypeId>>,
     iter_maps_by_value: HashMap<TypeTableKey<'a>, HashSet<TypeId>>,
+    copied_iter_by_value: HashMap<TypeTableKey<'a>, HashSet<TypeId>>,
     iter_maps_with_adt_args: HashMap<TypeTableKey<'a>, HashSet<TypeId>>,
     contains_iter_by_value: HashMap<TypeTableKey<'a>, HashMap<TypeId, bool>>,
 }
@@ -427,6 +438,116 @@ impl<'a> AuditTypeMemo<'a> {
         );
     }
 
+    /// Walks inline by-value storage reachable through a raw pointer to `ty`, disqualifying any
+    /// direct collection or active iterator stored inline while stopping at inner pointers,
+    /// references, and independent heap-allocated containers (`Rc`/`Arc`/`Weak`/`Box`/`Vec`/
+    /// `String`), whose inner allocations cannot be aliased by a raw pointer to an enclosing
+    /// aggregate. Fails closed onto [`Self::collect_collections`] +
+    /// [`Self::collect_iter_maps_with_adt_args`] for opaque or fieldless non-ZST ADTs.
+    fn collect_raw_view_inline_maps(
+        &mut self,
+        table: &'a TypeTable,
+        ty: TypeId,
+        active_iter_types: &BTreeMap<TypeId, BTreeSet<TypeId>>,
+        out: &mut BTreeSet<TypeId>,
+    ) {
+        let mut opaque_fallbacks: Vec<TypeId> = Vec::new();
+        {
+            let visited = self
+                .raw_view_maps
+                .entry(TypeTableKey::of(table))
+                .or_default();
+            if visited.insert(ty) {
+                let mut stack = vec![ty];
+                while let Some(current) = stack.pop() {
+                    if let Some((_, id)) = map::collection_kind_of(table, current) {
+                        out.insert(id);
+                    }
+                    if let Some((_, owners)) = lookup_active_iter(table, current, active_iter_types)
+                    {
+                        out.extend(owners.iter().copied());
+                    }
+                    let Some(desc) = table.get(current) else {
+                        opaque_fallbacks.push(current);
+                        continue;
+                    };
+                    if desc.layout.is_zst() {
+                        continue;
+                    }
+                    if matches!(
+                        desc.candidate(),
+                        RepresentationCandidate::Rc
+                            | RepresentationCandidate::Arc
+                            | RepresentationCandidate::Box
+                            | RepresentationCandidate::Vec
+                            | RepresentationCandidate::String
+                    ) || crate::analysis::heap::is_global_rc_or_arc_ty(table, current)
+                        || crate::analysis::heap::is_global_weak_ty(table, current)
+                    {
+                        continue;
+                    }
+                    match &desc.kind {
+                        TypeKind::Reference { .. } | TypeKind::RawPointer { .. } => continue,
+                        TypeKind::Opaque => {
+                            opaque_fallbacks.push(current);
+                            continue;
+                        }
+                        TypeKind::Adt { kind, .. } => {
+                            let incomplete_or_punned_union = match kind {
+                                AdtKind::Opaque => true,
+                                AdtKind::Struct { fields, .. } => {
+                                    fields.is_empty() && desc.boundary() != PinnedBoundary::Host
+                                }
+                                AdtKind::Union { fields, .. } => {
+                                    let non_zst_fields = fields
+                                        .iter()
+                                        .filter(|f| {
+                                            table.get(f.ty).is_none_or(|fd| !fd.layout.is_zst())
+                                        })
+                                        .count();
+                                    fields.is_empty() || non_zst_fields > 1
+                                }
+                                AdtKind::Enum { .. } => false,
+                            };
+                            if incomplete_or_punned_union
+                                || desc.boundary_kind() == BoundaryKind::HostBox
+                            {
+                                opaque_fallbacks.push(current);
+                                continue;
+                            }
+                        }
+                        TypeKind::Bool
+                        | TypeKind::Char
+                        | TypeKind::Integer { .. }
+                        | TypeKind::Float(_)
+                        | TypeKind::Str
+                        | TypeKind::Never
+                        | TypeKind::Tuple(_)
+                        | TypeKind::Array { .. }
+                        | TypeKind::Slice(_)
+                        | TypeKind::Pattern(_)
+                        | TypeKind::FnDef { .. }
+                        | TypeKind::FnPtr { .. }
+                        | TypeKind::Dynamic { .. }
+                        | TypeKind::Closure { .. }
+                        | TypeKind::Coroutine(_)
+                        | TypeKind::CoroutineClosure { .. }
+                        | TypeKind::Foreign(_) => {}
+                    }
+                    for_each_walk_child(desc, TypeWalk::ByValue, |child| {
+                        if visited.insert(child) {
+                            stack.push(child);
+                        }
+                    });
+                }
+            }
+        }
+        for fallback_ty in opaque_fallbacks {
+            self.collect_collections(table, fallback_ty, out);
+            self.collect_iter_maps_with_adt_args(table, fallback_ty, active_iter_types, out);
+        }
+    }
+
     pub(super) fn collect_iter_maps_by_value(
         &mut self,
         table: &'a TypeTable,
@@ -450,6 +571,34 @@ impl<'a> AuditTypeMemo<'a> {
             &mut |current| {
                 if let Some((_, owners)) = lookup_active_iter(table, current, active_iter_types) {
                     out.extend(owners.iter().copied());
+                }
+            },
+        );
+    }
+
+    pub(super) fn collect_copied_iter_types(
+        &mut self,
+        table: &'a TypeTable,
+        ty: TypeId,
+        active_iter_types: &BTreeMap<TypeId, BTreeSet<TypeId>>,
+        out: &mut BTreeSet<TypeId>,
+    ) {
+        if active_iter_types.is_empty() {
+            return;
+        }
+        let visited = self
+            .copied_iter_by_value
+            .entry(TypeTableKey::of(table))
+            .or_default();
+        visit_types_with_memo(
+            table,
+            ty,
+            TypeWalk::ByValue,
+            ZstPolicy::Traverse,
+            visited,
+            &mut |current| {
+                if let Some((iter_ty, _)) = lookup_active_iter(table, current, active_iter_types) {
+                    out.insert(iter_ty);
                 }
             },
         );
@@ -670,6 +819,32 @@ pub(super) struct AuditItemRole {
     alloc_backing_storage: bool,
 }
 
+fn single_non_zst_union_field(types: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    let TypeKind::Adt {
+        kind: AdtKind::Union { fields, .. },
+        ..
+    } = &types.get(ty)?.kind
+    else {
+        return None;
+    };
+    let mut non_zst = fields.iter().filter(|f| !types.is_zst(f.ty));
+    let first = non_zst.next()?;
+    non_zst.next().is_none().then_some(first.ty)
+}
+
+fn is_unpeeled_direct_map_or_iter(
+    types: &TypeTable,
+    ty: TypeId,
+    active_iter_types: &BTreeMap<TypeId, BTreeSet<TypeId>>,
+) -> bool {
+    active_iter_types.contains_key(&ty)
+        || (types.peeled(ty) == ty && map::collection_kind_of(types, ty).is_some())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles unpeeled transparent wrappers, uninitialized unions, and all ConstTree variants"
+)]
 fn const_tree_is_map_free(
     tree: &ConstTree,
     types: &TypeTable,
@@ -681,6 +856,102 @@ fn const_tree_is_map_free(
 ) -> bool {
     if depth >= 16 {
         return false;
+    }
+    let unpeeled_kind = types.get(ty).map(|d| &d.kind);
+    // An uninitialized union (`MaybeUninit<T>::uninit()`) is encoded as `ConstTree::Unit` (or
+    // empty `Aggregate([])`) and carries zero runtime values of `T`, even when `peeled(ty)` is a
+    // direct collection or iterator.
+    if matches!(tree, ConstTree::Unit)
+        && (types.is_zst(ty)
+            || types.crosses_transparent_union(ty)
+            || matches!(
+                unpeeled_kind,
+                Some(TypeKind::Adt {
+                    kind: AdtKind::Union { .. },
+                    ..
+                })
+            ))
+    {
+        return true;
+    }
+    if is_unpeeled_direct_map_or_iter(types, ty, active_iter_types) {
+        return false;
+    }
+    // Match `Aggregate` and `Variant` against the UNPEELED type first because the backend encodes
+    // `#[repr(transparent)]` wrappers such as `UnsafeCell<T>` / `ManuallyDrop<T>` as 1-field
+    // `ConstTree::Aggregate`s for the unpeeled struct rather than its peeled inner enum/union.
+    if let ConstTree::Aggregate(fields) = tree {
+        if let Some(TypeKind::Adt {
+            kind: AdtKind::Union { .. },
+            ..
+        }) = unpeeled_kind
+        {
+            if fields.is_empty() {
+                return true;
+            }
+            if fields.len() == 1 {
+                if let Some(inner_ty) = single_non_zst_union_field(types, ty) {
+                    return const_tree_is_map_free(
+                        &fields[0],
+                        types,
+                        interns,
+                        inner_ty,
+                        table,
+                        active_iter_types,
+                        depth + 1,
+                    );
+                }
+            }
+            return false;
+        }
+        if let Some(TypeKind::Adt {
+            kind: AdtKind::Struct {
+                fields: sfields, ..
+            },
+            ..
+        }) = unpeeled_kind
+        {
+            if sfields.len() == fields.len() {
+                return fields.iter().zip(sfields).all(|(f_tree, f_desc)| {
+                    const_tree_is_map_free(
+                        f_tree,
+                        types,
+                        interns,
+                        f_desc.ty,
+                        table,
+                        active_iter_types,
+                        depth + 1,
+                    )
+                });
+            }
+        }
+    } else if let ConstTree::Variant { variant, fields } = tree {
+        if let Some(TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        }) = unpeeled_kind
+        {
+            if fields.is_empty() {
+                return true;
+            }
+            let Some(vdesc) = variants.get(*variant) else {
+                return false;
+            };
+            if vdesc.fields.len() != fields.len() {
+                return false;
+            }
+            return fields.iter().zip(&vdesc.fields).all(|(f_tree, f_desc)| {
+                const_tree_is_map_free(
+                    f_tree,
+                    types,
+                    interns,
+                    f_desc.ty,
+                    table,
+                    active_iter_types,
+                    depth + 1,
+                )
+            });
+        }
     }
     if is_direct_map_or_iter(types, ty, active_iter_types) {
         return false;
@@ -850,15 +1121,385 @@ fn const_tree_is_map_free(
                 depth + 1,
             )
         }
-        // Fail closed on addresses, non-empty slice addresses, non-zero/type globals, static
-        // projections, const slots, and trait-object consts.
-        ConstTree::Address(_)
-        | ConstTree::SliceAddress { .. }
+        ConstTree::Address(_) => match types.get(peeled).map(|d| &d.kind) {
+            Some(TypeKind::Integer { .. }) => true,
+            Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+                !is_direct_map_or_iter(types, *pointee, active_iter_types)
+            }
+            _ => false,
+        },
+        // Fail closed on non-empty slice addresses, non-zero/type globals, static projections,
+        // const slots, and trait-object consts.
+        ConstTree::SliceAddress { .. }
         | ConstTree::Global { .. }
         | ConstTree::StaticField { .. }
         | ConstTree::StaticSlice { .. }
         | ConstTree::ConstSlot { .. }
         | ConstTree::Dyn { .. } => false,
+    }
+}
+
+/// Walks a `ConstTree` initializer structurally and disqualifies ONLY collection/iterator types
+/// that are actually constructed as live runtime values inside `tree` (or inside subtrees that
+/// cannot be proven map-free).
+///
+/// Crucially, empty containers (`Vec::new()` / `VecDeque::new()` with dangling
+/// `ConstTree::Address`, `Option::None`, `MaybeUninit::uninit()`, `UnsafeCell`, `PhantomData`)
+/// construct zero collection instances and do NOT poison unrelated collections mentioned only in
+/// type parameters.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "structural ConstTree walker handles unpeeled transparent wrappers, unions, and all ConstTree variants fail-closed"
+)]
+fn collect_const_tree_disqualified_maps<'a>(
+    tree: &ConstTree,
+    types: &'a TypeTable,
+    interns: &'a Interns,
+    ty: TypeId,
+    table: &'a BTreeMap<JsName, LinkItem>,
+    active_iter_types: &BTreeMap<TypeId, BTreeSet<TypeId>>,
+    memo: &mut AuditTypeMemo<'a>,
+    out: &mut BTreeSet<TypeId>,
+    depth: u32,
+) {
+    let mut disqualify_ty = |t: TypeId| {
+        memo.collect_collections(types, t, out);
+        memo.collect_iter_maps_with_adt_args(types, t, active_iter_types, out);
+    };
+    if depth >= 16 {
+        disqualify_ty(ty);
+        return;
+    }
+    let unpeeled_kind = types.get(ty).map(|d| &d.kind);
+    if matches!(tree, ConstTree::Unit)
+        && (types.is_zst(ty)
+            || types.crosses_transparent_union(ty)
+            || matches!(
+                unpeeled_kind,
+                Some(TypeKind::Adt {
+                    kind: AdtKind::Union { .. },
+                    ..
+                })
+            ))
+    {
+        return;
+    }
+    if is_unpeeled_direct_map_or_iter(types, ty, active_iter_types) {
+        disqualify_ty(ty);
+        return;
+    }
+    if let ConstTree::Aggregate(fields) = tree {
+        if let Some(TypeKind::Adt {
+            kind: AdtKind::Union { .. },
+            ..
+        }) = unpeeled_kind
+        {
+            if fields.is_empty() {
+                return;
+            }
+            if fields.len() == 1 {
+                if let Some(inner_ty) = single_non_zst_union_field(types, ty) {
+                    collect_const_tree_disqualified_maps(
+                        &fields[0],
+                        types,
+                        interns,
+                        inner_ty,
+                        table,
+                        active_iter_types,
+                        memo,
+                        out,
+                        depth + 1,
+                    );
+                    return;
+                }
+            }
+            disqualify_ty(ty);
+            return;
+        }
+        if let Some(TypeKind::Adt {
+            kind: AdtKind::Struct {
+                fields: sfields, ..
+            },
+            ..
+        }) = unpeeled_kind
+        {
+            if sfields.len() == fields.len() {
+                for (f_tree, f_desc) in fields.iter().zip(sfields) {
+                    collect_const_tree_disqualified_maps(
+                        f_tree,
+                        types,
+                        interns,
+                        f_desc.ty,
+                        table,
+                        active_iter_types,
+                        memo,
+                        out,
+                        depth + 1,
+                    );
+                }
+                return;
+            }
+        }
+    } else if let ConstTree::Variant { variant, fields } = tree {
+        if let Some(TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        }) = unpeeled_kind
+        {
+            if fields.is_empty() {
+                return;
+            }
+            let Some(vdesc) = variants.get(*variant) else {
+                disqualify_ty(ty);
+                return;
+            };
+            if vdesc.fields.len() != fields.len() {
+                disqualify_ty(ty);
+                return;
+            }
+            for (f_tree, f_desc) in fields.iter().zip(&vdesc.fields) {
+                collect_const_tree_disqualified_maps(
+                    f_tree,
+                    types,
+                    interns,
+                    f_desc.ty,
+                    table,
+                    active_iter_types,
+                    memo,
+                    out,
+                    depth + 1,
+                );
+            }
+            return;
+        }
+    }
+    if is_direct_map_or_iter(types, ty, active_iter_types) {
+        disqualify_ty(ty);
+        return;
+    }
+    let peeled = types.peeled(ty);
+    match tree {
+        ConstTree::Unit | ConstTree::Scalar { .. } | ConstTree::Str(_) => {}
+        ConstTree::SliceAddress { length: 0, .. } => {}
+        ConstTree::Address(_) => match types.get(peeled).map(|d| &d.kind) {
+            Some(TypeKind::Integer { .. }) => {}
+            Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+                if is_direct_map_or_iter(types, *pointee, active_iter_types) {
+                    disqualify_ty(*pointee);
+                }
+            }
+            _ => disqualify_ty(ty),
+        },
+        ConstTree::Variant { variant, fields } => {
+            if fields.is_empty() {
+                return;
+            }
+            let Some(TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            }) = types.get(peeled).map(|d| &d.kind)
+            else {
+                disqualify_ty(ty);
+                return;
+            };
+            let Some(vdesc) = variants.get(*variant) else {
+                disqualify_ty(ty);
+                return;
+            };
+            if vdesc.fields.len() != fields.len() {
+                disqualify_ty(ty);
+                return;
+            }
+            for (f_tree, f_desc) in fields.iter().zip(&vdesc.fields) {
+                collect_const_tree_disqualified_maps(
+                    f_tree,
+                    types,
+                    interns,
+                    f_desc.ty,
+                    table,
+                    active_iter_types,
+                    memo,
+                    out,
+                    depth + 1,
+                );
+            }
+        }
+        ConstTree::Aggregate(fields) => {
+            if fields.is_empty() {
+                return;
+            }
+            match types.get(peeled).map(|d| &d.kind) {
+                Some(TypeKind::Tuple(elems)) if elems.len() == fields.len() => {
+                    for (f_tree, &elem_ty) in fields.iter().zip(elems) {
+                        collect_const_tree_disqualified_maps(
+                            f_tree,
+                            types,
+                            interns,
+                            elem_ty,
+                            table,
+                            active_iter_types,
+                            memo,
+                            out,
+                            depth + 1,
+                        );
+                    }
+                }
+                Some(TypeKind::Array { element, .. }) => {
+                    for f_tree in fields {
+                        collect_const_tree_disqualified_maps(
+                            f_tree,
+                            types,
+                            interns,
+                            *element,
+                            table,
+                            active_iter_types,
+                            memo,
+                            out,
+                            depth + 1,
+                        );
+                    }
+                }
+                Some(TypeKind::Adt {
+                    kind:
+                        AdtKind::Struct {
+                            fields: sfields, ..
+                        },
+                    ..
+                }) if sfields.len() == fields.len() => {
+                    for (f_tree, f_desc) in fields.iter().zip(sfields) {
+                        collect_const_tree_disqualified_maps(
+                            f_tree,
+                            types,
+                            interns,
+                            f_desc.ty,
+                            table,
+                            active_iter_types,
+                            memo,
+                            out,
+                            depth + 1,
+                        );
+                    }
+                }
+                _ => disqualify_ty(ty),
+            }
+        }
+        ConstTree::Slice(elems) => {
+            if elems.is_empty() {
+                return;
+            }
+            let elem_ty = match types.get(peeled).map(|d| &d.kind) {
+                Some(TypeKind::Slice(e)) => Some(*e),
+                Some(
+                    TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. },
+                ) => match types.get(types.peeled(*pointee)).map(|d| &d.kind) {
+                    Some(TypeKind::Slice(e)) => Some(*e),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(elem_ty) = elem_ty else {
+                disqualify_ty(ty);
+                return;
+            };
+            for e_tree in elems {
+                collect_const_tree_disqualified_maps(
+                    e_tree,
+                    types,
+                    interns,
+                    elem_ty,
+                    table,
+                    active_iter_types,
+                    memo,
+                    out,
+                    depth + 1,
+                );
+            }
+        }
+        ConstTree::Reference(inner) => {
+            let Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) =
+                types.get(peeled).map(|d| &d.kind)
+            else {
+                disqualify_ty(ty);
+                return;
+            };
+            collect_const_tree_disqualified_maps(
+                inner,
+                types,
+                interns,
+                *pointee,
+                table,
+                active_iter_types,
+                memo,
+                out,
+                depth + 1,
+            );
+        }
+        ConstTree::ConstSlot { elements, .. } => {
+            let Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) =
+                types.get(peeled).map(|d| &d.kind)
+            else {
+                disqualify_ty(ty);
+                return;
+            };
+            for e_tree in elements {
+                collect_const_tree_disqualified_maps(
+                    e_tree,
+                    types,
+                    interns,
+                    *pointee,
+                    table,
+                    active_iter_types,
+                    memo,
+                    out,
+                    depth + 1,
+                );
+            }
+        }
+        ConstTree::Global {
+            target: GlobalReference::Function(_),
+            offset: 0,
+        } => {}
+        ConstTree::Global {
+            target: GlobalReference::Static(stat),
+            offset: 0,
+        } => {
+            let Some(static_str) = interns.str(stat.link_name) else {
+                disqualify_ty(ty);
+                return;
+            };
+            let Some(static_item) = table.get(static_str) else {
+                disqualify_ty(ty);
+                return;
+            };
+            let (Some(static_body), Some(static_interns)) = (
+                static_item.jir.body().and_then(Body::as_static),
+                static_item.jir.interns(),
+            ) else {
+                disqualify_ty(ty);
+                return;
+            };
+            if static_body.mutable {
+                disqualify_ty(ty);
+                return;
+            }
+            collect_const_tree_disqualified_maps(
+                &static_body.init,
+                &static_interns.types,
+                static_interns,
+                static_body.ty,
+                table,
+                active_iter_types,
+                memo,
+                out,
+                depth + 1,
+            );
+        }
+        ConstTree::SliceAddress { .. }
+        | ConstTree::Global { .. }
+        | ConstTree::StaticField { .. }
+        | ConstTree::StaticSlice { .. }
+        | ConstTree::Dyn { .. } => disqualify_ty(ty),
     }
 }
 
@@ -1064,6 +1705,35 @@ fn collect_dead_inline_intrinsic_fallbacks<'a>(
     dead
 }
 
+/// When a `NativeRcDrop` / `NativeRcDecStrong` hook item is skipped because universal `NativeRc`
+/// lowers the drop inline, its emitted JS still invokes `DropGlue(pointee)` (and `DropGlue(elem)`
+/// for slice pointees), so native-collection reachability MUST keep those drop glues live (just
+/// like `plan::rc_cell::audit` and `analysis::heap::FilterReprPolicy`).
+fn enqueue_skipped_native_rc_drop_glues(
+    callee: &LinkItem,
+    live: &BTreeSet<JsName>,
+    drop_glue: &crate::lower::js::host::DropGlueIndex,
+    seen: &mut BTreeSet<JsName>,
+    queue: &mut VecDeque<JsName>,
+) {
+    let Some((pointee, slice_elem)) =
+        crate::analysis::heap::native_rc::native_rc_drop_item_elem_tys(callee)
+    else {
+        return;
+    };
+    let interns = callee.jir.interns();
+    for ty in std::iter::once(pointee).chain(slice_elem) {
+        let peeled = interns.map_or(ty, |i| i.types.peeled(ty));
+        if let Some(glue) = drop_glue.get(&ty).or_else(|| drop_glue.get(&peeled)) {
+            if let Some(target) = live.get(glue.as_str()) {
+                if seen.insert(target.clone()) {
+                    queue.push_back(target.clone());
+                }
+            }
+        }
+    }
+}
+
 /// Enqueues direct calls, drop glues, `Const` symbol links, `VtableEq` targets, and
 /// `PointerCoercion` vtables spliced into `func` by pre-B1 inlining.
 #[expect(
@@ -1077,17 +1747,18 @@ fn enqueue_direct_func_targets(
     vtable_map: &BTreeMap<(TypeId, Option<DefinitionId>), &JsName>,
     live: &BTreeSet<JsName>,
     heap: &crate::analysis::heap::HeapPlan,
+    drop_glue: &crate::lower::js::host::DropGlueIndex,
     seen: &mut BTreeSet<JsName>,
     queue: &mut VecDeque<JsName>,
 ) {
     let mut enqueue_str = |target_str: &str| {
-        if let Some(target) = live.get(target_str) {
-            if table
-                .get(target)
-                .is_some_and(|callee| crate::analysis::heap::is_dead_native_hook_item(heap, callee))
-            {
+        if let Some(callee) = table.get(target_str) {
+            if crate::analysis::heap::is_dead_native_hook_item(heap, callee) {
+                enqueue_skipped_native_rc_drop_glues(callee, live, drop_glue, seen, queue);
                 return;
             }
+        }
+        if let Some(target) = live.get(target_str) {
             if seen.insert(target.clone()) {
                 queue.push_back(target.clone());
             }
@@ -1262,12 +1933,15 @@ pub(super) fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
     while let Some(name) = queue.pop_front() {
         if let Some(body) = excluded_replaced_bodies.get(&name) {
             for ident in native_body_idents(body) {
-                if let Some(target) = live.get(ident.as_str()) {
-                    if table.get(target).is_some_and(|callee| {
-                        crate::analysis::heap::is_dead_native_hook_item(heap, callee)
-                    }) {
+                if let Some(callee) = table.get(ident.as_str()) {
+                    if crate::analysis::heap::is_dead_native_hook_item(heap, callee) {
+                        enqueue_skipped_native_rc_drop_glues(
+                            callee, live, drop_glue, &mut seen, &mut queue,
+                        );
                         continue;
                     }
+                }
+                if let Some(target) = live.get(ident.as_str()) {
                     if seen.insert(target.clone()) {
                         queue.push_back(target.clone());
                     }
@@ -1279,27 +1953,67 @@ pub(super) fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
         // resolved custom element `DropGlue`.
         if let Some(&info) = supported_map_items.get(&name) {
             if supported_item_active_in_maps(info, maps, iter_to_maps) {
+                let mut enqueue_if_live = |target: &JsName| {
+                    if live.contains(target) && seen.insert(target.clone()) {
+                        queue.push_back(target.clone());
+                    }
+                };
                 match info.aux_ty {
                     Some(aux_ty) => {
                         if let Some(owners) = iter_to_maps.get(&aux_ty) {
                             for owner in owners {
-                                if let Some(glue) =
-                                    maps.get(owner).and_then(MapPlanEntry::active_drop_glue)
-                                {
-                                    if live.contains(glue) && seen.insert(glue.clone()) {
-                                        queue.push_back(glue.clone());
+                                if let Some(entry) = maps.get(owner) {
+                                    if let Some(glue) = entry.active_drop_glue() {
+                                        enqueue_if_live(glue);
+                                    }
+                                    if let Some(k_glue) = entry.active_key_drop_glue() {
+                                        enqueue_if_live(k_glue);
                                     }
                                 }
                             }
                         }
                     }
                     None => {
-                        if let Some(glue) = maps
-                            .get(&info.map_ty)
-                            .and_then(MapPlanEntry::active_drop_glue)
-                        {
-                            if live.contains(glue) && seen.insert(glue.clone()) {
-                                queue.push_back(glue.clone());
+                        if let Some(entry) = maps.get(&info.map_ty) {
+                            if let Some(glue) = entry.active_drop_glue() {
+                                enqueue_if_live(glue);
+                            }
+                            if let Some(k_glue) = entry.active_key_drop_glue() {
+                                enqueue_if_live(k_glue);
+                            }
+                        }
+                        if info.op == CollectionItemOp::Retain {
+                            if let Some(item) = table.get(&name) {
+                                if let Some(plan) = resolve_retain_plan(
+                                    item,
+                                    table,
+                                    info.kind,
+                                    info.map_ty,
+                                    cx,
+                                    &BTreeSet::new(),
+                                ) {
+                                    if let Some(call_mut) = plan.call_mut() {
+                                        enqueue_if_live(call_mut);
+                                    }
+                                    if let Some(f_glue) = &plan.f_drop_glue {
+                                        enqueue_if_live(f_glue);
+                                    }
+                                }
+                            }
+                        } else if info.op == CollectionItemOp::Basic(MapOp::Clone) {
+                            if let Some(item) = table.get(&name) {
+                                if let Some(ValueClonePlan::CallFn { fn_name, .. }) =
+                                    resolve_value_clone_plan(
+                                        item,
+                                        table,
+                                        live,
+                                        info.kind,
+                                        info.map_ty,
+                                        cx,
+                                    )
+                                {
+                                    enqueue_if_live(&fn_name);
+                                }
                             }
                         }
                     }
@@ -1311,6 +2025,7 @@ pub(super) fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
             continue;
         };
         if crate::analysis::heap::is_dead_native_hook_item(heap, item) {
+            enqueue_skipped_native_rc_drop_glues(item, live, drop_glue, &mut seen, &mut queue);
             continue;
         }
         // Under `heap.native_vec_enabled`, `DropGlue(Vec<T, Global>)` runs a native JS loop over
@@ -1339,12 +2054,15 @@ pub(super) fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
         ) {
             let mut enqueue_link = |link: Option<&str>| {
                 if let Some(target_str) = link {
-                    if let Some(target) = live.get(target_str) {
-                        if table.get(target).is_some_and(|callee| {
-                            crate::analysis::heap::is_dead_native_hook_item(heap, callee)
-                        }) {
+                    if let Some(callee) = table.get(target_str) {
+                        if crate::analysis::heap::is_dead_native_hook_item(heap, callee) {
+                            enqueue_skipped_native_rc_drop_glues(
+                                callee, live, drop_glue, &mut seen, &mut queue,
+                            );
                             return;
                         }
+                    }
+                    if let Some(target) = live.get(target_str) {
                         if seen.insert(target.clone()) {
                             queue.push_back(target.clone());
                         }
@@ -1373,14 +2091,37 @@ pub(super) fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
             if dead_inline_intrinsic_fallbacks.contains(referenced.as_str()) {
                 continue;
             }
-            if live.contains(referenced) {
-                if table.get(referenced).is_some_and(|callee| {
-                    crate::analysis::heap::is_dead_native_hook_item(heap, callee)
-                }) {
+            if let Some(callee) = table.get(referenced) {
+                if crate::analysis::heap::is_dead_native_hook_item(heap, callee) {
+                    enqueue_skipped_native_rc_drop_glues(
+                        callee, live, drop_glue, &mut seen, &mut queue,
+                    );
                     continue;
                 }
-                if seen.insert(referenced.clone()) {
-                    queue.push_back(referenced.clone());
+            }
+            if live.contains(referenced) && seen.insert(referenced.clone()) {
+                queue.push_back(referenced.clone());
+            }
+        }
+        if let (Some(st), Some(interns)) = (
+            item.jir.body().and_then(Body::as_static),
+            item.jir.interns(),
+        ) {
+            let mut static_links = BTreeSet::new();
+            collect_const_tree_links(&st.init, interns, &mut static_links);
+            for target_str in static_links {
+                if let Some(callee) = table.get(target_str) {
+                    if crate::analysis::heap::is_dead_native_hook_item(heap, callee) {
+                        enqueue_skipped_native_rc_drop_glues(
+                            callee, live, drop_glue, &mut seen, &mut queue,
+                        );
+                        continue;
+                    }
+                }
+                if let Some(target) = live.get(target_str) {
+                    if seen.insert(target.clone()) {
+                        queue.push_back(target.clone());
+                    }
                 }
             }
         }
@@ -1392,6 +2133,7 @@ pub(super) fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
                 &vtable_map,
                 live,
                 heap,
+                drop_glue,
                 &mut seen,
                 &mut queue,
             );
@@ -1540,47 +2282,60 @@ fn fn_ptr_key_of(types: &TypeTable, interns: &Interns, ty: TypeId) -> Option<FnP
 }
 
 /// Closed-world `FnPtr` audit result built in Pass 0 of [`audit_reachable_items`].
-#[derive(Default)]
+///
+/// Defaults to fail-closed (`all_unaudited: true`) so synthetic callers that do not run Pass 0
+/// never treat arbitrary `FnPtr` signatures as audited.
 pub(super) struct FnPtrAudit {
     all_unaudited: bool,
-    audited: BTreeSet<FnPtrKey>,
     unaudited: BTreeSet<FnPtrKey>,
 }
 
+impl Default for FnPtrAudit {
+    fn default() -> Self {
+        Self {
+            all_unaudited: true,
+            unaudited: BTreeSet::new(),
+        }
+    }
+}
+
 impl FnPtrAudit {
-    fn is_sig_audited(&self, types: &TypeTable, interns: &Interns, signature: TypeId) -> bool {
+    /// Starts a closed-world Pass 0 scan where every signature is vacuously audited unless tainted
+    /// by an unaudited coercion, export, transmute, host/foreign boundary, or missing body.
+    fn new_closed_world() -> Self {
+        Self {
+            all_unaudited: false,
+            unaudited: BTreeSet::new(),
+        }
+    }
+
+    pub(super) fn is_sig_audited(
+        &self,
+        types: &TypeTable,
+        interns: &Interns,
+        signature: TypeId,
+    ) -> bool {
         if self.all_unaudited {
             return false;
         }
         let Some(key) = fn_ptr_key_of(types, interns, signature) else {
             return false;
         };
-        self.audited.contains(&key) && !self.unaudited.contains(&key)
+        // In a closed world where every function-pointer source was audited without hitting an
+        // unaudited barrier, a signature with 0 coercions (e.g. an always-`None` `Option<fn(...)>`)
+        // is uninhabited and can never invoke an unaudited body.
+        !self.unaudited.contains(&key)
     }
 
     fn propagate_subtypes(&mut self, subtype_edges: &BTreeMap<FnPtrKey, BTreeSet<FnPtrKey>>) {
-        if subtype_edges.is_empty() {
+        if subtype_edges.is_empty() || self.unaudited.is_empty() {
             return;
         }
-        let mut work: VecDeque<FnPtrKey> = self
-            .audited
-            .iter()
-            .chain(self.unaudited.iter())
-            .cloned()
-            .collect();
+        let mut work: VecDeque<FnPtrKey> = self.unaudited.iter().cloned().collect();
         while let Some(src) = work.pop_front() {
-            let src_audited = self.audited.contains(&src);
-            let src_unaudited = self.unaudited.contains(&src);
             if let Some(dsts) = subtype_edges.get(&src) {
                 for dst in dsts {
-                    let mut changed = false;
-                    if src_audited && self.audited.insert(dst.clone()) {
-                        changed = true;
-                    }
-                    if src_unaudited && self.unaudited.insert(dst.clone()) {
-                        changed = true;
-                    }
-                    if changed {
+                    if self.unaudited.insert(dst.clone()) {
                         work.push_back(dst.clone());
                     }
                 }
@@ -1596,18 +2351,30 @@ fn collect_fn_ptrs_in_ty(
     out: &mut BTreeSet<FnPtrKey>,
 ) {
     let mut visited = HashSet::new();
-    visit_types_with_memo(
-        types,
-        root_ty,
-        TypeWalk::WithAdtArgs,
-        ZstPolicy::Traverse,
-        &mut visited,
-        &mut |current| {
-            if let Some(key) = fn_ptr_key_of(types, interns, current) {
-                out.insert(key);
-            }
-        },
-    );
+    let mut pending_roots: VecDeque<TypeId> = VecDeque::from([root_ty]);
+    while let Some(root) = pending_roots.pop_front() {
+        visit_types_with_memo(
+            types,
+            root,
+            TypeWalk::WithAdtArgs,
+            ZstPolicy::Traverse,
+            &mut visited,
+            &mut |current| {
+                if let Some(key) = fn_ptr_key_of(types, interns, current) {
+                    out.insert(key);
+                }
+                let peeled = types.peeled(current);
+                if let Some(TypeKind::FnPtr { sig }) = types.get(peeled).map(|d| &d.kind) {
+                    if let Some(desc) = interns.sig(*sig) {
+                        for &in_ty in &desc.inputs {
+                            pending_roots.push_back(in_ty);
+                        }
+                        pending_roots.push_back(desc.output);
+                    }
+                }
+            },
+        );
+    }
 }
 
 fn ty_contains_fn_ptr(types: &TypeTable, root_ty: TypeId) -> bool {
@@ -1956,18 +2723,239 @@ fn record_subtype_fn_ptr_edges(
     }
 }
 
-struct FnPtrConstAuditor<'a> {
+fn walk_static_path<'a>(
+    mut cur: TypeId,
+    st_interns: &Interns,
+    path: impl IntoIterator<Item = &'a StaticStep>,
+    path_interns: &Interns,
+) -> Option<TypeId> {
+    let st_types = &st_interns.types;
+    for step in path {
+        let peeled = st_types.peeled(cur);
+        match step {
+            StaticStep::Field(field_name) => {
+                let wanted = path_interns.str(*field_name)?;
+                let lookup = |ty: TypeId| -> Option<TypeId> {
+                    let desc = st_types.get(ty)?;
+                    let fields = match &desc.kind {
+                        TypeKind::Adt {
+                            kind: AdtKind::Struct { fields, .. },
+                            ..
+                        } => fields.as_slice(),
+                        TypeKind::Adt {
+                            kind: AdtKind::Enum { variants, .. },
+                            ..
+                        } if variants.len() == 1 => variants.iter().next()?.fields.as_slice(),
+                        // Fail closed on multi-field unions to prevent union type-punning;
+                        // only allow single-non-ZST-field unions (e.g. `MaybeUninit<T>`).
+                        TypeKind::Adt {
+                            kind: AdtKind::Union { fields, .. },
+                            ..
+                        } if single_non_zst_union_field(st_types, ty).is_some() => {
+                            fields.as_slice()
+                        }
+                        TypeKind::Adt { .. }
+                        | TypeKind::Bool
+                        | TypeKind::Char
+                        | TypeKind::Integer { .. }
+                        | TypeKind::Float(_)
+                        | TypeKind::Str
+                        | TypeKind::Never
+                        | TypeKind::Tuple(_)
+                        | TypeKind::Array { .. }
+                        | TypeKind::Slice(_)
+                        | TypeKind::Reference { .. }
+                        | TypeKind::RawPointer { .. }
+                        | TypeKind::Pattern(_)
+                        | TypeKind::Opaque
+                        | TypeKind::FnDef { .. }
+                        | TypeKind::FnPtr { .. }
+                        | TypeKind::Dynamic { .. }
+                        | TypeKind::Closure { .. }
+                        | TypeKind::Coroutine(_)
+                        | TypeKind::CoroutineClosure { .. }
+                        | TypeKind::Foreign(_) => return None,
+                    };
+                    fields.iter().find_map(|f| {
+                        let fname = match f.key {
+                            FieldKey::Name(id) => st_interns.str(id).map(str::to_owned),
+                            FieldKey::Index(i) => Some(format!("_{i}")),
+                            FieldKey::Transparent => None,
+                        };
+                        (fname.as_deref() == Some(wanted)).then_some(f.ty)
+                    })
+                };
+                cur = lookup(cur).or_else(|| (peeled != cur).then(|| lookup(peeled)).flatten())?;
+            }
+            StaticStep::Index(idx) => {
+                let desc = st_types.get(peeled)?;
+                cur = match &desc.kind {
+                    TypeKind::Array { element, .. } | TypeKind::Slice(element) => *element,
+                    TypeKind::Tuple(elems) => *elems.get(*idx as usize)?,
+                    TypeKind::Bool
+                    | TypeKind::Char
+                    | TypeKind::Integer { .. }
+                    | TypeKind::Float(_)
+                    | TypeKind::Str
+                    | TypeKind::Never
+                    | TypeKind::Reference { .. }
+                    | TypeKind::RawPointer { .. }
+                    | TypeKind::Adt { .. }
+                    | TypeKind::Pattern(_)
+                    | TypeKind::Opaque
+                    | TypeKind::FnDef { .. }
+                    | TypeKind::FnPtr { .. }
+                    | TypeKind::Dynamic { .. }
+                    | TypeKind::Closure { .. }
+                    | TypeKind::Coroutine(_)
+                    | TypeKind::CoroutineClosure { .. }
+                    | TypeKind::Foreign(_) => return None,
+                };
+            }
+        }
+    }
+    Some(cur)
+}
+
+struct FnPtrConstAuditor<'a, F> {
+    ctx: &'a AuditReachContext<'a, F>,
     types: &'a TypeTable,
     interns: &'a Interns,
-    is_audited_fn_ptr_target: &'a dyn Fn(&str) -> bool,
     out: &'a mut FnPtrAudit,
 }
 
-impl FnPtrConstAuditor<'_> {
+impl<F: std::borrow::Borrow<Func>> FnPtrConstAuditor<'_, F> {
+    fn is_audited_fn_ptr_target(&self, target_str: &str) -> bool {
+        is_audited_fn_ptr_target_for_ctx(self.ctx, target_str)
+    }
+
+    /// Resolves `stat` to its `(StaticBody, Interns)` iff `compute_fn_ptr_audit` is guaranteed to
+    /// audit its initializer and no external/exported boundary can mutate it outside the closed
+    /// world (all reachable writes to internal `static` / `static mut` values are audited at
+    /// their `FnPtr`-introducing ops by `FnPtrFuncAuditor::audit_op`).
+    fn audited_static_body(&self, stat: StaticRef) -> Option<(&StaticBody, &Interns)> {
+        let stat_name = self.interns.str(stat.link_name)?;
+        if !self.ctx.reachable.contains(stat_name)
+            || self.ctx.excluded_replaced_bodies.contains_key(stat_name)
+            || self.ctx.funcs.contains_key(stat_name)
+        {
+            return None;
+        }
+        let item = self.ctx.table.get(stat_name)?;
+        if item.linkage.is_exported() || item.linkage.is_root() {
+            return None;
+        }
+        let interns = item.jir.interns()?;
+        let st = item.jir.body()?.as_static()?;
+        Some((st, interns))
+    }
+
+    fn static_ptr_matches(
+        &self,
+        peeled_ptr_ty: TypeId,
+        target_ty: TypeId,
+        st_interns: &Interns,
+    ) -> bool {
+        let Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) =
+            self.types.get(peeled_ptr_ty).map(|d| &d.kind)
+        else {
+            return false;
+        };
+        let pt_unwrapped = unwrap_maybe_uninit_plain(self.types, *pointee);
+        let st_unwrapped = unwrap_maybe_uninit_plain(&st_interns.types, target_ty);
+        if pt_unwrapped == st_unwrapped {
+            return true;
+        }
+        // Also allow a pointer to element 0 of a static `[T; N]` array at offset 0.
+        matches!(
+            st_interns.types.get(st_unwrapped).map(|d| &d.kind),
+            Some(TypeKind::Array { element, .. })
+                if pt_unwrapped == unwrap_maybe_uninit_plain(&st_interns.types, *element)
+        )
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive ConstTree audit covering unpeeled wrappers, audited statics, ZST/empty addresses, and aggregates"
+    )]
     fn audit(&mut self, tree: &ConstTree, ty: TypeId, depth: u32) {
         if depth >= 16 {
             collect_fn_ptrs_in_ty(self.types, self.interns, ty, &mut self.out.unaudited);
             return;
+        }
+        let unpeeled_kind = self.types.get(ty).map(|d| &d.kind);
+        if matches!(
+            unpeeled_kind,
+            Some(TypeKind::Adt {
+                kind: AdtKind::Union { .. },
+                ..
+            })
+        ) {
+            if matches!(tree, ConstTree::Unit)
+                || matches!(tree, ConstTree::Aggregate(fields) if fields.is_empty())
+            {
+                return;
+            }
+            if let ConstTree::Aggregate(fields) = tree {
+                if fields.len() == 1 {
+                    if let Some(inner_ty) = single_non_zst_union_field(self.types, ty) {
+                        self.audit(&fields[0], inner_ty, depth + 1);
+                        return;
+                    }
+                }
+            }
+            collect_fn_ptrs_in_ty(self.types, self.interns, ty, &mut self.out.unaudited);
+            return;
+        }
+        // Match unpeeled `Struct` / `Enum` before peeling `#[repr(transparent)]` wrappers such as
+        // `UnsafeCell<LazyState<T, fn() -> T>>` so 1-field `ConstTree::Aggregate`s descend into
+        // their field rather than mismatching the peeled enum.
+        match tree {
+            ConstTree::Aggregate(fields) => {
+                if let Some(TypeKind::Adt {
+                    kind:
+                        AdtKind::Struct {
+                            fields: sfields, ..
+                        },
+                    ..
+                }) = unpeeled_kind
+                {
+                    if sfields.len() == fields.len() {
+                        for (sub, fd) in fields.iter().zip(sfields) {
+                            self.audit(sub, fd.ty, depth + 1);
+                        }
+                        return;
+                    }
+                }
+            }
+            ConstTree::Variant { variant, fields } => {
+                if let Some(TypeKind::Adt {
+                    kind: AdtKind::Enum { variants, .. },
+                    ..
+                }) = unpeeled_kind
+                {
+                    if let Some(vdesc) = variants.get(*variant) {
+                        if vdesc.fields.len() == fields.len() {
+                            for (sub, fd) in fields.iter().zip(&vdesc.fields) {
+                                self.audit(sub, fd.ty, depth + 1);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            ConstTree::Unit
+            | ConstTree::Scalar { .. }
+            | ConstTree::Str(_)
+            | ConstTree::Reference(_)
+            | ConstTree::Slice(_)
+            | ConstTree::Global { .. }
+            | ConstTree::Address(_)
+            | ConstTree::Dyn { .. }
+            | ConstTree::SliceAddress { .. }
+            | ConstTree::StaticField { .. }
+            | ConstTree::StaticSlice { .. }
+            | ConstTree::ConstSlot { .. } => {}
         }
         let peeled = self.types.peeled(ty);
         if let Some(TypeKind::Adt {
@@ -1975,30 +2963,36 @@ impl FnPtrConstAuditor<'_> {
             ..
         }) = self.types.get(peeled).map(|d| &d.kind)
         {
-            if !matches!(tree, ConstTree::Unit)
-                && !matches!(tree, ConstTree::Aggregate(fields) if fields.is_empty())
+            if matches!(tree, ConstTree::Unit)
+                || matches!(tree, ConstTree::Aggregate(fields) if fields.is_empty())
             {
-                collect_fn_ptrs_in_ty(self.types, self.interns, ty, &mut self.out.unaudited);
+                return;
             }
+            if let ConstTree::Aggregate(fields) = tree {
+                if fields.len() == 1 {
+                    if let Some(inner_ty) = single_non_zst_union_field(self.types, peeled) {
+                        self.audit(&fields[0], inner_ty, depth + 1);
+                        return;
+                    }
+                }
+            }
+            collect_fn_ptrs_in_ty(self.types, self.interns, ty, &mut self.out.unaudited);
             return;
         }
         if let Some(key) = fn_ptr_key_of(self.types, self.interns, peeled) {
-            if let ConstTree::Global {
-                target: GlobalReference::Function(r),
-                offset: 0,
-            } = tree
-            {
-                if self
+            let audited_fn = matches!(
+                tree,
+                ConstTree::Global {
+                    target: GlobalReference::Function(r),
+                    offset: 0,
+                } if self
                     .interns
                     .str(r.link_name)
-                    .is_some_and(self.is_audited_fn_ptr_target)
-                {
-                    self.out.audited.insert(key);
-                } else {
-                    self.out.unaudited.insert(key);
-                }
-            } else {
+                    .is_some_and(|s| self.is_audited_fn_ptr_target(s))
+            );
+            if !audited_fn {
                 self.out.unaudited.insert(key);
+                collect_fn_ptrs_in_ty(self.types, self.interns, peeled, &mut self.out.unaudited);
             }
             return;
         }
@@ -2006,12 +3000,105 @@ impl FnPtrConstAuditor<'_> {
             return;
         }
         match tree {
+            ConstTree::Address(_) => {
+                // A dangling/aligned reference or raw pointer to a ZST (e.g. `&mut []` /
+                // `&mut [T; 0]` / `NonNull<[T; 0]>`) has zero inhabitants and can never yield
+                // any `FnPtr` value. Non-ZST raw addresses still fail closed.
+                let zst_pointee = matches!(
+                    self.types.get(peeled).map(|d| &d.kind),
+                    Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. })
+                        if self.types.is_zst(*pointee)
+                );
+                if !zst_pointee {
+                    collect_fn_ptrs_in_ty(self.types, self.interns, ty, &mut self.out.unaudited);
+                }
+            }
+            ConstTree::SliceAddress { length: 0, .. } => {
+                // A zero-length wide slice pointer (`&[T]` / `&mut [T]` / `*const [T]` /
+                // `NonNull<[T]>`) has zero elements and can never yield any `FnPtr` value.
+                let slice_ptr = matches!(
+                    self.types.get(peeled).map(|d| &d.kind),
+                    Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. })
+                        if matches!(
+                            self.types.get(self.types.peeled(*pointee)).map(|d| &d.kind),
+                            Some(TypeKind::Slice(_))
+                        )
+                );
+                if !slice_ptr {
+                    collect_fn_ptrs_in_ty(self.types, self.interns, ty, &mut self.out.unaudited);
+                }
+            }
+            ConstTree::Global {
+                target: GlobalReference::Static(stat),
+                offset: 0,
+            } => {
+                let ok = self
+                    .audited_static_body(*stat)
+                    .is_some_and(|(st, st_interns)| {
+                        self.static_ptr_matches(peeled, st.ty, st_interns)
+                    });
+                if !ok {
+                    collect_fn_ptrs_in_ty(self.types, self.interns, ty, &mut self.out.unaudited);
+                }
+            }
+            ConstTree::StaticField { target, path } => {
+                let ok = self
+                    .audited_static_body(*target)
+                    .is_some_and(|(st, st_interns)| {
+                        let Some(field_ty) =
+                            walk_static_path(st.ty, st_interns, path.iter(), self.interns)
+                        else {
+                            return false;
+                        };
+                        self.static_ptr_matches(peeled, field_ty, st_interns)
+                    });
+                if !ok {
+                    collect_fn_ptrs_in_ty(self.types, self.interns, ty, &mut self.out.unaudited);
+                }
+            }
+            ConstTree::StaticSlice {
+                target,
+                path,
+                length,
+                ..
+            } => {
+                let slice_elem_ty = match self.types.get(peeled).map(|d| &d.kind) {
+                    Some(
+                        TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. },
+                    ) => match self.types.get(self.types.peeled(*pointee)).map(|d| &d.kind) {
+                        Some(TypeKind::Slice(elem)) => Some(*elem),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if *length == 0 && slice_elem_ty.is_some() {
+                    return;
+                }
+                let ok = slice_elem_ty.is_some_and(|slice_elem| {
+                    self.audited_static_body(*target)
+                        .is_some_and(|(st, st_interns)| {
+                            let Some(arr_ty) =
+                                walk_static_path(st.ty, st_interns, path, self.interns)
+                            else {
+                                return false;
+                            };
+                            let st_arr = unwrap_maybe_uninit_plain(&st_interns.types, arr_ty);
+                            let Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) =
+                                st_interns.types.get(st_arr).map(|d| &d.kind)
+                            else {
+                                return false;
+                            };
+                            unwrap_maybe_uninit_plain(self.types, slice_elem)
+                                == unwrap_maybe_uninit_plain(&st_interns.types, *element)
+                        })
+                });
+                if !ok {
+                    collect_fn_ptrs_in_ty(self.types, self.interns, ty, &mut self.out.unaudited);
+                }
+            }
             ConstTree::Scalar { .. }
             | ConstTree::Str(_)
-            | ConstTree::Address(_)
             | ConstTree::SliceAddress { .. }
-            | ConstTree::StaticField { .. }
-            | ConstTree::StaticSlice { .. }
             | ConstTree::Global { .. } => {
                 collect_fn_ptrs_in_ty(self.types, self.interns, ty, &mut self.out.unaudited);
             }
@@ -2110,10 +3197,209 @@ impl FnPtrConstAuditor<'_> {
     }
 }
 
+/// Canonical non-receiver signature key for matching `RCallee::Virtual { slot, receiver }`
+/// calls against reachable `Body::Vtable` methods.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct VirtualMethodSigKey {
+    arg_tys: Vec<TypeId>,
+    ret_ty: Option<TypeId>,
+}
+
+fn unpack_vtable_method_sig_key(
+    sig: &mires_object::jir::semantic::Signature,
+    types: &TypeTable,
+) -> Option<VirtualMethodSigKey> {
+    if sig.arguments.is_empty() {
+        return None;
+    }
+    let mut arg_tys = Vec::new();
+    for (idx, &arg_ty) in sig.arguments.iter().enumerate().skip(1) {
+        let is_spread = sig
+            .abi
+            .spread
+            .is_some_and(|sp| sp.local.0 as usize == idx + 1);
+        if is_spread {
+            let sp = sig.abi.spread?;
+            let peeled = types.peeled(arg_ty);
+            let TypeKind::Tuple(elems) = &types.get(peeled)?.kind else {
+                return None;
+            };
+            if elems.len() != usize::from(sp.arity) {
+                return None;
+            }
+            for &elem in elems {
+                arg_tys.push(types.peeled(elem));
+            }
+        } else {
+            arg_tys.push(types.peeled(arg_ty));
+        }
+    }
+    let ret_ty = (!types.is_zst(sig.result)).then(|| types.peeled(sig.result));
+    Some(VirtualMethodSigKey { arg_tys, ret_ty })
+}
+
+/// Whole-program trait-object vtable audit result, supporting both fast trait-level acceptance
+/// (when zero unaudited vtables exist for `trait_def`) and sound per-`(trait_def, slot, sig)`
+/// discrimination when an unrelated vtable for the same generic trait (e.g. `dyn FnMut`) is
+/// unaudited.
+#[derive(Default)]
+pub(super) struct VirtualTraitAudit {
+    audited_traits: BTreeSet<DefinitionId>,
+    unaudited_traits: BTreeSet<DefinitionId>,
+    audited_slot_sigs: BTreeMap<(DefinitionId, u32), BTreeSet<VirtualMethodSigKey>>,
+    unaudited_slot_sigs: BTreeMap<(DefinitionId, u32), BTreeSet<VirtualMethodSigKey>>,
+    all_unaudited_slots: BTreeSet<(DefinitionId, u32)>,
+}
+
+impl VirtualTraitAudit {
+    fn record_vtable(
+        &mut self,
+        trait_def: DefinitionId,
+        vtable: &mires_object::jir::semantic::VtableBody,
+        interns: &Interns,
+        table: &BTreeMap<JsName, LinkItem>,
+        is_audited: bool,
+    ) {
+        if is_audited {
+            self.audited_traits.insert(trait_def);
+        } else {
+            self.unaudited_traits.insert(trait_def);
+        }
+        for (idx, method) in vtable.methods.iter().enumerate() {
+            let slot = 3u32 + idx as u32;
+            match method {
+                VtableMethod::Method(r) => {
+                    let sig_key = interns
+                        .str(r.link_name)
+                        .and_then(|s| table.get(s))
+                        .and_then(|item| {
+                            let fn_sig = item.jir.fn_signature()?;
+                            let fn_interns = item.jir.interns()?;
+                            unpack_vtable_method_sig_key(fn_sig, &fn_interns.types)
+                        });
+                    if is_audited {
+                        if let Some(key) = sig_key {
+                            self.audited_slot_sigs
+                                .entry((trait_def, slot))
+                                .or_default()
+                                .insert(key);
+                        }
+                    } else if let Some(key) = sig_key {
+                        self.unaudited_slot_sigs
+                            .entry((trait_def, slot))
+                            .or_default()
+                            .insert(key);
+                    } else {
+                        self.all_unaudited_slots.insert((trait_def, slot));
+                    }
+                }
+                VtableMethod::TraitVPtr(_) => {
+                    if !is_audited {
+                        self.all_unaudited_slots.insert((trait_def, slot));
+                    }
+                }
+                VtableMethod::Vacant => {}
+            }
+        }
+    }
+
+    fn is_virtual_call_audited(
+        &self,
+        types: &TypeTable,
+        receiver: TypeId,
+        slot: u32,
+        args: &[ValueId],
+        res_ty: Option<TypeId>,
+        val_ty: impl Fn(ValueId) -> Option<TypeId>,
+    ) -> bool {
+        let Some(trait_def) = virtual_receiver_principal(types, receiver) else {
+            return false;
+        };
+        if !self.audited_traits.contains(&trait_def) {
+            return false;
+        }
+        if !self.unaudited_traits.contains(&trait_def) {
+            return true;
+        }
+        if slot < 3 || self.all_unaudited_slots.contains(&(trait_def, slot)) {
+            return false;
+        }
+        if args.is_empty() {
+            return false;
+        }
+        let mut arg_tys = Vec::with_capacity(args.len().saturating_sub(1));
+        for &arg in &args[1..] {
+            let Some(ty) = val_ty(arg) else {
+                return false;
+            };
+            arg_tys.push(types.peeled(ty));
+        }
+        let ret_ty = res_ty
+            .filter(|&t| !types.is_zst(t))
+            .map(|t| types.peeled(t));
+        let key = VirtualMethodSigKey { arg_tys, ret_ty };
+        let has_audited = self
+            .audited_slot_sigs
+            .get(&(trait_def, slot))
+            .is_some_and(|set| set.contains(&key));
+        let has_unaudited = self
+            .unaudited_slot_sigs
+            .get(&(trait_def, slot))
+            .is_some_and(|set| set.contains(&key));
+        has_audited && !has_unaudited
+    }
+}
+
+fn fn_ptr_target_is_safe_map_op(info: &SupportedMapItem) -> bool {
+    matches!(
+        info.op,
+        CollectionItemOp::Basic(
+            MapOp::New
+                | MapOp::WithCapacity
+                | MapOp::WithHasher
+                | MapOp::WithCapacityAndHasher
+                | MapOp::FromIter
+                | MapOp::Clone
+                | MapOp::Len
+                | MapOp::IsEmpty
+                | MapOp::Clear
+                | MapOp::ContainsKey
+                | MapOp::Insert
+                | MapOp::Remove
+                | MapOp::RemoveEntry
+                | MapOp::Iter
+                | MapOp::Keys
+                | MapOp::Values
+                | MapOp::IntoIter
+                | MapOp::IntoKeys
+                | MapOp::IntoValues
+                | MapOp::Reserve
+                | MapOp::ShrinkToFit
+                | MapOp::ShrinkTo
+                | MapOp::Drop
+        )
+    )
+}
+
+fn is_audited_fn_ptr_target_for_ctx<F: std::borrow::Borrow<Func>>(
+    ctx: &AuditReachContext<'_, F>,
+    target_str: &str,
+) -> bool {
+    if !ctx.item_is_audited_callable(target_str) {
+        return false;
+    }
+    // Admit non-ref-yielding native collection constructors/ops (e.g. `HashMap::new` /
+    // `HashMap::default` passed to `LazyLock::new` or `Option::unwrap_or_else`) while still
+    // rejecting value-ref or mut-handle ops (`Get`, `GetKeyValue`, `GetMut`, `Entry`, `IterMut`,
+    // `ValuesMut`, `Retain`, etc.) so indirect calls cannot bypass escape/handle tracking.
+    ctx.supported_map_items
+        .get(target_str)
+        .is_none_or(fn_ptr_target_is_safe_map_op)
+}
+
 struct FnPtrFuncAuditor<'a, F> {
     ctx: &'a AuditReachContext<'a, F>,
-    audited_traits: &'a BTreeSet<DefinitionId>,
-    unaudited_traits: &'a BTreeSet<DefinitionId>,
+    virtual_audit: &'a VirtualTraitAudit,
     pure_ptr_helpers: &'a BTreeMap<JsName, PurePtrHelper>,
     safe_pure_cast_helpers: &'a BTreeSet<JsName>,
     out: &'a mut FnPtrAudit,
@@ -2156,22 +3442,14 @@ impl<'a> FnPtrFuncCx<'a> {
 
 impl<F: std::borrow::Borrow<Func>> FnPtrFuncAuditor<'_, F> {
     fn is_audited_fn_ptr_target(&self, target_str: &str) -> bool {
-        // Never admit reified native collection methods as Tier-B FnPtr targets so indirect calls
-        // cannot bypass `Get` / `GetMut` escape tracking.
-        self.ctx.item_is_audited_callable(target_str)
-            && !self.ctx.supported_map_items.contains_key(target_str)
+        is_audited_fn_ptr_target_for_ctx(self.ctx, target_str)
     }
 
     fn audit_const_tree(&mut self, tree: &ConstTree, ty: TypeId, interns: &Interns) {
-        let ctx = self.ctx;
-        let check = |target_str: &str| {
-            ctx.item_is_audited_callable(target_str)
-                && !ctx.supported_map_items.contains_key(target_str)
-        };
         FnPtrConstAuditor {
+            ctx: self.ctx,
             types: &interns.types,
             interns,
-            is_audited_fn_ptr_target: &check,
             out: self.out,
         }
         .audit(tree, ty, 0);
@@ -2306,10 +3584,9 @@ impl<F: std::borrow::Borrow<Func>> FnPtrFuncAuditor<'_, F> {
                                     .is_some_and(|s| self.is_audited_fn_ptr_target(s)),
                                 _ => false,
                             };
-                            if target_ok {
-                                self.out.audited.insert(to_key);
-                            } else {
+                            if !target_ok {
                                 self.out.unaudited.insert(to_key);
+                                collect_fn_ptrs_in_ty(types, interns, *to, &mut self.out.unaudited);
                             }
                         }
                     }
@@ -2397,12 +3674,9 @@ impl<F: std::borrow::Borrow<Func>> FnPtrFuncAuditor<'_, F> {
                         RCallee::Direct { link_name, .. } => !interns
                             .str(*link_name)
                             .is_some_and(|s| self.ctx.item_is_audited_callable(s)),
-                        RCallee::Virtual { receiver, .. } => {
-                            !virtual_receiver_principal(types, *receiver).is_some_and(|t| {
-                                self.audited_traits.contains(&t)
-                                    && !self.unaudited_traits.contains(&t)
-                            })
-                        }
+                        RCallee::Virtual { slot, receiver } => !self
+                            .virtual_audit
+                            .is_virtual_call_audited(types, *receiver, *slot, args, res_ty, val_ty),
                         RCallee::Indirect { .. } | RCallee::Nop => false,
                     }
                 };
@@ -2453,17 +3727,15 @@ impl<F: std::borrow::Borrow<Func>> AuditReachContext<'_, F> {
     fn compute_fn_ptr_audit(
         &self,
         audited_vtable_names: &BTreeSet<JsName>,
-        audited_traits: &BTreeSet<DefinitionId>,
-        unaudited_traits: &BTreeSet<DefinitionId>,
+        virtual_audit: &VirtualTraitAudit,
         pure_ptr_helpers: &BTreeMap<JsName, PurePtrHelper>,
         safe_pure_cast_helpers: &BTreeSet<JsName>,
     ) -> FnPtrAudit {
-        let mut out = FnPtrAudit::default();
+        let mut out = FnPtrAudit::new_closed_world();
         let mut subtype_edges: BTreeMap<FnPtrKey, BTreeSet<FnPtrKey>> = BTreeMap::new();
         let mut auditor = FnPtrFuncAuditor {
             ctx: self,
-            audited_traits,
-            unaudited_traits,
+            virtual_audit,
             pure_ptr_helpers,
             safe_pure_cast_helpers,
             out: &mut out,
@@ -2627,9 +3899,79 @@ fn build_single_pred_params(func: &Func) -> BTreeMap<ValueId, ValueId> {
     out
 }
 
+fn collect_const_tree_fn_links<'a>(
+    tree: &ConstTree,
+    interns: &'a Interns,
+    out: &mut BTreeSet<&'a str>,
+) {
+    match tree {
+        ConstTree::Global {
+            target: GlobalReference::Function(r),
+            ..
+        } => {
+            if let Some(s) = interns.str(r.link_name) {
+                out.insert(s);
+            }
+        }
+        ConstTree::Reference(inner) | ConstTree::Dyn { data: inner, .. } => {
+            collect_const_tree_fn_links(inner, interns, out);
+        }
+        ConstTree::Aggregate(fields)
+        | ConstTree::Variant { fields, .. }
+        | ConstTree::Slice(fields)
+        | ConstTree::ConstSlot {
+            elements: fields, ..
+        } => {
+            for f in fields {
+                collect_const_tree_fn_links(f, interns, out);
+            }
+        }
+        ConstTree::Unit
+        | ConstTree::Scalar { .. }
+        | ConstTree::Str(_)
+        | ConstTree::Address(_)
+        | ConstTree::SliceAddress { .. }
+        | ConstTree::Global { .. }
+        | ConstTree::StaticField { .. }
+        | ConstTree::StaticSlice { .. } => {}
+    }
+}
+
+/// Returns the single stored `ValueId` for `cell` when `cell` has exactly one `CellStore` across
+/// `func` and no `RawView` or mutable `BorrowView` that could overwrite it behind a pointer.
+fn single_immutable_cell_store(func: &Func, cell: mires_jir_ssa::repr::CellId) -> Option<ValueId> {
+    let mut stored: Option<ValueId> = None;
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let OpKind::CellStore { cell: c, v } = &op.kind {
+                if *c == cell {
+                    if stored.is_some() {
+                        return None;
+                    }
+                    stored = Some(*v);
+                }
+            } else if matches!(
+                &op.kind,
+                OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                } | OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    mutable: true,
+                    ..
+                } if *c == cell
+            ) {
+                return None;
+            }
+        }
+    }
+    stored
+}
+
 /// Tier-A local constant-target resolution for `RCallee::Indirect { function, .. }`: traces
-/// `function` through `Copy`/`Move`/`Cast(PointerCoercion|Subtype)` and single-predecessor block
-/// parameters to a known constant function symbol.
+/// `function` through `Copy`/`Move`/`Cast(PointerCoercion|Subtype)`, single-predecessor block
+/// parameters, `Deref(BorrowView(Value, []))`, and single-store local cells to a known constant
+/// function symbol.
 fn resolve_indirect_fn_target<'a>(
     func: &Func,
     types: &TypeTable,
@@ -2655,6 +3997,26 @@ fn resolve_indirect_fn_target<'a>(
         match def_map.get(cur.0 as usize).copied().flatten() {
             Some(OpKind::Copy(src) | OpKind::Move(src)) => {
                 cur = *src;
+            }
+            Some(OpKind::Deref(ptr)) => match def_map.get(ptr.0 as usize).copied().flatten() {
+                Some(OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                }) if path.is_empty() => {
+                    cur = *src;
+                }
+                Some(OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path,
+                    ..
+                }) if path.is_empty() => {
+                    cur = single_immutable_cell_store(func, *cell)?;
+                }
+                _ => return None,
+            },
+            Some(OpKind::CellLoad(cell)) => {
+                cur = single_immutable_cell_store(func, *cell)?;
             }
             Some(OpKind::Cast {
                 kind: CastKind::PointerCoercion | CastKind::Subtype,
@@ -2689,6 +4051,331 @@ fn resolve_indirect_fn_target<'a>(
     None
 }
 
+/// Traces an indirect callee `ValueId` back to an entry-block parameter `(param_idx, derefed)`
+/// (stepping through `Copy`/`Move`/`Cast(PointerCoercion|Subtype)`, single-predecessor block
+/// params, single-store cells, and at most one `Deref` for `&mut F` forwarding shims like
+/// `core::ops::function::impls::impl_4::call_once`).
+fn trace_indirect_fn_to_entry_param(
+    func: &Func,
+    def_map: &[Option<&OpKind>],
+    single_pred_params: &BTreeMap<ValueId, ValueId>,
+    function: ValueId,
+) -> Option<(usize, bool)> {
+    let entry_params = &func.blocks.first()?.params;
+    let mut cur = function;
+    let mut derefed = false;
+    let mut visited = BTreeSet::new();
+    for _ in 0..16 {
+        if !visited.insert(cur) {
+            return None;
+        }
+        if let Some(p_idx) = entry_params.iter().position(|&p| p == cur) {
+            return Some((p_idx, derefed));
+        }
+        match def_map.get(cur.0 as usize).copied().flatten() {
+            Some(
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::PointerCoercion | CastKind::Subtype,
+                    v: src,
+                    ..
+                },
+            ) => {
+                cur = *src;
+            }
+            Some(OpKind::CellLoad(cell)) => {
+                cur = single_immutable_cell_store(func, *cell)?;
+            }
+            Some(OpKind::Deref(ptr)) if !derefed => {
+                derefed = true;
+                cur = *ptr;
+            }
+            None => {
+                let &incoming = single_pred_params.get(&cur)?;
+                cur = incoming;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whole-program direct-call index for sound interprocedural Tier-A indirect-call resolution on
+/// non-exported, non-address-taken forwarding shims (e.g. `FnOnce::call_once`, `impl_4::call_once`,
+/// `OnceLock::init_slow`).
+#[derive(Default)]
+pub(super) struct ForwardingShimIndex {
+    /// True when any reachable non-weak bodyless `ItemKind::Fn` exists, disabling closed-world
+    /// forwarding-shim resolution globally.
+    all_open: bool,
+    /// Items that may be invoked indirectly, externally, via vtables, or from declined/bodyless
+    /// callers, so their callers are NOT closed-world enumerated.
+    open_items: BTreeSet<JsName>,
+    /// `(caller_name, args)` for every direct call to `callee_name` from a reachable lowered func.
+    direct_callers: BTreeMap<JsName, Vec<(JsName, Vec<ValueId>)>>,
+}
+
+impl ForwardingShimIndex {
+    fn build<F: std::borrow::Borrow<Func>>(ctx: &AuditReachContext<'_, F>) -> Self {
+        let mut idx = Self::default();
+        for name in ctx.reachable {
+            let Some(item) = ctx.table.get(name) else {
+                continue;
+            };
+            if item.linkage.is_exported() || item.linkage.is_root() {
+                idx.open_items.insert(name.clone());
+            }
+            if crate::link::compile::is_weak_getrandom_fallback(item) {
+                continue;
+            }
+            let Some(interns) = item.jir.interns() else {
+                if ctx.excluded_replaced_bodies.contains_key(name) {
+                    continue;
+                }
+                if item.kind == crate::item::ItemKind::Fn {
+                    idx.all_open = true;
+                    return idx;
+                }
+                for r in &item.refs {
+                    idx.open_items.insert(r.clone());
+                }
+                continue;
+            };
+            if let Some(vtable) = item.jir.body().and_then(Body::as_vtable) {
+                if let Some(drop_ref) = &vtable.drop_in_place {
+                    if let Some(s) = interns.str(drop_ref.link_name) {
+                        idx.open_items.insert(JsName::from(s));
+                    }
+                }
+                for m in &vtable.methods {
+                    if let VtableMethod::Method(r) = m {
+                        if let Some(s) = interns.str(r.link_name) {
+                            idx.open_items.insert(JsName::from(s));
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(st) = item.jir.body().and_then(Body::as_static) {
+                let mut fn_links = BTreeSet::new();
+                collect_const_tree_fn_links(&st.init, interns, &mut fn_links);
+                for s in fn_links {
+                    idx.open_items.insert(JsName::from(s));
+                }
+                continue;
+            }
+            if ctx.excluded_replaced_bodies.contains_key(name)
+                || crate::analysis::heap::is_dead_native_hook_item(ctx.heap, item)
+                || is_intercepted_blk_box_new_item(ctx.heap, item)
+                || crate::analysis::heap::native_vec_drop_glue_elem(ctx.heap, item).is_some()
+            {
+                continue;
+            }
+            if let Some(info) = ctx.supported_map_items.get(name) {
+                if info.is_active_in(ctx.active_maps, ctx.active_iter_types)
+                    && info.op != CollectionItemOp::Retain
+                {
+                    continue;
+                }
+            }
+            let Some(Ok(func_ref)) = ctx.funcs.get(name) else {
+                for r in &item.refs {
+                    idx.open_items.insert(r.clone());
+                }
+                continue;
+            };
+            let func = func_ref.borrow();
+            let reached = crate::analysis::byte_views::reachable_blocks(func, &interns.types);
+            for (bi, block) in func.blocks.iter().enumerate() {
+                if !reached.contains(&RBlockId(bi as u32)) {
+                    continue;
+                }
+                for op in block.all_ops() {
+                    if let OpKind::Const(tree) = &op.kind {
+                        let mut fn_links = BTreeSet::new();
+                        collect_const_tree_fn_links(tree, interns, &mut fn_links);
+                        for s in fn_links {
+                            idx.open_items.insert(JsName::from(s));
+                        }
+                    } else if let OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        args,
+                        ..
+                    } = &op.kind
+                    {
+                        if let Some(callee_str) = interns.str(*link_name) {
+                            idx.direct_callers
+                                .entry(JsName::from(callee_str))
+                                .or_default()
+                                .push((name.clone(), args.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        idx
+    }
+
+    /// Resolves every statically possible callee symbol passed to `(callee_name, param_idx,
+    /// derefed)` across all reachable direct callers (up to `depth` forwarding hops). Returns
+    /// `None` (fail closed) if `callee_name` is open (exported/address-taken/in-vtable/called by
+    /// declined code), has zero callers, hits a cycle, or any caller passes an unresolved value.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recursive forwarding-shim target resolution threads shared audit context, callee/param, depth, and cycle/output sets"
+    )]
+    fn resolve_targets<'a>(
+        &self,
+        shared: &SharedFuncAudit<'a>,
+        callee_name: &str,
+        param_idx: usize,
+        derefed: bool,
+        depth: u32,
+        visiting: &mut BTreeSet<String>,
+        out: &mut BTreeSet<&'a str>,
+    ) -> bool {
+        if self.all_open
+            || self.open_items.contains(callee_name)
+            || !visiting.insert(callee_name.to_owned())
+        {
+            return false;
+        }
+        let Some(callers) = self.direct_callers.get(callee_name) else {
+            visiting.remove(callee_name);
+            return false;
+        };
+        if callers.is_empty() {
+            visiting.remove(callee_name);
+            return false;
+        }
+        let mut all_ok = true;
+        for (caller_name, call_args) in callers {
+            let Some(&arg_val) = call_args.get(param_idx) else {
+                all_ok = false;
+                break;
+            };
+            let (Some(caller_item), Some(caller_func)) = (
+                shared.table.get(caller_name),
+                (shared.lookup_func)(caller_name.as_str()),
+            ) else {
+                all_ok = false;
+                break;
+            };
+            let Some(caller_interns) = caller_item.jir.interns() else {
+                all_ok = false;
+                break;
+            };
+            let caller_types = &caller_interns.types;
+            let mut def_map: Vec<Option<&OpKind>> = vec![None; caller_func.values.len()];
+            for block in &caller_func.blocks {
+                for op in block.all_ops() {
+                    if let Some(res) = op.result {
+                        if let Some(slot) = def_map.get_mut(res.0 as usize) {
+                            *slot = Some(&op.kind);
+                        }
+                    }
+                }
+            }
+            let single_pred_params = build_single_pred_params(caller_func);
+
+            // If `derefed`, peel `&f` / `&mut f` (`BorrowView([], Value|Cell)`) at the call site.
+            let mut effective_arg = arg_val;
+            let mut remaining_deref = derefed;
+            if remaining_deref {
+                let mut cur = arg_val;
+                let mut seen = BTreeSet::new();
+                for _ in 0..8 {
+                    if !seen.insert(cur) {
+                        break;
+                    }
+                    match def_map.get(cur.0 as usize).copied().flatten() {
+                        Some(
+                            OpKind::Copy(src)
+                            | OpKind::Move(src)
+                            | OpKind::Cast {
+                                kind: CastKind::PointerCoercion | CastKind::Subtype,
+                                v: src,
+                                ..
+                            },
+                        ) => {
+                            cur = *src;
+                        }
+                        Some(OpKind::BorrowView {
+                            root: Root::Value(src),
+                            path,
+                            ..
+                        }) if path.is_empty() => {
+                            effective_arg = *src;
+                            remaining_deref = false;
+                            break;
+                        }
+                        Some(OpKind::BorrowView {
+                            root: Root::Cell(cell),
+                            path,
+                            ..
+                        }) if path.is_empty() => {
+                            if let Some(stored) = single_immutable_cell_store(caller_func, *cell) {
+                                effective_arg = stored;
+                                remaining_deref = false;
+                            }
+                            break;
+                        }
+                        None => {
+                            if let Some(&inc) = single_pred_params.get(&cur) {
+                                cur = inc;
+                            } else {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+
+            if !remaining_deref {
+                if let Some(target_str) = resolve_indirect_fn_target(
+                    caller_func,
+                    caller_types,
+                    caller_interns,
+                    &def_map,
+                    &single_pred_params,
+                    effective_arg,
+                ) {
+                    out.insert(target_str);
+                    continue;
+                }
+            }
+            if depth > 0 {
+                if let Some((next_p_idx, extra_deref)) = trace_indirect_fn_to_entry_param(
+                    caller_func,
+                    &def_map,
+                    &single_pred_params,
+                    effective_arg,
+                ) {
+                    if !(remaining_deref && extra_deref)
+                        && self.resolve_targets(
+                            shared,
+                            caller_name.as_str(),
+                            next_p_idx,
+                            remaining_deref || extra_deref,
+                            depth - 1,
+                            visiting,
+                            out,
+                        )
+                    {
+                        continue;
+                    }
+                }
+            }
+            all_ok = false;
+            break;
+        }
+        visiting.remove(callee_name);
+        all_ok && !out.is_empty()
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -2718,8 +4405,7 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
     let mut memo = AuditTypeMemo::default();
     let mut audited_vtables: BTreeSet<(TypeId, Option<DefinitionId>)> = BTreeSet::new();
     let mut audited_vtable_names: BTreeSet<JsName> = BTreeSet::new();
-    let mut audited_traits: BTreeSet<DefinitionId> = BTreeSet::new();
-    let mut unaudited_traits: BTreeSet<DefinitionId> = BTreeSet::new();
+    let mut virtual_audit = VirtualTraitAudit::default();
 
     // Pass 0: audit every reachable vtable. A vtable passes only when its concrete type is
     // indirect (not an active iterator) and every method, drop glue, and supertrait vtable in its
@@ -2738,7 +4424,7 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                 audited_vtables.insert((vtable.concrete, vtable.trait_ref));
                 audited_vtables.insert((interns.types.peeled(vtable.concrete), vtable.trait_ref));
                 if let Some(trait_def) = vtable.trait_ref {
-                    audited_traits.insert(trait_def);
+                    virtual_audit.record_vtable(trait_def, vtable, interns, table, true);
                 }
                 for method in &vtable.methods {
                     if let VtableMethod::Method(r) = method {
@@ -2753,10 +4439,26 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                                         | MapOp::Entry
                                         | MapOp::IterMut
                                         | MapOp::ValuesMut,
-                                    ) => {
-                                        audit.maps_with_mut_handle.insert(info.map_ty);
+                                    )
+                                    | CollectionItemOp::BTreeExt(
+                                        BTreeExtOp::IterMut
+                                        | BTreeExtOp::ValuesMut
+                                        | BTreeExtOp::RangeMut
+                                        | BTreeExtOp::FirstEntry
+                                        | BTreeExtOp::LastEntry,
+                                    )
+                                    | CollectionItemOp::Retain => {
+                                        if info.kind != NativeCollectionKind::StdHashSet {
+                                            audit.maps_with_mut_handle.insert(info.map_ty);
+                                        }
                                     }
                                     CollectionItemOp::Basic(MapOp::Get | MapOp::GetKeyValue)
+                                    | CollectionItemOp::BTreeExt(
+                                        BTreeExtOp::FirstKeyValue
+                                        | BTreeExtOp::LastKeyValue
+                                        | BTreeExtOp::IterNext(BTreeExtIterFamily::Range)
+                                        | BTreeExtOp::IterNextBack(BTreeExtIterFamily::Range),
+                                    )
                                     | CollectionItemOp::HashAux(HashAuxOp::IterNext(
                                         HashIterFamily::HostIter
                                         | HashIterFamily::MapIter
@@ -2769,6 +4471,7 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                                         | MapOp::WithCapacity
                                         | MapOp::WithHasher
                                         | MapOp::WithCapacityAndHasher
+                                        | MapOp::FromIter
                                         | MapOp::Clone
                                         | MapOp::Len
                                         | MapOp::IsEmpty
@@ -2789,6 +4492,32 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                                         | MapOp::Drop,
                                     )
                                     | CollectionItemOp::BTreeOrdered(_)
+                                    | CollectionItemOp::BTreeExt(
+                                        BTreeExtOp::PopFirst
+                                        | BTreeExtOp::PopLast
+                                        | BTreeExtOp::IntoKeys
+                                        | BTreeExtOp::IntoValues
+                                        | BTreeExtOp::Range
+                                        | BTreeExtOp::IterNext(
+                                            BTreeExtIterFamily::IterMut
+                                            | BTreeExtIterFamily::ValuesMut
+                                            | BTreeExtIterFamily::IntoKeys
+                                            | BTreeExtIterFamily::IntoValues
+                                            | BTreeExtIterFamily::RangeMut,
+                                        )
+                                        | BTreeExtOp::IterNextBack(
+                                            BTreeExtIterFamily::IterMut
+                                            | BTreeExtIterFamily::ValuesMut
+                                            | BTreeExtIterFamily::IntoKeys
+                                            | BTreeExtIterFamily::IntoValues
+                                            | BTreeExtIterFamily::RangeMut,
+                                        )
+                                        | BTreeExtOp::IterSizeHint(_)
+                                        | BTreeExtOp::IterLen(_)
+                                        | BTreeExtOp::IterClone(_)
+                                        | BTreeExtOp::IterDefault(_)
+                                        | BTreeExtOp::IterDrop(_),
+                                    )
                                     | CollectionItemOp::HashAux(
                                         HashAuxOp::OccupiedKey
                                         | HashAuxOp::OccupiedGet
@@ -2826,7 +4555,7 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                     }
                 }
             } else if let Some(trait_def) = vtable.trait_ref {
-                unaudited_traits.insert(trait_def);
+                virtual_audit.record_vtable(trait_def, vtable, interns, table, false);
             }
         }
     }
@@ -2835,11 +4564,11 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
         ctx.compute_pure_ptr_helpers();
     let fn_ptr_audit = ctx.compute_fn_ptr_audit(
         &audited_vtable_names,
-        &audited_traits,
-        &unaudited_traits,
+        &virtual_audit,
         &pure_ptr_helpers,
         &safe_pure_cast_helpers,
     );
+    let forwarding_shims = ForwardingShimIndex::build(&ctx);
 
     let core_crate_id = table.values().find_map(|item| {
         let id = item.jir.body_item_id()?;
@@ -2861,9 +4590,9 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
         active_maps,
         active_iter_types,
         audited_vtables: &audited_vtables,
-        audited_traits: &audited_traits,
-        unaudited_traits: &unaudited_traits,
+        virtual_audit: &virtual_audit,
         fn_ptr_audit: &fn_ptr_audit,
+        forwarding_shims: &forwarding_shims,
         pure_ptr_helpers: &pure_ptr_helpers,
         safe_pure_cast_helpers: &safe_pure_cast_helpers,
         safe_raw_view_helpers: &safe_raw_view_helpers,
@@ -2923,10 +4652,18 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
         if let Some(info) = supported_map_items.get(name) {
             if info.is_active_in(active_maps, active_iter_types) {
                 if info.aux_ty.is_none()
-                    && matches!(
+                    && (matches!(
                         info.op,
-                        CollectionItemOp::Basic(MapOp::Entry | MapOp::IterMut | MapOp::ValuesMut)
-                    )
+                        CollectionItemOp::Basic(MapOp::IterMut | MapOp::ValuesMut)
+                            | CollectionItemOp::BTreeExt(
+                                BTreeExtOp::IterMut
+                                    | BTreeExtOp::ValuesMut
+                                    | BTreeExtOp::RangeMut
+                                    | BTreeExtOp::FirstEntry
+                                    | BTreeExtOp::LastEntry
+                            )
+                    ) || (info.op == CollectionItemOp::Retain
+                        && info.kind != NativeCollectionKind::StdHashSet))
                 {
                     audit.maps_with_mut_handle.insert(info.map_ty);
                 }
@@ -3005,7 +4742,634 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
         .audit();
     }
 
+    refine_maps_with_get_identity_closed_world(
+        table,
+        funcs,
+        reachable,
+        heap,
+        supported_map_items,
+        active_maps,
+        active_iter_types,
+        excluded_replaced_bodies,
+        &audited_vtable_names,
+        &mut audit,
+    );
+
     audit
+}
+
+/// True when `ty` transitively contains `&v_peeled`, `*const v_peeled`, or `*mut v_peeled`
+/// (ignoring interior fields behind unrelated raw pointers).
+fn ty_mentions_ref_or_ptr_to(types: &TypeTable, root_ty: TypeId, v_peeled: TypeId) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![root_ty];
+    while let Some(ty) = stack.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        let peeled = types.peeled(ty);
+        let Some(desc) = types.get(peeled) else {
+            return true;
+        };
+        match &desc.kind {
+            TypeKind::Reference {
+                pointee,
+                mutable: false,
+            }
+            | TypeKind::RawPointer { pointee, .. } => {
+                if types.peeled(*pointee) == v_peeled {
+                    return true;
+                }
+                if seen.insert(*pointee) {
+                    stack.push(*pointee);
+                }
+            }
+            TypeKind::Opaque
+            | TypeKind::Adt {
+                kind: AdtKind::Opaque,
+                ..
+            } => return true,
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Tuple(_)
+            | TypeKind::Array { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { mutable: true, .. }
+            | TypeKind::Adt { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => {
+                for_each_walk_child(desc, TypeWalk::WithAdtArgs, |child| {
+                    if !seen.contains(&child) {
+                        stack.push(child);
+                    }
+                });
+            }
+        }
+    }
+    false
+}
+
+/// True when `ty` transitively contains a Rust reference `&v_peeled` or `&mut v_peeled`
+/// (including behind raw pointers such as `*const &v_peeled`, but NOT bare `*const v_peeled` /
+/// `*mut v_peeled` buffer pointers inside `Vec<V>` / `RawVec<V>` / `slice::Iter<V>`).
+fn ty_mentions_ref_to(types: &TypeTable, root_ty: TypeId, v_peeled: TypeId) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![root_ty];
+    while let Some(ty) = stack.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        let peeled = types.peeled(ty);
+        let Some(desc) = types.get(peeled) else {
+            return true;
+        };
+        match &desc.kind {
+            TypeKind::Reference { pointee, .. } => {
+                if types.peeled(*pointee) == v_peeled {
+                    return true;
+                }
+                if !seen.contains(pointee) {
+                    stack.push(*pointee);
+                }
+            }
+            TypeKind::RawPointer { pointee, .. } => {
+                if !seen.contains(pointee) {
+                    stack.push(*pointee);
+                }
+            }
+            TypeKind::Opaque
+            | TypeKind::Adt {
+                kind: AdtKind::Opaque,
+                ..
+            } => return true,
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Tuple(_)
+            | TypeKind::Array { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::Adt { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => {
+                for_each_walk_child(desc, TypeWalk::WithAdtArgs, |child| {
+                    if !seen.contains(&child) {
+                        stack.push(child);
+                    }
+                });
+            }
+        }
+    }
+    false
+}
+
+/// True when `ty` is directly `&v_peeled`, `&mut v_peeled`, or `&&v_peeled`.
+fn is_direct_ref_to(types: &TypeTable, ty: TypeId, v_peeled: TypeId) -> bool {
+    let peeled = types.peeled(ty);
+    match types.get(peeled).map(|d| &d.kind) {
+        Some(TypeKind::Reference { pointee, .. }) => {
+            let pt = types.peeled(*pointee);
+            if pt == v_peeled {
+                return true;
+            }
+            matches!(
+                types.get(pt).map(|d| &d.kind),
+                Some(
+                    TypeKind::Reference { pointee: inner, .. }
+                        | TypeKind::RawPointer { pointee: inner, .. }
+                ) if types.peeled(*inner) == v_peeled
+            )
+        }
+        _ => false,
+    }
+}
+
+/// True when `item` is an internal non-exported stdlib `Vec`/`RawVec`/`slice::iter`/`alloc::slice`
+/// buffer or iterator helper whose pointer operations only manage contiguous container buffers
+/// and never observe the slot identity of an element `&V` stored inside `Vec<(&V, &V)>`.
+///
+/// Strictly excludes `from_ref`/`from_mut`/`as_ptr`/`as_mut_ptr`/`align_to`/`from_raw_parts`/
+/// `core::ptr::eq` so any address observation or `&V -> *const V` conversion fails closed.
+fn is_stdlib_buf_or_iter_internal(item: &LinkItem, interns: &Interns) -> bool {
+    if item.linkage.is_exported() || item.kind == ItemKind::Import || item.dts.is_some() {
+        return false;
+    }
+    let (_, path) = semantic_ops::item_origin_info(item, interns);
+    let is_std = path.starts_with("core::")
+        || path.starts_with("<core::")
+        || path.starts_with("alloc::")
+        || path.starts_with("<alloc::")
+        || path.starts_with("std::")
+        || path.starts_with("<std::");
+    if !is_std {
+        return false;
+    }
+    let is_buf_or_iter = path.contains("core::slice::iter::")
+        || path.contains("alloc::raw_vec::")
+        || path.contains("alloc::vec::")
+        || path.contains("alloc::slice::");
+    if !is_buf_or_iter {
+        return false;
+    }
+    !(path.contains("::from_ref")
+        || path.contains("::from_mut")
+        || path.contains("::as_ptr")
+        || path.contains("::as_mut_ptr")
+        || path.contains("::align_to")
+        || path.contains("::from_raw_parts")
+        || path.contains("ptr::eq"))
+}
+
+fn is_ref_slot_identity_free_std_op(op: StandardOperation) -> bool {
+    matches!(
+        op,
+        StandardOperation::RcClone
+            | StandardOperation::RcDeref
+            | StandardOperation::RcPtrEq
+            | StandardOperation::RcSameAlloc
+            | StandardOperation::RcStrongCount
+            | StandardOperation::VecNew
+            | StandardOperation::VecWithCapacity
+            | StandardOperation::VecLen
+            | StandardOperation::VecCapacity
+            | StandardOperation::VecPush
+            | StandardOperation::VecPushMut
+            | StandardOperation::VecPop
+            | StandardOperation::VecIsEmpty
+            | StandardOperation::VecClear
+            | StandardOperation::VecReserve
+            | StandardOperation::VecReserveExact
+            | StandardOperation::VecShrinkToFit
+            | StandardOperation::VecTruncate
+            | StandardOperation::VecAsSlice
+            | StandardOperation::VecAsMutSlice
+            | StandardOperation::VecIndex
+            | StandardOperation::VecIndexMut
+            | StandardOperation::VecRangeIndex
+            | StandardOperation::VecRangeIndexMut
+            | StandardOperation::VecDrop
+            | StandardOperation::VecIter
+            | StandardOperation::VecIterMut
+            | StandardOperation::VecClone
+            | StandardOperation::SliceToVec
+            | StandardOperation::VecExtendFromSlice
+            | StandardOperation::VecAppend
+            | StandardOperation::VecSwapRemove
+            | StandardOperation::VecRemove
+            | StandardOperation::VecInsert
+            | StandardOperation::VecSplitOff
+            | StandardOperation::VecResize
+            | StandardOperation::VecFromElem
+    )
+}
+
+/// Closed-world whole-program proof that no reachable operation anywhere in the program can
+/// observe the JS slot identity (pointer address) of a shared `&v_peeled` reference, allowing
+/// Tier-2 `JsMap` with direct freeze/`Rc`/`Arc` values `V` to use [`JsMapValueMode::UnboxedDirect`]
+/// even when `&V` returned by `map.get(&k)` flows through local/interprocedural containers such
+/// as `Vec<(&V, &V)>`.
+///
+/// Fails closed if `V` is indirect or has direct interior mutability, if any exported/imported/
+/// non-function/declined item mentions `&V`/`*const V`/`*mut V`, or if any reachable op casts,
+/// takes a raw pointer to, pointer-compares, or passes `&V` to an un-audited/host/indirect/
+/// virtual/foreign callee.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "closed-world whole-program &V slot-identity audit scans all reachable items and ops conservatively"
+)]
+fn refine_maps_with_get_identity_closed_world<F: std::borrow::Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    reachable: &BTreeSet<JsName>,
+    heap: &crate::analysis::heap::HeapPlan,
+    supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
+    active_maps: &BTreeSet<TypeId>,
+    active_iter_types: &BTreeMap<TypeId, BTreeSet<TypeId>>,
+    excluded_replaced_bodies: &BTreeMap<JsName, NativeBody>,
+    audited_vtable_names: &BTreeSet<JsName>,
+    audit: &mut TypeAudit,
+) {
+    if audit.maps_with_get_identity.is_empty() {
+        return;
+    }
+
+    // Collect candidate `(map_ty, v_peeled)` pairs for maps that only missed `UnboxedDirect`
+    // because of `maps_with_get_identity` and whose `V` is a direct freeze / `Rc` / `Arc` type.
+    let mut candidates: Vec<(TypeId, TypeId)> = Vec::new();
+    for &map_ty in &audit.maps_with_get_identity {
+        if audit.disqualified_maps.contains(&map_ty)
+            || audit.maps_with_mut_handle.contains(&map_ty)
+            || !active_maps.contains(&map_ty)
+        {
+            continue;
+        }
+        let sample = supported_map_items.iter().find_map(|(name, info)| {
+            if info.map_ty != map_ty {
+                return None;
+            }
+            let interns = table.get(name)?.jir.interns()?;
+            let raw_v = map::collection_value_ty(&interns.types, info.kind, map_ty)?;
+            let v_peeled = interns.types.peeled(raw_v);
+            let v_desc = interns.types.get(v_peeled)?;
+            let slot_immut_ok = !v_desc.js.is_indirect
+                && !v_desc.layout.is_zst()
+                && (v_desc.js.is_freeze
+                    || matches!(
+                        v_desc.candidate(),
+                        RepresentationCandidate::Rc | RepresentationCandidate::Arc
+                    ));
+            slot_immut_ok.then_some(v_peeled)
+        });
+        if let Some(v_peeled) = sample {
+            candidates.push((map_ty, v_peeled));
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
+    // Check every distinct candidate `v_peeled` once across all reachable items.
+    let mut unique_vs: BTreeSet<TypeId> = candidates.iter().map(|&(_, v)| v).collect();
+    let mut observed: BTreeSet<TypeId> = BTreeSet::new();
+
+    for name in reachable {
+        if unique_vs.is_empty() {
+            break;
+        }
+        if excluded_replaced_bodies.contains_key(name) {
+            continue;
+        }
+        if let Some(info) = supported_map_items.get(name) {
+            if info.is_active_in(active_maps, active_iter_types) {
+                continue;
+            }
+        }
+        let Some(item) = table.get(name) else {
+            observed.extend(unique_vs.iter().copied());
+            break;
+        };
+        let Some(interns) = item.jir.interns() else {
+            observed.extend(unique_vs.iter().copied());
+            break;
+        };
+        let types = &interns.types;
+
+        if crate::analysis::heap::is_dead_native_hook_item(heap, item)
+            || is_intercepted_blk_box_new_item(heap, item)
+            || crate::analysis::heap::native_vec_drop_glue_elem(heap, item).is_some()
+            || is_stdlib_buf_or_iter_internal(item, interns)
+            || item.jir.semantic().is_some_and(|sem| {
+                matches!(
+                    sem,
+                    BodySemantic::Standard(op) if is_ref_slot_identity_free_std_op(op)
+                )
+            })
+        {
+            continue;
+        }
+        if audited_vtable_names.contains(name) {
+            if let Some(Body::Vtable(vt)) = item.jir.body() {
+                let mut hit = Vec::new();
+                for &vp in &unique_vs {
+                    if ty_mentions_ref_to(types, vt.concrete, vp) {
+                        hit.push(vp);
+                    }
+                }
+                for vp in hit {
+                    unique_vs.remove(&vp);
+                    observed.insert(vp);
+                }
+            }
+            continue;
+        }
+
+        // Exported, imported, DTS-bearing, non-function, or declined items cannot be audited
+        // for `&V` address observation: mark any `&V` mentioned in their signature/body as observed.
+        let boundary_exposed =
+            item.linkage.is_exported() || item.kind == ItemKind::Import || item.dts.is_some();
+        let func_opt: Option<&Func> = funcs
+            .get(name)
+            .and_then(|r| r.as_ref().ok())
+            .map(|f| f.borrow());
+        if boundary_exposed || func_opt.is_none() {
+            let mut hit = Vec::new();
+            for &vp in &unique_vs {
+                let mentions = match item.jir.body() {
+                    Some(Body::Function(f)) => f
+                        .signature
+                        .arguments
+                        .iter()
+                        .chain(std::iter::once(&f.signature.result))
+                        .any(|&t| {
+                            if boundary_exposed {
+                                ty_mentions_ref_or_ptr_to(types, t, vp)
+                            } else {
+                                ty_mentions_ref_to(types, t, vp)
+                            }
+                        }),
+                    Some(Body::Static(s)) => {
+                        if boundary_exposed || s.mutable {
+                            ty_mentions_ref_or_ptr_to(types, s.ty, vp)
+                        } else {
+                            ty_mentions_ref_to(types, s.ty, vp)
+                        }
+                    }
+                    Some(Body::Vtable(vt)) => {
+                        if boundary_exposed {
+                            ty_mentions_ref_or_ptr_to(types, vt.concrete, vp)
+                        } else {
+                            ty_mentions_ref_to(types, vt.concrete, vp)
+                        }
+                    }
+                    None => true,
+                };
+                if mentions {
+                    hit.push(vp);
+                }
+            }
+            for vp in hit {
+                unique_vs.remove(&vp);
+                observed.insert(vp);
+            }
+            if func_opt.is_none() {
+                continue;
+            }
+        }
+
+        let func = func_opt.expect("checked is_some above");
+        let reached = crate::analysis::byte_views::reachable_blocks(func, types);
+        let mut hit = Vec::new();
+        for &vp in &unique_vs {
+            // Skip scanning this function if none of its value/cell types exist in `types` or
+            // mention `vp` at all.
+            if types.get(vp).is_none() {
+                continue;
+            }
+            let mut fn_observes = false;
+            'scan: for (bi, block) in func.blocks.iter().enumerate() {
+                if !reached.contains(&RBlockId(bi as u32)) {
+                    continue;
+                }
+                for op in block.all_ops() {
+                    let res_ty = op.result.and_then(|v| func.values.get(v)).map(|d| d.ty);
+                    match &op.kind {
+                        OpKind::RawView { root, .. } => {
+                            let root_ty = func.root_ty(*root);
+                            // Only a `RawView` rooted at a type containing `&V` (e.g. `&raw const *r`
+                            // or `&raw const r.f`) or producing a raw pointer to `&V` can expose a
+                            // `Map::get` `&V` reference's slot identity; `RawView` on `&Vec<V>` or
+                            // `&[V]` producing `*const V` / `*mut V` cannot inherit `&V` provenance
+                            // unless `&V` entered raw-pointer space elsewhere (caught below).
+                            let res_hits =
+                                res_ty.is_some_and(|rt| ty_mentions_ref_to(types, rt, vp));
+                            let root_hits =
+                                root_ty.is_some_and(|rt| ty_mentions_ref_to(types, rt, vp));
+                            if res_hits || root_hits {
+                                fn_observes = true;
+                                break 'scan;
+                            }
+                        }
+                        OpKind::Cast { from, to, .. } => {
+                            if ty_mentions_ref_to(types, *from, vp)
+                                || ty_mentions_ref_to(types, *to, vp)
+                                || res_ty.is_some_and(|rt| ty_mentions_ref_to(types, rt, vp))
+                            {
+                                fn_observes = true;
+                                break 'scan;
+                            }
+                        }
+                        OpKind::Binary {
+                            op:
+                                BinaryOp::Eq
+                                | BinaryOp::Ne
+                                | BinaryOp::Lt
+                                | BinaryOp::Le
+                                | BinaryOp::Gt
+                                | BinaryOp::Ge
+                                | BinaryOp::Cmp,
+                            l,
+                            r,
+                            ..
+                        } => {
+                            let l_hit = func
+                                .values
+                                .get(*l)
+                                .is_some_and(|d| is_direct_ref_to(types, d.ty, vp));
+                            let r_hit = func
+                                .values
+                                .get(*r)
+                                .is_some_and(|d| is_direct_ref_to(types, d.ty, vp));
+                            if l_hit || r_hit {
+                                fn_observes = true;
+                                break 'scan;
+                            }
+                        }
+                        OpKind::Host { args, .. } => {
+                            let any_arg = args.iter().any(|&a| {
+                                func.values
+                                    .get(a)
+                                    .is_some_and(|d| ty_mentions_ref_to(types, d.ty, vp))
+                            });
+                            let res_hit =
+                                res_ty.is_some_and(|rt| ty_mentions_ref_to(types, rt, vp));
+                            if any_arg || res_hit {
+                                fn_observes = true;
+                                break 'scan;
+                            }
+                        }
+                        OpKind::Intrinsic { name, args, .. } => {
+                            if !interns.str(*name).is_some_and(is_pure_scalar_intrinsic) {
+                                let any_arg = args.iter().any(|&a| {
+                                    func.values
+                                        .get(a)
+                                        .is_some_and(|d| ty_mentions_ref_to(types, d.ty, vp))
+                                });
+                                let res_hit =
+                                    res_ty.is_some_and(|rt| ty_mentions_ref_to(types, rt, vp));
+                                if any_arg || res_hit {
+                                    fn_observes = true;
+                                    break 'scan;
+                                }
+                            }
+                        }
+                        OpKind::Call {
+                            callee,
+                            args,
+                            semantic,
+                            ..
+                        } => {
+                            let safe_callee = if semantic.is_host() {
+                                false
+                            } else {
+                                match callee {
+                                    RCallee::Nop => true,
+                                    RCallee::Direct { link_name, .. } => {
+                                        if matches!(
+                                            semantic,
+                                            CallSemantic::Standard(std_op)
+                                                if is_ref_slot_identity_free_std_op(*std_op)
+                                        ) {
+                                            true
+                                        } else if let Some(s) = interns.str(*link_name) {
+                                            reachable.contains(s)
+                                                || supported_map_items.contains_key(s)
+                                                || excluded_replaced_bodies.contains_key(s)
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    RCallee::Foreign { .. }
+                                    | RCallee::Runtime { .. }
+                                    | RCallee::Indirect { .. }
+                                    | RCallee::Virtual { .. } => false,
+                                }
+                            };
+                            if !safe_callee {
+                                let any_arg = args.iter().any(|&a| {
+                                    func.values
+                                        .get(a)
+                                        .is_some_and(|d| ty_mentions_ref_to(types, d.ty, vp))
+                                });
+                                let res_hit =
+                                    res_ty.is_some_and(|rt| ty_mentions_ref_to(types, rt, vp));
+                                if any_arg || res_hit {
+                                    fn_observes = true;
+                                    break 'scan;
+                                }
+                            }
+                        }
+                        OpKind::Drop { root, glue, .. } => match glue {
+                            DropGlue::None => {}
+                            DropGlue::Dynamic => {
+                                if func
+                                    .root_ty(*root)
+                                    .is_some_and(|rt| ty_mentions_ref_to(types, rt, vp))
+                                {
+                                    fn_observes = true;
+                                    break 'scan;
+                                }
+                            }
+                            DropGlue::Direct(target) => {
+                                let safe_drop = interns.str(target.link_name).is_some_and(|s| {
+                                    reachable.contains(s)
+                                        || excluded_replaced_bodies.contains_key(s)
+                                        || table.get(s).is_some_and(|it| {
+                                            crate::analysis::heap::native_vec_drop_glue_elem(
+                                                heap, it,
+                                            )
+                                            .is_some()
+                                        })
+                                });
+                                if !safe_drop
+                                    && func
+                                        .root_ty(*root)
+                                        .is_some_and(|rt| ty_mentions_ref_to(types, rt, vp))
+                                {
+                                    fn_observes = true;
+                                    break 'scan;
+                                }
+                            }
+                        },
+                        OpKind::Const(_)
+                        | OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::BorrowView { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_)
+                        | OpKind::VtableEq { .. } => {}
+                    }
+                }
+            }
+            if fn_observes {
+                hit.push(vp);
+            }
+        }
+        for vp in hit {
+            unique_vs.remove(&vp);
+            observed.insert(vp);
+        }
+    }
+
+    for (map_ty, v_peeled) in candidates {
+        if !observed.contains(&v_peeled) {
+            audit.maps_with_get_identity.remove(&map_ty);
+        }
+    }
 }
 
 fn mires_map_marker<'a>(op: &Op, interns: &'a Interns) -> Option<&'a str> {
@@ -3223,6 +5587,8 @@ enum GetRefAuditKind {
     Double,
     /// `&V` extracted from `Option<&V>`.
     Direct,
+    /// Tuple wrapper (e.g. `FnMut::call_mut` argument `(accum, &V)`) carrying `Direct` at `field`.
+    WrapperTuple(u32),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3235,12 +5601,106 @@ enum CalleeIdentityOutcome {
     Unsafe,
 }
 
+fn is_slot_identity_free_rc_read_op(op: StandardOperation) -> bool {
+    matches!(
+        op,
+        StandardOperation::RcClone
+            | StandardOperation::RcDeref
+            | StandardOperation::RcStrongCount
+            | StandardOperation::NativeRcClone
+            | StandardOperation::NativeRcDeref
+            | StandardOperation::NativeRcStrongCount
+            | StandardOperation::NativeRcWeakCount
+            | StandardOperation::NativeRcDowngrade
+            | StandardOperation::NativeRcIsUnique
+    )
+}
+
+fn callee_is_slot_identity_free_rc_op(
+    shared: &SharedFuncAudit<'_>,
+    callee_str: &str,
+    args: &[ValueId],
+    v: ValueId,
+) -> bool {
+    let Some(sem) = shared.table.get(callee_str).and_then(|i| i.jir.semantic()) else {
+        return false;
+    };
+    let BodySemantic::Standard(op) = sem else {
+        return false;
+    };
+    if is_slot_identity_free_rc_read_op(op) {
+        args == [v]
+    } else {
+        matches!(
+            op,
+            StandardOperation::RcPtrEq | StandardOperation::RcSameAlloc
+        ) && args.len() == 2
+            && (args[0] == v || args[1] == v)
+    }
+}
+
+fn drop_glue_is_slot_identity_free(
+    shared: &SharedFuncAudit<'_>,
+    interns: &Interns,
+    glue: &DropGlue,
+) -> bool {
+    match glue {
+        DropGlue::None => true,
+        DropGlue::Dynamic => false,
+        DropGlue::Direct(target) => {
+            let Some(target_str) = interns.str(target.link_name) else {
+                return false;
+            };
+            let Some(item) = shared.table.get(target_str) else {
+                return false;
+            };
+            match item.jir.semantic() {
+                Some(BodySemantic::Standard(
+                    StandardOperation::RcDrop | StandardOperation::NativeRcDrop,
+                )) => true,
+                Some(BodySemantic::DropGlue { ty, .. }) => item.jir.interns().is_some_and(|di| {
+                    let check = |t: TypeId| {
+                        di.types.get(t).is_some_and(|d| {
+                            matches!(
+                                d.candidate(),
+                                RepresentationCandidate::Rc | RepresentationCandidate::Arc
+                            ) && d.allocator() == AllocatorIdentity::Global
+                        })
+                    };
+                    check(ty) || check(di.types.peeled(ty))
+                }),
+                _ => false,
+            }
+        }
+    }
+}
+
+fn ty_mentions_map_ty(types: &TypeTable, root_ty: TypeId, map_ty: TypeId) -> bool {
+    let peeled_map = types.peeled(map_ty);
+    let mut found = false;
+    let mut visited = HashSet::new();
+    visit_types_with_memo(
+        types,
+        root_ty,
+        TypeWalk::WithAdtArgs,
+        ZstPolicy::Traverse,
+        &mut visited,
+        &mut |current| {
+            if !found && (current == map_ty || types.peeled(current) == peeled_map) {
+                found = true;
+            }
+        },
+    );
+    found
+}
+
 /// True when `opt_ref` (an `Option<&V>` returned by `map.get(&k)`) is only ever inspected for
 /// discriminant and dereferenced to read `V` by value — never escaping to a call, return, cast,
 /// pointer comparison, raw pointer, or aggregate where `&V` address identity could be observed.
 fn get_result_is_identity_free(
     shared: &SharedFuncAudit<'_>,
     interns: &Interns,
+    func_name: &str,
     func: &Func,
     uses: &FuncUses<'_>,
     opt_ref: ValueId,
@@ -3249,24 +5709,326 @@ fn get_result_is_identity_free(
     get_result_is_identity_free_from(
         shared,
         interns,
+        func_name,
         func,
         uses,
         opt_ref,
         GetRefAuditKind::Option,
         false,
-        3,
+        6,
         &mut visited_callees,
     ) == CalleeIdentityOutcome::Consumed
+}
+
+/// Proves that the `Option<&V>` result `res` of a `BTreeMap::Values::{next, next_back}` call at
+/// `(call_bb, call_op_idx)` is ONLY consumed by immediate value dereferences (`OpKind::Deref`)
+/// before any call, invoke, host op, non-noop drop, or loop back-edge, and never escapes or has
+/// its pointer identity observed.
+///
+/// When true for every reachable call site of a `BTreeMap`'s `Values::{next, next_back}`, reusing
+/// one own-property `$s = { $b, $o }` slot object per `Values` iterator is observationally
+/// indistinguishable from allocating a fresh `{ $b, $o }` on every `.next()` step.
+fn btree_values_next_result_is_immediate_deref_only(
+    func: &Func,
+    call_bb: RBlockId,
+    call_op_idx: usize,
+    res: ValueId,
+) -> bool {
+    let mut tracked: BTreeMap<ValueId, bool> = BTreeMap::new();
+    tracked.insert(res, false);
+    let mut worklist = vec![(res, false)];
+
+    // Step 1: Verify every use of `res` (and derived `Copy`/`Move`/`Subtype`/`Field`/`BorrowView`
+    // values) is a pure local read ending at `OpKind::Deref`, with zero escapes or block-param merges.
+    while let Some((v, is_direct)) = worklist.pop() {
+        for block in &func.blocks {
+            if block.term.uses().contains(&v) {
+                return false;
+            }
+            for op in &block.plain_ops {
+                if !op.kind.uses().contains(&v) {
+                    continue;
+                }
+                match (is_direct, &op.kind) {
+                    (
+                        _,
+                        OpKind::Drop {
+                            root: Root::Value(r),
+                            glue: DropGlue::None,
+                            ..
+                        },
+                    ) if *r == v => {}
+                    (
+                        _,
+                        OpKind::Copy(src)
+                        | OpKind::Move(src)
+                        | OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: src,
+                            ..
+                        },
+                    ) if *src == v => {
+                        let Some(out) = op.result else {
+                            return false;
+                        };
+                        if let Some(&prev) = tracked.get(&out) {
+                            if prev != is_direct {
+                                return false;
+                            }
+                        } else {
+                            tracked.insert(out, is_direct);
+                            worklist.push((out, is_direct));
+                        }
+                    }
+                    (false, OpKind::Discriminant(src)) if *src == v => {}
+                    (false, OpKind::Field { base, .. }) if *base == v => {
+                        let Some(out) = op.result else {
+                            return false;
+                        };
+                        if let Some(&prev) = tracked.get(&out) {
+                            if !prev {
+                                return false;
+                            }
+                        } else {
+                            tracked.insert(out, true);
+                            worklist.push((out, true));
+                        }
+                    }
+                    (
+                        false,
+                        OpKind::BorrowView {
+                            root: Root::Value(r),
+                            path,
+                            mutable: false,
+                        },
+                    ) if *r == v
+                        && matches!(
+                            path.as_slice(),
+                            [Proj::Field { .. }, Proj::Deref]
+                                | [Proj::Downcast { .. }, Proj::Field { .. }, Proj::Deref]
+                        ) =>
+                    {
+                        let Some(out) = op.result else {
+                            return false;
+                        };
+                        if let Some(&prev) = tracked.get(&out) {
+                            if !prev {
+                                return false;
+                            }
+                        } else {
+                            tracked.insert(out, true);
+                            worklist.push((out, true));
+                        }
+                    }
+                    (true, OpKind::Deref(src)) if *src == v => {}
+                    (
+                        true,
+                        OpKind::BorrowView {
+                            root: Root::Value(r),
+                            path,
+                            mutable: false,
+                        },
+                    ) if *r == v && path.as_slice() == [Proj::Deref] => {
+                        let Some(out) = op.result else {
+                            return false;
+                        };
+                        if let Some(&prev) = tracked.get(&out) {
+                            if !prev {
+                                return false;
+                            }
+                        } else {
+                            tracked.insert(out, true);
+                            worklist.push((out, true));
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+
+    // Step 2: Forward CFG reachability from `(call_bb, call_op_idx)` proving no call, invoke,
+    // host op, or non-noop drop can execute before any op that reads a value in `tracked`.
+    let is_clobbering_effect = |kind: &OpKind| {
+        matches!(
+            kind,
+            OpKind::Call { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop {
+                    glue: DropGlue::Direct(_) | DropGlue::Dynamic,
+                    ..
+                }
+        )
+    };
+    let mut visited: BTreeSet<(RBlockId, bool)> = BTreeSet::new();
+    let mut queue: Vec<(RBlockId, usize, bool)> = Vec::new();
+    let call_block_ops_len = func.blocks[call_bb].plain_ops.len();
+    if call_op_idx < call_block_ops_len {
+        queue.push((call_bb, call_op_idx + 1, false));
+    } else if let RTerm::Invoke { normal, unwind, .. } = &func.blocks[call_bb].term {
+        if visited.insert((normal.block, false)) {
+            queue.push((normal.block, 0, false));
+        }
+        if visited.insert((unwind.block, true)) {
+            queue.push((unwind.block, 0, true));
+        }
+    } else {
+        return false;
+    }
+
+    while let Some((bb, start_idx, mut saw_effect)) = queue.pop() {
+        let block = &func.blocks[bb];
+        let mut hit_redef = false;
+        for (idx, op) in block.plain_ops.iter().enumerate().skip(start_idx) {
+            if bb == call_bb && idx == call_op_idx {
+                hit_redef = true;
+                break;
+            }
+            if saw_effect && op.kind.uses().iter().any(|u| tracked.contains_key(u)) {
+                return false;
+            }
+            if is_clobbering_effect(&op.kind) {
+                saw_effect = true;
+            }
+        }
+        if hit_redef {
+            continue;
+        }
+        if bb == call_bb && call_op_idx == block.plain_ops.len() {
+            // Re-entered the `Invoke` that redefines `res`; stop this path.
+            continue;
+        }
+        if matches!(block.term, RTerm::Invoke { .. }) {
+            saw_effect = true;
+        }
+        for (target, _) in block.term.edges() {
+            if visited.insert((target, saw_effect)) {
+                queue.push((target, 0, saw_effect));
+            }
+        }
+    }
+    true
+}
+
+fn audit_identity_free_callee(
+    shared: &SharedFuncAudit<'_>,
+    callee_str: &str,
+    args: &[ValueId],
+    v: ValueId,
+    kind: GetRefAuditKind,
+    depth: u8,
+    visited_callees: &mut BTreeSet<JsName>,
+) -> CalleeIdentityOutcome {
+    if kind == GetRefAuditKind::Direct
+        && callee_is_slot_identity_free_rc_op(shared, callee_str, args, v)
+    {
+        return CalleeIdentityOutcome::Consumed;
+    }
+    // Read-only key lookups on active native collections only read `*args[1]` by value (never
+    // storing `&Q`, observing its pointer identity, or inspecting `String::capacity`).
+    if kind == GetRefAuditKind::Direct && args.len() == 2 && args[1] == v && args[0] != v {
+        if let Some(info) = shared.supported_map_items.get(callee_str) {
+            if shared.active_maps.contains(&info.map_ty)
+                && matches!(
+                    info.op,
+                    CollectionItemOp::Basic(
+                        MapOp::Get
+                            | MapOp::ContainsKey
+                            | MapOp::GetKeyValue
+                            | MapOp::GetMut
+                            | MapOp::Remove
+                            | MapOp::RemoveEntry
+                    )
+                )
+            {
+                return CalleeIdentityOutcome::Consumed;
+            }
+        }
+    }
+    if shared.supported_map_items.contains_key(callee_str)
+        || shared.excluded_replaced_bodies.contains_key(callee_str)
+        || !(shared.is_audited_fn)(callee_str)
+    {
+        return CalleeIdentityOutcome::Unsafe;
+    }
+    let Some(callee_item) = shared.table.get(callee_str) else {
+        return CalleeIdentityOutcome::Unsafe;
+    };
+    if callee_item.jir.semantic() != Some(BodySemantic::Ordinary) {
+        return CalleeIdentityOutcome::Unsafe;
+    }
+    let Some(callee_interns) = callee_item.jir.interns() else {
+        return CalleeIdentityOutcome::Unsafe;
+    };
+    let Some(callee_func) = (shared.lookup_func)(callee_str) else {
+        return CalleeIdentityOutcome::Unsafe;
+    };
+    let Some(entry_block) = callee_func.blocks.get(RBlockId(0)) else {
+        return CalleeIdentityOutcome::Unsafe;
+    };
+    if entry_block.params.len() != args.len() {
+        return CalleeIdentityOutcome::Unsafe;
+    }
+    let callee_key = JsName::new(callee_str.to_owned());
+    if !visited_callees.insert(callee_key.clone()) {
+        return CalleeIdentityOutcome::Unsafe;
+    }
+    let callee_uses = FuncUses::build(callee_func);
+    let mut combined_ret: Option<GetRefAuditKind> = None;
+    let mut ok = true;
+    for (idx, &arg) in args.iter().enumerate() {
+        if arg != v {
+            continue;
+        }
+        let param = entry_block.params[idx];
+        match get_result_is_identity_free_from(
+            shared,
+            callee_interns,
+            callee_str,
+            callee_func,
+            &callee_uses,
+            param,
+            kind,
+            true,
+            depth - 1,
+            visited_callees,
+        ) {
+            CalleeIdentityOutcome::Consumed => {}
+            CalleeIdentityOutcome::Returns(rk) => {
+                if let Some(prev) = combined_ret {
+                    if prev != rk {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    combined_ret = Some(rk);
+                }
+            }
+            CalleeIdentityOutcome::Unsafe => {
+                ok = false;
+                break;
+            }
+        }
+    }
+    visited_callees.remove(&callee_key);
+    if !ok {
+        return CalleeIdentityOutcome::Unsafe;
+    }
+    match combined_ret {
+        Some(rk) => CalleeIdentityOutcome::Returns(rk),
+        None => CalleeIdentityOutcome::Consumed,
+    }
 }
 
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "interprocedural reference-identity worklist tracks option/direct ref kinds across bounded direct calls"
+    reason = "interprocedural reference-identity worklist tracks option/direct/tuple ref kinds across bounded calls and local cells"
 )]
 fn get_result_is_identity_free_from(
     shared: &SharedFuncAudit<'_>,
     interns: &Interns,
+    func_name: &str,
     func: &Func,
     uses: &FuncUses<'_>,
     root_val: ValueId,
@@ -3430,18 +6192,13 @@ fn get_result_is_identity_free_from(
                     GetRefAuditKind::Direct,
                     OpKind::Call {
                         args,
-                        semantic:
-                            CallSemantic::Standard(
-                                StandardOperation::RcClone
-                                | StandardOperation::RcDeref
-                                | StandardOperation::RcStrongCount,
-                            ),
+                        semantic: CallSemantic::Standard(std_op),
                         ..
                     },
-                ) if args.as_slice() == [v] => {
-                    // `Rc::clone(&Rc<T>)`, `Rc::deref(&Rc<T>)`, and `Rc::strong_count(&Rc<T>)`
-                    // only read the `Rc` handle value out of `&Rc<T>` without observing the outer
-                    // `&Rc<T>` slot address.
+                ) if is_slot_identity_free_rc_read_op(*std_op) && args.as_slice() == [v] => {
+                    // `Rc::clone`/`NativeRcClone`, `Rc::deref`/`NativeRcDeref`, and strong/weak
+                    // count queries only read the `Rc` handle value out of `&Rc<T>` without
+                    // observing the outer `&Rc<T>` slot address.
                 }
                 (
                     GetRefAuditKind::Direct,
@@ -3458,6 +6215,21 @@ fn get_result_is_identity_free_from(
                     // each `Rc` handle without observing the outer `&Rc<T>` map slot address.
                 }
                 (
+                    GetRefAuditKind::Direct,
+                    OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        args,
+                        semantic: CallSemantic::Ordinary,
+                        ..
+                    },
+                ) if interns
+                    .str(*link_name)
+                    .is_some_and(|s| callee_is_slot_identity_free_rc_op(shared, s, args, v)) =>
+                {
+                    // Leaf `Rc` read hooks do not consume recursion depth even when `CallSemantic`
+                    // has not yet been tagged from `BodySemantic::Standard`.
+                }
+                (
                     _,
                     OpKind::Call {
                         callee: RCallee::Direct { link_name, .. },
@@ -3467,78 +6239,113 @@ fn get_result_is_identity_free_from(
                     },
                 ) if depth > 0 => {
                     // Bounded interprocedural audit for ordinary direct helpers (e.g. pre-O
-                    // `Option::copied`, `Option::expect`, `Option::unwrap`, `PartialEq::eq`,
-                    // `Clone::clone`) whose SSA body reads through `&V` without observing address.
+                    // `Option::copied`, `Option::cloned`, `Option::is_some_and`, `Option::expect`,
+                    // `PartialEq::eq`, `Clone::clone`, `Iterator::fold` closures) and standard
+                    // `Rc` read hooks whose SSA body reads through `&V` without observing address.
                     let Some(callee_str) = interns.str(*link_name) else {
                         return CalleeIdentityOutcome::Unsafe;
                     };
-                    if shared.supported_map_items.contains_key(callee_str)
-                        || shared.excluded_replaced_bodies.contains_key(callee_str)
-                        || !(shared.is_audited_fn)(callee_str)
-                    {
-                        return CalleeIdentityOutcome::Unsafe;
-                    }
-                    let Some(callee_item) = shared.table.get(callee_str) else {
-                        return CalleeIdentityOutcome::Unsafe;
-                    };
-                    if callee_item.jir.semantic() != Some(BodySemantic::Ordinary) {
-                        return CalleeIdentityOutcome::Unsafe;
-                    }
-                    let Some(callee_interns) = callee_item.jir.interns() else {
-                        return CalleeIdentityOutcome::Unsafe;
-                    };
-                    let Some(callee_func) = (shared.lookup_func)(callee_str) else {
-                        return CalleeIdentityOutcome::Unsafe;
-                    };
-                    let Some(entry_block) = callee_func.blocks.get(RBlockId(0)) else {
-                        return CalleeIdentityOutcome::Unsafe;
-                    };
-                    if entry_block.params.len() != args.len() {
-                        return CalleeIdentityOutcome::Unsafe;
-                    }
-                    let callee_key = JsName::new(callee_str.to_owned());
-                    if !visited_callees.insert(callee_key.clone()) {
-                        return CalleeIdentityOutcome::Unsafe;
-                    }
-                    let callee_uses = FuncUses::build(callee_func);
-                    let mut combined_ret: Option<GetRefAuditKind> = None;
-                    let mut ok = true;
-                    for (idx, &arg) in args.iter().enumerate() {
-                        if arg != v {
-                            continue;
+                    match audit_identity_free_callee(
+                        shared,
+                        callee_str,
+                        args,
+                        v,
+                        kind,
+                        depth,
+                        visited_callees,
+                    ) {
+                        CalleeIdentityOutcome::Consumed => {}
+                        CalleeIdentityOutcome::Returns(rk) => {
+                            let Some(res) = op.result else {
+                                return CalleeIdentityOutcome::Unsafe;
+                            };
+                            if visited.insert((res, rk)) {
+                                stack.push((res, rk));
+                            }
                         }
-                        let param = entry_block.params[idx];
-                        match get_result_is_identity_free_from(
+                        CalleeIdentityOutcome::Unsafe => return CalleeIdentityOutcome::Unsafe,
+                    }
+                }
+                (
+                    _,
+                    OpKind::Call {
+                        callee: RCallee::Indirect { function, .. },
+                        args,
+                        semantic: CallSemantic::Ordinary,
+                        ..
+                    },
+                ) if depth > 0 => {
+                    let mut def_map = vec![None; func.values.len()];
+                    for b in &func.blocks {
+                        for o in b.all_ops() {
+                            if let Some(r) = o.result {
+                                if let Some(slot) = def_map.get_mut(r.0 as usize) {
+                                    *slot = Some(&o.kind);
+                                }
+                            }
+                        }
+                    }
+                    let single_pred = build_single_pred_params(func);
+                    let mut targets: BTreeSet<String> = BTreeSet::new();
+                    if let Some(t) = resolve_indirect_fn_target(
+                        func,
+                        &interns.types,
+                        interns,
+                        &def_map,
+                        &single_pred,
+                        *function,
+                    ) {
+                        targets.insert(t.to_owned());
+                    } else if func.sig.abi.spread.is_some() {
+                        let Some((p_idx, derefed)) = trace_indirect_fn_to_entry_param(
+                            func,
+                            &def_map,
+                            &single_pred,
+                            *function,
+                        ) else {
+                            return CalleeIdentityOutcome::Unsafe;
+                        };
+                        let mut visiting = BTreeSet::new();
+                        let mut shim_targets = BTreeSet::new();
+                        if !shared.forwarding_shims.resolve_targets(
                             shared,
-                            callee_interns,
-                            callee_func,
-                            &callee_uses,
-                            param,
+                            func_name,
+                            p_idx,
+                            derefed,
+                            6,
+                            &mut visiting,
+                            &mut shim_targets,
+                        ) {
+                            return CalleeIdentityOutcome::Unsafe;
+                        }
+                        targets.extend(shim_targets.into_iter().map(str::to_owned));
+                    }
+                    if targets.is_empty() {
+                        return CalleeIdentityOutcome::Unsafe;
+                    }
+                    let mut combined_ret: Option<GetRefAuditKind> = None;
+                    for target_str in &targets {
+                        match audit_identity_free_callee(
+                            shared,
+                            target_str.as_str(),
+                            args,
+                            v,
                             kind,
-                            true,
-                            depth - 1,
+                            depth,
                             visited_callees,
                         ) {
                             CalleeIdentityOutcome::Consumed => {}
                             CalleeIdentityOutcome::Returns(rk) => {
                                 if let Some(prev) = combined_ret {
                                     if prev != rk {
-                                        ok = false;
-                                        break;
+                                        return CalleeIdentityOutcome::Unsafe;
                                     }
                                 } else {
                                     combined_ret = Some(rk);
                                 }
                             }
-                            CalleeIdentityOutcome::Unsafe => {
-                                ok = false;
-                                break;
-                            }
+                            CalleeIdentityOutcome::Unsafe => return CalleeIdentityOutcome::Unsafe,
                         }
-                    }
-                    visited_callees.remove(&callee_key);
-                    if !ok {
-                        return CalleeIdentityOutcome::Unsafe;
                     }
                     if let Some(rk) = combined_ret {
                         let Some(res) = op.result else {
@@ -3549,16 +6356,64 @@ fn get_result_is_identity_free_from(
                         }
                     }
                 }
-                (GetRefAuditKind::Direct, OpKind::Aggregate { fields, .. })
-                    if fields.as_slice() == [v] =>
-                {
+                (GetRefAuditKind::Direct, OpKind::Aggregate { fields, .. }) => {
                     let Some(res) = op.result else {
                         return CalleeIdentityOutcome::Unsafe;
                     };
-                    if visited.insert((res, GetRefAuditKind::Option)) {
-                        stack.push((res, GetRefAuditKind::Option));
+                    let mut matches = fields.iter().enumerate().filter(|&(_, &f)| f == v);
+                    let (Some((fi, _)), None) = (matches.next(), matches.next()) else {
+                        return CalleeIdentityOutcome::Unsafe;
+                    };
+                    let next_kind = if fields.len() == 1 {
+                        GetRefAuditKind::Option
+                    } else if let Ok(idx) = u32::try_from(fi) {
+                        GetRefAuditKind::WrapperTuple(idx)
+                    } else {
+                        return CalleeIdentityOutcome::Unsafe;
+                    };
+                    if visited.insert((res, next_kind)) {
+                        stack.push((res, next_kind));
                     }
                 }
+                (GetRefAuditKind::WrapperTuple(fi), OpKind::Field { base, field, .. })
+                    if *base == v =>
+                {
+                    if *field == fi {
+                        let Some(res) = op.result else {
+                            return CalleeIdentityOutcome::Unsafe;
+                        };
+                        if visited.insert((res, GetRefAuditKind::Direct)) {
+                            stack.push((res, GetRefAuditKind::Direct));
+                        }
+                    }
+                }
+                (
+                    GetRefAuditKind::WrapperTuple(fi),
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        mutable: false,
+                    },
+                ) if *r == v => match path.as_slice() {
+                    [Proj::Field { field, .. }] if *field == fi => {
+                        let Some(res) = op.result else {
+                            return CalleeIdentityOutcome::Unsafe;
+                        };
+                        if visited.insert((res, GetRefAuditKind::Double)) {
+                            stack.push((res, GetRefAuditKind::Double));
+                        }
+                    }
+                    [Proj::Field { field, .. }, Proj::Deref] if *field == fi => {
+                        let Some(res) = op.result else {
+                            return CalleeIdentityOutcome::Unsafe;
+                        };
+                        if visited.insert((res, GetRefAuditKind::Direct)) {
+                            stack.push((res, GetRefAuditKind::Direct));
+                        }
+                    }
+                    [Proj::Field { field, .. }, ..] if *field != fi => {}
+                    _ => return CalleeIdentityOutcome::Unsafe,
+                },
                 (
                     GetRefAuditKind::Direct,
                     OpKind::BorrowView {
@@ -3577,6 +6432,151 @@ fn get_result_is_identity_free_from(
                     };
                     if visited.insert((res, GetRefAuditKind::Direct)) {
                         stack.push((res, GetRefAuditKind::Direct));
+                    }
+                }
+                (_, OpKind::CellStore { cell, v: src }) if *src == v => {
+                    // Track single-store, immutable-view-only local cells (e.g. pre-SROA
+                    // `let opt = map.get(&k); if opt.is_some() { ... }`).
+                    let mut store_count = 0usize;
+                    let mut derived: Vec<(ValueId, GetRefAuditKind)> = Vec::new();
+                    let mut cell_ok = true;
+                    for b in &func.blocks {
+                        for o in b.all_ops() {
+                            match &o.kind {
+                                OpKind::CellStore { cell: c, .. } if c == cell => {
+                                    store_count += 1;
+                                    if store_count > 1 {
+                                        cell_ok = false;
+                                        break;
+                                    }
+                                }
+                                OpKind::CellLoad(c) if c == cell => {
+                                    let Some(res) = o.result else {
+                                        cell_ok = false;
+                                        break;
+                                    };
+                                    derived.push((res, kind));
+                                }
+                                OpKind::BorrowView {
+                                    root: Root::Cell(c),
+                                    path,
+                                    mutable: false,
+                                } if c == cell => {
+                                    let Some(res) = o.result else {
+                                        cell_ok = false;
+                                        break;
+                                    };
+                                    let next_kind = match (kind, path.as_slice()) {
+                                        (GetRefAuditKind::Option, []) => {
+                                            Some(GetRefAuditKind::OptionRef)
+                                        }
+                                        (
+                                            GetRefAuditKind::Option,
+                                            [Proj::Field { .. }]
+                                            | [Proj::Downcast { .. }, Proj::Field { .. }],
+                                        ) => Some(GetRefAuditKind::Double),
+                                        (
+                                            GetRefAuditKind::Option,
+                                            [Proj::Field { .. }, Proj::Deref]
+                                            | [Proj::Downcast { .. }, Proj::Field { .. }, Proj::Deref],
+                                        ) => Some(GetRefAuditKind::Direct),
+                                        (GetRefAuditKind::Direct, []) => {
+                                            Some(GetRefAuditKind::Double)
+                                        }
+                                        (GetRefAuditKind::Direct, p)
+                                            if matches!(p.first(), Some(Proj::Deref))
+                                                && p[1..].iter().all(|pr| {
+                                                    matches!(
+                                                        pr,
+                                                        Proj::Field { .. } | Proj::Downcast { .. }
+                                                    )
+                                                }) =>
+                                        {
+                                            Some(GetRefAuditKind::Direct)
+                                        }
+                                        (
+                                            GetRefAuditKind::WrapperTuple(fi),
+                                            [Proj::Field { field, .. }],
+                                        ) if *field == fi => Some(GetRefAuditKind::Double),
+                                        (
+                                            GetRefAuditKind::WrapperTuple(fi),
+                                            [Proj::Field { field, .. }, Proj::Deref],
+                                        ) if *field == fi => Some(GetRefAuditKind::Direct),
+                                        (
+                                            GetRefAuditKind::WrapperTuple(fi),
+                                            [Proj::Field { field, .. }, ..],
+                                        ) if *field != fi => None,
+                                        _ => {
+                                            cell_ok = false;
+                                            break;
+                                        }
+                                    };
+                                    if let Some(nk) = next_kind {
+                                        derived.push((res, nk));
+                                    }
+                                }
+                                OpKind::BorrowView {
+                                    root: Root::Cell(c),
+                                    mutable: true,
+                                    ..
+                                }
+                                | OpKind::RawView {
+                                    root: Root::Cell(c),
+                                    ..
+                                } if c == cell => {
+                                    cell_ok = false;
+                                    break;
+                                }
+                                OpKind::Drop {
+                                    root: Root::Cell(c),
+                                    glue,
+                                    ..
+                                } if c == cell && *glue != DropGlue::None => {
+                                    cell_ok = false;
+                                    break;
+                                }
+                                OpKind::Const(_)
+                                | OpKind::Copy(_)
+                                | OpKind::Move(_)
+                                | OpKind::Aggregate { .. }
+                                | OpKind::Repeat { .. }
+                                | OpKind::Field { .. }
+                                | OpKind::SetField { .. }
+                                | OpKind::Discriminant(_)
+                                | OpKind::SetDiscriminant { .. }
+                                | OpKind::CellAlloc(_)
+                                | OpKind::CellLoad(_)
+                                | OpKind::CellStore { .. }
+                                | OpKind::BorrowView { .. }
+                                | OpKind::RawView { .. }
+                                | OpKind::SliceView { .. }
+                                | OpKind::Deref(_)
+                                | OpKind::StoreThrough { .. }
+                                | OpKind::Binary { .. }
+                                | OpKind::Unary { .. }
+                                | OpKind::Cast { .. }
+                                | OpKind::Call { .. }
+                                | OpKind::Intrinsic { .. }
+                                | OpKind::Host { .. }
+                                | OpKind::Drop { .. }
+                                | OpKind::Assert { .. }
+                                | OpKind::SpillRead(_)
+                                | OpKind::SpillWrite { .. }
+                                | OpKind::NativeMap(_)
+                                | OpKind::VtableEq { .. } => {}
+                            }
+                        }
+                        if !cell_ok {
+                            break;
+                        }
+                    }
+                    if !cell_ok || store_count != 1 {
+                        return CalleeIdentityOutcome::Unsafe;
+                    }
+                    for item in derived {
+                        if visited.insert(item) {
+                            stack.push(item);
+                        }
                     }
                 }
                 _ => return CalleeIdentityOutcome::Unsafe,
@@ -3616,6 +6616,7 @@ enum PairCalleeOutcome {
 fn get_pair_result_is_identity_free(
     shared: &SharedFuncAudit<'_>,
     interns: &Interns,
+    func_name: &str,
     func: &Func,
     uses: &FuncUses<'_>,
     opt_pair: ValueId,
@@ -3624,12 +6625,13 @@ fn get_pair_result_is_identity_free(
     get_pair_result_is_identity_free_rec(
         shared,
         interns,
+        func_name,
         func,
         uses,
         opt_pair,
         PairRefAuditKind::Option,
         false,
-        4,
+        6,
         &mut visited_callees,
     ) == PairCalleeOutcome::Consumed
 }
@@ -3642,6 +6644,7 @@ fn get_pair_result_is_identity_free(
 fn get_pair_result_is_identity_free_rec(
     shared: &SharedFuncAudit<'_>,
     interns: &Interns,
+    func_name: &str,
     func: &Func,
     uses: &FuncUses<'_>,
     root_val: ValueId,
@@ -3656,8 +6659,9 @@ fn get_pair_result_is_identity_free_rec(
     let mut returned_kind: Option<PairRefAuditKind> = None;
     let check_val_ref = |val: ValueId, kind: GetRefAuditKind| -> bool {
         let mut vc = BTreeSet::new();
-        get_result_is_identity_free_from(shared, interns, func, uses, val, kind, false, 3, &mut vc)
-            == CalleeIdentityOutcome::Consumed
+        get_result_is_identity_free_from(
+            shared, interns, func_name, func, uses, val, kind, false, 6, &mut vc,
+        ) == CalleeIdentityOutcome::Consumed
     };
 
     while let Some((v, kind)) = stack.pop() {
@@ -3949,6 +6953,7 @@ fn get_pair_result_is_identity_free_rec(
                         match get_pair_result_is_identity_free_rec(
                             shared,
                             callee_interns,
+                            callee_str,
                             callee_func,
                             &callee_uses,
                             param,
@@ -4031,10 +7036,21 @@ fn is_pure_scalar_intrinsic(name: &str) -> bool {
 }
 
 /// True when `opt_ref` (an `Option<&mut V>` returned by `map.get_mut(&k)` at `(call_bb, call_idx)`)
-/// only unpacks, reads (`Deref`), or writes (`StoreThrough`) locally without escaping or crossing
-/// any rehash / mutation barrier, so Tier-2 JS `Map` may keep direct `V` unboxed and fold
-/// `StoreThrough(SlotReadRef, val)` directly into `m.set(k, val)`.
+/// never escapes as `&mut V` or observes slot address identity, and only unpacks, reads (`Deref`
+/// or identity-free shared reborrows / `Rc` read hooks), drops via slot-identity-free glue, or
+/// writes (`StoreThrough`) locally without crossing any barrier that could mutate `map_ty`.
+///
+/// Tier-2 JS `Map`/`AdaptiveStrMap` may then keep direct `V` unboxed: `native_map_fold` folds
+/// barrier-free writes directly into `m.set(k, val)`, and remaining local writes lower via
+/// `lower_unboxed_mut_slot_ref`'s null-prototype accessor proxy (`get`/`set`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "local get_mut verifier threads shared audit tables, map type, function context, and call location"
+)]
 fn get_mut_result_is_local_only(
+    shared: &SharedFuncAudit<'_>,
+    map_ty: TypeId,
+    func_name: &str,
     func: &Func,
     types: &TypeTable,
     interns: &Interns,
@@ -4044,6 +7060,9 @@ fn get_mut_result_is_local_only(
     opt_ref: ValueId,
 ) -> bool {
     get_mut_result_is_local_only_from(
+        shared,
+        map_ty,
+        func_name,
         func,
         types,
         interns,
@@ -4057,13 +7076,16 @@ fn get_mut_result_is_local_only(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "local-only get_mut audit inspects function ops, types, interns, and use tables"
+    reason = "local-only get_mut audit inspects shared tables, map type, function ops, types, interns, and use tables"
 )]
 #[expect(
     clippy::too_many_lines,
     reason = "exhaustive OpKind/RTerm locality verifier for Option<&mut V> get_mut handles"
 )]
 fn get_mut_result_is_local_only_from(
+    shared: &SharedFuncAudit<'_>,
+    map_ty: TypeId,
+    func_name: &str,
     func: &Func,
     types: &TypeTable,
     interns: &Interns,
@@ -4078,6 +7100,7 @@ fn get_mut_result_is_local_only_from(
     visited.insert((root_val, initial_kind));
     let mut access_locs: Vec<(RBlockId, usize)> = Vec::new();
     let mut tracked_stores: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+    let mut tracked_drops: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
 
     while let Some((v, kind)) = stack.pop() {
         for &b_id in uses.term_uses.get(v.0 as usize).into_iter().flatten() {
@@ -4112,11 +7135,34 @@ fn get_mut_result_is_local_only_from(
                     _,
                     OpKind::Drop {
                         root: Root::Value(r),
+                        path,
                         glue: DropGlue::None,
+                    },
+                ) if *r == v && path.is_empty() => {}
+                (
+                    GetRefAuditKind::Direct,
+                    OpKind::Drop {
+                        root: Root::Value(r),
+                        path,
+                        glue,
+                    },
+                ) if *r == v
+                    && path.as_slice() == [Proj::Deref]
+                    && drop_glue_is_slot_identity_free(shared, interns, glue) =>
+                {
+                    access_locs.push((use_bb, use_idx));
+                    tracked_drops.insert((use_bb, use_idx));
+                }
+                (
+                    _,
+                    OpKind::Copy(src)
+                    | OpKind::Move(src)
+                    | OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: src,
                         ..
                     },
-                ) if *r == v => {}
-                (_, OpKind::Copy(src) | OpKind::Move(src)) if *src == v => {
+                ) if *src == v => {
                     let Some(res) = op.result else {
                         return false;
                     };
@@ -4175,6 +7221,36 @@ fn get_mut_result_is_local_only_from(
                     access_locs.push((use_bb, use_idx));
                     tracked_stores.insert((use_bb, use_idx));
                 }
+                (
+                    GetRefAuditKind::Direct,
+                    OpKind::Call {
+                        args,
+                        semantic: CallSemantic::Standard(std_op),
+                        ..
+                    },
+                ) if (is_slot_identity_free_rc_read_op(*std_op) && args.as_slice() == [v])
+                    || (matches!(
+                        std_op,
+                        StandardOperation::RcPtrEq | StandardOperation::RcSameAlloc
+                    ) && args.len() == 2
+                        && (args[0] == v || args[1] == v)) =>
+                {
+                    access_locs.push((use_bb, use_idx));
+                }
+                (
+                    GetRefAuditKind::Direct,
+                    OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        args,
+                        semantic: CallSemantic::Ordinary,
+                        ..
+                    },
+                ) if interns
+                    .str(*link_name)
+                    .is_some_and(|s| callee_is_slot_identity_free_rc_op(shared, s, args, v)) =>
+                {
+                    access_locs.push((use_bb, use_idx));
+                }
                 (GetRefAuditKind::Direct, OpKind::Aggregate { fields, .. })
                     if fields.as_slice() == [v] =>
                 {
@@ -4190,7 +7266,45 @@ fn get_mut_result_is_local_only_from(
                     OpKind::BorrowView {
                         root: Root::Value(r),
                         path,
-                        ..
+                        mutable: false,
+                    },
+                ) if *r == v
+                    && matches!(path.first(), Some(Proj::Deref))
+                    && path[1..]
+                        .iter()
+                        .all(|p| matches!(p, Proj::Field { .. } | Proj::Downcast { .. })) =>
+                {
+                    // Immutable shared reborrow (`&*r` / `&(*r).field`): sound whenever its uses
+                    // are proven identity-free (e.g. passing `&Rc<T>` to a read-only helper before
+                    // overwriting `*r = next`). Mutable `&mut V` reborrows still stay in the
+                    // mutable worklist and fail closed if passed to any callee.
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    let mut vc = BTreeSet::new();
+                    if get_result_is_identity_free_from(
+                        shared,
+                        interns,
+                        func_name,
+                        func,
+                        uses,
+                        res,
+                        GetRefAuditKind::Direct,
+                        false,
+                        6,
+                        &mut vc,
+                    ) != CalleeIdentityOutcome::Consumed
+                    {
+                        return false;
+                    }
+                    access_locs.push((use_bb, use_idx));
+                }
+                (
+                    GetRefAuditKind::Direct,
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        mutable: true,
                     },
                 ) if *r == v && path.as_slice() == [Proj::Deref] => {
                     let Some(res) = op.result else {
@@ -4209,97 +7323,95 @@ fn get_mut_result_is_local_only_from(
         return true;
     }
 
-    // Collect unaliased local primitive cells (`CellAlloc` whose address is never taken via
-    // `BorrowView`/`RawView`) so storing into a local scalar accumulator (e.g. `sum += *v`) inside
-    // `if let Some(v) = map.get_mut(&k)` does not act as a spurious map-rehash barrier.
-    let mut unaliased_scalar_cells: BTreeSet<mires_jir_ssa::repr::CellId> = BTreeSet::new();
-    let mut aliased_cells: BTreeSet<mires_jir_ssa::repr::CellId> = BTreeSet::new();
-    for block in &func.blocks {
-        for op in &block.plain_ops {
-            match &op.kind {
-                OpKind::CellAlloc(cell) => {
-                    let is_scalar = func.cells.get(*cell).is_some_and(|cd| {
-                        matches!(
-                            types.get(types.peeled(cd.ty)).map(|d| &d.kind),
-                            Some(
-                                TypeKind::Bool
-                                    | TypeKind::Char
-                                    | TypeKind::Integer { .. }
-                                    | TypeKind::Float(_)
-                            )
-                        )
-                    });
-                    if is_scalar {
-                        unaliased_scalar_cells.insert(*cell);
-                    }
-                }
-                OpKind::BorrowView {
-                    root: Root::Cell(c),
-                    ..
-                }
-                | OpKind::RawView {
-                    root: Root::Cell(c),
-                    ..
-                } => {
-                    aliased_cells.insert(*c);
-                }
-                OpKind::Const(_)
-                | OpKind::Copy(_)
-                | OpKind::Move(_)
-                | OpKind::Aggregate { .. }
-                | OpKind::Repeat { .. }
-                | OpKind::Field { .. }
-                | OpKind::SetField { .. }
-                | OpKind::Discriminant(_)
-                | OpKind::SetDiscriminant { .. }
-                | OpKind::CellLoad(_)
-                | OpKind::CellStore { .. }
-                | OpKind::BorrowView { .. }
-                | OpKind::RawView { .. }
-                | OpKind::SliceView { .. }
-                | OpKind::Deref(_)
-                | OpKind::StoreThrough { .. }
-                | OpKind::Binary { .. }
-                | OpKind::Unary { .. }
-                | OpKind::Cast { .. }
-                | OpKind::Call { .. }
-                | OpKind::Intrinsic { .. }
-                | OpKind::Host { .. }
-                | OpKind::Drop { .. }
-                | OpKind::Assert { .. }
-                | OpKind::SpillRead(_)
-                | OpKind::SpillWrite { .. }
-                | OpKind::NativeMap(_)
-                | OpKind::VtableEq { .. } => {}
-            }
-        }
-    }
-    for c in aliased_cells {
-        unaliased_scalar_cells.remove(&c);
-    }
-
-    // Verify no path from `(call_bb, call_idx)` to any `Deref` or `StoreThrough` crosses a
-    // call, host op, drop, cell/field/other-pointer store, or mutating `NativeMap` op.
+    // Verify no path from `(call_bb, call_idx)` to any `Deref`, `StoreThrough`, `Drop`, or
+    // shared reborrow crosses a host/foreign/indirect/virtual call, a spill, or any operation
+    // that could mutate or rehash `map_ty`. Audited direct calls, unrelated field/cell stores,
+    // and verified drops that do not touch `map_ty` cannot invalidate the map entry while `&mut V`
+    // holds an exclusive borrow of the audited native map.
     let is_barrier = |bb: RBlockId, oi: usize, op: &Op| -> bool {
         match &op.kind {
-            OpKind::Call { .. }
-            | OpKind::Host { .. }
-            | OpKind::SetField { .. }
-            | OpKind::SetDiscriminant { .. }
-            | OpKind::SpillRead(_)
-            | OpKind::SpillWrite { .. } => true,
-            OpKind::CellStore { cell, .. } => !unaliased_scalar_cells.contains(cell),
-            OpKind::Drop { glue, .. } => *glue != DropGlue::None,
-            OpKind::StoreThrough { .. } => !tracked_stores.contains(&(bb, oi)),
+            OpKind::Host { .. } | OpKind::SpillRead(_) | OpKind::SpillWrite { .. } => true,
+            OpKind::Call {
+                callee,
+                args,
+                semantic,
+                ..
+            } => {
+                if semantic.is_host() {
+                    return true;
+                }
+                match callee {
+                    RCallee::Nop => false,
+                    RCallee::Direct { link_name, .. } => {
+                        let Some(callee_str) = interns.str(*link_name) else {
+                            return true;
+                        };
+                        if let Some(info) = shared.supported_map_items.get(callee_str) {
+                            if info.map_ty == map_ty {
+                                return true;
+                            }
+                        }
+                        let callee_audited = (shared.is_audited_fn)(callee_str)
+                            || matches!(semantic, CallSemantic::Standard(_));
+                        if !callee_audited {
+                            return true;
+                        }
+                        args.iter()
+                            .any(|&a| ty_mentions_map_ty(types, func.values[a].ty, map_ty))
+                    }
+                    RCallee::Foreign { .. }
+                    | RCallee::Runtime { .. }
+                    | RCallee::Indirect { .. }
+                    | RCallee::Virtual { .. } => true,
+                }
+            }
+            OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
+                ty_mentions_map_ty(types, func.values[*base].ty, map_ty)
+            }
+            OpKind::CellStore { cell, .. } => {
+                ty_mentions_map_ty(types, func.cells[*cell].ty, map_ty)
+            }
+            OpKind::Drop { glue, .. } => match glue {
+                DropGlue::None => false,
+                DropGlue::Dynamic => true,
+                DropGlue::Direct(target) => {
+                    if tracked_drops.contains(&(bb, oi)) {
+                        return false;
+                    }
+                    let Some(target_str) = interns.str(target.link_name) else {
+                        return true;
+                    };
+                    if shared
+                        .supported_map_items
+                        .get(target_str)
+                        .is_some_and(|info| info.map_ty == map_ty)
+                    {
+                        return true;
+                    }
+                    let is_safe_glue = (shared.is_audited_fn)(target_str)
+                        || shared.excluded_replaced_bodies.contains_key(target_str)
+                        || drop_glue_is_slot_identity_free(shared, interns, glue);
+                    !is_safe_glue
+                }
+            },
+            OpKind::StoreThrough { ptr, .. } => {
+                if tracked_stores.contains(&(bb, oi)) {
+                    return false;
+                }
+                ty_mentions_map_ty(types, func.values[*ptr].ty, map_ty)
+            }
             OpKind::Intrinsic { name, .. } => {
                 !interns.str(*name).is_some_and(is_pure_scalar_intrinsic)
             }
-            OpKind::NativeMap(nm) => !matches!(
-                nm.action,
-                mires_jir_ssa::repr::NativeMapAction::SlotIsHit { .. }
-                    | mires_jir_ssa::repr::NativeMapAction::SlotReadVal { .. }
-                    | mires_jir_ssa::repr::NativeMapAction::SlotReadRef { .. }
-            ),
+            OpKind::NativeMap(nm) => {
+                nm.meta.map_ty == map_ty
+                    && !matches!(
+                        nm.action,
+                        mires_jir_ssa::repr::NativeMapAction::SlotIsHit { .. }
+                            | mires_jir_ssa::repr::NativeMapAction::SlotReadVal { .. }
+                            | mires_jir_ssa::repr::NativeMapAction::SlotReadRef { .. }
+                    )
+            }
             // Pure read/compute/view ops cannot mutate or rehash the map.
             OpKind::Const(_)
             | OpKind::Copy(_)
@@ -4389,6 +7501,527 @@ fn get_mut_result_is_local_only_from(
         }
     }
     true
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum EntryAuditRole {
+    Entry,
+    EntryRef,
+    Inner,
+    InnerRef,
+    CalleeMutRet,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EntryCalleeOutcome {
+    Consumed,
+    ReturnsMutValRef,
+    ReturnsEntry,
+    Escapes,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "local entry() verifier mirrors get_mut_result_is_local_only over shared audit context"
+)]
+fn entry_result_is_local_only(
+    shared: &SharedFuncAudit<'_>,
+    map_ty: TypeId,
+    func_name: &str,
+    func: &Func,
+    types: &TypeTable,
+    interns: &Interns,
+    uses: &FuncUses<'_>,
+    entry_val: ValueId,
+) -> bool {
+    let mut visited_callees = BTreeSet::new();
+    entry_uses_outcome(
+        shared,
+        map_ty,
+        func_name,
+        func,
+        types,
+        interns,
+        uses,
+        entry_val,
+        EntryAuditRole::Entry,
+        0,
+        &mut visited_callees,
+    ) == EntryCalleeOutcome::Consumed
+}
+
+/// Verifies that no forward CFG path from `start_locs` to any `RTerm::Return` crosses a barrier
+/// that could mutate/rehash `map_ty` or observe unboxed `&mut V` identity before returning `&mut V`
+/// to the caller of an `Entry` combinator (`or_insert`, `or_insert_with`, `or_default`).
+fn callee_mut_ret_paths_are_barrier_free(
+    shared: &SharedFuncAudit<'_>,
+    map_ty: TypeId,
+    func: &Func,
+    types: &TypeTable,
+    interns: &Interns,
+    start_locs: &[(RBlockId, usize)],
+) -> bool {
+    let is_barrier = |op: &Op| -> bool {
+        match &op.kind {
+            OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Const(_)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                ..
+            } => false,
+            OpKind::Drop { glue, .. } => !matches!(glue, DropGlue::None),
+            OpKind::Call {
+                callee: RCallee::Nop,
+                ..
+            } => false,
+            OpKind::Call {
+                callee: RCallee::Direct { link_name, .. },
+                args,
+                semantic,
+                ..
+            } if !semantic.is_host() => {
+                let Some(callee_str) = interns.str(*link_name) else {
+                    return true;
+                };
+                if shared
+                    .supported_map_items
+                    .get(callee_str)
+                    .is_some_and(|info| info.map_ty == map_ty)
+                {
+                    return true;
+                }
+                let audited = (shared.is_audited_fn)(callee_str)
+                    || matches!(semantic, CallSemantic::Standard(_));
+                !audited
+                    || args
+                        .iter()
+                        .any(|&a| ty_mentions_map_ty(types, func.values[a].ty, map_ty))
+            }
+            OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
+                ty_mentions_map_ty(types, func.values[*base].ty, map_ty)
+            }
+            OpKind::CellStore { cell, .. } => {
+                ty_mentions_map_ty(types, func.cells[*cell].ty, map_ty)
+            }
+            OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Call { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => true,
+        }
+    };
+    for &(start_bb, start_idx) in start_locs {
+        for op in func.blocks[start_bb].all_ops().skip(start_idx + 1) {
+            if is_barrier(op) {
+                return false;
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let mut work: Vec<RBlockId> = Vec::new();
+        for (succ, _) in func.blocks[start_bb].term.edges() {
+            if seen.insert(succ) {
+                work.push(succ);
+            }
+        }
+        while let Some(bb) = work.pop() {
+            for op in func.blocks[bb].all_ops() {
+                if is_barrier(op) {
+                    return false;
+                }
+            }
+            for (succ, _) in func.blocks[bb].term.edges() {
+                if seen.insert(succ) {
+                    work.push(succ);
+                }
+            }
+        }
+    }
+    true
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "interprocedural Entry locality verifier threads shared tables, map type, function context, depth, and recursion guard"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive Entry / OccupiedEntry / VacantEntry SSA role and combinator audit"
+)]
+fn entry_uses_outcome(
+    shared: &SharedFuncAudit<'_>,
+    map_ty: TypeId,
+    func_name: &str,
+    func: &Func,
+    types: &TypeTable,
+    interns: &Interns,
+    uses: &FuncUses<'_>,
+    root_val: ValueId,
+    initial_role: EntryAuditRole,
+    depth: u8,
+    visited_callees: &mut BTreeSet<(String, EntryAuditRole)>,
+) -> EntryCalleeOutcome {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![(root_val, initial_role)];
+    visited.insert((root_val, initial_role));
+    let mut returns_mut_ref = false;
+    let mut returns_entry = false;
+    let mut mut_ret_locs: Vec<(RBlockId, usize)> = Vec::new();
+
+    while let Some((v, role)) = stack.pop() {
+        for &b_id in uses.term_uses.get(v.0 as usize).into_iter().flatten() {
+            let term = &func.blocks[b_id].term;
+            match term {
+                RTerm::Goto(_) | RTerm::Switch { .. } | RTerm::Invoke { .. } => {
+                    // At `depth == 0`, Phase-C `ScalarEntryPlan` (`lower/js/map_entry.rs`)
+                    // requires `Entry`/`OccupiedEntry`/`VacantEntry` handles never to cross a CFG
+                    // terminator edge; fail closed so we never promote to `UnboxedDirect` and fall
+                    // back to out-of-line `Object.defineProperty` accessors.
+                    if depth == 0 {
+                        return EntryCalleeOutcome::Escapes;
+                    }
+                    if let RTerm::Switch { scrut, .. } = *term {
+                        if scrut == v {
+                            return EntryCalleeOutcome::Escapes;
+                        }
+                    }
+                    for (target, args) in term.edges() {
+                        for (idx, &arg) in args.iter().enumerate() {
+                            if arg == v {
+                                let Some(&param) = func.blocks[target].params.get(idx) else {
+                                    return EntryCalleeOutcome::Escapes;
+                                };
+                                if visited.insert((param, role)) {
+                                    stack.push((param, role));
+                                }
+                            }
+                        }
+                    }
+                }
+                RTerm::Return(Some(ret_v)) if *ret_v == v && depth > 0 => match role {
+                    EntryAuditRole::CalleeMutRet => returns_mut_ref = true,
+                    EntryAuditRole::Entry => returns_entry = true,
+                    EntryAuditRole::EntryRef | EntryAuditRole::Inner | EntryAuditRole::InnerRef => {
+                        return EntryCalleeOutcome::Escapes
+                    }
+                },
+                RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => {
+                    return EntryCalleeOutcome::Escapes;
+                }
+            }
+        }
+
+        for &(use_bb, use_idx, op) in uses.op_uses.get(v.0 as usize).into_iter().flatten() {
+            match (role, &op.kind) {
+                (
+                    _,
+                    OpKind::Drop {
+                        root: Root::Value(r),
+                        path,
+                        glue: DropGlue::None,
+                    },
+                ) if *r == v && path.is_empty() => {}
+                (
+                    EntryAuditRole::Entry | EntryAuditRole::Inner,
+                    OpKind::Drop {
+                        root: Root::Value(r),
+                        path,
+                        glue: DropGlue::Direct(target),
+                    },
+                ) if *r == v
+                    && path.is_empty()
+                    && interns.str(target.link_name).is_some_and(|s| {
+                        shared.supported_map_items.get(s).is_some_and(|info| {
+                            info.map_ty == map_ty
+                                && info.op == CollectionItemOp::HashAux(HashAuxOp::VacantDrop)
+                        })
+                    }) => {}
+                (
+                    _,
+                    OpKind::Copy(src)
+                    | OpKind::Move(src)
+                    | OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: src,
+                        ..
+                    },
+                ) if *src == v => {
+                    let Some(res) = op.result else {
+                        return EntryCalleeOutcome::Escapes;
+                    };
+                    if visited.insert((res, role)) {
+                        stack.push((res, role));
+                    }
+                }
+                (EntryAuditRole::Entry, OpKind::Discriminant(src)) if *src == v => {}
+                (EntryAuditRole::Entry, OpKind::Field { base, .. }) if *base == v => {
+                    let Some(res) = op.result else {
+                        return EntryCalleeOutcome::Escapes;
+                    };
+                    if visited.insert((res, EntryAuditRole::Inner)) {
+                        stack.push((res, EntryAuditRole::Inner));
+                    }
+                }
+                (EntryAuditRole::EntryRef, OpKind::Deref(src)) if *src == v => {
+                    let Some(res) = op.result else {
+                        return EntryCalleeOutcome::Escapes;
+                    };
+                    if visited.insert((res, EntryAuditRole::Entry)) {
+                        stack.push((res, EntryAuditRole::Entry));
+                    }
+                }
+                (EntryAuditRole::InnerRef, OpKind::Deref(src)) if *src == v => {
+                    let Some(res) = op.result else {
+                        return EntryCalleeOutcome::Escapes;
+                    };
+                    if visited.insert((res, EntryAuditRole::Inner)) {
+                        stack.push((res, EntryAuditRole::Inner));
+                    }
+                }
+                (
+                    EntryAuditRole::Entry
+                    | EntryAuditRole::EntryRef
+                    | EntryAuditRole::Inner
+                    | EntryAuditRole::InnerRef,
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        ..
+                    },
+                ) if *r == v => {
+                    let next_role = match (role, path.as_slice()) {
+                        (EntryAuditRole::Entry, []) | (EntryAuditRole::EntryRef, [Proj::Deref]) => {
+                            EntryAuditRole::EntryRef
+                        }
+                        (EntryAuditRole::Entry, [Proj::Field { .. }])
+                        | (EntryAuditRole::Entry, [Proj::Downcast { .. }, Proj::Field { .. }])
+                        | (EntryAuditRole::EntryRef, [Proj::Deref, Proj::Field { .. }])
+                        | (
+                            EntryAuditRole::EntryRef,
+                            [Proj::Deref, Proj::Downcast { .. }, Proj::Field { .. }],
+                        )
+                        | (EntryAuditRole::Inner, [])
+                        | (EntryAuditRole::InnerRef, [Proj::Deref]) => EntryAuditRole::InnerRef,
+                        _ => return EntryCalleeOutcome::Escapes,
+                    };
+                    let Some(res) = op.result else {
+                        return EntryCalleeOutcome::Escapes;
+                    };
+                    if visited.insert((res, next_role)) {
+                        stack.push((res, next_role));
+                    }
+                }
+                (
+                    EntryAuditRole::Entry
+                    | EntryAuditRole::EntryRef
+                    | EntryAuditRole::Inner
+                    | EntryAuditRole::InnerRef,
+                    OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        args,
+                        semantic,
+                        ..
+                    },
+                ) if !semantic.is_host() && args.first() == Some(&v) && !args[1..].contains(&v) => {
+                    let Some(callee_str) = interns.str(*link_name) else {
+                        return EntryCalleeOutcome::Escapes;
+                    };
+                    if let Some(info) = shared.supported_map_items.get(callee_str) {
+                        if info.map_ty != map_ty {
+                            return EntryCalleeOutcome::Escapes;
+                        }
+                        match info.op {
+                            // Only accept `Entry` auxiliary operations that Phase-C
+                            // `ScalarEntryPlan` (`lower/js/map_entry.rs`) scalarizes without
+                            // falling back to out-of-line `Object.defineProperty` wrappers.
+                            // `OccupiedKey`, `OccupiedRemoveEntry`, and `VacantInsertEntry` stay
+                            // fail-closed (`BoxedSlot`).
+                            CollectionItemOp::HashAux(
+                                HashAuxOp::VacantKey
+                                | HashAuxOp::VacantIntoKey
+                                | HashAuxOp::VacantDrop
+                                | HashAuxOp::OccupiedInsert
+                                | HashAuxOp::OccupiedRemove,
+                            ) => {}
+                            CollectionItemOp::HashAux(HashAuxOp::OccupiedGet) => {
+                                if let Some(res) = op.result {
+                                    let mut vc = BTreeSet::new();
+                                    if get_result_is_identity_free_from(
+                                        shared,
+                                        interns,
+                                        func_name,
+                                        func,
+                                        uses,
+                                        res,
+                                        GetRefAuditKind::Direct,
+                                        false,
+                                        6,
+                                        &mut vc,
+                                    ) != CalleeIdentityOutcome::Consumed
+                                    {
+                                        return EntryCalleeOutcome::Escapes;
+                                    }
+                                }
+                            }
+                            CollectionItemOp::HashAux(
+                                HashAuxOp::OccupiedGetMut
+                                | HashAuxOp::OccupiedIntoMut
+                                | HashAuxOp::VacantInsert,
+                            ) => {
+                                if let Some(res) = op.result {
+                                    if depth == 0 {
+                                        if !get_mut_result_is_local_only_from(
+                                            shared,
+                                            map_ty,
+                                            func_name,
+                                            func,
+                                            types,
+                                            interns,
+                                            uses,
+                                            use_bb,
+                                            use_idx,
+                                            res,
+                                            GetRefAuditKind::Direct,
+                                        ) {
+                                            return EntryCalleeOutcome::Escapes;
+                                        }
+                                    } else {
+                                        mut_ret_locs.push((use_bb, use_idx));
+                                        if visited.insert((res, EntryAuditRole::CalleeMutRet)) {
+                                            stack.push((res, EntryAuditRole::CalleeMutRet));
+                                        }
+                                    }
+                                }
+                            }
+                            CollectionItemOp::Basic(_)
+                            | CollectionItemOp::BTreeOrdered(_)
+                            | CollectionItemOp::BTreeExt(_)
+                            | CollectionItemOp::HashAux(_)
+                            | CollectionItemOp::Retain => return EntryCalleeOutcome::Escapes,
+                        }
+                    } else if depth < 2 && (shared.is_audited_fn)(callee_str) {
+                        let key = (callee_str.to_owned(), role);
+                        if !visited_callees.insert(key.clone()) {
+                            return EntryCalleeOutcome::Escapes;
+                        }
+                        let outcome = (shared.lookup_func)(callee_str)
+                            .zip(shared.table.get(callee_str).and_then(|it| it.jir.interns()))
+                            .map_or(
+                                EntryCalleeOutcome::Escapes,
+                                |(callee_fn, callee_interns)| {
+                                    // Only look through small inlinable Entry combinators (such as
+                                    // `Entry::or_insert`, `or_insert_with`, `or_default`,
+                                    // `and_modify`); huge non-inlinable callees would miss Phase-C
+                                    // scalarization and hit out-of-line `Object.defineProperty`.
+                                    let op_count: usize =
+                                        callee_fn.blocks.iter().map(|b| b.all_ops().count()).sum();
+                                    if op_count > 64 {
+                                        return EntryCalleeOutcome::Escapes;
+                                    }
+                                    let Some(param0) = callee_fn.blocks[RBlockId(0)].params.first()
+                                    else {
+                                        return EntryCalleeOutcome::Escapes;
+                                    };
+                                    let callee_uses = FuncUses::build(callee_fn);
+                                    entry_uses_outcome(
+                                        shared,
+                                        map_ty,
+                                        callee_str,
+                                        callee_fn,
+                                        &callee_interns.types,
+                                        callee_interns,
+                                        &callee_uses,
+                                        *param0,
+                                        role,
+                                        depth + 1,
+                                        visited_callees,
+                                    )
+                                },
+                            );
+                        visited_callees.remove(&key);
+                        match outcome {
+                            EntryCalleeOutcome::Consumed => {}
+                            EntryCalleeOutcome::ReturnsEntry => {
+                                if let Some(res) = op.result {
+                                    if visited.insert((res, EntryAuditRole::Entry)) {
+                                        stack.push((res, EntryAuditRole::Entry));
+                                    }
+                                }
+                            }
+                            EntryCalleeOutcome::ReturnsMutValRef => {
+                                if let Some(res) = op.result {
+                                    if depth == 0 {
+                                        if !get_mut_result_is_local_only_from(
+                                            shared,
+                                            map_ty,
+                                            func_name,
+                                            func,
+                                            types,
+                                            interns,
+                                            uses,
+                                            use_bb,
+                                            use_idx,
+                                            res,
+                                            GetRefAuditKind::Direct,
+                                        ) {
+                                            return EntryCalleeOutcome::Escapes;
+                                        }
+                                    } else {
+                                        mut_ret_locs.push((use_bb, use_idx));
+                                        if visited.insert((res, EntryAuditRole::CalleeMutRet)) {
+                                            stack.push((res, EntryAuditRole::CalleeMutRet));
+                                        }
+                                    }
+                                }
+                            }
+                            EntryCalleeOutcome::Escapes => return EntryCalleeOutcome::Escapes,
+                        }
+                    } else {
+                        return EntryCalleeOutcome::Escapes;
+                    }
+                }
+                _ => return EntryCalleeOutcome::Escapes,
+            }
+        }
+    }
+
+    if returns_mut_ref && returns_entry {
+        return EntryCalleeOutcome::Escapes;
+    }
+    if returns_mut_ref {
+        if !callee_mut_ret_paths_are_barrier_free(
+            shared,
+            map_ty,
+            func,
+            types,
+            interns,
+            &mut_ret_locs,
+        ) {
+            return EntryCalleeOutcome::Escapes;
+        }
+        return EntryCalleeOutcome::ReturnsMutValRef;
+    }
+    if returns_entry {
+        return EntryCalleeOutcome::ReturnsEntry;
+    }
+    EntryCalleeOutcome::Consumed
 }
 
 fn is_raw_ptr_or_non_null(types: &TypeTable, ty: TypeId) -> bool {
@@ -5304,26 +8937,34 @@ impl<'a, F: std::borrow::Borrow<Func>> AuditReachContext<'a, F> {
             return;
         };
         let types = &interns.types;
+        let before = if repr_debug() {
+            audit.disqualified_maps.clone()
+        } else {
+            BTreeSet::new()
+        };
         if let Body::Static(static_body) = body {
-            if !static_body.mutable
-                && const_tree_is_map_free(
+            if !static_body.mutable && !item.linkage.is_exported() && !item.linkage.is_root() {
+                collect_const_tree_disqualified_maps(
                     &static_body.init,
                     types,
                     interns,
                     static_body.ty,
                     self.table,
                     self.active_iter_types,
+                    memo,
+                    &mut audit.disqualified_maps,
                     0,
-                )
-            {
+                );
+                log_disqualify(
+                    "non-func-or-vtable",
+                    name.as_str(),
+                    &before,
+                    audit,
+                    self.active_maps,
+                );
                 return;
             }
         }
-        let before = if repr_debug() {
-            audit.disqualified_maps.clone()
-        } else {
-            BTreeSet::new()
-        };
         let mut disqualify_ty = |ty: TypeId| {
             memo.collect_collections(types, ty, &mut audit.disqualified_maps);
             memo.collect_iter_maps_with_adt_args(
@@ -5776,6 +9417,7 @@ impl<'a, F: std::borrow::Borrow<Func>> AuditReachContext<'a, F> {
                         return false;
                     }
                     let mut visited = BTreeSet::new();
+                    let mut id_visited = BTreeSet::new();
                     raw_ptr_only_feeds_safe_reborrow_or_drop(
                         func,
                         types,
@@ -5785,21 +9427,32 @@ impl<'a, F: std::borrow::Borrow<Func>> AuditReachContext<'a, F> {
                         *res,
                         true,
                         self.active_iter_types,
-                    ) || unwrap_typed_value_container_ty(types, res_pt, self.active_iter_types)
-                        .is_some_and(|(unwrapped, allow_copy)| {
-                            raw_ptr_only_feeds_safe_typed_value_ops(
-                                &typed_cx,
-                                func,
-                                types,
-                                interns,
-                                uses,
-                                *res,
-                                types.peeled(unwrapped),
-                                allow_copy,
-                                3,
-                                &mut visited,
-                            )
-                        })
+                    ) || (!is_direct_map_or_iter(types, res_pt, self.active_iter_types)
+                        && raw_ptr_only_feeds_ptr_identity_ops(
+                            &typed_cx,
+                            func,
+                            types,
+                            interns,
+                            uses,
+                            *res,
+                            3,
+                            &mut id_visited,
+                        ))
+                        || unwrap_typed_value_container_ty(types, res_pt, self.active_iter_types)
+                            .is_some_and(|(unwrapped, allow_copy)| {
+                                raw_ptr_only_feeds_safe_typed_value_ops(
+                                    &typed_cx,
+                                    func,
+                                    types,
+                                    interns,
+                                    uses,
+                                    *res,
+                                    types.peeled(unwrapped),
+                                    allow_copy,
+                                    3,
+                                    &mut visited,
+                                )
+                            })
                 });
                 if all_sites_safe {
                     safe_raw_views.insert(name.clone());
@@ -7225,13 +10878,13 @@ fn ty_contains_active_iter(
 /// [`raw_view_only_feeds_safe_typed_value_ops`] so un-inlined typed pointer helpers (such as
 /// `core::ptr::{replace,read,write,swap,swap_nonoverlapping}`) can be verified directly from their
 /// SSA bodies.
-struct TypedValuePtrCx<'a> {
-    table: &'a BTreeMap<JsName, LinkItem>,
-    supported_map_items: &'a BTreeMap<JsName, SupportedMapItem>,
-    pure_ptr_helpers: &'a BTreeMap<JsName, PurePtrHelper>,
-    active_iter_types: &'a BTreeMap<TypeId, BTreeSet<TypeId>>,
-    is_audited_fn: &'a dyn Fn(&str) -> bool,
-    lookup_func: &'a dyn Fn(&str) -> Option<&'a Func>,
+pub(super) struct TypedValuePtrCx<'a> {
+    pub(super) table: &'a BTreeMap<JsName, LinkItem>,
+    pub(super) supported_map_items: &'a BTreeMap<JsName, SupportedMapItem>,
+    pub(super) pure_ptr_helpers: &'a BTreeMap<JsName, PurePtrHelper>,
+    pub(super) active_iter_types: &'a BTreeMap<TypeId, BTreeSet<TypeId>>,
+    pub(super) is_audited_fn: &'a dyn Fn(&str) -> bool,
+    pub(super) lookup_func: &'a dyn Fn(&str) -> Option<&'a Func>,
 }
 
 /// True when `root_val` (a raw pointer to a plain non-map/non-iter container `Outer` whose JS
@@ -7688,6 +11341,25 @@ fn is_plain_copy_container_ty(
             kind: AdtKind::Enum { variants, .. },
             ..
         } => {
+            // A `>= 3`-variant indirect tagged enum (e.g. `OnceLock`/`LazyLock` `State<T, F>` =
+            // `Uninit(F) | Poisoned | Init(T)`) can never be niche-unboxed (`NullNiche` /
+            // `SentinelNiche` / `ErrBox` only apply to 2-variant enums; `TypeofUnion`/`TaggedInt`
+            // are direct `!is_indirect`), so its JS representation is always a `{ TAG, ... }`
+            // object and never directly a JS `Map`/`Set`.
+            if variants.len() >= 3
+                && desc.js.is_indirect
+                && matches!(
+                    types.enum_repr(peeled),
+                    Some(
+                        EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false })
+                            | EnumRepr::Specialized(SpecializedEnumRepr::IntTag {
+                                fieldless: false
+                            })
+                    )
+                )
+            {
+                return true;
+            }
             // An enum variant with a single non-ZST field may be unboxed directly by link-time
             // niche specialization (`NullNiche` / `SentinelNiche` / `ErrBox`), so require every
             // such payload to itself be a safe non-map/non-iter container (rejecting e.g.
@@ -7698,7 +11370,7 @@ fn is_plain_copy_container_ty(
                     (Some(only), None) => {
                         is_plain_copy_container_ty(types, only.ty, active_iter_types, depth + 1)
                     }
-                    _ => true,
+                    (None, _) | (Some(_), Some(_)) => true,
                 }
             })
         }
@@ -7863,6 +11535,613 @@ fn is_map_free_field_raw_view(
         && !ty_contains_map_or_iter(types, res_ty, active_iter_types)
 }
 
+/// True when `ty` is an immutable raw pointer `*const T` (or a tuple of primitives and `*const _`)
+/// whose standard-library `Hash`/`Eq`/`PartialEq` implementations inspect strictly pointer
+/// addresses and never dereference any pointee.
+fn is_const_ptr_identity_key_ty(types: &TypeTable, ty: TypeId) -> bool {
+    let peeled = types.peeled(ty);
+    match types.get(peeled).map(|d| &d.kind) {
+        Some(TypeKind::RawPointer { mutable: false, .. }) => true,
+        Some(TypeKind::Tuple(elems)) if !elems.is_empty() => {
+            let mut has_const_ptr = false;
+            for &elem in elems {
+                let ep = types.peeled(elem);
+                match types.get(ep).map(|d| &d.kind) {
+                    Some(TypeKind::RawPointer { mutable: false, .. }) => has_const_ptr = true,
+                    Some(
+                        TypeKind::Bool | TypeKind::Char | TypeKind::Integer { .. } | TypeKind::Str,
+                    ) => {}
+                    _ => return false,
+                }
+            }
+            has_const_ptr
+        }
+        _ => false,
+    }
+}
+
+/// True when `map_ty` is a stdlib `HashMap` / `HashSet` / `BTreeMap` whose key type satisfies
+/// [`is_const_ptr_identity_key_ty`].
+fn map_key_is_const_ptr_identity_ty(types: &TypeTable, map_ty: TypeId) -> bool {
+    let Some((kind, id)) = map::collection_kind_of(types, map_ty) else {
+        return false;
+    };
+    if !matches!(
+        kind,
+        NativeCollectionKind::StdHashMap
+            | NativeCollectionKind::StdHashSet
+            | NativeCollectionKind::BTreeMap
+    ) {
+        return false;
+    }
+    let Some(TypeKind::Adt { args, .. }) = types.get(id).map(|d| &d.kind) else {
+        return false;
+    };
+    args.first()
+        .is_some_and(|&key_ty| is_const_ptr_identity_key_ty(types, key_ty))
+}
+
+/// True when `op` is a `supported_map_items` lookup/insert/remove/entry call consuming strictly
+/// the key operand at `args[1]` on a raw-pointer-keyed map.
+fn is_const_ptr_map_key_call(
+    cx: &TypedValuePtrCx<'_>,
+    types: &TypeTable,
+    interns: &Interns,
+    link_name: mires_object::jir::interns::StrId,
+    args: &[ValueId],
+    v: ValueId,
+    by_ref: bool,
+) -> bool {
+    if args.len() < 2 || args[1] != v || args[0] == v || args[2..].contains(&v) {
+        return false;
+    }
+    let Some(info) = interns
+        .str(link_name)
+        .and_then(|s| cx.supported_map_items.get(s))
+    else {
+        return false;
+    };
+    if !map_key_is_const_ptr_identity_ty(types, info.map_ty) {
+        return false;
+    }
+    if by_ref {
+        matches!(
+            info.op,
+            CollectionItemOp::Basic(
+                MapOp::ContainsKey
+                    | MapOp::Get
+                    | MapOp::GetMut
+                    | MapOp::GetKeyValue
+                    | MapOp::Remove
+                    | MapOp::RemoveEntry
+            )
+        )
+    } else {
+        matches!(
+            info.op,
+            CollectionItemOp::Basic(MapOp::Insert | MapOp::Entry)
+        )
+    }
+}
+
+/// Verifies that a shared reference `&*const T` (or `&(*const T, ...)`) produced by borrowing a
+/// tracked pointer-identity value ONLY feeds pointer-identity operations (`Deref` back into
+/// `raw_ptr_only_feeds_ptr_identity_ops`, map lookup/remove key ref, `NativeMap` key, or audited
+/// direct callees).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "use-def walk borrows read-only context, function, type table, and cycle-guard set"
+)]
+fn ref_to_ptr_only_feeds_ptr_identity_ops(
+    cx: &TypedValuePtrCx<'_>,
+    func: &Func,
+    types: &TypeTable,
+    interns: &Interns,
+    uses: &FuncUses<'_>,
+    ref_val: ValueId,
+    depth: u32,
+    visited_fns: &mut BTreeSet<String>,
+) -> bool {
+    uses.walk_value_uses(func, ref_val, false, |v, use_op| match &use_op.kind {
+        OpKind::Deref(ptr) if *ptr == v => use_op.result.map_or(UseStep::Matched, |res| {
+            if raw_ptr_only_feeds_ptr_identity_ops(
+                cx,
+                func,
+                types,
+                interns,
+                uses,
+                res,
+                depth,
+                visited_fns,
+            ) {
+                UseStep::Matched
+            } else {
+                UseStep::Escape
+            }
+        }),
+        OpKind::BorrowView {
+            root: Root::Value(src),
+            path,
+            mutable: false,
+        } if *src == v && path.as_slice() == [Proj::Deref] => UseStep::FollowResult,
+        OpKind::Call {
+            callee: RCallee::Direct { link_name, .. },
+            args,
+            semantic: CallSemantic::Ordinary | CallSemantic::Standard(_) | CallSemantic::RawParts,
+            ..
+        } => {
+            if is_const_ptr_map_key_call(cx, types, interns, *link_name, args, v, true) {
+                return UseStep::Matched;
+            }
+            if depth == 0 {
+                return UseStep::Escape;
+            }
+            let Some(callee_str) = interns.str(*link_name) else {
+                return UseStep::Escape;
+            };
+            if !(cx.is_audited_fn)(callee_str) || visited_fns.contains(callee_str) {
+                return UseStep::Escape;
+            }
+            let (Some(callee_item), Some(callee_func)) =
+                (cx.table.get(callee_str), (cx.lookup_func)(callee_str))
+            else {
+                return UseStep::Escape;
+            };
+            let Some(callee_interns) = callee_item.jir.interns() else {
+                return UseStep::Escape;
+            };
+            let Some(entry) = callee_func.blocks.first() else {
+                return UseStep::Escape;
+            };
+            let callee_uses = FuncUses::build(callee_func);
+            visited_fns.insert(callee_str.to_owned());
+            let mut all_ok = true;
+            for (pi, &arg) in args.iter().enumerate() {
+                if arg != v {
+                    continue;
+                }
+                let Some(&param) = entry.params.get(pi) else {
+                    all_ok = false;
+                    break;
+                };
+                if !ref_to_ptr_only_feeds_ptr_identity_ops(
+                    cx,
+                    callee_func,
+                    &callee_interns.types,
+                    callee_interns,
+                    &callee_uses,
+                    param,
+                    depth - 1,
+                    visited_fns,
+                ) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            visited_fns.remove(callee_str);
+            if all_ok {
+                UseStep::Matched
+            } else {
+                UseStep::Escape
+            }
+        }
+        OpKind::NativeMap(nm) => {
+            let key_only = matches!(
+                &nm.action,
+                mires_jir_ssa::repr::NativeMapAction::Probe { map, key }
+                    | mires_jir_ssa::repr::NativeMapAction::Has { map, key }
+                    | mires_jir_ssa::repr::NativeMapAction::Remove { map, key }
+                    if *map != v && key.primary_val() == v
+            );
+            if key_only && map_key_is_const_ptr_identity_ty(types, nm.meta.map_ty) {
+                UseStep::Matched
+            } else {
+                UseStep::Escape
+            }
+        }
+        OpKind::Const(_)
+        | OpKind::Copy(_)
+        | OpKind::Move(_)
+        | OpKind::Aggregate { .. }
+        | OpKind::Repeat { .. }
+        | OpKind::Field { .. }
+        | OpKind::SetField { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::SetDiscriminant { .. }
+        | OpKind::CellAlloc(_)
+        | OpKind::CellLoad(_)
+        | OpKind::CellStore { .. }
+        | OpKind::BorrowView { .. }
+        | OpKind::RawView { .. }
+        | OpKind::SliceView { .. }
+        | OpKind::Deref(_)
+        | OpKind::StoreThrough { .. }
+        | OpKind::Binary { .. }
+        | OpKind::Unary { .. }
+        | OpKind::Cast { .. }
+        | OpKind::Call { .. }
+        | OpKind::Intrinsic { .. }
+        | OpKind::Host { .. }
+        | OpKind::Drop { .. }
+        | OpKind::Assert { .. }
+        | OpKind::SpillRead(_)
+        | OpKind::SpillWrite { .. }
+        | OpKind::VtableEq { .. } => UseStep::Escape,
+    })
+}
+
+/// Verifies that an immutable raw pointer (e.g. `std::ptr::from_ref(schema)`) is ONLY ever used
+/// for pointer identity (comparisons, `addr()` / integer address exposure, `*const`-keyed
+/// `HashMap`/`HashSet`/`BTreeMap` lookup/insert/remove, transparent pointer wrappers, or audited
+/// helpers preserving the same invariant), and NEVER dereferenced, written through, offset,
+/// passed to intrinsics/host/indirect calls, or escaped via return/store.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "use-def walk checks all pointer-identity operations across cells, casts, calls, and NativeMap ops"
+)]
+pub(super) fn raw_ptr_only_feeds_ptr_identity_ops(
+    cx: &TypedValuePtrCx<'_>,
+    func: &Func,
+    types: &TypeTable,
+    interns: &Interns,
+    uses: &FuncUses<'_>,
+    root_val: ValueId,
+    depth: u32,
+    visited_fns: &mut BTreeSet<String>,
+) -> bool {
+    let mut checked_cells: BTreeSet<mires_jir_ssa::repr::CellId> = BTreeSet::new();
+    uses.walk_value_uses(func, root_val, false, |v, use_op| match &use_op.kind {
+        OpKind::Cast {
+            kind: CastKind::PointerExposeProvenance,
+            v: src,
+            ..
+        } if *src == v => UseStep::Matched,
+        OpKind::Cast {
+            kind:
+                CastKind::PtrToPtr
+                | CastKind::PointerCoercion
+                | CastKind::Transmute
+                | CastKind::Subtype,
+            v: src,
+            from,
+            to,
+        } if *src == v => {
+            if is_int_type(types, *to) {
+                return UseStep::Matched;
+            }
+            let to_is_const_ptr_or_transparent = match types.get(types.peeled(*to)).map(|d| &d.kind)
+            {
+                Some(TypeKind::RawPointer {
+                    mutable: false,
+                    pointee,
+                }) => {
+                    let from_pt = ptr_or_non_null_pointee(types, *from);
+                    let to_pt = types.peeled(*pointee);
+                    from_pt.is_some_and(|fp| types.peeled(fp) == to_pt)
+                        || types.is_zst(*pointee)
+                        || types.byte_element(to_pt)
+                }
+                _ => false,
+            };
+            if to_is_const_ptr_or_transparent {
+                UseStep::FollowResult
+            } else {
+                UseStep::Escape
+            }
+        }
+        OpKind::Aggregate { ty, fields, .. } => {
+            let is_transparent_wrap = types.get(*ty).and_then(|d| d.js.transparent).is_some()
+                && fields.iter().filter(|&&f| f == v).count() == 1
+                && fields
+                    .iter()
+                    .all(|&f| f == v || func.values.get(f).is_some_and(|d| types.is_zst(d.ty)));
+            let is_tuple_wrap = matches!(
+                types.get(types.peeled(*ty)).map(|d| &d.kind),
+                Some(TypeKind::Tuple(_))
+            );
+            if (is_transparent_wrap || is_tuple_wrap) && is_const_ptr_identity_key_ty(types, *ty) {
+                UseStep::FollowResult
+            } else {
+                UseStep::Escape
+            }
+        }
+        OpKind::Field { base, .. }
+            if *base == v
+                && func
+                    .values
+                    .get(*base)
+                    .is_some_and(|d| is_const_ptr_identity_key_ty(types, d.ty)) =>
+        {
+            UseStep::FollowResult
+        }
+        OpKind::Binary {
+            op:
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::Cmp,
+            l,
+            r,
+            ..
+        } if *l == v || *r == v => UseStep::Matched,
+        OpKind::BorrowView {
+            root: Root::Value(src),
+            path,
+            mutable: false,
+        } if *src == v && path.is_empty() => use_op.result.map_or(UseStep::Matched, |res| {
+            if ref_to_ptr_only_feeds_ptr_identity_ops(
+                cx,
+                func,
+                types,
+                interns,
+                uses,
+                res,
+                depth,
+                visited_fns,
+            ) {
+                UseStep::Matched
+            } else {
+                UseStep::Escape
+            }
+        }),
+        OpKind::CellStore { cell, v: stored } if *stored == v => {
+            if !checked_cells.insert(*cell) {
+                return UseStep::Matched;
+            }
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    if matches!(&op.kind, OpKind::CellStore { cell: c, .. } if *c == *cell) {
+                    } else if let OpKind::CellLoad(c) = &op.kind {
+                        if *c == *cell {
+                            if let Some(res) = op.result {
+                                if !raw_ptr_only_feeds_ptr_identity_ops(
+                                    cx,
+                                    func,
+                                    types,
+                                    interns,
+                                    uses,
+                                    res,
+                                    depth,
+                                    visited_fns,
+                                ) {
+                                    return UseStep::Escape;
+                                }
+                            }
+                        }
+                    } else if let OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        path,
+                        mutable: false,
+                    } = &op.kind
+                    {
+                        if *c == *cell && path.is_empty() {
+                            if let Some(res) = op.result {
+                                if !ref_to_ptr_only_feeds_ptr_identity_ops(
+                                    cx,
+                                    func,
+                                    types,
+                                    interns,
+                                    uses,
+                                    res,
+                                    depth,
+                                    visited_fns,
+                                ) {
+                                    return UseStep::Escape;
+                                }
+                            }
+                        } else if *c == *cell {
+                            return UseStep::Escape;
+                        }
+                    } else if matches!(
+                        &op.kind,
+                        OpKind::Drop {
+                            root: Root::Cell(c),
+                            path,
+                            glue: DropGlue::None,
+                        } if *c == *cell && path.is_empty()
+                    ) {
+                    } else if matches!(
+                        &op.kind,
+                        OpKind::BorrowView {
+                            root: Root::Cell(c),
+                            ..
+                        } | OpKind::RawView {
+                            root: Root::Cell(c),
+                            ..
+                        } | OpKind::Drop {
+                            root: Root::Cell(c),
+                            ..
+                        } if *c == *cell
+                    ) {
+                        return UseStep::Escape;
+                    }
+                }
+            }
+            UseStep::Matched
+        }
+        OpKind::Call {
+            callee: RCallee::Direct { link_name, .. },
+            args,
+            semantic:
+                CallSemantic::Ordinary | CallSemantic::Standard(_) | CallSemantic::RawParts,
+            ..
+        } => {
+            if let Some(helper) = interns
+                .str(*link_name)
+                .and_then(|s| cx.pure_ptr_helpers.get(s))
+                .copied()
+            {
+                match helper {
+                    PurePtrHelper::PtrToIntAddr | PurePtrHelper::SentinelPred => {
+                        return UseStep::Matched;
+                    }
+                    PurePtrHelper::SamePointee
+                    | PurePtrHelper::ToZstPtr
+                    | PurePtrHelper::ToBytePtr
+                        if args.len() == 1 && args[0] == v =>
+                    {
+                        let res_is_const_ptr = use_op
+                            .result
+                            .and_then(|r| func.values.get(r))
+                            .is_some_and(|d| is_const_ptr_identity_key_ty(types, d.ty));
+                        return if res_is_const_ptr {
+                            UseStep::FollowResult
+                        } else {
+                            UseStep::Escape
+                        };
+                    }
+                    PurePtrHelper::SamePointee
+                    | PurePtrHelper::ToZstPtr
+                    | PurePtrHelper::ToBytePtr
+                    | PurePtrHelper::TransparentRawView => return UseStep::Escape,
+                }
+            }
+            if is_const_ptr_map_key_call(cx, types, interns, *link_name, args, v, false) {
+                return UseStep::Matched;
+            }
+            if depth == 0 {
+                return UseStep::Escape;
+            }
+            let Some(callee_str) = interns.str(*link_name) else {
+                return UseStep::Escape;
+            };
+            if !(cx.is_audited_fn)(callee_str) || visited_fns.contains(callee_str) {
+                return UseStep::Escape;
+            }
+            let (Some(callee_item), Some(callee_func)) =
+                (cx.table.get(callee_str), (cx.lookup_func)(callee_str))
+            else {
+                return UseStep::Escape;
+            };
+            let Some(callee_interns) = callee_item.jir.interns() else {
+                return UseStep::Escape;
+            };
+            let Some(entry) = callee_func.blocks.first() else {
+                return UseStep::Escape;
+            };
+            let callee_uses = FuncUses::build(callee_func);
+            visited_fns.insert(callee_str.to_owned());
+            let mut all_ok = true;
+            for (pi, &arg) in args.iter().enumerate() {
+                if arg != v {
+                    continue;
+                }
+                let Some(&param) = entry.params.get(pi) else {
+                    all_ok = false;
+                    break;
+                };
+                if !raw_ptr_only_feeds_ptr_identity_ops(
+                    cx,
+                    callee_func,
+                    &callee_interns.types,
+                    callee_interns,
+                    &callee_uses,
+                    param,
+                    depth - 1,
+                    visited_fns,
+                ) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            visited_fns.remove(callee_str);
+            if all_ok {
+                UseStep::Matched
+            } else {
+                UseStep::Escape
+            }
+        }
+        OpKind::NativeMap(nm) => {
+            let key_only = matches!(
+                &nm.action,
+                mires_jir_ssa::repr::NativeMapAction::Probe { map, key }
+                    | mires_jir_ssa::repr::NativeMapAction::Has { map, key }
+                    | mires_jir_ssa::repr::NativeMapAction::Remove { map, key }
+                    | mires_jir_ssa::repr::NativeMapAction::SetInsert { map, key }
+                    if *map != v && key.primary_val() == v
+            ) || matches!(
+                &nm.action,
+                mires_jir_ssa::repr::NativeMapAction::Insert { map, key, val }
+                    if *map != v && *val != v && key.primary_val() == v
+            );
+            if key_only && map_key_is_const_ptr_identity_ty(types, nm.meta.map_ty) {
+                UseStep::Matched
+            } else {
+                UseStep::Escape
+            }
+        }
+        OpKind::Const(_)
+        | OpKind::Copy(_)
+        | OpKind::Move(_)
+        | OpKind::Repeat { .. }
+        | OpKind::Field { .. }
+        | OpKind::SetField { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::SetDiscriminant { .. }
+        | OpKind::CellAlloc(_)
+        | OpKind::CellLoad(_)
+        | OpKind::CellStore { .. }
+        | OpKind::BorrowView { .. }
+        | OpKind::RawView { .. }
+        | OpKind::SliceView { .. }
+        | OpKind::Deref(_)
+        | OpKind::StoreThrough { .. }
+        | OpKind::Binary { .. }
+        | OpKind::Unary { .. }
+        | OpKind::Cast { .. }
+        | OpKind::Call { .. }
+        | OpKind::Intrinsic { .. }
+        | OpKind::Host { .. }
+        | OpKind::Drop { .. }
+        | OpKind::Assert { .. }
+        | OpKind::SpillRead(_)
+        | OpKind::SpillWrite { .. }
+        | OpKind::VtableEq { .. } => UseStep::Escape,
+    })
+}
+
+/// Returns `true` iff walking `path` from `root_ty` never steps through a direct collection or
+/// active iterator's fields/variants and ends at a non-map/non-iter pointee.
+fn raw_view_path_avoids_direct_map_or_iter(
+    types: &TypeTable,
+    root_ty: TypeId,
+    path: &[Proj],
+    active_iter_types: &BTreeMap<TypeId, BTreeSet<TypeId>>,
+) -> bool {
+    let mut cur = root_ty;
+    for step in path {
+        if is_direct_map_or_iter(types, cur, active_iter_types) {
+            return false;
+        }
+        match step {
+            Proj::Deref => {
+                let Some(pt) = deref_step_pointee(types, cur) else {
+                    return false;
+                };
+                cur = pt;
+            }
+            Proj::Downcast { .. } => {}
+            Proj::Field { ty, .. } => {
+                cur = *ty;
+            }
+            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                let Some(TypeKind::Slice(elem) | TypeKind::Array { element: elem, .. }) =
+                    types.get(types.peeled(cur)).map(|d| &d.kind)
+                else {
+                    return false;
+                };
+                cur = *elem;
+            }
+            Proj::Subslice { .. } => return false,
+        }
+    }
+    !is_direct_map_or_iter(types, cur, active_iter_types)
+}
+
 /// Immutable whole-program audit facts shared across every [`NativeTypeAuditor`] created during
 /// one fixpoint iteration.
 pub(super) struct SharedFuncAudit<'a> {
@@ -7873,9 +12152,9 @@ pub(super) struct SharedFuncAudit<'a> {
     pub(super) active_maps: &'a BTreeSet<TypeId>,
     pub(super) active_iter_types: &'a BTreeMap<TypeId, BTreeSet<TypeId>>,
     pub(super) audited_vtables: &'a BTreeSet<(TypeId, Option<DefinitionId>)>,
-    pub(super) audited_traits: &'a BTreeSet<DefinitionId>,
-    pub(super) unaudited_traits: &'a BTreeSet<DefinitionId>,
+    pub(super) virtual_audit: &'a VirtualTraitAudit,
     pub(super) fn_ptr_audit: &'a FnPtrAudit,
+    pub(super) forwarding_shims: &'a ForwardingShimIndex,
     pub(super) pure_ptr_helpers: &'a BTreeMap<JsName, PurePtrHelper>,
     pub(super) safe_pure_cast_helpers: &'a BTreeSet<JsName>,
     pub(super) safe_raw_view_helpers: &'a BTreeSet<JsName>,
@@ -8002,6 +12281,103 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
         );
     }
 
+    /// Disqualifies only collections/iterators directly stepped through by `path` or stored
+    /// inline by value inside the `RawView` target type, without traversing independent heap
+    /// indirections (`Rc`/`Arc`/`Weak`/`Box`/`Vec`/references/raw pointers). Fails closed onto
+    /// [`Self::disqualify_all_maps`] if `path` or the outer pointer cannot be resolved.
+    fn disqualify_raw_view_maps(
+        &mut self,
+        root_ty: Option<TypeId>,
+        path: &[Proj],
+        res_ty: Option<TypeId>,
+    ) {
+        let active_iters = self.shared.active_iter_types;
+        if let Some(r_ty) = root_ty {
+            let mut cur = r_ty;
+            let mut stepped_ok = true;
+            for step in path {
+                if let Some((_, id)) = map::collection_kind_of(self.types, cur) {
+                    self.audit.disqualified_maps.insert(id);
+                }
+                if let Some((_, owners)) = lookup_active_iter(self.types, cur, active_iters) {
+                    self.audit.disqualified_maps.extend(owners.iter().copied());
+                }
+                match step {
+                    Proj::Deref => {
+                        let Some(pt) = deref_step_pointee(self.types, cur) else {
+                            self.disqualify_all_maps(cur);
+                            stepped_ok = false;
+                            break;
+                        };
+                        cur = pt;
+                    }
+                    Proj::Downcast { .. } => {}
+                    Proj::Field { ty, .. } => {
+                        let is_union_cur = matches!(
+                            self.types.get(cur).map(|d| &d.kind),
+                            Some(TypeKind::Adt {
+                                kind: AdtKind::Union { .. },
+                                ..
+                            })
+                        ) || matches!(
+                            self.types.get(self.types.peeled(cur)).map(|d| &d.kind),
+                            Some(TypeKind::Adt {
+                                kind: AdtKind::Union { .. },
+                                ..
+                            })
+                        );
+                        if is_union_cur {
+                            self.disqualify_all_maps(cur);
+                            stepped_ok = false;
+                            break;
+                        }
+                        cur = *ty;
+                    }
+                    Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                        let Some(TypeKind::Slice(elem) | TypeKind::Array { element: elem, .. }) =
+                            self.types.get(self.types.peeled(cur)).map(|d| &d.kind)
+                        else {
+                            self.disqualify_all_maps(cur);
+                            stepped_ok = false;
+                            break;
+                        };
+                        cur = *elem;
+                    }
+                    Proj::Subslice { .. } => {
+                        self.memo.collect_raw_view_inline_maps(
+                            self.types,
+                            cur,
+                            active_iters,
+                            &mut self.audit.disqualified_maps,
+                        );
+                        stepped_ok = false;
+                        break;
+                    }
+                }
+            }
+            if stepped_ok {
+                self.memo.collect_raw_view_inline_maps(
+                    self.types,
+                    cur,
+                    active_iters,
+                    &mut self.audit.disqualified_maps,
+                );
+            }
+        }
+        if let Some(ty) = res_ty {
+            if let Some(pt) = ptr_pointee_unpeeled(self.types, ty) {
+                self.memo.collect_raw_view_inline_maps(
+                    self.types,
+                    pt,
+                    active_iters,
+                    &mut self.audit.disqualified_maps,
+                );
+            } else {
+                self.disqualify_all_maps(ty);
+            }
+        }
+    }
+
     fn disqualify_all_boxes(&mut self, ty: TypeId) {
         self.memo
             .collect_boxes(self.types, ty, &mut self.audit.disqualified_boxes);
@@ -8047,7 +12423,10 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
 
     /// Disqualifies any direct native collection or active iterator stored into a multi-store
     /// `Cell` (`emit.rs::cell_preserves_identity` triggers on `stores > 1`, where
-    /// `overwrite_indirect` would copy baseline struct fields). Enclosing structs/enums containing
+    /// `overwrite_indirect` would copy baseline struct fields) — EXCEPT when every `CellStore`
+    /// lies in mutually-exclusive initialization branches with zero prior reads/borrows/drops
+    /// reaching any store, so at most one `CellStore` ever runs while the cell is `undefined`
+    /// and `overwrite_indirect` is dynamically unreachable. Enclosing structs/enums containing
     /// a native collection are safely handled via `nested_clone.map` in `value::clone_expr_with`.
     fn audit_multi_store_cells(&mut self) {
         let func = self.func;
@@ -8058,7 +12437,9 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                 BTreeSet::new()
             };
             let (count, _) = self.cell_store_counts[ci];
-            if count > 1 {
+            if count > 1
+                && !cell_is_mutually_exclusive_init_only(func, &self.reached, CellId(ci as u32))
+            {
                 if let Some((_, map_ty)) = map::collection_kind_of(self.types, cell_def.ty) {
                     self.audit.disqualified_maps.insert(map_ty);
                 }
@@ -8094,7 +12475,9 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
         let res_ty = op.result.and_then(|v| self.val_ty(v));
         match &op.kind {
             OpKind::Const(tree) => self.audit_const(tree, res_ty),
-            OpKind::Copy(src) | OpKind::Deref(src) => self.audit_copy_or_deref(op, *src, res_ty),
+            OpKind::Copy(src) | OpKind::Deref(src) => {
+                self.audit_copy_or_deref(b_id, op_idx, op, *src, res_ty);
+            }
             OpKind::Repeat { v, .. } => self.audit_repeat(*v, res_ty),
             OpKind::Aggregate { ty, fields, .. } => self.audit_aggregate(*ty, fields),
             OpKind::Field { base, .. } => self.audit_field(op, *base, res_ty),
@@ -8204,121 +12587,713 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
         }
     }
 
-    fn audit_copy_or_deref(&mut self, op: &Op, src: ValueId, res_ty: Option<TypeId>) {
+    /// Returns the defining block of `v` when `v` is defined inside `func` (plain/invoke op or
+    /// non-entry block param), or `None` for entry function parameters (never redefined inside `func`).
+    fn value_def_block(&self, v: ValueId) -> Option<RBlockId> {
+        if self.func.params().contains(&v) {
+            return None;
+        }
+        for (bi, block) in self.func.blocks.iter().enumerate() {
+            let b_id = RBlockId(bi as u32);
+            if !self.reached.contains(&b_id) {
+                continue;
+            }
+            if bi > 0 && block.params.contains(&v) {
+                return Some(b_id);
+            }
+            if block.all_ops().any(|op| op.result == Some(v)) {
+                return Some(b_id);
+            }
+        }
+        None
+    }
+
+    /// Returns `true` iff `ty` is a non-union struct or tuple whose distinct fields occupy
+    /// disjoint storage slots.
+    fn is_non_union_product_ty(&self, ty: TypeId) -> bool {
+        if self.types.crosses_transparent_union(ty) {
+            return false;
+        }
+        matches!(
+            self.types.get(self.types.peeled(ty)).map(|d| &d.kind),
+            Some(
+                TypeKind::Tuple(_)
+                    | TypeKind::Adt {
+                        kind: AdtKind::Struct { .. },
+                        ..
+                    }
+            )
+        )
+    }
+
+    /// Returns `true` iff `ty` contains no references, raw pointers, trait objects, opaques,
+    /// closures, or active iterators by value, so a call returning `ty` cannot retain a borrow
+    /// of a local iterator across subsequent ops.
+    fn return_ty_is_borrow_free(&self, ty: TypeId) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![ty];
+        seen.insert(ty);
+        while let Some(cur) = stack.pop() {
+            if lookup_active_iter(self.types, cur, self.shared.active_iter_types).is_some() {
+                return false;
+            }
+            let Some(desc) = self.types.get(cur) else {
+                return false;
+            };
+            match &desc.kind {
+                TypeKind::Bool
+                | TypeKind::Char
+                | TypeKind::Integer { .. }
+                | TypeKind::Float(_)
+                | TypeKind::Never => {}
+                TypeKind::Tuple(_) | TypeKind::Array { .. } => {
+                    for_each_walk_child(desc, TypeWalk::ByValue, |child| {
+                        if seen.insert(child) {
+                            stack.push(child);
+                        }
+                    });
+                }
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { .. } | AdtKind::Enum { .. },
+                    ..
+                } if desc.boundary() == PinnedBoundary::None => {
+                    for_each_walk_child(desc, TypeWalk::ByValue, |child| {
+                        if seen.insert(child) {
+                            stack.push(child);
+                        }
+                    });
+                }
+                TypeKind::Adt { .. }
+                | TypeKind::Str
+                | TypeKind::Slice(_)
+                | TypeKind::Reference { .. }
+                | TypeKind::RawPointer { .. }
+                | TypeKind::FnDef { .. }
+                | TypeKind::FnPtr { .. }
+                | TypeKind::Dynamic { .. }
+                | TypeKind::Closure { .. }
+                | TypeKind::Coroutine(_)
+                | TypeKind::CoroutineClosure { .. }
+                | TypeKind::Foreign(_)
+                | TypeKind::Pattern(_)
+                | TypeKind::Opaque => return false,
+            }
+        }
+        true
+    }
+
+    /// Returns `true` iff `callee` is a recognized non-cloning native iterator operation whose
+    /// borrow of `&Iter`/`&mut Iter` cannot escape or duplicate the iterator cursor.
+    fn is_non_cloning_iter_call(&self, callee: &RCallee) -> bool {
+        let RCallee::Direct { link_name, .. } = callee else {
+            return false;
+        };
+        let Some(name) = self.interns.str(*link_name) else {
+            return false;
+        };
+        let Some(info) = self.shared.supported_map_items.get(name) else {
+            return false;
+        };
+        matches!(
+            info.op,
+            CollectionItemOp::HashAux(
+                HashAuxOp::IterNext(_) | HashAuxOp::IterSizeHint(_) | HashAuxOp::IterLen(_),
+            ) | CollectionItemOp::BTreeOrdered(
+                StandardOperation::BTreeMapIterNext
+                    | StandardOperation::BTreeMapIterNextBack
+                    | StandardOperation::BTreeMapIterSizeHint
+                    | StandardOperation::BTreeMapIterLen
+                    | StandardOperation::BTreeMapKeysNext
+                    | StandardOperation::BTreeMapKeysNextBack
+                    | StandardOperation::BTreeMapKeysSizeHint
+                    | StandardOperation::BTreeMapKeysLen
+                    | StandardOperation::BTreeMapValuesNext
+                    | StandardOperation::BTreeMapValuesNextBack
+                    | StandardOperation::BTreeMapValuesSizeHint
+                    | StandardOperation::BTreeMapValuesLen
+                    | StandardOperation::BTreeMapIntoIterNext
+                    | StandardOperation::BTreeMapIntoIterNextBack
+                    | StandardOperation::BTreeMapIntoIterSizeHint
+                    | StandardOperation::BTreeMapIntoIterLen,
+            ) | CollectionItemOp::BTreeExt(
+                BTreeExtOp::IterNext(_)
+                    | BTreeExtOp::IterNextBack(_)
+                    | BTreeExtOp::IterSizeHint(_)
+                    | BTreeExtOp::IterLen(_),
+            )
+        )
+    }
+
+    /// Returns `true` iff `block.term` uses `v` outside the `RTerm::Invoke { op, .. }` call
+    /// payload (whose operand uses are already inspected with exact op-index precision via
+    /// `u.op_uses`). Edge arguments in `normal.args` / `unwind.args` and all non-`Invoke`
+    /// terminators still return `true` (fail closed).
+    fn term_uses_outside_invoke_op(&self, b_id: RBlockId, v: ValueId) -> bool {
+        match &self.func.blocks[b_id].term {
+            RTerm::Invoke { normal, unwind, .. } => {
+                normal.args.contains(&v) || unwind.args.contains(&v)
+            }
+            RTerm::Goto(_)
+            | RTerm::Switch { .. }
+            | RTerm::Return(_)
+            | RTerm::Throw(_)
+            | RTerm::Unreachable => self.func.blocks[b_id].term.uses().contains(&v),
+        }
+    }
+
+    /// Checks whether a `BorrowView` result `bv_val` is strictly non-escaping and has zero
+    /// transitive uses reachable at or after `(b_id, op_idx)` (stopping at `bv_def_bb`).
+    fn prior_borrow_dead_before(
+        &self,
+        bv_val: ValueId,
+        b_id: RBlockId,
+        op_idx: usize,
+        stop_bb: Option<RBlockId>,
+    ) -> bool {
+        let u = self.uses();
+        let mut seen = BTreeSet::new();
+        let mut work = VecDeque::new();
+        seen.insert(bv_val);
+        work.push_back(bv_val);
+        let mut use_blocks = BTreeSet::new();
+
+        while let Some(cur) = work.pop_front() {
+            if u.term_uses.get(cur.0 as usize).is_some_and(|list| {
+                list.iter().any(|&ub| {
+                    self.reached.contains(&ub) && self.term_uses_outside_invoke_op(ub, cur)
+                })
+            }) {
+                return false;
+            }
+            for &(ub, oi, use_op) in u.op_uses.get(cur.0 as usize).into_iter().flatten() {
+                if !self.reached.contains(&ub) {
+                    continue;
+                }
+                if matches!(
+                    use_op.kind,
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+                ) {
+                    continue;
+                }
+                if ub == b_id && oi >= op_idx {
+                    return false;
+                }
+                if ub != b_id {
+                    use_blocks.insert(ub);
+                }
+                match &use_op.kind {
+                    OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        ..
+                    } => {
+                        let Some(res) = use_op.result else {
+                            return false;
+                        };
+                        if seen.insert(res) {
+                            work.push_back(res);
+                        }
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(rv),
+                        path,
+                        ..
+                    } if *rv == cur && path.first() == Some(&Proj::Deref) => {
+                        let Some(res) = use_op.result else {
+                            return false;
+                        };
+                        if seen.insert(res) {
+                            work.push_back(res);
+                        }
+                    }
+                    OpKind::Call {
+                        callee, semantic, ..
+                    } => {
+                        if semantic.is_host() {
+                            return false;
+                        }
+                        let ok = self.is_non_cloning_iter_call(callee)
+                            || use_op.result.is_none_or(|r| {
+                                self.val_ty(r)
+                                    .is_some_and(|rt| self.return_ty_is_borrow_free(rt))
+                            });
+                        if !ok {
+                            return false;
+                        }
+                    }
+                    OpKind::Discriminant(_) => {}
+                    OpKind::Const(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => return false,
+                }
+            }
+        }
+
+        if use_blocks.is_empty() {
+            return true;
+        }
+        !self.cfg_reaches_stopping_at(b_id, &use_blocks, stop_bb)
+    }
+
+    /// Returns `true` iff any block in `targets` is reachable from `start` along a non-empty path
+    /// of reachable blocks without expanding past `stop_bb` (redefinition barrier).
+    fn cfg_reaches_stopping_at(
+        &self,
+        start: RBlockId,
+        targets: &BTreeSet<RBlockId>,
+        stop_bb: Option<RBlockId>,
+    ) -> bool {
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        for succ in self.func.blocks[start].term.successors() {
+            if self.reached.contains(&succ) && visited.insert(succ) {
+                queue.push_back(succ);
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            if stop_bb == Some(cur) {
+                continue;
+            }
+            if targets.contains(&cur) {
+                return true;
+            }
+            for succ in self.func.blocks[cur].term.successors() {
+                if self.reached.contains(&succ) && visited.insert(succ) {
+                    queue.push_back(succ);
+                }
+            }
+        }
+        false
+    }
+
+    /// Proves that `val` (or its projected field `proj_field` on a non-union struct/tuple) has no
+    /// overlapping real use or live borrow reachable after `(b_id, op_idx)` before `val` is
+    /// redefined, and that `(b_id, op_idx)` cannot re-execute for the same dynamic `val`.
+    fn value_dead_after_transfer(
+        &self,
+        val: ValueId,
+        b_id: RBlockId,
+        op_idx: usize,
+        ignore_op: Option<(RBlockId, usize)>,
+        proj_field: Option<u32>,
+    ) -> bool {
+        let u = self.uses();
+        let def_bb = self.value_def_block(val);
+        let disjoint_ok = proj_field.is_some()
+            && self
+                .val_ty(val)
+                .is_some_and(|ty| self.is_non_union_product_ty(ty));
+        let mut hazard_blocks = BTreeSet::new();
+        if def_bb != Some(b_id) {
+            // If `val` was defined before `b_id` (or is a function parameter), looping back to
+            // `b_id` without passing `def_bb` would copy/deref the same `val` twice.
+            hazard_blocks.insert(b_id);
+        }
+
+        for &ub in u.term_uses.get(val.0 as usize).into_iter().flatten() {
+            if !self.reached.contains(&ub) || !self.term_uses_outside_invoke_op(ub, val) {
+                continue;
+            }
+            if ub == b_id {
+                return false;
+            }
+            hazard_blocks.insert(ub);
+        }
+        for &(ub, oi, use_op) in u.op_uses.get(val.0 as usize).into_iter().flatten() {
+            if !self.reached.contains(&ub) {
+                continue;
+            }
+            if matches!(
+                use_op.kind,
+                OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                }
+            ) {
+                continue;
+            }
+            if (ub == b_id && oi == op_idx) || ignore_op == Some((ub, oi)) {
+                continue;
+            }
+            if let Some(f0) = proj_field.filter(|_| disjoint_ok) {
+                let is_disjoint_field_use = matches!(
+                    &use_op.kind,
+                    OpKind::Field {
+                        base,
+                        variant: None,
+                        field,
+                    } if *base == val && *field != f0
+                ) || matches!(
+                    &use_op.kind,
+                    OpKind::BorrowView {
+                        root: Root::Value(rv),
+                        path,
+                        ..
+                    } if *rv == val
+                        && matches!(path.first(), Some(Proj::Field { field, .. }) if *field != f0)
+                );
+                if is_disjoint_field_use {
+                    continue;
+                }
+            }
+            if matches!(use_op.kind, OpKind::RawView { .. }) {
+                return false;
+            }
+            if matches!(
+                &use_op.kind,
+                OpKind::BorrowView {
+                    root: Root::Value(rv),
+                    ..
+                } if *rv == val
+            ) {
+                if ub == b_id && oi > op_idx {
+                    return false;
+                }
+                let Some(bv_res) = use_op.result else {
+                    return false;
+                };
+                if !self.prior_borrow_dead_before(bv_res, b_id, op_idx, def_bb) {
+                    return false;
+                }
+                if ub != b_id {
+                    hazard_blocks.insert(ub);
+                }
+            } else {
+                if ub == b_id && oi > op_idx {
+                    return false;
+                }
+                if ub != b_id {
+                    hazard_blocks.insert(ub);
+                }
+            }
+        }
+
+        if hazard_blocks.is_empty() {
+            return true;
+        }
+        !self.cfg_reaches_stopping_at(b_id, &hazard_blocks, def_bb)
+    }
+
+    /// Proves that `OpKind::Deref(bv_val)` out of `Cell(c)` (with optional pure `[Field|Downcast]`
+    /// path) is a unique move: no `RawView` touches `c`, no prior `BorrowView(Cell(c))` escapes or
+    /// remains live at/after `(b_id, op_idx)`, and no reachable path from after `(b_id, op_idx)`
+    /// reads/borrows/drops `c` (or re-executes `(b_id, op_idx)`) before overwriting `c` via
+    /// `CellStore(c, ..)` or `CellAlloc(c)`.
+    fn cell_deref_is_unique_move(
+        &self,
+        c: CellId,
+        bv_val: ValueId,
+        b_id: RBlockId,
+        op_idx: usize,
+        proj_field: Option<u32>,
+    ) -> bool {
+        let cell_ty = self.func.cells.get(c).map(|cd| cd.ty);
+        let disjoint_ok =
+            proj_field.is_some() && cell_ty.is_some_and(|ty| self.is_non_union_product_ty(ty));
+        let mut cell_hazards: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
+        let mut cell_kills: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
+        // Looping back to `(b_id, op_idx)` without overwriting `c` would re-deref the same cursor.
+        cell_hazards.entry(b_id).or_default().push(op_idx);
+
+        for (bi, block) in self.func.blocks.iter().enumerate() {
+            let cur_b = RBlockId(bi as u32);
+            if !self.reached.contains(&cur_b) {
+                continue;
+            }
+            for (oi, bop) in block.all_ops().enumerate() {
+                match &bop.kind {
+                    OpKind::RawView {
+                        root: Root::Cell(rc),
+                        ..
+                    } if *rc == c => return false,
+                    OpKind::CellStore { cell, .. } | OpKind::CellAlloc(cell) if *cell == c => {
+                        cell_kills.entry(cur_b).or_default().push(oi);
+                    }
+                    OpKind::CellLoad(lc) if *lc == c => {
+                        cell_hazards.entry(cur_b).or_default().push(oi);
+                    }
+                    OpKind::Drop {
+                        root: Root::Cell(dc),
+                        glue,
+                        ..
+                    } if *dc == c && *glue != DropGlue::None => {
+                        cell_hazards.entry(cur_b).or_default().push(oi);
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Cell(bc),
+                        path,
+                        ..
+                    } if *bc == c => {
+                        if bop.result == Some(bv_val) {
+                            continue;
+                        }
+                        if let Some(f0) = proj_field.filter(|_| disjoint_ok) {
+                            if matches!(path.first(), Some(Proj::Field { field, .. }) if *field != f0)
+                            {
+                                continue;
+                            }
+                        }
+                        let Some(other_bv) = bop.result else {
+                            return false;
+                        };
+                        if !self.prior_borrow_dead_before(other_bv, b_id, op_idx, Some(cur_b)) {
+                            return false;
+                        }
+                        cell_hazards.entry(cur_b).or_default().push(oi);
+                    }
+                    OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => {}
+                }
+            }
+        }
+
+        // 1. Scan remainder of `b_id` after `op_idx`: if a kill arrives before any hazard, done.
+        let mut killed_in_b_id = false;
+        let first_hazard_after = cell_hazards
+            .get(&b_id)
+            .and_then(|list| list.iter().copied().filter(|&oi| oi > op_idx).min());
+        let first_kill_after = cell_kills
+            .get(&b_id)
+            .and_then(|list| list.iter().copied().filter(|&oi| oi > op_idx).min());
+        match (first_hazard_after, first_kill_after) {
+            (Some(h), Some(k)) if h < k => return false,
+            (Some(_), None) => return false,
+            (_, Some(_)) => killed_in_b_id = true,
+            (None, None) => {}
+        }
+        if killed_in_b_id {
+            return true;
+        }
+
+        // 2. Kill-aware forward BFS over reachable successors of `b_id`.
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        for succ in self.func.blocks[b_id].term.successors() {
+            if self.reached.contains(&succ) && visited.insert(succ) {
+                queue.push_back(succ);
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            let first_h = cell_hazards
+                .get(&cur)
+                .and_then(|list| list.iter().copied().min());
+            let first_k = cell_kills
+                .get(&cur)
+                .and_then(|list| list.iter().copied().min());
+            match (first_h, first_k) {
+                (Some(h), Some(k)) if h < k => return false,
+                (Some(_), None) => return false,
+                (_, Some(_)) => {
+                    // `c` is overwritten before any read/borrow in `cur`: path is safe.
+                    continue;
+                }
+                (None, None) => {}
+            }
+            for succ in self.func.blocks[cur].term.successors() {
+                if self.reached.contains(&succ) && visited.insert(succ) {
+                    queue.push_back(succ);
+                }
+            }
+        }
+        true
+    }
+
+    fn audit_copy_or_deref(
+        &mut self,
+        b_id: RBlockId,
+        op_idx: usize,
+        op: &Op,
+        src: ValueId,
+        res_ty: Option<TypeId>,
+    ) {
+        if self.shared.active_iter_types.is_empty() {
+            return;
+        }
+        let is_copy = matches!(op.kind, OpKind::Copy(_));
+        let src_has_iter = is_copy
+            && self.val_ty(src).is_some_and(|ty| {
+                self.memo
+                    .contains_iter_map(self.types, ty, self.shared.active_iter_types)
+            });
+        let res_has_iter = res_ty.is_some_and(|ty| {
+            self.memo
+                .contains_iter_map(self.types, ty, self.shared.active_iter_types)
+        });
+        if !src_has_iter && !res_has_iter {
+            return;
+        }
+
         // `value::clone_struct_inline` clones committed native iterators via `shallow_clone`
-        // (`Object.assign({}, v)`). Single-use `OpKind::Copy` (ignoring no-op `DropGlue::None`)
-        // and unique-move `OpKind::Deref` out of a single-read cell/value are move-equivalent
-        // transfers safe for live `{ it, n }` iterators; genuine multi-use copies or aliased
-        // derefs force snapshot `{ a, i }` iterators so cursors remain independent.
-        let count_real_uses = |u: &FuncUses<'_>, v: ValueId| -> usize {
+        // (`Object.assign({}, v)`). Move-equivalent `OpKind::Copy` (where `src` and any prior
+        // non-escaping borrows are dead after `(b_id, op_idx)` before redefinition) and
+        // unique-move `OpKind::Deref` out of a non-aliased cell/value are safe for live
+        // `{ it, n }` iterators; genuine multi-use copies, loop-carried copies, or aliased
+        // derefs force snapshot `{ a, i }` iterators for that specific iterator type.
+        self.ensure_uses();
+        let count_reachable_real_uses = |u: &FuncUses<'_>, v: ValueId| -> usize {
             let op_count = u.op_uses.get(v.0 as usize).map_or(0, |list| {
                 list.iter()
-                    .filter(|(_, _, use_op)| {
-                        !matches!(
-                            use_op.kind,
-                            OpKind::Drop {
-                                glue: DropGlue::None,
-                                ..
-                            }
-                        )
+                    .filter(|(ub, _, use_op)| {
+                        self.reached.contains(ub)
+                            && !matches!(
+                                use_op.kind,
+                                OpKind::Drop {
+                                    glue: DropGlue::None,
+                                    ..
+                                }
+                            )
                     })
                     .count()
             });
-            let term_count = u.term_uses.get(v.0 as usize).map_or(0, Vec::len);
+            let term_count = u.term_uses.get(v.0 as usize).map_or(0, |list| {
+                list.iter().filter(|ub| self.reached.contains(ub)).count()
+            });
             op_count + term_count
         };
+
         let needs_snapshot = if matches!(op.kind, OpKind::Deref(_)) {
-            self.ensure_uses();
             let u = self.uses();
-            let unique_move_deref = match self.def_map.get(src.0 as usize).copied().flatten() {
-                Some(OpKind::BorrowView {
-                    root: Root::Value(v),
-                    path,
-                    ..
-                }) if path.is_empty() => {
-                    count_real_uses(u, src) <= 1 && count_real_uses(u, *v) <= 1
+            let mut root_src = src;
+            for _ in 0..8 {
+                if count_reachable_real_uses(u, root_src) > 1 {
+                    break;
                 }
-                Some(OpKind::BorrowView {
-                    root: Root::Cell(c),
-                    path,
-                    ..
-                }) if path.is_empty() => {
-                    if count_real_uses(u, src) > 1 {
-                        false
-                    } else {
-                        let mut cell_reads = 0usize;
-                        for block in &self.func.blocks {
-                            for bop in block.all_ops() {
-                                match &bop.kind {
-                                    OpKind::CellLoad(lc) if lc == c => cell_reads += 1,
-                                    OpKind::BorrowView {
-                                        root: Root::Cell(bc),
-                                        ..
-                                    }
-                                    | OpKind::RawView {
-                                        root: Root::Cell(bc),
-                                        ..
-                                    } if bc == c => cell_reads += 1,
-                                    OpKind::Const(_)
-                                    | OpKind::Copy(_)
-                                    | OpKind::Move(_)
-                                    | OpKind::Aggregate { .. }
-                                    | OpKind::Repeat { .. }
-                                    | OpKind::Field { .. }
-                                    | OpKind::SetField { .. }
-                                    | OpKind::Discriminant(_)
-                                    | OpKind::SetDiscriminant { .. }
-                                    | OpKind::CellAlloc(_)
-                                    | OpKind::CellLoad(_)
-                                    | OpKind::CellStore { .. }
-                                    | OpKind::BorrowView { .. }
-                                    | OpKind::RawView { .. }
-                                    | OpKind::SliceView { .. }
-                                    | OpKind::Deref(_)
-                                    | OpKind::StoreThrough { .. }
-                                    | OpKind::Binary { .. }
-                                    | OpKind::Unary { .. }
-                                    | OpKind::Cast { .. }
-                                    | OpKind::Call { .. }
-                                    | OpKind::Intrinsic { .. }
-                                    | OpKind::Host { .. }
-                                    | OpKind::Drop { .. }
-                                    | OpKind::Assert { .. }
-                                    | OpKind::SpillRead(_)
-                                    | OpKind::SpillWrite { .. }
-                                    | OpKind::NativeMap(_)
-                                    | OpKind::VtableEq { .. } => {}
-                                }
-                            }
-                        }
-                        cell_reads <= 1
+                match self.def_map.get(root_src.0 as usize).copied().flatten() {
+                    Some(
+                        OpKind::Copy(inner)
+                        | OpKind::Move(inner)
+                        | OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: inner,
+                            ..
+                        },
+                    ) => root_src = *inner,
+                    Some(OpKind::BorrowView {
+                        root: Root::Value(inner),
+                        path,
+                        ..
+                    }) if path.as_slice() == [Proj::Deref] => root_src = *inner,
+                    _ => break,
+                }
+            }
+            let unique_move_deref = if count_reachable_real_uses(u, root_src) > 1 {
+                false
+            } else {
+                match self.def_map.get(root_src.0 as usize).copied().flatten() {
+                    Some(OpKind::BorrowView {
+                        root: Root::Value(v),
+                        path,
+                        ..
+                    }) if path
+                        .iter()
+                        .all(|p| matches!(p, Proj::Field { .. } | Proj::Downcast { .. })) =>
+                    {
+                        let bv_loc = self.func.blocks.iter().enumerate().find_map(|(bi, blk)| {
+                            let bb = RBlockId(bi as u32);
+                            blk.all_ops().enumerate().find_map(|(oi, o)| {
+                                (o.result == Some(root_src)).then_some((bb, oi))
+                            })
+                        });
+                        let proj_field = match path.first() {
+                            Some(Proj::Field { field, .. }) => Some(*field),
+                            _ => None,
+                        };
+                        self.value_dead_after_transfer(*v, b_id, op_idx, bv_loc, proj_field)
                     }
+                    Some(OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        path,
+                        ..
+                    }) if path
+                        .iter()
+                        .all(|p| matches!(p, Proj::Field { .. } | Proj::Downcast { .. })) =>
+                    {
+                        let proj_field = match path.first() {
+                            Some(Proj::Field { field, .. }) => Some(*field),
+                            _ => None,
+                        };
+                        self.cell_deref_is_unique_move(*c, root_src, b_id, op_idx, proj_field)
+                    }
+                    _ => false,
                 }
-                _ => false,
             };
             !unique_move_deref
         } else {
-            self.ensure_uses();
-            count_real_uses(self.uses(), src) > 1
+            !self.value_dead_after_transfer(src, b_id, op_idx, None, None)
         };
         if needs_snapshot {
-            if let Some(ty) = self.val_ty(src) {
-                if matches!(op.kind, OpKind::Copy(_)) {
-                    self.memo.collect_iter_maps_by_value(
+            if src_has_iter {
+                if let Some(ty) = self.val_ty(src) {
+                    self.memo.collect_copied_iter_types(
                         self.types,
                         ty,
                         self.shared.active_iter_types,
-                        &mut self.audit.maps_with_iter_copy,
+                        &mut self.audit.copied_iter_types,
                     );
                 }
             }
-            if let Some(ty) = res_ty {
-                self.memo.collect_iter_maps_by_value(
-                    self.types,
-                    ty,
-                    self.shared.active_iter_types,
-                    &mut self.audit.maps_with_iter_copy,
-                );
+            if res_has_iter {
+                if let Some(ty) = res_ty {
+                    self.memo.collect_copied_iter_types(
+                        self.types,
+                        ty,
+                        self.shared.active_iter_types,
+                        &mut self.audit.copied_iter_types,
+                    );
+                }
             }
         }
     }
@@ -8469,17 +13444,45 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
     ) {
         // `ptr::try_inline_overwrite` / `__rt.overwrite` cannot overwrite a JS `Map` or `Set`
         // directly, and writing through `&mut Iter` would overwrite baseline fields. Storing a
-        // collection into a struct field or array slot (`s.map = m`, `arr[i] = m`) is safe ONLY
-        // when `fuse.rs::inline_adjacent_place_views` is guaranteed to inline `ptr` (immediately
-        // preceding single-use `BorrowView` in the same block) AND the final projection writes a
-        // real non-transparent property/index (not an erased newtype or niche enum payload).
+        // non-transparent ADT/enum/struct containing a `NativeIter` (e.g. `Option<NativeIter>` in
+        // `core::iter::Chain::and_then_or_clear` writing `*opt = None`) replaces the outer wrapper
+        // or niche slot without touching the inner iterator's fields, so only direct `Map`/`Set`,
+        // bare/transparent `NativeIter`, and union (`MaybeUninit`) wrappers require an inlined
+        // non-transparent member store.
         let Some(v_ty) = self.val_ty(v) else {
             return;
         };
-        let is_direct_map_or_iter_store = map::collection_kind_of(self.types, v_ty).is_some()
-            || self
+        let is_direct_map = map::collection_kind_of(self.types, v_ty).is_some();
+        let is_direct_iter =
+            lookup_active_iter(self.types, v_ty, self.shared.active_iter_types).is_some();
+        let is_union_carrying_map_or_iter =
+            (self.types.get(v_ty).is_some_and(|d| {
+                d.js.crosses_transparent_union
+                    || matches!(
+                        d.kind,
+                        TypeKind::Adt {
+                            kind: AdtKind::Union { .. },
+                            ..
+                        }
+                    )
+            }) || self.types.get(self.types.peeled(v_ty)).is_some_and(|d| {
+                matches!(
+                    d.kind,
+                    TypeKind::Adt {
+                        kind: AdtKind::Union { .. },
+                        ..
+                    }
+                )
+            })) && (self
                 .memo
-                .contains_iter_map(self.types, v_ty, self.shared.active_iter_types);
+                .contains_iter_map(self.types, v_ty, self.shared.active_iter_types)
+                || {
+                    let mut tmp = BTreeSet::new();
+                    self.memo.collect_collections(self.types, v_ty, &mut tmp);
+                    !tmp.is_empty()
+                });
+        let is_direct_map_or_iter_store =
+            is_direct_map || is_direct_iter || is_union_carrying_map_or_iter;
         let is_member_store = if !is_direct_map_or_iter_store {
             true
         } else {
@@ -8497,12 +13500,21 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
             if let Some((_, map_ty)) = map::collection_kind_of(self.types, v_ty) {
                 self.audit.disqualified_maps.insert(map_ty);
             }
-            self.memo.collect_iter_maps_by_value(
-                self.types,
-                v_ty,
-                self.shared.active_iter_types,
-                &mut self.audit.disqualified_maps,
-            );
+            if let Some((_, owners)) =
+                lookup_active_iter(self.types, v_ty, self.shared.active_iter_types)
+            {
+                self.audit.disqualified_maps.extend(owners.iter().copied());
+            }
+            if is_union_carrying_map_or_iter {
+                self.memo
+                    .collect_collections(self.types, v_ty, &mut self.audit.disqualified_maps);
+                self.memo.collect_iter_maps_by_value(
+                    self.types,
+                    v_ty,
+                    self.shared.active_iter_types,
+                    &mut self.audit.disqualified_maps,
+                );
+            }
         }
     }
 
@@ -8755,6 +13767,35 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                             lookup_active_iter(self.types, pt, active_iters).is_none()
                         })
                 });
+        let is_ptr_identity_only_raw_view = !mutable
+            && root_ty.is_some_and(|r_ty| {
+                raw_view_path_avoids_direct_map_or_iter(self.types, r_ty, path, active_iters)
+            })
+            && res_ty.is_some_and(|d_ty| {
+                ptr_pointee_unpeeled(self.types, d_ty)
+                    .is_some_and(|pt| !is_direct_map_or_iter(self.types, pt, active_iters))
+            })
+            && op.result.is_some_and(|res| {
+                self.ensure_uses();
+                let mut visited_fns = BTreeSet::new();
+                raw_ptr_only_feeds_ptr_identity_ops(
+                    &TypedValuePtrCx {
+                        table: self.shared.table,
+                        supported_map_items: self.shared.supported_map_items,
+                        pure_ptr_helpers: self.shared.pure_ptr_helpers,
+                        active_iter_types: active_iters,
+                        is_audited_fn: self.shared.is_audited_fn,
+                        lookup_func: self.shared.lookup_func,
+                    },
+                    self.func,
+                    self.types,
+                    self.interns,
+                    self.uses(),
+                    res,
+                    3,
+                    &mut visited_fns,
+                )
+            });
         if !is_slice_ptr_raw_view
             && !is_fmt_placeholder_raw_view
             && !is_typed_swap_raw_view
@@ -8763,13 +13804,9 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
             && !is_safe_reborrow_raw_view
             && !is_safe_typed_value_raw_view
             && !is_safe_transparent_raw_view_helper
+            && !is_ptr_identity_only_raw_view
         {
-            if let Some(r_ty) = root_ty {
-                self.disqualify_all_maps(r_ty);
-            }
-            if let Some(ty) = res_ty {
-                self.disqualify_all_maps(ty);
-            }
+            self.disqualify_raw_view_maps(root_ty, path, res_ty);
         }
         if !self.item_role.box_internal {
             if let Some(r_ty) = root_ty {
@@ -8921,12 +13958,26 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
             && src_ty.zip(res_ty).is_some_and(|(s, d)| {
                 is_harmless_maybe_uninit_transmute(self.types, s, d, active_iters)
             });
+        let is_const_ptr_addr_cast = matches!(kind, CastKind::PointerExposeProvenance)
+            && matches!(
+                self.types.get(self.types.peeled(from)).map(|d| &d.kind),
+                Some(TypeKind::RawPointer {
+                    pointee,
+                    mutable: false,
+                }) if !self.types.is_zst(*pointee)
+                    && !is_direct_map_or_iter(self.types, *pointee, active_iters)
+            )
+            && matches!(
+                self.types.get(self.types.peeled(to)).map(|d| &d.kind),
+                Some(TypeKind::Integer { .. })
+            );
         let skip_map_disqualify = is_same_elem_ptr_cast
             || is_harmless_maybe_uninit_transmute_cast
             || is_alloc_raw_vec_cast
             || is_dyn_coercion
             || is_fmt_placeholder_cast
             || is_null_check_cast
+            || is_const_ptr_addr_cast
             || is_zst_sentinel_cast
             || is_typed_dealloc_raw_cast
             || is_safe_pure_cast_helper
@@ -9177,12 +14228,15 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                 self.audit_direct_call(loc, op, *link_name, call.args, call.semantic, res_ty);
             }
             RCallee::Nop => {}
-            RCallee::Virtual { receiver, .. } => {
-                let trait_audited =
-                    virtual_receiver_principal(self.types, *receiver).is_some_and(|trait_def| {
-                        self.shared.audited_traits.contains(&trait_def)
-                            && !self.shared.unaudited_traits.contains(&trait_def)
-                    });
+            RCallee::Virtual { slot, receiver } => {
+                let trait_audited = self.shared.virtual_audit.is_virtual_call_audited(
+                    self.types,
+                    *receiver,
+                    *slot,
+                    call.args,
+                    res_ty,
+                    |v| self.val_ty(v),
+                );
                 if !trait_audited {
                     self.disqualify_call_maps(call.args, res_ty);
                 }
@@ -9252,15 +14306,44 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
         if let Some((map_ty, op_kind)) = call_op {
             if matches!(
                 op_kind,
-                CollectionItemOp::Basic(MapOp::Entry | MapOp::IterMut | MapOp::ValuesMut)
+                CollectionItemOp::Basic(MapOp::IterMut | MapOp::ValuesMut)
+                    | CollectionItemOp::BTreeExt(
+                        BTreeExtOp::IterMut
+                            | BTreeExtOp::ValuesMut
+                            | BTreeExtOp::RangeMut
+                            | BTreeExtOp::FirstEntry
+                            | BTreeExtOp::LastEntry
+                    )
+                    | CollectionItemOp::Retain
             ) {
                 self.audit.maps_with_mut_handle.insert(map_ty);
+            } else if op_kind == CollectionItemOp::Basic(MapOp::Entry)
+                && self.shared.active_maps.contains(&map_ty)
+            {
+                if let Some(res) = op.result {
+                    self.ensure_uses();
+                    if !entry_result_is_local_only(
+                        self.shared,
+                        map_ty,
+                        self.item_name,
+                        self.func,
+                        self.types,
+                        self.interns,
+                        self.uses(),
+                        res,
+                    ) {
+                        self.audit.maps_with_mut_handle.insert(map_ty);
+                    }
+                }
             } else if op_kind == CollectionItemOp::Basic(MapOp::GetMut)
                 && self.shared.active_maps.contains(&map_ty)
             {
                 if let Some(res) = op.result {
                     self.ensure_uses();
                     if !get_mut_result_is_local_only(
+                        self.shared,
+                        map_ty,
+                        self.item_name,
                         self.func,
                         self.types,
                         self.interns,
@@ -9274,8 +14357,25 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                 }
             } else if matches!(
                 op_kind,
+                CollectionItemOp::BTreeOrdered(
+                    StandardOperation::BTreeMapValuesNext
+                        | StandardOperation::BTreeMapValuesNextBack
+                )
+            ) && self.shared.active_maps.contains(&map_ty)
+            {
+                if let Some(res) = op.result {
+                    if !btree_values_next_result_is_immediate_deref_only(
+                        self.func, b_id, op_idx, res,
+                    ) {
+                        self.audit.maps_with_values_next_reuse_unsafe.insert(map_ty);
+                    }
+                }
+            } else if matches!(
+                op_kind,
                 CollectionItemOp::Basic(MapOp::Get)
-                    | CollectionItemOp::HashAux(HashAuxOp::IterNext(HashIterFamily::MapValues))
+                    | CollectionItemOp::HashAux(HashAuxOp::IterNext(
+                        HashIterFamily::MapValues | HashIterFamily::SetIter
+                    ))
             ) && self.shared.active_maps.contains(&map_ty)
             {
                 if let Some(res) = op.result {
@@ -9283,6 +14383,7 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                     if !get_result_is_identity_free(
                         self.shared,
                         self.interns,
+                        self.item_name,
                         self.func,
                         self.uses(),
                         res,
@@ -9293,6 +14394,12 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
             } else if matches!(
                 op_kind,
                 CollectionItemOp::Basic(MapOp::GetKeyValue)
+                    | CollectionItemOp::BTreeExt(
+                        BTreeExtOp::FirstKeyValue
+                            | BTreeExtOp::LastKeyValue
+                            | BTreeExtOp::IterNext(BTreeExtIterFamily::Range)
+                            | BTreeExtOp::IterNextBack(BTreeExtIterFamily::Range)
+                    )
                     | CollectionItemOp::HashAux(HashAuxOp::IterNext(
                         HashIterFamily::HostIter | HashIterFamily::MapIter
                     ))
@@ -9303,6 +14410,7 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                     if !get_pair_result_is_identity_free(
                         self.shared,
                         self.interns,
+                        self.item_name,
                         self.func,
                         self.uses(),
                         res,
@@ -9316,6 +14424,166 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
         }
     }
 
+    fn record_indirect_supported_map_target(&mut self, op: &Op, target_str: &str) {
+        let Some(info) = self.shared.supported_map_items.get(target_str) else {
+            return;
+        };
+        if !self.shared.active_maps.contains(&info.map_ty) {
+            return;
+        }
+        match info.op {
+            CollectionItemOp::Basic(
+                MapOp::GetMut | MapOp::Entry | MapOp::IterMut | MapOp::ValuesMut,
+            )
+            | CollectionItemOp::BTreeExt(
+                BTreeExtOp::IterMut
+                | BTreeExtOp::ValuesMut
+                | BTreeExtOp::RangeMut
+                | BTreeExtOp::FirstEntry
+                | BTreeExtOp::LastEntry,
+            )
+            | CollectionItemOp::Retain => {
+                if info.kind != NativeCollectionKind::StdHashSet {
+                    self.audit.maps_with_mut_handle.insert(info.map_ty);
+                }
+            }
+            CollectionItemOp::Basic(MapOp::Get)
+            | CollectionItemOp::HashAux(HashAuxOp::IterNext(HashIterFamily::MapValues)) => {
+                if let Some(res) = op.result {
+                    self.ensure_uses();
+                    if !get_result_is_identity_free(
+                        self.shared,
+                        self.interns,
+                        self.item_name,
+                        self.func,
+                        self.uses(),
+                        res,
+                    ) {
+                        self.audit.maps_with_get_identity.insert(info.map_ty);
+                    }
+                }
+            }
+            CollectionItemOp::Basic(MapOp::GetKeyValue)
+            | CollectionItemOp::BTreeExt(
+                BTreeExtOp::FirstKeyValue
+                | BTreeExtOp::LastKeyValue
+                | BTreeExtOp::IterNext(BTreeExtIterFamily::Range)
+                | BTreeExtOp::IterNextBack(BTreeExtIterFamily::Range),
+            )
+            | CollectionItemOp::HashAux(HashAuxOp::IterNext(
+                HashIterFamily::HostIter | HashIterFamily::MapIter,
+            )) => {
+                if let Some(res) = op.result {
+                    self.ensure_uses();
+                    if !get_pair_result_is_identity_free(
+                        self.shared,
+                        self.interns,
+                        self.item_name,
+                        self.func,
+                        self.uses(),
+                        res,
+                    ) {
+                        self.audit.maps_with_get_identity.insert(info.map_ty);
+                    }
+                }
+            }
+            CollectionItemOp::BTreeOrdered(
+                StandardOperation::BTreeMapValues
+                | StandardOperation::BTreeMapValuesNext
+                | StandardOperation::BTreeMapValuesNextBack
+                | StandardOperation::BTreeMapValuesClone
+                | StandardOperation::BTreeMapValuesDefault,
+            ) => {
+                self.audit
+                    .maps_with_values_next_reuse_unsafe
+                    .insert(info.map_ty);
+            }
+            CollectionItemOp::Basic(
+                MapOp::New
+                | MapOp::WithCapacity
+                | MapOp::WithHasher
+                | MapOp::WithCapacityAndHasher
+                | MapOp::FromIter
+                | MapOp::Clone
+                | MapOp::Len
+                | MapOp::IsEmpty
+                | MapOp::Clear
+                | MapOp::ContainsKey
+                | MapOp::Insert
+                | MapOp::Remove
+                | MapOp::RemoveEntry
+                | MapOp::Iter
+                | MapOp::Keys
+                | MapOp::Values
+                | MapOp::IntoIter
+                | MapOp::IntoKeys
+                | MapOp::IntoValues
+                | MapOp::Reserve
+                | MapOp::ShrinkToFit
+                | MapOp::ShrinkTo
+                | MapOp::Drop,
+            )
+            | CollectionItemOp::BTreeOrdered(_)
+            | CollectionItemOp::BTreeExt(
+                BTreeExtOp::PopFirst
+                | BTreeExtOp::PopLast
+                | BTreeExtOp::IntoKeys
+                | BTreeExtOp::IntoValues
+                | BTreeExtOp::Range
+                | BTreeExtOp::IterNext(
+                    BTreeExtIterFamily::IterMut
+                    | BTreeExtIterFamily::ValuesMut
+                    | BTreeExtIterFamily::IntoKeys
+                    | BTreeExtIterFamily::IntoValues
+                    | BTreeExtIterFamily::RangeMut,
+                )
+                | BTreeExtOp::IterNextBack(
+                    BTreeExtIterFamily::IterMut
+                    | BTreeExtIterFamily::ValuesMut
+                    | BTreeExtIterFamily::IntoKeys
+                    | BTreeExtIterFamily::IntoValues
+                    | BTreeExtIterFamily::RangeMut,
+                )
+                | BTreeExtOp::IterSizeHint(_)
+                | BTreeExtOp::IterLen(_)
+                | BTreeExtOp::IterClone(_)
+                | BTreeExtOp::IterDefault(_)
+                | BTreeExtOp::IterDrop(_),
+            )
+            | CollectionItemOp::HashAux(
+                HashAuxOp::OccupiedKey
+                | HashAuxOp::OccupiedGet
+                | HashAuxOp::OccupiedGetMut
+                | HashAuxOp::OccupiedIntoMut
+                | HashAuxOp::OccupiedInsert
+                | HashAuxOp::OccupiedRemove
+                | HashAuxOp::OccupiedRemoveEntry
+                | HashAuxOp::VacantKey
+                | HashAuxOp::VacantIntoKey
+                | HashAuxOp::VacantInsert
+                | HashAuxOp::VacantInsertEntry
+                | HashAuxOp::VacantDrop
+                | HashAuxOp::IterNext(
+                    HashIterFamily::HostIterMut
+                    | HashIterFamily::HostKeys
+                    | HashIterFamily::MapIterMut
+                    | HashIterFamily::MapKeys
+                    | HashIterFamily::MapValuesMut
+                    | HashIterFamily::MapIntoIter
+                    | HashIterFamily::MapIntoKeys
+                    | HashIterFamily::MapIntoValues
+                    | HashIterFamily::SetIter
+                    | HashIterFamily::SetIntoIter,
+                )
+                | HashAuxOp::IterSizeHint(_)
+                | HashAuxOp::IterLen(_)
+                | HashAuxOp::IterClone(_)
+                | HashAuxOp::IterDefault(_)
+                | HashAuxOp::IterDrop(_),
+            ) => {}
+        }
+    }
+
     fn audit_indirect_call(
         &mut self,
         op: &Op,
@@ -9325,8 +14593,8 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
         res_ty: Option<TypeId>,
     ) {
         // Tier A: local constant-target resolution (traces `Copy`/`Move`/
-        // `Cast(PointerCoercion|Subtype)` and single-pred block params to a known audited function
-        // symbol).
+        // `Cast(PointerCoercion|Subtype)`, `Deref(BorrowView)`, single-store cells, and
+        // single-pred block params to a known audited function symbol).
         self.ensure_single_pred_params();
         let tier_a_target = resolve_indirect_fn_target(
             self.func,
@@ -9338,116 +14606,58 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
         );
         let indirect_audited = if let Some(target_str) = tier_a_target {
             if (self.shared.is_audited_fn)(target_str) {
-                if let Some(info) = self.shared.supported_map_items.get(target_str) {
-                    if self.shared.active_maps.contains(&info.map_ty) {
-                        match info.op {
-                            CollectionItemOp::Basic(
-                                MapOp::GetMut | MapOp::Entry | MapOp::IterMut | MapOp::ValuesMut,
-                            ) => {
-                                self.audit.maps_with_mut_handle.insert(info.map_ty);
-                            }
-                            CollectionItemOp::Basic(MapOp::Get)
-                            | CollectionItemOp::HashAux(HashAuxOp::IterNext(
-                                HashIterFamily::MapValues,
-                            )) => {
-                                if let Some(res) = op.result {
-                                    self.ensure_uses();
-                                    if !get_result_is_identity_free(
-                                        self.shared,
-                                        self.interns,
-                                        self.func,
-                                        self.uses(),
-                                        res,
-                                    ) {
-                                        self.audit.maps_with_get_identity.insert(info.map_ty);
-                                    }
-                                }
-                            }
-                            CollectionItemOp::Basic(MapOp::GetKeyValue)
-                            | CollectionItemOp::HashAux(HashAuxOp::IterNext(
-                                HashIterFamily::HostIter | HashIterFamily::MapIter,
-                            )) => {
-                                if let Some(res) = op.result {
-                                    self.ensure_uses();
-                                    if !get_pair_result_is_identity_free(
-                                        self.shared,
-                                        self.interns,
-                                        self.func,
-                                        self.uses(),
-                                        res,
-                                    ) {
-                                        self.audit.maps_with_get_identity.insert(info.map_ty);
-                                    }
-                                }
-                            }
-                            CollectionItemOp::Basic(
-                                MapOp::New
-                                | MapOp::WithCapacity
-                                | MapOp::WithHasher
-                                | MapOp::WithCapacityAndHasher
-                                | MapOp::Clone
-                                | MapOp::Len
-                                | MapOp::IsEmpty
-                                | MapOp::Clear
-                                | MapOp::ContainsKey
-                                | MapOp::Insert
-                                | MapOp::Remove
-                                | MapOp::RemoveEntry
-                                | MapOp::Iter
-                                | MapOp::Keys
-                                | MapOp::Values
-                                | MapOp::IntoIter
-                                | MapOp::IntoKeys
-                                | MapOp::IntoValues
-                                | MapOp::Reserve
-                                | MapOp::ShrinkToFit
-                                | MapOp::ShrinkTo
-                                | MapOp::Drop,
-                            )
-                            | CollectionItemOp::BTreeOrdered(_)
-                            | CollectionItemOp::HashAux(
-                                HashAuxOp::OccupiedKey
-                                | HashAuxOp::OccupiedGet
-                                | HashAuxOp::OccupiedGetMut
-                                | HashAuxOp::OccupiedIntoMut
-                                | HashAuxOp::OccupiedInsert
-                                | HashAuxOp::OccupiedRemove
-                                | HashAuxOp::OccupiedRemoveEntry
-                                | HashAuxOp::VacantKey
-                                | HashAuxOp::VacantIntoKey
-                                | HashAuxOp::VacantInsert
-                                | HashAuxOp::VacantInsertEntry
-                                | HashAuxOp::VacantDrop
-                                | HashAuxOp::IterNext(
-                                    HashIterFamily::HostIterMut
-                                    | HashIterFamily::HostKeys
-                                    | HashIterFamily::MapIterMut
-                                    | HashIterFamily::MapKeys
-                                    | HashIterFamily::MapValuesMut
-                                    | HashIterFamily::MapIntoIter
-                                    | HashIterFamily::MapIntoKeys
-                                    | HashIterFamily::MapIntoValues
-                                    | HashIterFamily::SetIter
-                                    | HashIterFamily::SetIntoIter,
-                                )
-                                | HashAuxOp::IterSizeHint(_)
-                                | HashAuxOp::IterLen(_)
-                                | HashAuxOp::IterClone(_)
-                                | HashAuxOp::IterDefault(_)
-                                | HashAuxOp::IterDrop(_),
-                            ) => {}
-                        }
-                    }
-                }
+                self.record_indirect_supported_map_target(op, target_str);
                 true
             } else {
                 false
             }
-        } else {
+        } else if self
+            .shared
+            .fn_ptr_audit
+            .is_sig_audited(self.types, self.interns, signature)
+        {
             // Tier B: closed-world `FnPtr` signature audit.
-            self.shared
-                .fn_ptr_audit
-                .is_sig_audited(self.types, self.interns, signature)
+            true
+        } else if self.func.sig.abi.spread.is_some() {
+            // Interprocedural Tier A for `extern "rust-call"` callable-trait forwarding shims
+            // (`FnOnce::call_once`, `FnMut::call_mut`, `Fn::call`, `impl_4::call_once`): verify
+            // that every reachable direct caller chain passes a statically audited callee symbol.
+            let interproc = trace_indirect_fn_to_entry_param(
+                self.func,
+                &self.def_map,
+                self.single_pred_params(),
+                function,
+            )
+            .and_then(|(p_idx, derefed)| {
+                let mut visiting = BTreeSet::new();
+                let mut targets = BTreeSet::new();
+                self.shared
+                    .forwarding_shims
+                    .resolve_targets(
+                        self.shared,
+                        self.item_name,
+                        p_idx,
+                        derefed,
+                        6,
+                        &mut visiting,
+                        &mut targets,
+                    )
+                    .then_some(targets)
+            });
+            if let Some(targets) = interproc {
+                if !targets.is_empty() && targets.iter().all(|t| (self.shared.is_audited_fn)(t)) {
+                    for target_str in targets {
+                        self.record_indirect_supported_map_target(op, target_str);
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
         };
         if !indirect_audited {
             self.disqualify_call_maps(args, res_ty);
@@ -9653,6 +14863,9 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                 if let Some(res) = op.result {
                     self.ensure_uses();
                     if !get_mut_result_is_local_only_from(
+                        self.shared,
+                        map_ty,
+                        self.item_name,
                         self.func,
                         self.types,
                         self.interns,
@@ -9675,12 +14888,13 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                     if get_result_is_identity_free_from(
                         self.shared,
                         self.interns,
+                        self.item_name,
                         self.func,
                         self.uses(),
                         res,
                         GetRefAuditKind::Direct,
                         false,
-                        3,
+                        6,
                         &mut visited_callees,
                     ) != CalleeIdentityOutcome::Consumed
                     {
@@ -9690,11 +14904,11 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
             }
             NativeMapAction::SlotReadVal { .. } => {
                 if let Some(ty) = res_ty {
-                    self.memo.collect_iter_maps_by_value(
+                    self.memo.collect_copied_iter_types(
                         self.types,
                         ty,
                         self.shared.active_iter_types,
-                        &mut self.audit.maps_with_iter_copy,
+                        &mut self.audit.copied_iter_types,
                     );
                 }
             }
@@ -9759,6 +14973,144 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
             self.shared.active_maps,
         );
     }
+}
+
+/// True when every reachable `CellStore` to `target` lies in mutually-exclusive initialization
+/// branches with zero prior loads/borrows/raw-views/drops reaching any store:
+/// - No `CellStore(target)` can reach any `CellStore(target)` along a non-empty CFG path
+///   (ruling out sequential overwrites and loop-carried re-stores).
+/// - No `CellLoad`/`BorrowView`/`RawView`/`Drop` on `target` can reach any `CellStore(target)`
+///   along a non-empty CFG path (ruling out read/borrow-then-overwrite and ensuring `target` is
+///   still `undefined` when any `CellStore` executes).
+fn cell_is_mutually_exclusive_init_only(
+    func: &Func,
+    reached: &BTreeSet<RBlockId>,
+    target: CellId,
+) -> bool {
+    let n_blocks = func.blocks.len();
+    let mut block_has_store = vec![false; n_blocks];
+    let mut store_sites: Vec<(RBlockId, usize)> = Vec::new();
+    let mut use_sites: Vec<(RBlockId, usize)> = Vec::new();
+
+    for (bi, block) in func.blocks.iter().enumerate() {
+        let bb = RBlockId(bi as u32);
+        if !reached.contains(&bb) {
+            continue;
+        }
+        for (oi, op) in block.all_ops().enumerate() {
+            match &op.kind {
+                OpKind::CellStore { cell, .. } if *cell == target => {
+                    block_has_store[bi] = true;
+                    store_sites.push((bb, oi));
+                }
+                OpKind::CellLoad(c)
+                | OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                }
+                | OpKind::Drop {
+                    root: Root::Cell(c),
+                    ..
+                } if *c == target => {
+                    use_sites.push((bb, oi));
+                }
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => {}
+            }
+        }
+    }
+    if store_sites.len() <= 1 {
+        return true;
+    }
+
+    // Compute which reachable blocks can reach at least one block containing a `CellStore(target)`
+    // starting at block entry (including the block itself).
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+    for (bi, block) in func.blocks.iter().enumerate() {
+        let src = RBlockId(bi as u32);
+        if !reached.contains(&src) {
+            continue;
+        }
+        for (dst, _) in block.term.edges() {
+            let di = dst.0 as usize;
+            if di < n_blocks && reached.contains(&dst) {
+                preds[di].push(bi);
+            }
+        }
+    }
+    let mut can_reach_store_from_entry = vec![false; n_blocks];
+    let mut work: Vec<usize> = Vec::new();
+    for (bi, &has) in block_has_store.iter().enumerate() {
+        if has {
+            can_reach_store_from_entry[bi] = true;
+            work.push(bi);
+        }
+    }
+    while let Some(cur) = work.pop() {
+        for &p in &preds[cur] {
+            if !can_reach_store_from_entry[p] {
+                can_reach_store_from_entry[p] = true;
+                work.push(p);
+            }
+        }
+    }
+
+    let site_can_reach_store =
+        |bb: RBlockId, oi: usize| -> bool {
+            let block = &func.blocks[bb];
+            if block.all_ops().enumerate().skip(oi + 1).any(
+                |(_, op)| matches!(&op.kind, OpKind::CellStore { cell, .. } if *cell == target),
+            ) {
+                return true;
+            }
+            block.term.edges().into_iter().any(|(dst, _)| {
+                let di = dst.0 as usize;
+                di < n_blocks && can_reach_store_from_entry[di]
+            })
+        };
+
+    for &(bb, oi) in &store_sites {
+        if site_can_reach_store(bb, oi) {
+            return false;
+        }
+    }
+    for &(bb, oi) in &use_sites {
+        if site_can_reach_store(bb, oi) {
+            return false;
+        }
+    }
+    true
 }
 
 /// True if `ty` is a slice reference/raw-pointer (`&[T]`, `&mut [T]`, `*const [T]`, `*mut [T]`)
@@ -10386,6 +15738,8 @@ pub(super) fn prove_map_extensions<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     live: &BTreeSet<JsName>,
+    cx: &ReprCx<'_>,
+    core_crate_id: Option<u64>,
     supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
     maps: &BTreeMap<TypeId, MapPlanEntry>,
 ) -> BTreeMap<TypeId, MapProofs> {
@@ -10395,7 +15749,9 @@ pub(super) fn prove_map_extensions<F: std::borrow::Borrow<Func>>(
     for (&map_ty, entry) in maps {
         if !matches!(
             entry.kind,
-            NativeCollectionKind::StdHashMap | NativeCollectionKind::StdHashSet
+            NativeCollectionKind::StdHashMap
+                | NativeCollectionKind::StdHashSet
+                | NativeCollectionKind::HostHashMap
         ) {
             continue;
         }
@@ -10420,15 +15776,29 @@ pub(super) fn prove_map_extensions<F: std::borrow::Borrow<Func>>(
         let TypeKind::Adt { def, args, .. } = &map_desc.kind else {
             continue;
         };
-        let map_crate_id = def.crate_id;
-        let hasher_ty = match entry.kind {
-            NativeCollectionKind::StdHashMap => args.get(2).copied(),
-            NativeCollectionKind::StdHashSet => args.get(1).copied(),
-            NativeCollectionKind::BTreeMap | NativeCollectionKind::HostHashMap => None,
-        };
-        let pure_custom_hasher = hasher_ty.is_some_and(|h_ty| {
-            !map::is_default_random_state(&sample_interns.types, sample_interns, map_crate_id, h_ty)
-                && prove_pure_custom_hasher(
+        let value_clone = map_items
+            .iter()
+            .find(|(_, info)| info.op == CollectionItemOp::Basic(MapOp::Clone))
+            .and_then(|(name, _)| table.get(*name))
+            .and_then(|item| resolve_value_clone_plan(item, table, live, entry.kind, map_ty, cx));
+
+        let (pure_custom_hasher, newtype_key, obj_id_raw_ptr) = if matches!(
+            entry.kind,
+            NativeCollectionKind::StdHashMap | NativeCollectionKind::StdHashSet
+        ) {
+            let map_crate_id = def.crate_id;
+            let hasher_ty = match entry.kind {
+                NativeCollectionKind::StdHashMap => args.get(2).copied(),
+                NativeCollectionKind::StdHashSet => args.get(1).copied(),
+                NativeCollectionKind::BTreeMap | NativeCollectionKind::HostHashMap => None,
+            };
+            let pure_custom_hasher = hasher_ty.is_some_and(|h_ty| {
+                !map::is_default_random_state(
+                    &sample_interns.types,
+                    sample_interns,
+                    map_crate_id,
+                    h_ty,
+                ) && prove_pure_custom_hasher(
                     table,
                     funcs,
                     live,
@@ -10439,25 +15809,63 @@ pub(super) fn prove_map_extensions<F: std::borrow::Borrow<Func>>(
                     sample_interns,
                     &mut pure_hasher_memo,
                 )
-        });
-        let newtype_key = args.first().copied().and_then(|k_ty| {
-            prove_newtype_key(
-                table,
-                funcs,
-                live,
-                entry.kind,
-                k_ty,
-                &map_items,
-                &sample_interns.types,
-                sample_interns,
-            )
-        });
-        if pure_custom_hasher || newtype_key.is_some() {
+            });
+            let newtype_key = args.first().copied().and_then(|k_ty| {
+                prove_newtype_key(
+                    table,
+                    funcs,
+                    live,
+                    core_crate_id,
+                    entry.kind,
+                    k_ty,
+                    &map_items,
+                    &sample_interns.types,
+                    sample_interns,
+                )
+            });
+            let obj_id_raw_ptr = if newtype_key.is_none() {
+                args.first()
+                    .copied()
+                    .and_then(|k_ty| {
+                        let k_desc = sample_interns
+                            .types
+                            .get(sample_interns.types.peeled(k_ty))?;
+                        map::ty_is_obj_id_raw_ptr_eligible(&sample_interns.types, k_desc)
+                    })
+                    .and_then(|pointee_ty| {
+                        prove_obj_id_raw_ptr_mode(
+                            table,
+                            funcs,
+                            live,
+                            cx,
+                            map_ty,
+                            pointee_ty,
+                            &map_items,
+                            supported_map_items,
+                        )
+                    })
+            } else {
+                None
+            };
+            (pure_custom_hasher, newtype_key, obj_id_raw_ptr)
+        } else {
+            (false, None, None)
+        };
+
+        if pure_custom_hasher
+            || newtype_key.is_some()
+            || value_clone.is_some()
+            || obj_id_raw_ptr.is_some()
+        {
             proofs.insert(
                 map_ty,
                 MapProofs {
                     pure_custom_hasher,
                     newtype_key,
+                    value_clone,
+                    obj_id_raw_ptr,
+                    string_key_cap_unobserved: false,
+                    btree_values_reuse_slot: false,
                 },
             );
         }
@@ -10711,6 +16119,7 @@ fn prove_pure_custom_hasher<F: std::borrow::Borrow<Func>>(
                 | MapOp::WithCapacity
                 | MapOp::WithHasher
                 | MapOp::WithCapacityAndHasher
+                | MapOp::FromIter
                 | MapOp::Clone
                 | MapOp::ContainsKey
                 | MapOp::Get
@@ -12356,14 +17765,51 @@ fn verify_forwarding_borrow(
     saw_return
 }
 
+/// Recognizes authenticated `core::mem::Discriminant<T>` wrapping a `<= 64`-bit primitive integer
+/// discriminant. Its `PartialEq`/`Eq`/`Hash` impls are fixed by `core` to forward directly to its
+/// single integer field (and are frequently `#[inline]`d away from `live` by rustc).
+fn is_core_mem_discriminant_key(
+    types: &TypeTable,
+    interns: &Interns,
+    core_crate_id: Option<u64>,
+    nt: &NewtypeKeyLayout,
+) -> bool {
+    let Some(expected_core_crate) = core_crate_id else {
+        return false;
+    };
+    let Some(outer_desc) = types.get(nt.outer_ty) else {
+        return false;
+    };
+    let TypeKind::Adt {
+        def,
+        args,
+        kind: AdtKind::Struct { name, .. },
+        ..
+    } = &outer_desc.kind
+    else {
+        return false;
+    };
+    if def.crate_id != expected_core_crate
+        || args.len() != 1
+        || interns.str(*name) != Some("Discriminant")
+    {
+        return false;
+    }
+    matches!(
+        types.get(nt.inner_ty).map(|d| &d.kind),
+        Some(TypeKind::Integer { width, .. }) if width.bits() <= 64
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "closed-world newtype key Eq/Hash/Borrow prover requires program tables and map item set"
+    reason = "closed-world newtype key Eq/Hash/Borrow prover requires program tables, core crate id, and map item set"
 )]
 fn prove_newtype_key<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     live: &BTreeSet<JsName>,
+    core_crate_id: Option<u64>,
     kind: NativeCollectionKind,
     k_ty: TypeId,
     map_items: &[(&JsName, SupportedMapItem)],
@@ -12382,9 +17828,10 @@ fn prove_newtype_key<F: std::borrow::Borrow<Func>>(
     }
     let inner_field_idx = single_non_zst_field_idx(types, nt.outer_ty, nt.inner_ty)?;
     let is_transparent = nt.wrapper_prop.is_none();
+    let is_core_discriminant = is_core_mem_discriminant_key(types, interns, core_crate_id, &nt);
 
-    let mut verified_eq = false;
-    let mut verified_hash = false;
+    let mut verified_eq = is_core_discriminant;
+    let mut verified_hash = is_core_discriminant;
     let mut verified_non_id_borrow = false;
 
     for name in live {
@@ -12397,7 +17844,8 @@ fn prove_newtype_key<F: std::borrow::Borrow<Func>>(
         let (_, path) = semantic_ops::item_origin_info(item, item_interns);
         let itypes = &item_interns.types;
 
-        if path.contains("PartialEq")
+        if !is_core_discriminant
+            && path.contains("PartialEq")
             && (path.ends_with("::eq") || path.ends_with("::ne"))
             && sig.arguments.len() == 2
             && ref_pointee_eq(itypes, sig.arguments[0], nt.outer_ty)
@@ -12421,7 +17869,8 @@ fn prove_newtype_key<F: std::borrow::Borrow<Func>>(
             if !is_ne {
                 verified_eq = true;
             }
-        } else if path.contains("Hash>::hash")
+        } else if !is_core_discriminant
+            && path.contains("Hash>::hash")
             && sig.arguments.len() == 2
             && ref_pointee_eq(itypes, sig.arguments[0], nt.outer_ty)
             && mut_ref_ty(itypes, sig.arguments[1])
@@ -12517,6 +17966,1510 @@ fn prove_newtype_key<F: std::borrow::Borrow<Func>>(
     Some(nt)
 }
 
+fn raw_ptr_key_op_takes_owned(op: CollectionItemOp) -> Option<bool> {
+    if matches!(op, CollectionItemOp::Basic(MapOp::Insert | MapOp::Entry)) {
+        Some(true)
+    } else if matches!(
+        op,
+        CollectionItemOp::Basic(
+            MapOp::ContainsKey
+                | MapOp::Get
+                | MapOp::GetKeyValue
+                | MapOp::GetMut
+                | MapOp::Remove
+                | MapOp::RemoveEntry
+        )
+    ) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn is_direct_native_rc_as_ptr_item(
+    item: &LinkItem,
+    heap: &crate::analysis::heap::HeapPlan,
+    pointee_ty: TypeId,
+) -> bool {
+    if !matches!(
+        item.jir.semantic(),
+        Some(BodySemantic::Standard(StandardOperation::NativeRcAsPtr))
+    ) {
+        return false;
+    }
+    let (Some(sig), Some(interns)) = (item.jir.fn_signature(), item.jir.interns()) else {
+        return false;
+    };
+    if sig.arguments.len() != 1 {
+        return false;
+    }
+    let types = &interns.types;
+    let Some(TypeKind::Reference {
+        pointee: rc_ty,
+        mutable: false,
+    }) = types.get(types.peeled(sig.arguments[0])).map(|d| &d.kind)
+    else {
+        return false;
+    };
+    if !crate::analysis::heap::is_global_rc_or_arc_ty(types, *rc_ty)
+        || !heap.is_native_rc_ty(types, *rc_ty)
+    {
+        return false;
+    }
+    matches!(
+        types.get(types.peeled(sig.result)).map(|d| &d.kind),
+        Some(TypeKind::RawPointer { pointee, .. }) if types.peeled(*pointee) == pointee_ty
+    )
+}
+
+fn is_native_rc_as_ptr_callee<F: std::borrow::Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    heap: &crate::analysis::heap::HeapPlan,
+    callee_name: &JsName,
+    pointee_ty: TypeId,
+) -> bool {
+    let Some(item) = table.get(callee_name) else {
+        return false;
+    };
+    if is_direct_native_rc_as_ptr_item(item, heap, pointee_ty) {
+        return true;
+    }
+    // Pre-Phase-O 1-hop `Rc::as_ptr` / `Arc::as_ptr` wrapper delegating solely to `NativeRcAsPtr`.
+    let (Some(sig), Some(interns), Some(Ok(func_entry))) = (
+        item.jir.fn_signature(),
+        item.jir.interns(),
+        funcs.get(callee_name),
+    ) else {
+        return false;
+    };
+    if sig.arguments.len() != 1 {
+        return false;
+    }
+    let types = &interns.types;
+    let Some(TypeKind::Reference {
+        pointee: rc_ty,
+        mutable: false,
+    }) = types.get(types.peeled(sig.arguments[0])).map(|d| &d.kind)
+    else {
+        return false;
+    };
+    if !crate::analysis::heap::is_global_rc_or_arc_ty(types, *rc_ty)
+        || !heap.is_native_rc_ty(types, *rc_ty)
+    {
+        return false;
+    }
+    if !matches!(
+        types.get(types.peeled(sig.result)).map(|d| &d.kind),
+        Some(TypeKind::RawPointer { pointee, .. }) if types.peeled(*pointee) == pointee_ty
+    ) {
+        return false;
+    }
+    let func = func_entry.borrow();
+    let mut defs: BTreeMap<ValueId, &Op> = BTreeMap::new();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let Some(res) = op.result {
+                defs.insert(res, op);
+            }
+        }
+    }
+    let reachable = normal_reachable_blocks(func);
+    let mut saw_ret = false;
+    for (bb_idx, block) in func.blocks.iter().enumerate() {
+        if !reachable[bb_idx] {
+            continue;
+        }
+        let RTerm::Return(Some(ret_v)) = block.term else {
+            continue;
+        };
+        saw_ret = true;
+        let mut cur = ret_v;
+        let mut seen = BTreeSet::new();
+        let mut matched = false;
+        while seen.insert(cur) {
+            let Some(op) = defs.get(&cur) else {
+                break;
+            };
+            if let OpKind::Copy(v) | OpKind::Move(v) = &op.kind {
+                cur = *v;
+            } else if let OpKind::Cast { v, from, to, .. } = &op.kind {
+                let both_same_ptr = matches!(
+                    types.get(types.peeled(*from)).map(|d| &d.kind),
+                    Some(TypeKind::RawPointer { pointee, .. }) if types.peeled(*pointee) == pointee_ty
+                ) && matches!(
+                    types.get(types.peeled(*to)).map(|d| &d.kind),
+                    Some(TypeKind::RawPointer { pointee, .. }) if types.peeled(*pointee) == pointee_ty
+                );
+                if both_same_ptr {
+                    cur = *v;
+                } else {
+                    break;
+                }
+            } else if let OpKind::Call {
+                callee: RCallee::Direct { link_name, .. },
+                ..
+            } = &op.kind
+            {
+                if let Some(target_str) = interns.str(*link_name) {
+                    if table
+                        .get(target_str)
+                        .is_some_and(|t| is_direct_native_rc_as_ptr_item(t, heap, pointee_ty))
+                    {
+                        matched = true;
+                    }
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+        if !matched {
+            return false;
+        }
+    }
+    saw_ret
+}
+
+fn is_immutable_from_ref_helper<F: std::borrow::Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    callee_name: &JsName,
+    pointee_ty: TypeId,
+) -> bool {
+    let Some(item) = table.get(callee_name) else {
+        return false;
+    };
+    let (Some(sig), Some(interns), Some(Ok(func_entry))) = (
+        item.jir.fn_signature(),
+        item.jir.interns(),
+        funcs.get(callee_name),
+    ) else {
+        return false;
+    };
+    if sig.arguments.len() != 1 {
+        return false;
+    }
+    let types = &interns.types;
+    let arg0_ok = matches!(
+        types.get(types.peeled(sig.arguments[0])).map(|d| &d.kind),
+        Some(TypeKind::Reference {
+            pointee,
+            mutable: false,
+        }) if types.peeled(*pointee) == pointee_ty
+    );
+    let res_ok = matches!(
+        types.get(types.peeled(sig.result)).map(|d| &d.kind),
+        Some(TypeKind::RawPointer {
+            pointee,
+            mutable: false,
+        }) if types.peeled(*pointee) == pointee_ty
+    );
+    if !arg0_ok || !res_ok {
+        return false;
+    }
+    let func = func_entry.borrow();
+    let Some(&p0) = func.blocks[RBlockId(0)].params.first() else {
+        return false;
+    };
+    let mut defs: BTreeMap<ValueId, &Op> = BTreeMap::new();
+    let mut cell_stores: BTreeMap<mires_jir_ssa::repr::CellId, Vec<ValueId>> = BTreeMap::new();
+    let mut unsafe_cells: BTreeSet<mires_jir_ssa::repr::CellId> = BTreeSet::new();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let Some(res) = op.result {
+                defs.insert(res, op);
+            }
+            if let OpKind::CellStore { cell, v } = &op.kind {
+                cell_stores.entry(*cell).or_default().push(*v);
+            } else if let OpKind::BorrowView {
+                root: Root::Cell(c),
+                mutable: true,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Cell(c),
+                mutable: true,
+                ..
+            } = &op.kind
+            {
+                unsafe_cells.insert(*c);
+            }
+        }
+    }
+    let is_param0 = |start: ValueId| -> bool {
+        let mut stack = vec![start];
+        let mut seen = BTreeSet::from([start]);
+        while let Some(v) = stack.pop() {
+            if v == p0 {
+                continue;
+            }
+            match defs.get(&v).map(|o| &o.kind) {
+                Some(
+                    OpKind::Copy(inner)
+                    | OpKind::Move(inner)
+                    | OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: inner,
+                        ..
+                    },
+                ) => {
+                    if seen.insert(*inner) {
+                        stack.push(*inner);
+                    }
+                }
+                Some(OpKind::BorrowView {
+                    root: Root::Value(inner),
+                    path,
+                    mutable: false,
+                }) if path.as_slice() == [Proj::Deref] => {
+                    if seen.insert(*inner) {
+                        stack.push(*inner);
+                    }
+                }
+                Some(OpKind::CellLoad(c)) if !unsafe_cells.contains(c) => {
+                    let Some(stores) = cell_stores.get(c) else {
+                        return false;
+                    };
+                    if stores.is_empty() {
+                        return false;
+                    }
+                    for &sv in stores {
+                        if seen.insert(sv) {
+                            stack.push(sv);
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    };
+    let is_param0_cell = |c: mires_jir_ssa::repr::CellId| -> bool {
+        !unsafe_cells.contains(&c)
+            && cell_stores
+                .get(&c)
+                .is_some_and(|stores| !stores.is_empty() && stores.iter().all(|&sv| is_param0(sv)))
+    };
+    let reachable = normal_reachable_blocks(func);
+    let mut saw_ret = false;
+    for (bb_idx, block) in func.blocks.iter().enumerate() {
+        if !reachable[bb_idx] {
+            continue;
+        }
+        let RTerm::Return(Some(ret_v)) = block.term else {
+            continue;
+        };
+        saw_ret = true;
+        let mut cur = ret_v;
+        let mut seen = BTreeSet::new();
+        let mut matched = false;
+        while seen.insert(cur) {
+            let Some(op) = defs.get(&cur) else {
+                break;
+            };
+            if let OpKind::Copy(v) | OpKind::Move(v) = &op.kind {
+                cur = *v;
+            } else if let OpKind::RawView {
+                root,
+                path,
+                mutable: false,
+            } = &op.kind
+            {
+                if matches!(path.as_slice(), [Proj::Deref])
+                    && match *root {
+                        Root::Value(r) => is_param0(r),
+                        Root::Cell(c) => is_param0_cell(c),
+                    }
+                {
+                    matched = true;
+                }
+                break;
+            } else if let OpKind::Cast { v, from, to, .. } = &op.kind {
+                if matches!(
+                    types.get(types.peeled(*from)).map(|d| &d.kind),
+                    Some(TypeKind::Reference {
+                        pointee,
+                        mutable: false,
+                    }) if types.peeled(*pointee) == pointee_ty
+                ) && matches!(
+                    types.get(types.peeled(*to)).map(|d| &d.kind),
+                    Some(TypeKind::RawPointer { pointee, .. }) if types.peeled(*pointee) == pointee_ty
+                ) && is_param0(*v)
+                {
+                    matched = true;
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+        if !matched {
+            return false;
+        }
+    }
+    saw_ret
+}
+
+/// True when `ty` IS `pointee_ty` or embeds `pointee_ty` directly inline (including inside a
+/// `Vec<T>` heap buffer that can reallocate/move elements), stopping at independent stable heap
+/// indirections (`Box`, `Rc`, `Arc`, `Weak`, references, raw pointers).
+fn ty_contains_pointee_inline(types: &TypeTable, root_ty: TypeId, pointee_ty: TypeId) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root_ty];
+    while let Some(ty) = stack.pop() {
+        if !visited.insert(ty) {
+            continue;
+        }
+        let peeled = types.peeled(ty);
+        if ty == pointee_ty || peeled == pointee_ty {
+            return true;
+        }
+        let Some(desc) = types.get(ty) else {
+            return true;
+        };
+        if matches!(
+            desc.candidate(),
+            RepresentationCandidate::Box
+                | RepresentationCandidate::Rc
+                | RepresentationCandidate::Arc
+        ) {
+            continue;
+        }
+        if desc.candidate() == RepresentationCandidate::Vec {
+            if let TypeKind::Adt { args, .. } = &desc.kind {
+                if let Some(&elem) = args.first() {
+                    stack.push(elem);
+                }
+            }
+            continue;
+        }
+        if crate::analysis::heap::is_global_weak_ty(types, ty) {
+            continue;
+        }
+        if peeled != ty && visited.insert(peeled) {
+            stack.push(peeled);
+        }
+        match &desc.kind {
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Never
+            | TypeKind::Str
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Foreign(_) => {}
+            TypeKind::Array { element, .. }
+            | TypeKind::Slice(element)
+            | TypeKind::Pattern(element) => stack.push(*element),
+            TypeKind::Tuple(elems) => stack.extend(elems.iter().copied()),
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                stack.extend(upvars.iter().copied());
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. },
+                ..
+            } => {
+                for f in fields {
+                    stack.push(f.ty);
+                }
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } => {
+                for v in variants {
+                    for f in &v.fields {
+                        stack.push(f.ty);
+                    }
+                }
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Opaque,
+                ..
+            }
+            | TypeKind::Coroutine(_)
+            | TypeKind::Opaque => return true,
+        }
+    }
+    false
+}
+
+fn ty_deref_contains_pointee_inline(types: &TypeTable, ty: TypeId, pointee_ty: TypeId) -> bool {
+    if ty_contains_pointee_inline(types, ty, pointee_ty) {
+        return true;
+    }
+    if let Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) =
+        types.get(types.peeled(ty)).map(|d| &d.kind)
+    {
+        return ty_contains_pointee_inline(types, *pointee, pointee_ty);
+    }
+    false
+}
+
+fn ty_mentions_pointee_anywhere(types: &TypeTable, root_ty: TypeId, pointee_ty: TypeId) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root_ty];
+    while let Some(ty) = stack.pop() {
+        if !visited.insert(ty) {
+            continue;
+        }
+        let peeled = types.peeled(ty);
+        if ty == pointee_ty || peeled == pointee_ty {
+            return true;
+        }
+        let Some(desc) = types.get(ty) else {
+            return true;
+        };
+        if peeled != ty && visited.insert(peeled) {
+            stack.push(peeled);
+        }
+        match &desc.kind {
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Never
+            | TypeKind::Str
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Foreign(_) => {}
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                stack.push(*pointee);
+            }
+            TypeKind::Array { element, .. }
+            | TypeKind::Slice(element)
+            | TypeKind::Pattern(element) => stack.push(*element),
+            TypeKind::Tuple(elems) => stack.extend(elems.iter().copied()),
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                stack.extend(upvars.iter().copied());
+            }
+            TypeKind::Adt {
+                args,
+                kind: AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. },
+                ..
+            } => {
+                stack.extend(args.iter().copied());
+                for f in fields {
+                    stack.push(f.ty);
+                }
+            }
+            TypeKind::Adt {
+                args,
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } => {
+                stack.extend(args.iter().copied());
+                for v in variants {
+                    for f in &v.fields {
+                        stack.push(f.ty);
+                    }
+                }
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Opaque,
+                ..
+            }
+            | TypeKind::Coroutine(_)
+            | TypeKind::Opaque => return true,
+        }
+    }
+    false
+}
+
+/// Whole-program slot-stability proof required for `ObjIdRawPtrMode::UnwrapSlotToObj`: verifies
+/// that `pointee_ty` has no custom `Drop` impl and no reachable operation can overwrite a
+/// `pointee_ty` slot in place or move a previously borrowed `pointee_ty` local into another slot.
+#[expect(
+    clippy::too_many_lines,
+    reason = "closed-world slot-immutability audit checks every live OpKind against pointee_ty"
+)]
+fn pointee_slots_are_immutable<F: std::borrow::Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    live: &BTreeSet<JsName>,
+    heap: &crate::analysis::heap::HeapPlan,
+    pointee_ty: TypeId,
+    supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
+    map_ty: TypeId,
+) -> bool {
+    for name in live {
+        if supported_map_items
+            .get(name)
+            .is_some_and(|info| info.map_ty == map_ty)
+        {
+            continue;
+        }
+        let Some(item) = table.get(name) else {
+            return false;
+        };
+        if crate::analysis::heap::is_dead_native_hook_item(heap, item) {
+            continue;
+        }
+        if item.jir.body().and_then(Body::as_fn).is_none() {
+            continue;
+        }
+        let Some(interns) = item.jir.interns() else {
+            return false;
+        };
+        let types = &interns.types;
+        if types
+            .get(pointee_ty)
+            .is_some_and(|d| d.layout.has_own_drop())
+        {
+            return false;
+        }
+        if matches!(item.jir.semantic(), Some(BodySemantic::DropGlue { .. })) {
+            continue;
+        }
+        let Some(Ok(func_entry)) = funcs.get(name) else {
+            if let Some(sig) = item.jir.fn_signature() {
+                if ty_mentions_pointee_anywhere(types, sig.result, pointee_ty)
+                    || sig
+                        .arguments
+                        .iter()
+                        .any(|&a| ty_mentions_pointee_anywhere(types, a, pointee_ty))
+                {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+            continue;
+        };
+        let func = func_entry.borrow();
+        let reachable = normal_reachable_blocks(func);
+        let mut cell_stores: BTreeMap<mires_jir_ssa::repr::CellId, u32> = BTreeMap::new();
+        let mut cell_has_load: BTreeSet<mires_jir_ssa::repr::CellId> = BTreeSet::new();
+        let mut cell_has_view: BTreeSet<mires_jir_ssa::repr::CellId> = BTreeSet::new();
+        let mut val_has_view: BTreeSet<ValueId> = BTreeSet::new();
+        let mut val_has_move: BTreeSet<ValueId> = BTreeSet::new();
+
+        for (bb_idx, block) in func.blocks.iter().enumerate() {
+            if !reachable[bb_idx] {
+                continue;
+            }
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::StoreThrough { ptr, v } => {
+                        let ptr_ty = func.values[*ptr].ty;
+                        if let Some(
+                            TypeKind::Reference { pointee, .. }
+                            | TypeKind::RawPointer { pointee, .. },
+                        ) = types.get(types.peeled(ptr_ty)).map(|d| &d.kind)
+                        {
+                            if ty_contains_pointee_inline(types, *pointee, pointee_ty) {
+                                return false;
+                            }
+                        }
+                        if ty_contains_pointee_inline(types, func.values[*v].ty, pointee_ty) {
+                            val_has_move.insert(*v);
+                        }
+                    }
+                    OpKind::SetField { v, .. } => {
+                        // Mutating a non-`pointee_ty` field *inside* an indirect JS object `T`
+                        // (e.g. `OnceCell`/`RefCell` interior mutability or builder field updates)
+                        // never changes `T`'s JS object identity (`===`). Only fail closed when
+                        // the written field value itself contains `pointee_ty` inline (which
+                        // would replace a `pointee_ty` slot in place).
+                        if ty_contains_pointee_inline(types, func.values[*v].ty, pointee_ty) {
+                            return false;
+                        }
+                    }
+                    OpKind::CellStore { cell, v } => {
+                        let c_ty = func.cells[*cell].ty;
+                        if ty_contains_pointee_inline(types, c_ty, pointee_ty) {
+                            *cell_stores.entry(*cell).or_insert(0) += 1;
+                            if cell_has_view.contains(cell) {
+                                return false;
+                            }
+                        }
+                        if ty_contains_pointee_inline(types, func.values[*v].ty, pointee_ty) {
+                            val_has_move.insert(*v);
+                        }
+                    }
+                    OpKind::CellLoad(cell) => {
+                        let c_ty = func.cells[*cell].ty;
+                        if ty_contains_pointee_inline(types, c_ty, pointee_ty) {
+                            cell_has_load.insert(*cell);
+                        }
+                    }
+                    OpKind::RawView {
+                        root,
+                        path,
+                        mutable,
+                    }
+                    | OpKind::BorrowView {
+                        root,
+                        path,
+                        mutable,
+                    } => {
+                        let res_pt_contains = op.result.is_some_and(|r| {
+                            types.get(types.peeled(func.values[r].ty)).is_some_and(|d| {
+                                matches!(
+                                    d.kind,
+                                    TypeKind::Reference { pointee, .. }
+                                        | TypeKind::RawPointer { pointee, .. }
+                                        if ty_contains_pointee_inline(types, pointee, pointee_ty)
+                                )
+                            })
+                        });
+                        if *mutable && res_pt_contains {
+                            return false;
+                        }
+                        if res_pt_contains {
+                            match *root {
+                                Root::Cell(c) => {
+                                    if ty_contains_pointee_inline(
+                                        types,
+                                        func.cells[c].ty,
+                                        pointee_ty,
+                                    ) {
+                                        cell_has_view.insert(c);
+                                    }
+                                }
+                                Root::Value(v) => {
+                                    if path.first() != Some(&Proj::Deref)
+                                        && ty_contains_pointee_inline(
+                                            types,
+                                            func.values[v].ty,
+                                            pointee_ty,
+                                        )
+                                    {
+                                        val_has_view.insert(v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    OpKind::Move(v) => {
+                        if ty_contains_pointee_inline(types, func.values[*v].ty, pointee_ty) {
+                            val_has_move.insert(*v);
+                        }
+                    }
+                    OpKind::Aggregate { fields, .. } => {
+                        for &f in fields {
+                            if ty_contains_pointee_inline(types, func.values[f].ty, pointee_ty) {
+                                val_has_move.insert(f);
+                            }
+                        }
+                    }
+                    OpKind::Repeat { v, .. } => {
+                        if ty_contains_pointee_inline(types, func.values[*v].ty, pointee_ty) {
+                            val_has_move.insert(*v);
+                        }
+                    }
+                    OpKind::Intrinsic { name, args, .. } => {
+                        if let Some(iname) = interns.str(*name) {
+                            match IntrinsicId::from_name(iname) {
+                                IntrinsicId::WriteViaMove => {
+                                    // `ptr::write(dst: *mut E, val: E)` overwrites an inline
+                                    // `pointee_ty` slot only if `E` contains `pointee_ty` inline
+                                    // (not when writing an `Rc<T>` / `*const T` handle).
+                                    let dst_overwrites = args.first().is_some_and(|&a| {
+                                        ty_deref_contains_pointee_inline(
+                                            types,
+                                            func.values[a].ty,
+                                            pointee_ty,
+                                        )
+                                    });
+                                    let val_inline = args.get(1).is_some_and(|&a| {
+                                        ty_contains_pointee_inline(
+                                            types,
+                                            func.values[a].ty,
+                                            pointee_ty,
+                                        )
+                                    });
+                                    if dst_overwrites || val_inline {
+                                        return false;
+                                    }
+                                }
+                                IntrinsicId::Copy
+                                | IntrinsicId::CopyNonOverlapping
+                                | IntrinsicId::TypedSwapNonOverlapping
+                                | IntrinsicId::VolatileStore
+                                | IntrinsicId::NontemporalStore
+                                | IntrinsicId::AtomicStore
+                                | IntrinsicId::AtomicRmw(_)
+                                | IntrinsicId::AtomicCmpXchg { .. }
+                                | IntrinsicId::AtomicOther => {
+                                    // Typed element copy/swap/store overwrites a `pointee_ty`
+                                    // slot only if its target element type contains `pointee_ty`
+                                    // inline (moving `Rc<T>` or `*const T` handles does not
+                                    // overwrite the `T` allocation).
+                                    let target_inline = args.iter().enumerate().any(|(idx, &a)| {
+                                        let a_ty = func.values[a].ty;
+                                        if idx == 0
+                                            || matches!(
+                                                IntrinsicId::from_name(iname),
+                                                IntrinsicId::Copy
+                                                    | IntrinsicId::CopyNonOverlapping
+                                                    | IntrinsicId::TypedSwapNonOverlapping
+                                            )
+                                        {
+                                            ty_deref_contains_pointee_inline(
+                                                types, a_ty, pointee_ty,
+                                            )
+                                        } else {
+                                            ty_contains_pointee_inline(types, a_ty, pointee_ty)
+                                        }
+                                    });
+                                    if target_inline {
+                                        return false;
+                                    }
+                                }
+                                IntrinsicId::WriteBytes
+                                | IntrinsicId::VolatileMemOp
+                                | IntrinsicId::Transmute
+                                | IntrinsicId::TransmuteUnchecked
+                                | IntrinsicId::Unknown
+                                    if args.iter().any(|&a| {
+                                        ty_mentions_pointee_anywhere(
+                                            types,
+                                            func.values[a].ty,
+                                            pointee_ty,
+                                        )
+                                    }) =>
+                                {
+                                    return false;
+                                }
+                                IntrinsicId::WriteBytes
+                                | IntrinsicId::VolatileMemOp
+                                | IntrinsicId::Transmute
+                                | IntrinsicId::TransmuteUnchecked
+                                | IntrinsicId::Unknown
+                                | IntrinsicId::PtrOffsetFrom
+                                | IntrinsicId::PtrOffsetFromUnsigned
+                                | IntrinsicId::SubPtr
+                                | IntrinsicId::PtrGuaranteedCmp
+                                | IntrinsicId::PtrMetadata
+                                | IntrinsicId::PtrMask
+                                | IntrinsicId::AggregateRawPtr
+                                | IntrinsicId::SliceGetUnchecked
+                                | IntrinsicId::ReadViaCopy
+                                | IntrinsicId::VolatileLoad
+                                | IntrinsicId::AtomicLoad
+                                | IntrinsicId::AtomicFence
+                                | IntrinsicId::AtomicSingleThreadFence
+                                | IntrinsicId::CallerLocation
+                                | IntrinsicId::ColdPath
+                                | IntrinsicId::Prefetch
+                                | IntrinsicId::RustcPeek
+                                | IntrinsicId::Breakpoint
+                                | IntrinsicId::AssertInhabited
+                                | IntrinsicId::AssertZeroValid
+                                | IntrinsicId::AssertMemUninitializedValid
+                                | IntrinsicId::Assume
+                                | IntrinsicId::Likely
+                                | IntrinsicId::Unlikely
+                                | IntrinsicId::BlackBox
+                                | IntrinsicId::Forget
+                                | IntrinsicId::SelectUnpredictable
+                                | IntrinsicId::IsValStaticallyKnown
+                                | IntrinsicId::UbChecks
+                                | IntrinsicId::ContractChecks
+                                | IntrinsicId::OverflowChecks
+                                | IntrinsicId::CatchUnwind
+                                | IntrinsicId::ConstEvalSelect
+                                | IntrinsicId::Abort
+                                | IntrinsicId::Unreachable
+                                | IntrinsicId::SizeOf
+                                | IntrinsicId::AlignOf
+                                | IntrinsicId::PrefAlignOf
+                                | IntrinsicId::SizeOfVal
+                                | IntrinsicId::AlignOfVal
+                                | IntrinsicId::MinAlignOfVal
+                                | IntrinsicId::VtableSize
+                                | IntrinsicId::VtableAlign
+                                | IntrinsicId::NeedsDrop
+                                | IntrinsicId::TypeId
+                                | IntrinsicId::TypeIdEq
+                                | IntrinsicId::TypeName
+                                | IntrinsicId::ArithOffset
+                                | IntrinsicId::Offset
+                                | IntrinsicId::ExactDiv
+                                | IntrinsicId::ThreeWayCompare
+                                | IntrinsicId::CarryingMulAdd
+                                | IntrinsicId::UncheckedArith(_)
+                                | IntrinsicId::WrappingArith(_)
+                                | IntrinsicId::SaturatingArith(_)
+                                | IntrinsicId::OverflowingArith(_)
+                                | IntrinsicId::BitOp(_)
+                                | IntrinsicId::FloatOp(_)
+                                | IntrinsicId::CompareBytes
+                                | IntrinsicId::RawEq
+                                | IntrinsicId::DiscriminantValue
+                                | IntrinsicId::VariantCount => {}
+                            }
+                        }
+                    }
+                    OpKind::Call {
+                        callee,
+                        args,
+                        semantic,
+                        ..
+                    } => {
+                        for &a in args {
+                            let a_ty = func.values[a].ty;
+                            if ty_contains_pointee_inline(types, a_ty, pointee_ty) {
+                                val_has_move.insert(a);
+                            }
+                        }
+                        if matches!(
+                            semantic,
+                            CallSemantic::Standard(
+                                StandardOperation::RcGetMut
+                                    | StandardOperation::RcMakeMut
+                                    | StandardOperation::NativeRcGetMutUnchecked
+                            )
+                        ) && args.iter().any(|&a| {
+                            ty_mentions_pointee_anywhere(types, func.values[a].ty, pointee_ty)
+                        }) {
+                            return false;
+                        }
+                        if matches!(
+                            semantic,
+                            CallSemantic::Standard(
+                                StandardOperation::CellSwap
+                                    | StandardOperation::RefCellBorrowMut
+                                    | StandardOperation::RefCellReplace
+                                    | StandardOperation::MutexLock
+                                    | StandardOperation::MutexTryLock
+                                    | StandardOperation::MutexGetMut
+                                    | StandardOperation::RwLockWrite
+                                    | StandardOperation::RwLockTryWrite
+                                    | StandardOperation::RwLockGetMut
+                                    | StandardOperation::SliceSwap
+                                    | StandardOperation::SliceReverse
+                                    | StandardOperation::SliceRevSwap
+                                    | StandardOperation::SliceCopyFromSlice
+                                    | StandardOperation::PtrSwapNonOverlapping
+                                    | StandardOperation::VecReplace
+                                    | StandardOperation::VecMemSwap
+                            )
+                        ) {
+                            // Container/cell mutations (`RefCell<E>`, `Cell<E>`, `Vec<E>`, `[E]`)
+                            // can overwrite a `pointee_ty` slot only when `E` embeds `pointee_ty`
+                            // inline — not when `E` holds `Rc<pointee_ty>` / `*const pointee_ty`
+                            // handles or unrelated interior-mutable fields of `pointee_ty`.
+                            let check_value_arg = matches!(
+                                semantic,
+                                CallSemantic::Standard(
+                                    StandardOperation::RefCellReplace
+                                        | StandardOperation::VecReplace
+                                )
+                            );
+                            let mutates_inline = args.iter().enumerate().any(|(idx, &a)| {
+                                let a_ty = func.values[a].ty;
+                                if check_value_arg && idx == 1 {
+                                    ty_contains_pointee_inline(types, a_ty, pointee_ty)
+                                } else if ty_deref_contains_pointee_inline(types, a_ty, pointee_ty)
+                                {
+                                    true
+                                } else {
+                                    // Also check the outer container's type args (e.g. `Mutex<T>`
+                                    // or `RwLock<T>` whose internal storage may box `T` while
+                                    // still exposing `&mut T`).
+                                    let inner_ty =
+                                        match types.get(types.peeled(a_ty)).map(|d| &d.kind) {
+                                            Some(
+                                                TypeKind::Reference { pointee, .. }
+                                                | TypeKind::RawPointer { pointee, .. },
+                                            ) => *pointee,
+                                            _ => a_ty,
+                                        };
+                                    matches!(
+                                        types.get(types.peeled(inner_ty)).map(|d| &d.kind),
+                                        Some(TypeKind::Adt { args: type_args, .. })
+                                            if type_args.iter().any(|&ta| {
+                                                ty_contains_pointee_inline(types, ta, pointee_ty)
+                                            })
+                                    )
+                                }
+                            });
+                            if mutates_inline {
+                                return false;
+                            }
+                        }
+                        if !matches!(callee, RCallee::Direct { .. } | RCallee::Nop)
+                            && args.iter().any(|&a| {
+                                matches!(
+                                    types.get(types.peeled(func.values[a].ty)).map(|d| &d.kind),
+                                    Some(
+                                        TypeKind::Reference {
+                                            pointee,
+                                            mutable: true,
+                                        } | TypeKind::RawPointer {
+                                            pointee,
+                                            mutable: true,
+                                        }
+                                    ) if ty_contains_pointee_inline(types, *pointee, pointee_ty)
+                                )
+                            })
+                        {
+                            return false;
+                        }
+                    }
+                    OpKind::Host { args, .. }
+                        if args.iter().any(|&v| {
+                            ty_mentions_pointee_anywhere(types, func.values[v].ty, pointee_ty)
+                        }) =>
+                    {
+                        return false;
+                    }
+                    OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Field { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => {}
+                }
+            }
+            if let RTerm::Return(Some(rv)) = block.term {
+                if ty_contains_pointee_inline(types, func.values[rv].ty, pointee_ty) {
+                    val_has_move.insert(rv);
+                }
+            }
+        }
+
+        for (&cell, &stores) in &cell_stores {
+            if cell_has_view.contains(&cell) && (stores > 1 || cell_has_load.contains(&cell)) {
+                return false;
+            }
+        }
+        for v in &val_has_view {
+            if val_has_move.contains(v) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Closed-world provenance proof for `StdHashMap<*const T, V>` / `StdHashSet<*const T>` when `T`
+/// is an eligible sized, non-ZST, indirect JS object (`ty_is_obj_id_raw_ptr_eligible`).
+///
+/// Always fails closed (`None`) unless every reachable key passed to every key-taking operation of
+/// `map_ty` originates strictly from `NativeRc::as_ptr` (`ObjIdRawPtrMode::DirectObj`) or from
+/// `NativeRc::as_ptr` / immutable `std::ptr::from_ref(&T)` on slot-immutable `T`
+/// (`ObjIdRawPtrMode::UnwrapSlotToObj`).
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "closed-world key-provenance worklist needs full program tables, reverse caller index, and slot-stability check"
+)]
+fn prove_obj_id_raw_ptr_mode<F: std::borrow::Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    live: &BTreeSet<JsName>,
+    cx: &ReprCx<'_>,
+    map_ty: TypeId,
+    pointee_ty: TypeId,
+    map_items: &[(&JsName, SupportedMapItem)],
+    supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
+) -> Option<ObjIdRawPtrMode> {
+    let mut key_taking_ops: BTreeMap<JsName, bool> = BTreeMap::new();
+    for &(name, info) in map_items {
+        if let Some(owned) = raw_ptr_key_op_takes_owned(info.op) {
+            key_taking_ops.insert(name.clone(), owned);
+        }
+    }
+    if key_taking_ops.is_empty() {
+        return None;
+    }
+
+    let extra_roots = cx.opts.roots();
+    let mut unsafe_target_fns: BTreeSet<JsName> = BTreeSet::new();
+    let mut direct_callers: BTreeMap<JsName, Vec<(JsName, Vec<ValueId>)>> = BTreeMap::new();
+
+    for name in live {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        if item.linkage.is_root() || extra_roots.iter().any(|r| r == name.as_str()) {
+            unsafe_target_fns.insert(name.clone());
+        }
+        if supported_map_items
+            .get(name)
+            .is_some_and(|info| info.map_ty == map_ty)
+        {
+            continue;
+        }
+        if crate::analysis::heap::is_dead_native_hook_item(cx.heap, item) {
+            continue;
+        }
+        let Some(interns) = item.jir.interns() else {
+            continue;
+        };
+        if let Some(vtable) = item.jir.body().and_then(Body::as_vtable) {
+            if let Some(drop_fn) = vtable.drop_in_place.and_then(|r| interns.str(r.link_name)) {
+                unsafe_target_fns.insert(JsName::new(drop_fn.to_owned()));
+            }
+            for method in &vtable.methods {
+                if let VtableMethod::Method(r) = method {
+                    if let Some(s) = interns.str(r.link_name) {
+                        unsafe_target_fns.insert(JsName::new(s.to_owned()));
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(st) = item.jir.body().and_then(Body::as_static) {
+            let mut links = BTreeSet::new();
+            collect_const_tree_links(&st.init, interns, &mut links);
+            for link in links {
+                unsafe_target_fns.insert(JsName::new(link.to_owned()));
+            }
+            continue;
+        }
+        let Some(fn_body) = item.jir.body().and_then(Body::as_fn) else {
+            continue;
+        };
+        let Some(Ok(func_entry)) = funcs.get(name) else {
+            // Declined or missing caller: mark every JIR-referenced callee as unsafe so we fail
+            // closed if it calls any key-taking op or helper.
+            for block in &fn_body.blocks {
+                if let mires_object::jir::semantic::Terminator::Call(call) = &block.terminator {
+                    if let mires_object::jir::semantic::Callee::Direct(callee_ref) = &call.callee {
+                        if let Some(s) = interns.str(callee_ref.link_name) {
+                            unsafe_target_fns.insert(JsName::new(s.to_owned()));
+                        }
+                    }
+                }
+            }
+            continue;
+        };
+        let func = func_entry.borrow();
+        let reachable = normal_reachable_blocks(func);
+        for (bb_idx, block) in func.blocks.iter().enumerate() {
+            if !reachable[bb_idx] {
+                continue;
+            }
+            for op in block.all_ops() {
+                if let OpKind::Const(tree) = &op.kind {
+                    let mut links = BTreeSet::new();
+                    collect_const_tree_links(tree, interns, &mut links);
+                    for link in links {
+                        unsafe_target_fns.insert(JsName::new(link.to_owned()));
+                    }
+                } else if let OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    args,
+                    ..
+                } = &op.kind
+                {
+                    if let Some(callee_str) = interns.str(*link_name) {
+                        direct_callers
+                            .entry(JsName::new(callee_str.to_owned()))
+                            .or_default()
+                            .push((name.clone(), args.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    for op_name in key_taking_ops.keys() {
+        if unsafe_target_fns.contains(op_name) {
+            return None;
+        }
+    }
+
+    // Seed the backward provenance worklist with every key argument at every direct call site to
+    // every key-taking operation of `map_ty`.
+    let mut worklist: VecDeque<(JsName, ValueId, bool, u8)> = VecDeque::new();
+    let mut visited: BTreeSet<(JsName, ValueId, bool)> = BTreeSet::new();
+    for (op_name, &takes_owned) in &key_taking_ops {
+        let Some(callers) = direct_callers.get(op_name) else {
+            continue;
+        };
+        for (caller_name, call_args) in callers {
+            let &key_arg = call_args.get(1)?;
+            let expect_ref = !takes_owned;
+            if visited.insert((caller_name.clone(), key_arg, expect_ref)) {
+                worklist.push_back((caller_name.clone(), key_arg, expect_ref, 0));
+            }
+        }
+    }
+    if worklist.is_empty() {
+        return None;
+    }
+
+    let mut saw_direct_obj = false;
+    let mut saw_unwrap_slot = false;
+    let mut rc_as_ptr_memo: BTreeMap<JsName, bool> = BTreeMap::new();
+    let mut from_ref_memo: BTreeMap<JsName, bool> = BTreeMap::new();
+
+    while let Some((fn_name, val, expect_ref, depth)) = worklist.pop_front() {
+        let item = table.get(&fn_name)?;
+        let interns = item.jir.interns()?;
+        let types = &interns.types;
+        let func = funcs.get(&fn_name)?.as_ref().ok()?.borrow();
+
+        // Build per-function def map, block-param predecessors, and cell-store index on demand.
+        let mut defs: BTreeMap<ValueId, &Op> = BTreeMap::new();
+        let mut cell_stores: BTreeMap<mires_jir_ssa::repr::CellId, Vec<ValueId>> = BTreeMap::new();
+        let mut unsafe_cells: BTreeSet<mires_jir_ssa::repr::CellId> = BTreeSet::new();
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                if let Some(res) = op.result {
+                    defs.insert(res, op);
+                }
+                if let OpKind::CellStore { cell, v } = &op.kind {
+                    cell_stores.entry(*cell).or_default().push(*v);
+                } else if let OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    mutable: true,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                } = &op.kind
+                {
+                    unsafe_cells.insert(*c);
+                }
+            }
+        }
+
+        // Check if `val` is a function entry parameter or non-entry block parameter.
+        if let Some(param_idx) = func.blocks[RBlockId(0)]
+            .params
+            .iter()
+            .position(|&p| p == val)
+        {
+            if depth >= 8 || unsafe_target_fns.contains(&fn_name) {
+                return None;
+            }
+            let callers = direct_callers.get(&fn_name)?;
+            if callers.is_empty() {
+                return None;
+            }
+            for (c_fn, c_args) in callers {
+                let &c_arg = c_args.get(param_idx)?;
+                if visited.insert((c_fn.clone(), c_arg, expect_ref)) {
+                    worklist.push_back((c_fn.clone(), c_arg, expect_ref, depth + 1));
+                }
+            }
+            continue;
+        }
+        let mut block_param_loc: Option<(RBlockId, usize)> = None;
+        for (bb_idx, block) in func.blocks.iter().enumerate().skip(1) {
+            if let Some(pos) = block.params.iter().position(|&p| p == val) {
+                block_param_loc = Some((RBlockId(bb_idx as u32), pos));
+                break;
+            }
+        }
+        if let Some((target_bb, pos)) = block_param_loc {
+            let mut found_edge = false;
+            for block in &func.blocks {
+                for (edge_target, edge_args) in block.term.edges() {
+                    if edge_target == target_bb {
+                        if let Some(&arg) = edge_args.get(pos) {
+                            found_edge = true;
+                            if visited.insert((fn_name.clone(), arg, expect_ref)) {
+                                worklist.push_back((fn_name.clone(), arg, expect_ref, depth));
+                            }
+                        }
+                    }
+                }
+            }
+            if !found_edge {
+                return None;
+            }
+            continue;
+        }
+
+        let op = *defs.get(&val)?;
+        if expect_ref {
+            if let OpKind::Copy(inner)
+            | OpKind::Move(inner)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: inner,
+                ..
+            } = &op.kind
+            {
+                if visited.insert((fn_name.clone(), *inner, true)) {
+                    worklist.push_back((fn_name, *inner, true, depth));
+                }
+            } else if let OpKind::CellLoad(c) = &op.kind {
+                if unsafe_cells.contains(c) {
+                    return None;
+                }
+                let stores = cell_stores.get(c)?;
+                if stores.is_empty() {
+                    return None;
+                }
+                for &sv in stores {
+                    if visited.insert((fn_name.clone(), sv, true)) {
+                        worklist.push_back((fn_name.clone(), sv, true, depth));
+                    }
+                }
+            } else if let OpKind::BorrowView {
+                root,
+                path,
+                mutable: false,
+            } = &op.kind
+            {
+                if path.as_slice() == [Proj::Deref] {
+                    match *root {
+                        Root::Value(v) => {
+                            if visited.insert((fn_name.clone(), v, true)) {
+                                worklist.push_back((fn_name, v, true, depth));
+                            }
+                        }
+                        Root::Cell(c) => {
+                            if unsafe_cells.contains(&c) {
+                                return None;
+                            }
+                            let stores = cell_stores.get(&c)?;
+                            if stores.is_empty() {
+                                return None;
+                            }
+                            for &sv in stores {
+                                if visited.insert((fn_name.clone(), sv, true)) {
+                                    worklist.push_back((fn_name.clone(), sv, true, depth));
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if !path.is_empty() {
+                    return None;
+                }
+                match *root {
+                    Root::Value(v) => {
+                        if visited.insert((fn_name.clone(), v, false)) {
+                            worklist.push_back((fn_name, v, false, depth));
+                        }
+                    }
+                    Root::Cell(c) => {
+                        if unsafe_cells.contains(&c) {
+                            return None;
+                        }
+                        let stores = cell_stores.get(&c)?;
+                        if stores.is_empty() {
+                            return None;
+                        }
+                        for &sv in stores {
+                            if visited.insert((fn_name.clone(), sv, false)) {
+                                worklist.push_back((fn_name.clone(), sv, false, depth));
+                            }
+                        }
+                    }
+                }
+            } else {
+                return None;
+            }
+            continue;
+        }
+
+        if let OpKind::Copy(inner)
+        | OpKind::Move(inner)
+        | OpKind::Cast {
+            kind: CastKind::Subtype,
+            v: inner,
+            ..
+        } = &op.kind
+        {
+            if visited.insert((fn_name.clone(), *inner, false)) {
+                worklist.push_back((fn_name, *inner, false, depth));
+            }
+        } else if let OpKind::Deref(ptr) = &op.kind {
+            if matches!(
+                types.get(types.peeled(func.values[*ptr].ty)).map(|d| &d.kind),
+                Some(TypeKind::Reference {
+                    pointee,
+                    mutable: false,
+                }) if matches!(
+                    types.get(types.peeled(*pointee)).map(|d| &d.kind),
+                    Some(TypeKind::RawPointer { pointee: inner, .. })
+                        if types.peeled(*inner) == pointee_ty
+                )
+            ) {
+                if visited.insert((fn_name.clone(), *ptr, true)) {
+                    worklist.push_back((fn_name, *ptr, true, depth));
+                }
+            } else {
+                return None;
+            }
+        } else if let OpKind::CellLoad(c) = &op.kind {
+            if unsafe_cells.contains(c) {
+                return None;
+            }
+            let stores = cell_stores.get(c)?;
+            if stores.is_empty() {
+                return None;
+            }
+            for &sv in stores {
+                if visited.insert((fn_name.clone(), sv, false)) {
+                    worklist.push_back((fn_name.clone(), sv, false, depth));
+                }
+            }
+        } else if let OpKind::Cast { v, from, to, .. } = &op.kind {
+            let from_kind = types.get(types.peeled(*from)).map(|d| &d.kind);
+            let to_kind = types.get(types.peeled(*to)).map(|d| &d.kind);
+            if matches!(
+                (from_kind, to_kind),
+                (
+                    Some(TypeKind::RawPointer { pointee: fp, .. }),
+                    Some(TypeKind::RawPointer { pointee: tp, .. }),
+                ) if types.peeled(*fp) == pointee_ty && types.peeled(*tp) == pointee_ty
+            ) {
+                if visited.insert((fn_name.clone(), *v, false)) {
+                    worklist.push_back((fn_name, *v, false, depth));
+                }
+            } else if matches!(
+                (from_kind, to_kind),
+                (
+                    Some(TypeKind::Reference {
+                        pointee: fp,
+                        mutable: false,
+                    }),
+                    Some(TypeKind::RawPointer { pointee: tp, .. }),
+                ) if types.peeled(*fp) == pointee_ty && types.peeled(*tp) == pointee_ty
+            ) {
+                saw_unwrap_slot = true;
+            } else {
+                return None;
+            }
+        } else if let OpKind::RawView {
+            root,
+            path,
+            mutable: false,
+        } = &op.kind
+        {
+            let root_ty = match *root {
+                Root::Value(r) => func.values[r].ty,
+                Root::Cell(c) => func.cells[c].ty,
+            };
+            let res_is_pointee_ptr = matches!(
+                types.get(types.peeled(func.values[val].ty)).map(|d| &d.kind),
+                Some(TypeKind::RawPointer { pointee, .. }) if types.peeled(*pointee) == pointee_ty
+            );
+            let safe_place = match path.as_slice() {
+                [] => types.peeled(root_ty) == pointee_ty,
+                [Proj::Deref, rest @ ..] => {
+                    matches!(
+                        types.get(types.peeled(root_ty)).map(|d| &d.kind),
+                        Some(TypeKind::Reference { mutable: false, .. })
+                    ) && rest.iter().all(|p| {
+                        matches!(
+                            p,
+                            Proj::Field { .. }
+                                | Proj::Downcast { .. }
+                                | Proj::Index(_)
+                                | Proj::ConstantIndex { .. }
+                        )
+                    })
+                }
+                rest => rest.iter().all(|p| {
+                    matches!(
+                        p,
+                        Proj::Field { .. }
+                            | Proj::Downcast { .. }
+                            | Proj::Index(_)
+                            | Proj::ConstantIndex { .. }
+                    )
+                }),
+            };
+            if res_is_pointee_ptr && safe_place {
+                saw_unwrap_slot = true;
+            } else {
+                return None;
+            }
+        } else if let OpKind::Call {
+            callee: RCallee::Direct { link_name, .. },
+            args,
+            ..
+        } = &op.kind
+        {
+            let callee_str = interns.str(*link_name)?;
+            let callee_name = JsName::new(callee_str.to_owned());
+            let is_rc_as_ptr = *rc_as_ptr_memo
+                .entry(callee_name.clone())
+                .or_insert_with(|| {
+                    is_native_rc_as_ptr_callee(table, funcs, cx.heap, &callee_name, pointee_ty)
+                });
+            if is_rc_as_ptr {
+                saw_direct_obj = true;
+                continue;
+            }
+            let is_from_ref = *from_ref_memo.entry(callee_name.clone()).or_insert_with(|| {
+                is_immutable_from_ref_helper(table, funcs, &callee_name, pointee_ty)
+            });
+            if is_from_ref && args.len() == 1 {
+                saw_unwrap_slot = true;
+                continue;
+            }
+            // Bounded helper return tracing: every return value of a direct helper must
+            // itself come from proven sources (if it flows from a helper parameter, we
+            // conservatively verify all direct callers of that helper).
+            if depth >= 8 {
+                return None;
+            }
+            let callee_func = funcs.get(&callee_name)?.as_ref().ok()?.borrow();
+            let callee_reachable = normal_reachable_blocks(callee_func);
+            let mut saw_ret = false;
+            for (bb_idx, block) in callee_func.blocks.iter().enumerate() {
+                if !callee_reachable[bb_idx] {
+                    continue;
+                }
+                if let RTerm::Return(Some(ret_v)) = block.term {
+                    saw_ret = true;
+                    if visited.insert((callee_name.clone(), ret_v, false)) {
+                        worklist.push_back((callee_name.clone(), ret_v, false, depth + 1));
+                    }
+                }
+            }
+            if !saw_ret {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+
+    if !saw_direct_obj && !saw_unwrap_slot {
+        return None;
+    }
+    if !saw_unwrap_slot {
+        return Some(ObjIdRawPtrMode::DirectObj);
+    }
+    if pointee_slots_are_immutable(
+        table,
+        funcs,
+        live,
+        cx.heap,
+        pointee_ty,
+        supported_map_items,
+        map_ty,
+    ) {
+        Some(ObjIdRawPtrMode::UnwrapSlotToObj)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod w9b_tests {
     use super::*;
@@ -12556,9 +19509,9 @@ mod w9b_tests {
         let active_maps = BTreeSet::new();
         let active_iter_types = BTreeMap::new();
         let audited_vtables = BTreeSet::new();
-        let audited_traits = BTreeSet::new();
-        let unaudited_traits = BTreeSet::new();
+        let virtual_audit = VirtualTraitAudit::default();
         let fn_ptr_audit = FnPtrAudit::default();
+        let forwarding_shims = ForwardingShimIndex::default();
         let pure_ptr_helpers = BTreeMap::new();
         let safe_pure_cast_helpers = BTreeSet::new();
         let safe_raw_view_helpers = BTreeSet::new();
@@ -12572,9 +19525,9 @@ mod w9b_tests {
             active_maps: &active_maps,
             active_iter_types: &active_iter_types,
             audited_vtables: &audited_vtables,
-            audited_traits: &audited_traits,
-            unaudited_traits: &unaudited_traits,
+            virtual_audit: &virtual_audit,
             fn_ptr_audit: &fn_ptr_audit,
+            forwarding_shims: &forwarding_shims,
             pure_ptr_helpers: &pure_ptr_helpers,
             safe_pure_cast_helpers: &safe_pure_cast_helpers,
             safe_raw_view_helpers: &safe_raw_view_helpers,
@@ -12634,6 +19587,7 @@ mod w9b_tests {
             get_result_is_identity_free_from(
                 &shared,
                 &interns,
+                "rc_ptr_eq_test",
                 &func,
                 &uses,
                 p0,
@@ -12662,5 +19616,792 @@ mod w9b_tests {
             run_case(CallSemantic::Standard(StandardOperation::RcGetMut), 0),
             CalleeIdentityOutcome::Unsafe
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers move-equivalent Copy/Deref live iterator positives and loop/borrow/param fail-closed negatives"
+    )]
+    fn wave9b_copied_iter_audit_preserves_live_move_transfers_and_fails_closed() {
+        use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, RCallee};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::origin::OriginId;
+        use mires_object::jir::semantic::{AbiSignature, ItemId, Signature};
+        use mires_object::jir::types::{
+            FieldDescriptor, IntWidth, JsFacts, LayoutFacts, NominalAbi, StructMeta,
+        };
+        use mires_object::jir::CallerLocation;
+
+        let mut interns = Interns::new();
+        let align4 = std::num::NonZeroU64::new(4).unwrap();
+        let bool_ty = TypeId(1);
+        let u32_ty = TypeId(2);
+        let map_ty = TypeId(3);
+        let iter_ty = TypeId(4);
+        let ref_iter_ty = TypeId(5);
+        let adapter_ty = TypeId(6);
+        let ref_adapter_ty = TypeId(7);
+
+        let s_iter = interns.intern_str("SetIter");
+        let s_adapter = interns.intern_str("FilterAdapter");
+        let s_f0 = interns.intern_str("iter");
+        let s_f1 = interns.intern_str("pred");
+        let s_size_hint = interns.intern_str("iter_size_hint");
+        let s_next = interns.intern_str("iter_next");
+        let s_make_iter = interns.intern_str("make_iter");
+        let s_consume = interns.intern_str("consume_iter");
+
+        interns.intern_type(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: JsFacts::plain(bool_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts::plain(u32_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: map_ty,
+            name: None,
+            kind: TypeKind::Opaque,
+            layout: LayoutFacts::sized(8, align4),
+            js: JsFacts::plain(map_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: iter_ty,
+            name: Some(s_iter),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 100,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_iter,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: JsFacts::plain(iter_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_iter_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: iter_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts::plain(ref_iter_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: adapter_ty,
+            name: Some(s_adapter),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 101,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_adapter,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: iter_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_f1),
+                            ty: u32_ty,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, align4),
+            js: JsFacts::plain(adapter_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_adapter_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: adapter_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts::plain(ref_adapter_ty),
+        });
+
+        let table = BTreeMap::new();
+        let mut supported_map_items = BTreeMap::new();
+        supported_map_items.insert(
+            JsName::new("iter_next".to_owned()),
+            SupportedMapItem {
+                map_ty,
+                op: CollectionItemOp::HashAux(HashAuxOp::IterNext(HashIterFamily::SetIter)),
+                aux_ty: Some(iter_ty),
+                kind: NativeCollectionKind::StdHashSet,
+            },
+        );
+        let excluded_replaced_bodies = BTreeMap::new();
+        let active_maps = BTreeSet::from([map_ty]);
+        let active_iter_types = BTreeMap::from([(iter_ty, BTreeSet::from([map_ty]))]);
+        let audited_vtables = BTreeSet::new();
+        let virtual_audit = VirtualTraitAudit::default();
+        let fn_ptr_audit = FnPtrAudit::default();
+        let forwarding_shims = ForwardingShimIndex::default();
+        let pure_ptr_helpers = BTreeMap::new();
+        let safe_pure_cast_helpers = BTreeSet::new();
+        let safe_raw_view_helpers = BTreeSet::new();
+        let is_audited_fn = |_: &str| false;
+        let lookup_func = |_: &str| -> Option<&Func> { None };
+        let shared = SharedFuncAudit {
+            table: &table,
+            core_crate_id: None,
+            supported_map_items: &supported_map_items,
+            excluded_replaced_bodies: &excluded_replaced_bodies,
+            active_maps: &active_maps,
+            active_iter_types: &active_iter_types,
+            audited_vtables: &audited_vtables,
+            virtual_audit: &virtual_audit,
+            fn_ptr_audit: &fn_ptr_audit,
+            forwarding_shims: &forwarding_shims,
+            pure_ptr_helpers: &pure_ptr_helpers,
+            safe_pure_cast_helpers: &safe_pure_cast_helpers,
+            safe_raw_view_helpers: &safe_raw_view_helpers,
+            is_audited_fn: &is_audited_fn,
+            lookup_func: &lookup_func,
+        };
+
+        let mk_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let run_audit = |func: &Func| -> bool {
+            let mut memo = AuditTypeMemo::default();
+            let mut audit = TypeAudit::default();
+            NativeTypeAuditor::new(
+                "test_fn",
+                &shared,
+                func,
+                &interns,
+                AuditItemRole::default(),
+                &mut memo,
+                &mut audit,
+            )
+            .audit();
+            audit.copied_iter_types.contains(&iter_ty)
+        };
+
+        // 1. Positive A: `BorrowView(Value(it))` -> `size_hint(&it) -> u32` BEFORE final `Copy(it)`
+        //    (neither `it` nor borrow used after `Copy(it)`) MUST NOT mark `iter_ty` copied!
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(201),
+                Signature {
+                    abi: AbiSignature::default(),
+                    arguments: Vec::new(),
+                    result: u32_ty,
+                },
+            );
+            let it = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(301),
+                        link_name: s_make_iter,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                iter_ty,
+                OriginId(0),
+            );
+            let bv = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Value(it),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                ref_iter_ty,
+                OriginId(0),
+            );
+            let hint = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(302),
+                        link_name: s_size_hint,
+                    },
+                    args: vec![bv],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                u32_ty,
+                OriginId(0),
+            );
+            let moved = b.op(FuncBuilder::ENTRY, OpKind::Copy(it), iter_ty, OriginId(0));
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(303),
+                        link_name: s_consume,
+                    },
+                    args: vec![moved],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(hint)));
+            assert!(
+                !run_audit(&b.finish()),
+                "prior non-escaping BorrowView(size_hint) before final Copy must keep iter Live"
+            );
+        }
+
+        // 2. Positive B: loop redefining `it` each iteration with mutually-exclusive `Copy(it)`
+        //    arms MUST NOT mark `iter_ty` copied!
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(202),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![bool_ty],
+                    result: u32_ty,
+                },
+            );
+            let cond = b.param(bool_ty, OriginId(0));
+            let hdr = b.block();
+            let bb_then = b.block();
+            let bb_else = b.block();
+            let bb_latch = b.block();
+            let bb_exit = b.block();
+            b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(hdr)));
+            let it = b.op(
+                hdr,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(301),
+                        link_name: s_make_iter,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                iter_ty,
+                OriginId(0),
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: bool_ty,
+                    cases: vec![SwitchCase::bare(1, bb_then)],
+                    default: BlockTarget::bare(bb_else),
+                },
+            );
+            let c1 = b.op(bb_then, OpKind::Copy(it), iter_ty, OriginId(0));
+            b.effect(
+                bb_then,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(303),
+                        link_name: s_consume,
+                    },
+                    args: vec![c1],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                OriginId(0),
+            );
+            b.terminate(bb_then, RTerm::Goto(BlockTarget::bare(bb_latch)));
+            let c2 = b.op(bb_else, OpKind::Copy(it), iter_ty, OriginId(0));
+            b.effect(
+                bb_else,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(303),
+                        link_name: s_consume,
+                    },
+                    args: vec![c2],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                OriginId(0),
+            );
+            b.terminate(bb_else, RTerm::Goto(BlockTarget::bare(bb_latch)));
+            b.terminate(
+                bb_latch,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: bool_ty,
+                    cases: vec![SwitchCase::bare(1, hdr)],
+                    default: BlockTarget::bare(bb_exit),
+                },
+            );
+            let z = b.op(
+                bb_exit,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                OriginId(0),
+            );
+            b.terminate(bb_exit, RTerm::Return(Some(z)));
+            assert!(
+                !run_audit(&b.finish()),
+                "mutually-exclusive Copy(it) in a loop redefining `it` every iteration must stay Live"
+            );
+        }
+
+        // 3. Positive C: outer loop storing fresh `FilterAdapter { iter, pred }` into `Cell(c)`
+        //    each iteration, calling `iter_next(&cell.iter)`, then deref-moving `&cell.iter` and
+        //    reading disjoint `&cell.pred` afterwards MUST stay Live!
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(203),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![bool_ty],
+                    result: u32_ty,
+                },
+            );
+            let cond = b.param(bool_ty, OriginId(0));
+            let cell = b.cell(adapter_ty, false, OriginId(0));
+            b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), OriginId(0));
+            let hdr = b.block();
+            let exit = b.block();
+            b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(hdr)));
+            let it0 = b.op(
+                hdr,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(301),
+                        link_name: s_make_iter,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                iter_ty,
+                OriginId(0),
+            );
+            let pred0 = b.op(
+                hdr,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 7,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                OriginId(0),
+            );
+            let agg = b.op(
+                hdr,
+                OpKind::Aggregate {
+                    ty: adapter_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![it0, pred0],
+                },
+                adapter_ty,
+                OriginId(0),
+            );
+            b.effect(hdr, OpKind::CellStore { cell, v: agg }, OriginId(0));
+            let bv_next = b.op(
+                hdr,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: vec![Proj::Field {
+                        field: 0,
+                        ty: iter_ty,
+                    }],
+                    mutable: false,
+                },
+                ref_iter_ty,
+                OriginId(0),
+            );
+            b.effect(
+                hdr,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(304),
+                        link_name: s_next,
+                    },
+                    args: vec![bv_next],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                OriginId(0),
+            );
+            let bv_move = b.op(
+                hdr,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: vec![Proj::Field {
+                        field: 0,
+                        ty: iter_ty,
+                    }],
+                    mutable: false,
+                },
+                ref_iter_ty,
+                OriginId(0),
+            );
+            let moved = b.op(hdr, OpKind::Deref(bv_move), iter_ty, OriginId(0));
+            // Disjoint field `Field(1)` read after moving `Field(0)` must NOT force Snapshot.
+            let _bv_pred = b.op(
+                hdr,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: vec![Proj::Field {
+                        field: 1,
+                        ty: u32_ty,
+                    }],
+                    mutable: false,
+                },
+                ref_adapter_ty,
+                OriginId(0),
+            );
+            b.effect(
+                hdr,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(303),
+                        link_name: s_consume,
+                    },
+                    args: vec![moved],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                OriginId(0),
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: bool_ty,
+                    cases: vec![SwitchCase::bare(1, hdr)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+            let z = b.op(
+                exit,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                OriginId(0),
+            );
+            b.terminate(exit, RTerm::Return(Some(z)));
+            assert!(
+                !run_audit(&b.finish()),
+                "CellStore-killed loop + prior non-escaping iter_next + disjoint field read must stay Live"
+            );
+        }
+
+        // 4. Negative A (fail-closed): `Copy(it)` inside a loop where `it` is defined OUTSIDE the
+        //    loop MUST mark `iter_ty` copied (Snapshot)!
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(204),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![bool_ty],
+                    result: u32_ty,
+                },
+            );
+            let cond = b.param(bool_ty, OriginId(0));
+            let it = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(301),
+                        link_name: s_make_iter,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                iter_ty,
+                OriginId(0),
+            );
+            let hdr = b.block();
+            let exit = b.block();
+            b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(hdr)));
+            let c = b.op(hdr, OpKind::Copy(it), iter_ty, OriginId(0));
+            b.effect(
+                hdr,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(303),
+                        link_name: s_consume,
+                    },
+                    args: vec![c],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                OriginId(0),
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: bool_ty,
+                    cases: vec![SwitchCase::bare(1, hdr)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+            let z = b.op(
+                exit,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                OriginId(0),
+            );
+            b.terminate(exit, RTerm::Return(Some(z)));
+            assert!(
+                run_audit(&b.finish()),
+                "Copy(it) inside a loop from outer-defined `it` MUST force Snapshot"
+            );
+        }
+
+        // 5. Negative B (fail-closed): prior `BorrowView(Value(it))` used AFTER `Copy(it)` MUST
+        //    mark `iter_ty` copied (Snapshot)!
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(205),
+                Signature {
+                    abi: AbiSignature::default(),
+                    arguments: Vec::new(),
+                    result: u32_ty,
+                },
+            );
+            let it = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(301),
+                        link_name: s_make_iter,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                iter_ty,
+                OriginId(0),
+            );
+            let bv = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Value(it),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                ref_iter_ty,
+                OriginId(0),
+            );
+            let c = b.op(FuncBuilder::ENTRY, OpKind::Copy(it), iter_ty, OriginId(0));
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(303),
+                        link_name: s_consume,
+                    },
+                    args: vec![c],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                OriginId(0),
+            );
+            let hint = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(302),
+                        link_name: s_size_hint,
+                    },
+                    args: vec![bv],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                u32_ty,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(hint)));
+            assert!(
+                run_audit(&b.finish()),
+                "BorrowView used AFTER Copy(it) MUST force Snapshot"
+            );
+        }
+
+        // 6. Negative C (fail-closed): `Deref(param: &Iter)` from a caller-provided reference MUST
+        //    mark `iter_ty` copied (Snapshot)!
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(206),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ref_iter_ty],
+                    result: iter_ty,
+                },
+            );
+            let p_ref = b.param(ref_iter_ty, OriginId(0));
+            let cloned = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Deref(p_ref),
+                iter_ty,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(cloned)));
+            assert!(
+                run_audit(&b.finish()),
+                "Deref of a parameter &Iter MUST force Snapshot"
+            );
+        }
+
+        // 7. Positive (Wave 9C): `BorrowView(Cell(iter))` passed to an `RTerm::Invoke` call
+        //    (`size_hint(&iter) -> u32`, as emitted under `panic = unwind` in `HashMap::from_iter`
+        //    / `HashMap::extend`) before a unique-move `Deref(BorrowView(Cell(iter)))` in the
+        //    `normal` successor MUST keep `iter_ty` Live (`!copied_iter_types.contains`).
+        //    Fail-closed negatives: passing `bv` on `normal.args` / `unwind.args` OR calling a
+        //    borrow-returning `Invoke` MUST force Snapshot.
+        {
+            let run_invoke_case = |escape_on_edge: bool, return_ref: bool| -> bool {
+                let ret_ty = if return_ref { ref_iter_ty } else { u32_ty };
+                let mut b = FuncBuilder::new(
+                    mk_item(207),
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 0,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![],
+                        result: iter_ty,
+                    },
+                );
+                let cell = b.cell(iter_ty, false, OriginId(0));
+                let it0 = b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(301),
+                            link_name: s_make_iter,
+                        },
+                        args: vec![],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    iter_ty,
+                    OriginId(0),
+                );
+                b.effect(
+                    FuncBuilder::ENTRY,
+                    OpKind::CellStore { cell, v: it0 },
+                    OriginId(0),
+                );
+                let bv_hint = b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::BorrowView {
+                        root: Root::Cell(cell),
+                        path: vec![],
+                        mutable: false,
+                    },
+                    ref_iter_ty,
+                    OriginId(0),
+                );
+                let normal_bb = b.block();
+                let unwind_bb = b.block();
+                if escape_on_edge {
+                    let _ = b.block_param(normal_bb, ref_iter_ty, OriginId(0));
+                }
+                let normal_target = if escape_on_edge {
+                    BlockTarget::new(normal_bb, vec![bv_hint])
+                } else {
+                    BlockTarget::bare(normal_bb)
+                };
+                let _inv_res = b.invoke_op(
+                    FuncBuilder::ENTRY,
+                    crate::jir::repr::CallLikeThrowingOpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(302),
+                            link_name: s_size_hint,
+                        },
+                        args: vec![bv_hint],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    ret_ty,
+                    OriginId(0),
+                    normal_target,
+                    BlockTarget::bare(unwind_bb),
+                );
+                b.terminate(unwind_bb, RTerm::Unreachable);
+                let bv_move = b.op(
+                    normal_bb,
+                    OpKind::BorrowView {
+                        root: Root::Cell(cell),
+                        path: vec![],
+                        mutable: false,
+                    },
+                    ref_iter_ty,
+                    OriginId(0),
+                );
+                let moved = b.op(normal_bb, OpKind::Deref(bv_move), iter_ty, OriginId(0));
+                b.terminate(normal_bb, RTerm::Return(Some(moved)));
+                run_audit(&b.finish())
+            };
+
+            assert!(
+                !run_invoke_case(false, false),
+                "prior non-escaping RTerm::Invoke(size_hint) borrow before unique Cell Deref must keep iter Live"
+            );
+            assert!(
+                run_invoke_case(true, false),
+                "passing prior borrow on RTerm::Invoke normal edge MUST force Snapshot"
+            );
+            assert!(
+                run_invoke_case(false, true),
+                "prior RTerm::Invoke returning a reference MUST force Snapshot"
+            );
+        }
     }
 }

@@ -105,6 +105,40 @@ struct FastVecRcDropElem {
     elem_drop_glue: Option<crate::item::JsName>,
 }
 
+/// Inline direct `NativeRc` / `NativeWeak` element drop kind for `Vec::clear` / `Vec::truncate`
+/// / `Vec::insert` / `Vec::resize` loops.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum FastVecNativeRcDropKind {
+    /// Drop-free `NativeRc` (`Sized` drop-free, `Str`, or drop-free `Slice`).
+    RcDropFree { fat: bool },
+    /// Droppable `Sized` `NativeRc` with a live payload drop glue.
+    RcSizedDrop {
+        indirect: bool,
+        elem_drop_glue: crate::item::JsName,
+    },
+    /// `Dyn` `NativeRc` (`{ $p: cell, $m: vtable }`).
+    RcDyn,
+    /// `NativeWeak` (sized or fat; always unwind-free).
+    Weak { fat: bool },
+}
+
+/// Inline direct `NativeRc` / `NativeWeak` (or `NullNiche Option<...>`) element drop metadata.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FastVecNativeRcDropElem {
+    nullable: bool,
+    kind: FastVecNativeRcDropKind,
+}
+
+impl FastVecNativeRcDropElem {
+    #[inline]
+    const fn may_unwind(&self) -> bool {
+        matches!(
+            self.kind,
+            FastVecNativeRcDropKind::RcSizedDrop { .. } | FastVecNativeRcDropKind::RcDyn
+        )
+    }
+}
+
 /// Active non-noop drop action for one `Vec<T, Global>` element.
 enum VecElemDropAction {
     /// Live element drop glue function name from `WholeProgramPlans::drop_glue`.
@@ -117,6 +151,8 @@ enum VecElemDropAction {
     },
     /// Direct inline `$rc` decrement (and optional payload drop glue when `$rc === 0`).
     InlineRc(FastVecRcDropElem),
+    /// Direct inline `NativeRc` / `NativeWeak` drop (with `$v = undefined; $wc -= 1`).
+    InlineNativeRc(FastVecNativeRcDropElem),
 }
 
 /// Resolved drop behavior for elements of a `Vec<T, Global>` during `Vec::clear` / `Vec::truncate`
@@ -209,6 +245,31 @@ impl NativeVecInfo {
         })
     }
 
+    fn from_vec_ty_for_op(
+        cx: &JsCx<'_>,
+        vec_ty: TypeId,
+        op: &Op,
+        args: &[ValueId],
+    ) -> Option<Self> {
+        let mut info = Self::from_vec_ty(cx, vec_ty)?;
+        if matches!(info.storage, NativeVecStorage::Utf16Str)
+            && cx.is_typed_array_u16_vec_op(Some(op), args)
+        {
+            info.storage = NativeVecStorage::TypedArray(TypedArrayKind::U16);
+        }
+        Some(info)
+    }
+
+    fn from_vec_ty_for_args(cx: &JsCx<'_>, vec_ty: TypeId, args: &[ValueId]) -> Option<Self> {
+        let mut info = Self::from_vec_ty(cx, vec_ty)?;
+        if matches!(info.storage, NativeVecStorage::Utf16Str)
+            && cx.is_typed_array_u16_vec_op(None, args)
+        {
+            info.storage = NativeVecStorage::TypedArray(TypedArrayKind::U16);
+        }
+        Some(info)
+    }
+
     #[inline]
     const fn is_bare(&self) -> bool {
         matches!(self.storage, NativeVecStorage::JsArray { bare: true, .. })
@@ -275,7 +336,7 @@ impl JsCx<'_> {
         if self.soa_vec_layout(vec_ty).is_some() {
             return Ok(None);
         }
-        let Some(info) = NativeVecInfo::from_vec_ty(self, vec_ty) else {
+        let Some(info) = NativeVecInfo::from_vec_ty_for_args(self, vec_ty, args) else {
             return Ok(None);
         };
         let Some(elem_desc) = table.get(info.elem_ty) else {
@@ -364,6 +425,11 @@ impl JsCx<'_> {
         match info.storage {
             NativeVecStorage::Zst => unreachable!("filtered above"),
             NativeVecStorage::Utf16Str => {
+                let unit_str = self
+                    .try_cse_u16_from_char_code(None, *val_v, &val, false)
+                    .unwrap_or_else(|| {
+                        jsast::method_call(jsast::id("String"), "fromCharCode", vec![val])
+                    });
                 let grow_body = vec![
                     jsast::if_(
                         jsast::binary(
@@ -377,7 +443,7 @@ impl JsCx<'_> {
                         jsast::CompoundOp::Add,
                         jsast::AssignTarget::member(v.clone(), "buf"),
                         jsast::method_call(
-                            jsast::method_call(jsast::id("String"), "fromCharCode", vec![val]),
+                            unit_str,
                             "repeat",
                             vec![jsast::binary(jsast::BinOp::Sub, nl.clone(), ol.clone())],
                         ),
@@ -987,7 +1053,7 @@ impl JsCx<'_> {
                 pt
             }
         };
-        let Some(info) = NativeVecInfo::from_vec_ty(self, vec_ty) else {
+        let Some(info) = NativeVecInfo::from_vec_ty_for_op(self, vec_ty, op, args) else {
             return Ok(None);
         };
         if matches!(
@@ -1245,6 +1311,9 @@ impl JsCx<'_> {
         if let Some(rc_drop) = self.classify_fast_vec_rc_drop_elem(info) {
             return VecElemDrop::Active(VecElemDropAction::InlineRc(rc_drop));
         }
+        if let Some(native_rc_drop) = self.classify_fast_vec_native_rc_drop_elem(info) {
+            return VecElemDrop::Active(VecElemDropAction::InlineNativeRc(native_rc_drop));
+        }
         let glue = self.plans.drop_glue.get(&info.elem_ty).or_else(|| {
             (info.peeled_elem != info.elem_ty
                 && self.is_drop_preserving_transparent_wrapper(info.elem_ty, info.peeled_elem))
@@ -1468,6 +1537,222 @@ impl JsCx<'_> {
         stmts
     }
 
+    fn classify_fast_vec_native_rc_drop_elem(
+        &self,
+        info: &NativeVecInfo,
+    ) -> Option<FastVecNativeRcDropElem> {
+        if !self.heap().native_rc_enabled()
+            || !matches!(info.storage, NativeVecStorage::JsArray { .. })
+            || self.table.is_indirect(info.elem_ty)
+        {
+            return None;
+        }
+        if let Some(kind) = self.direct_native_rc_drop_kind(info.elem_ty) {
+            return Some(FastVecNativeRcDropElem {
+                nullable: false,
+                kind,
+            });
+        }
+        let payload_ty = self.null_niche_option_payload_ty(info.elem_ty)?;
+        let kind = self.direct_native_rc_drop_kind(payload_ty)?;
+        Some(FastVecNativeRcDropElem {
+            nullable: true,
+            kind,
+        })
+    }
+
+    fn direct_native_rc_drop_kind(&self, ty: TypeId) -> Option<FastVecNativeRcDropKind> {
+        use super::native_rc::{
+            classify_native_rc_pointee, is_rc_cell_committed, resolve_native_rc_drop_glue,
+            NativeRcDropGlue, NativeRcPointee,
+        };
+        if self.table.is_indirect(ty) {
+            return None;
+        }
+        if self.heap().is_native_weak_ty(self.table, ty) {
+            let pt = self.heap().native_rc_or_weak_pointee(self.table, ty)?;
+            let pointee =
+                classify_native_rc_pointee(self.table, self.interns, self.utf16_str_enabled(), pt)?;
+            return Some(FastVecNativeRcDropKind::Weak {
+                fat: pointee.is_fat(),
+            });
+        }
+        if !self.heap().is_native_rc_ty(self.table, ty)
+            || is_rc_cell_committed(self.table, self.plans, ty)
+        {
+            return None;
+        }
+        let pt = self.heap().native_rc_or_weak_pointee(self.table, ty)?;
+        let pointee =
+            classify_native_rc_pointee(self.table, self.interns, self.utf16_str_enabled(), pt)?;
+        match pointee {
+            NativeRcPointee::Str => Some(FastVecNativeRcDropKind::RcDropFree { fat: true }),
+            NativeRcPointee::Sized {
+                ty: p_ty, indirect, ..
+            } => match resolve_native_rc_drop_glue(self.table, self.plans, p_ty) {
+                NativeRcDropGlue::Noop => Some(FastVecNativeRcDropKind::RcDropFree { fat: false }),
+                NativeRcDropGlue::Call(glue) => Some(FastVecNativeRcDropKind::RcSizedDrop {
+                    indirect,
+                    elem_drop_glue: crate::item::JsName::new(glue),
+                }),
+                NativeRcDropGlue::Unavailable => None,
+            },
+            NativeRcPointee::Slice { elem_ty, .. } => {
+                match resolve_native_rc_drop_glue(self.table, self.plans, elem_ty) {
+                    NativeRcDropGlue::Noop => {
+                        Some(FastVecNativeRcDropKind::RcDropFree { fat: true })
+                    }
+                    NativeRcDropGlue::Call(_) | NativeRcDropGlue::Unavailable => None,
+                }
+            }
+            NativeRcPointee::Dyn => Some(FastVecNativeRcDropKind::RcDyn),
+        }
+    }
+
+    fn emit_inline_native_rc_drop_stmts(
+        &mut self,
+        rc: &FastVecNativeRcDropElem,
+        val_expr: Expr,
+    ) -> Vec<Stmt> {
+        use super::native_rc::{
+            emit_native_weak_drop_stmts, native_rc_cell_dec_strong, native_rc_cell_dec_weak,
+            VTABLE_DIRECT_FLAG,
+        };
+        let mut stmts = Vec::new();
+        let e_id = self.bind_temp_if_needed(val_expr, &mut stmts);
+        let release_cell = |c: &Expr| -> Vec<Stmt> {
+            vec![
+                jsast::assign_stmt(
+                    jsast::AssignTarget::member(c.clone(), "$v"),
+                    jsast::undefined(),
+                ),
+                jsast::expr_stmt(native_rc_cell_dec_weak(c.clone())),
+            ]
+        };
+        let mut inner = Vec::new();
+        match &rc.kind {
+            FastVecNativeRcDropKind::Weak { fat } => {
+                let c_id = if *fat {
+                    let (bc, cid) = self.temp(jsast::member(e_id.clone(), ptr::PTR));
+                    inner.push(bc);
+                    cid
+                } else {
+                    e_id.clone()
+                };
+                inner.extend(emit_native_weak_drop_stmts(c_id));
+            }
+            FastVecNativeRcDropKind::RcDropFree { fat } => {
+                let fat_cell = if *fat {
+                    let (bc, cid) = self.temp(jsast::member(e_id.clone(), ptr::PTR));
+                    inner.push(bc);
+                    Some(cid)
+                } else {
+                    None
+                };
+                let c_id = fat_cell.as_ref().unwrap_or(&e_id);
+                inner.push(jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        native_rc_cell_dec_strong(c_id.clone()),
+                        jsast::num(0),
+                    ),
+                    release_cell(c_id),
+                ));
+            }
+            FastVecNativeRcDropKind::RcSizedDrop {
+                indirect,
+                elem_drop_glue,
+            } => {
+                let arg = if *indirect {
+                    jsast::member(e_id.clone(), "$v")
+                } else {
+                    ptr::slot(e_id.clone(), jsast::string("$v"))
+                };
+                let drop_stmt =
+                    jsast::expr_stmt(jsast::call(jsast::id(elem_drop_glue.as_str()), vec![arg]));
+                let mut zero_body = Vec::new();
+                if self.plans.track_panic_unwind {
+                    let err_name = self.alloc_temp();
+                    let err_id = jsast::id(err_name.clone());
+                    let mut handler = release_cell(&e_id);
+                    handler.push(jsast::throw(err_id));
+                    zero_body.push(Stmt::TryCatch {
+                        body: vec![drop_stmt],
+                        binding: err_name,
+                        handler,
+                    });
+                    zero_body.extend(release_cell(&e_id));
+                } else {
+                    zero_body.push(drop_stmt);
+                    zero_body.extend(release_cell(&e_id));
+                }
+                inner.push(jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        native_rc_cell_dec_strong(e_id.clone()),
+                        jsast::num(0),
+                    ),
+                    zero_body,
+                ));
+            }
+            FastVecNativeRcDropKind::RcDyn => {
+                let (bc, c_id) = self.temp(jsast::member(e_id.clone(), ptr::PTR));
+                inner.push(bc);
+                let (bm, m_id) = self.temp(jsast::member(e_id.clone(), ptr::META));
+                let (bd, d_id) = self.temp(jsast::index(
+                    m_id.clone(),
+                    jsast::num(super::VTABLE_DROP_SLOT),
+                ));
+                let receiver = jsast::cond(
+                    jsast::member(m_id, VTABLE_DIRECT_FLAG),
+                    ptr::slot(c_id.clone(), jsast::string("$v")),
+                    jsast::member(c_id.clone(), "$v"),
+                );
+                let call_drop = vec![
+                    bm,
+                    bd,
+                    jsast::if_(
+                        jsast::binary(jsast::BinOp::StrictNe, d_id.clone(), jsast::null()),
+                        vec![jsast::expr_stmt(jsast::call(d_id, vec![receiver]))],
+                    ),
+                ];
+                let mut zero_body = Vec::new();
+                if self.plans.track_panic_unwind {
+                    let err_name = self.alloc_temp();
+                    let err_id = jsast::id(err_name.clone());
+                    let mut handler = release_cell(&c_id);
+                    handler.push(jsast::throw(err_id));
+                    zero_body.push(Stmt::TryCatch {
+                        body: call_drop,
+                        binding: err_name,
+                        handler,
+                    });
+                    zero_body.extend(release_cell(&c_id));
+                } else {
+                    zero_body.extend(call_drop);
+                    zero_body.extend(release_cell(&c_id));
+                }
+                inner.push(jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        native_rc_cell_dec_strong(c_id),
+                        jsast::num(0),
+                    ),
+                    zero_body,
+                ));
+            }
+        }
+        if rc.nullable {
+            stmts.push(jsast::if_(
+                jsast::binary(jsast::BinOp::StrictNe, e_id, jsast::null()),
+                inner,
+            ));
+        } else {
+            stmts.extend(inner);
+        }
+        stmts
+    }
+
     /// Emits a `Vec::clear` / `Vec::truncate` drop loop over `[start_idx, old_len)` that sets
     /// `v.len = start_idx` BEFORE dropping elements, runs element drops in forward Rust order,
     /// clears/shrinks backing storage, and preserves Rust's exact `SliceDropGuard` unwind &
@@ -1491,6 +1776,7 @@ impl JsCx<'_> {
         let elem_may_unwind = match action {
             VecElemDropAction::Call(_) | VecElemDropAction::CallNullable { .. } => true,
             VecElemDropAction::InlineRc(rc) => rc.elem_drop_glue.is_some(),
+            VecElemDropAction::InlineNativeRc(rc) => rc.may_unwind(),
         };
 
         let mut body = Vec::new();
@@ -1576,6 +1862,12 @@ impl JsCx<'_> {
                 VecElemDropAction::InlineRc(rc) => {
                     let b = buf_opt.as_ref().expect("InlineRc requires JsArray buffer");
                     cx.emit_inline_rc_drop_stmts(rc, jsast::index(b.clone(), idx_expr))
+                }
+                VecElemDropAction::InlineNativeRc(rc) => {
+                    let b = buf_opt
+                        .as_ref()
+                        .expect("InlineNativeRc requires JsArray buffer");
+                    cx.emit_inline_native_rc_drop_stmts(rc, jsast::index(b.clone(), idx_expr))
                 }
             }
         };
@@ -2400,6 +2692,10 @@ impl JsCx<'_> {
                 self.emit_inline_rc_drop_stmts(rc, val.clone()),
                 rc.elem_drop_glue.is_some(),
             ),
+            VecElemDropAction::InlineNativeRc(rc) => (
+                self.emit_inline_native_rc_drop_stmts(rc, val.clone()),
+                rc.may_unwind(),
+            ),
         }
     }
 
@@ -2751,14 +3047,7 @@ impl JsCx<'_> {
         let [v_v, at_v] = args else {
             return Ok(None);
         };
-        let Some(empty_vec) = value::empty_native_vec_expr_for_heap(
-            self.table,
-            self.interns,
-            info.vec_ty,
-            self.heap(),
-        ) else {
-            return Ok(None);
-        };
+        let empty_vec = self.empty_native_vec_expr_for_info(info);
         let mut setup = Vec::new();
         let v_expr = self.expr_of(*v_v)?;
         let v = self.bind_temp_if_needed(v_expr, &mut setup);
@@ -2918,6 +3207,50 @@ impl JsCx<'_> {
             FastVecCloneElem::RcInnerDirect(meta) => {
                 self.emit_uncommitted_rc_inner_inc(meta, elem_id, None)
             }
+            FastVecCloneElem::NativeRcDirect { fat, nullable } => {
+                let target = if *fat {
+                    jsast::member(elem_id.clone(), ptr::PTR)
+                } else {
+                    elem_id.clone()
+                };
+                let inc = jsast::expr_stmt(super::native_rc::native_rc_cell_inc_strong(target));
+                if *nullable {
+                    vec![jsast::if_(
+                        jsast::binary(jsast::BinOp::StrictNe, elem_id, jsast::null()),
+                        vec![inc],
+                    )]
+                } else {
+                    vec![inc]
+                }
+            }
+            FastVecCloneElem::NativeWeakDirect { fat, nullable } => {
+                let mut inner = Vec::new();
+                let c_id = if *fat {
+                    let (bc, cid) = self.temp(jsast::member(elem_id.clone(), ptr::PTR));
+                    inner.push(bc);
+                    cid
+                } else {
+                    elem_id.clone()
+                };
+                inner.push(jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::Gt,
+                        jsast::member(c_id.clone(), "$wc"),
+                        jsast::num(0),
+                    ),
+                    vec![jsast::expr_stmt(super::native_rc::native_rc_cell_inc_weak(
+                        c_id,
+                    ))],
+                ));
+                if *nullable {
+                    vec![jsast::if_(
+                        jsast::binary(jsast::BinOp::StrictNe, elem_id, jsast::null()),
+                        inner,
+                    )]
+                } else {
+                    inner
+                }
+            }
         }
     }
 
@@ -2950,6 +3283,56 @@ impl JsCx<'_> {
             )],
             FastVecCloneElem::RcInnerDirect(meta) => {
                 self.emit_uncommitted_rc_inner_inc(meta, elem_id, Some(delta))
+            }
+            FastVecCloneElem::NativeRcDirect { fat, nullable } => {
+                let target = if *fat {
+                    jsast::member(elem_id.clone(), ptr::PTR)
+                } else {
+                    elem_id.clone()
+                };
+                let inc = jsast::expr_stmt(jsast::compound_assign(
+                    jsast::CompoundOp::Add,
+                    jsast::AssignTarget::member(target, "$rc"),
+                    delta,
+                ));
+                if *nullable {
+                    vec![jsast::if_(
+                        jsast::binary(jsast::BinOp::StrictNe, elem_id, jsast::null()),
+                        vec![inc],
+                    )]
+                } else {
+                    vec![inc]
+                }
+            }
+            FastVecCloneElem::NativeWeakDirect { fat, nullable } => {
+                let mut inner = Vec::new();
+                let c_id = if *fat {
+                    let (bc, cid) = self.temp(jsast::member(elem_id.clone(), ptr::PTR));
+                    inner.push(bc);
+                    cid
+                } else {
+                    elem_id.clone()
+                };
+                inner.push(jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::Gt,
+                        jsast::member(c_id.clone(), "$wc"),
+                        jsast::num(0),
+                    ),
+                    vec![jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Add,
+                        jsast::AssignTarget::member(c_id, "$wc"),
+                        delta,
+                    ))],
+                ));
+                if *nullable {
+                    vec![jsast::if_(
+                        jsast::binary(jsast::BinOp::StrictNe, elem_id, jsast::null()),
+                        inner,
+                    )]
+                } else {
+                    inner
+                }
             }
         }
     }
@@ -3592,14 +3975,7 @@ impl JsCx<'_> {
         let Some(elem_kind) = self.classify_fast_vec_clone_elem(info) else {
             return Ok(None);
         };
-        let Some(empty_vec) = value::empty_native_vec_expr_for_heap(
-            self.table,
-            self.interns,
-            info.vec_ty,
-            self.heap(),
-        ) else {
-            return Ok(None);
-        };
+        let empty_vec = self.empty_native_vec_expr_for_info(info);
         let mut setup = Vec::new();
         let v_expr = self.expr_of(*v_v)?;
         if info.is_bare() && matches!(elem_kind, FastVecCloneElem::SliceOnly) {
@@ -3663,7 +4039,9 @@ impl JsCx<'_> {
             }
             FastVecCloneElem::RcCountedDirect
             | FastVecCloneElem::OptionRcCountedDirect
-            | FastVecCloneElem::RcInnerDirect(_) => {
+            | FastVecCloneElem::RcInnerDirect(_)
+            | FastVecCloneElem::NativeRcDirect { .. }
+            | FastVecCloneElem::NativeWeakDirect { .. } => {
                 let packed = match info.storage {
                     NativeVecStorage::JsArray { packed, .. } => packed,
                     NativeVecStorage::Zst
@@ -3739,29 +4117,81 @@ impl JsCx<'_> {
         }
     }
 
+    /// Peels transparent single-non-ZST-field wrapper structs (`struct Node(Rc<NodeData>)`) ONLY
+    /// along links proven by `plan::native_types` to have a pure fieldwise `Clone::clone` with
+    /// zero side effects (`MapInlineOp::PureTransparentClone`). Fails closed (stops peeling) for
+    /// any wrapper without a verified proof or crossing a transparent union.
+    fn peel_pure_transparent_clone_ty(&self, mut ty: TypeId) -> TypeId {
+        let Some(inline_ops) = self.plans.repr.map_inline_ops else {
+            return ty;
+        };
+        for _ in 0..8 {
+            let Some(desc) = self.table.get(ty) else {
+                break;
+            };
+            if desc.js.is_indirect || desc.js.crosses_transparent_union {
+                break;
+            }
+            let Some(trans) = desc.js.transparent else {
+                break;
+            };
+            if trans.ty == ty {
+                break;
+            }
+            let proven = inline_ops.values().any(|op| {
+                matches!(
+                    *op,
+                    crate::lower::semantic_ops::map::MapInlineOp::PureTransparentClone {
+                        outer_ty,
+                        inner_ty,
+                    } if outer_ty == ty && inner_ty == trans.ty
+                )
+            });
+            if !proven {
+                break;
+            }
+            ty = trans.ty;
+        }
+        ty
+    }
+
     fn classify_fast_vec_clone_elem(&self, info: &NativeVecInfo) -> Option<FastVecCloneElem> {
+        if let Some(kind) = self.classify_fast_vec_clone_ty(info.storage, info.elem_ty) {
+            return Some(kind);
+        }
+        let peeled = self.peel_pure_transparent_clone_ty(info.elem_ty);
+        if peeled != info.elem_ty {
+            return self.classify_fast_vec_clone_ty(info.storage, peeled);
+        }
+        None
+    }
+
+    fn classify_fast_vec_clone_ty(
+        &self,
+        storage: NativeVecStorage,
+        elem_ty: TypeId,
+    ) -> Option<FastVecCloneElem> {
         if crate::analysis::heap::is_trivial_copy_primitive_vec_elem(
             self.table,
             self.interns,
-            info.elem_ty,
+            elem_ty,
         ) {
             return Some(FastVecCloneElem::SliceOnly);
         }
-        if !matches!(
-            info.storage,
-            NativeVecStorage::JsArray { tracked: false, .. }
-        ) || self.table.is_indirect(info.elem_ty)
+        if !matches!(storage, NativeVecStorage::JsArray { tracked: false, .. })
+            || self.table.is_indirect(elem_ty)
         {
             return None;
         }
-        match self.direct_committed_rc_clone_kind(info.elem_ty) {
+        match self.direct_committed_rc_clone_kind(elem_ty) {
             DirectRcCommitStatus::Committed(kind) => return Some(kind),
             DirectRcCommitStatus::Incompatible => return None,
             DirectRcCommitStatus::Uncommitted => {}
         }
-        // Check `core::option::Option<R>` with `NullNiche` representation without peeling user
-        // transparent newtypes (a user wrapper may carry a custom `impl Clone`).
-        if let Some(payload_ty) = self.null_niche_option_payload_ty(info.elem_ty) {
+        // Check `core::option::Option<R>` with `NullNiche` representation; only peel user
+        // transparent newtypes inside `Option` along verified `PureTransparentClone` proofs.
+        if let Some(raw_payload_ty) = self.null_niche_option_payload_ty(elem_ty) {
+            let payload_ty = self.peel_pure_transparent_clone_ty(raw_payload_ty);
             match self.direct_committed_rc_clone_kind(payload_ty) {
                 DirectRcCommitStatus::Committed(FastVecCloneElem::SliceOnly) => {
                     return Some(FastVecCloneElem::SliceOnly);
@@ -3775,10 +4205,55 @@ impl JsCx<'_> {
                 DirectRcCommitStatus::Uncommitted => {}
             }
         }
+        // Direct `NativeRc` / `NativeWeak` (and `NullNiche Option<...>`): increment `$rc` / `$wc`
+        // inline without falling into `RcInnerDirect`'s `RcInner` slot increment.
+        if self.heap().native_rc_enabled() {
+            if let Some(kind) = self.classify_direct_native_rc_clone(elem_ty, false) {
+                return Some(kind);
+            }
+            if let Some(raw_payload_ty) = self.null_niche_option_payload_ty(elem_ty) {
+                let payload_ty = self.peel_pure_transparent_clone_ty(raw_payload_ty);
+                if let Some(kind) = self.classify_direct_native_rc_clone(payload_ty, true) {
+                    return Some(kind);
+                }
+            }
+        }
         // Uncommitted direct `Rc<T, Global>` / `Arc<T, Global>` (or `NullNiche Option<...>`):
         // e.g. `Weak<T>` declined `rc_cell`, `native-repr=off`, or incremental ThinLTO.
-        self.direct_global_rc_elem_meta(info.elem_ty)
+        self.direct_global_rc_elem_meta(elem_ty)
             .map(FastVecCloneElem::RcInnerDirect)
+    }
+
+    fn classify_direct_native_rc_clone(
+        &self,
+        ty: TypeId,
+        nullable: bool,
+    ) -> Option<FastVecCloneElem> {
+        use super::native_rc::{classify_native_rc_pointee, is_rc_cell_committed};
+        if self.table.is_indirect(ty) {
+            return None;
+        }
+        if self.heap().is_native_weak_ty(self.table, ty) {
+            let pt = self.heap().native_rc_or_weak_pointee(self.table, ty)?;
+            let pointee =
+                classify_native_rc_pointee(self.table, self.interns, self.utf16_str_enabled(), pt)?;
+            return Some(FastVecCloneElem::NativeWeakDirect {
+                fat: pointee.is_fat(),
+                nullable,
+            });
+        }
+        if self.heap().is_native_rc_ty(self.table, ty)
+            && !is_rc_cell_committed(self.table, self.plans, ty)
+        {
+            let pt = self.heap().native_rc_or_weak_pointee(self.table, ty)?;
+            let pointee =
+                classify_native_rc_pointee(self.table, self.interns, self.utf16_str_enabled(), pt)?;
+            return Some(FastVecCloneElem::NativeRcDirect {
+                fat: pointee.is_fat(),
+                nullable,
+            });
+        }
+        None
     }
 
     /// Walks `RcInner<T>` / `ArcInner<T>`'s offset-0 `strong` field through single-non-ZST-field
@@ -3859,6 +4334,9 @@ impl JsCx<'_> {
             RepresentationCandidate::Rc | RepresentationCandidate::Arc => (elem_ty, false),
             _ => (self.null_niche_option_payload_ty(elem_ty)?, true),
         };
+        if self.heap().is_native_rc_ty(table, rc_ty) {
+            return None;
+        }
         let rc_desc = table.get(rc_ty)?;
         let is_arc = match rc_desc.candidate() {
             RepresentationCandidate::Rc => false,
@@ -3991,14 +4469,7 @@ impl JsCx<'_> {
                 if self.table.peeled(*s_elem) == self.table.peeled(info.elem_ty) => {}
             _ => return Ok(None),
         }
-        let Some(empty_vec) = value::empty_native_vec_expr_for_heap(
-            self.table,
-            self.interns,
-            info.vec_ty,
-            self.heap(),
-        ) else {
-            return Ok(None);
-        };
+        let empty_vec = self.empty_native_vec_expr_for_info(info);
         let mut setup = Vec::new();
         let Some((sb_raw, so_raw, sl_raw, is_bstr_view)) =
             self.unpack_vec_slice_arg(*slice_v, info.elem_ty, &mut setup)?
@@ -4181,6 +4652,426 @@ impl JsCx<'_> {
         Ok(Some(Lowered::Value(setup, res_id)))
     }
 
+    fn is_typed_array_u16_vec_op(&self, op: Option<&Op>, args: &[ValueId]) -> bool {
+        if self.utf16_chains.typed_array_u16_values.is_empty() {
+            return false;
+        }
+        op.and_then(|o| o.result)
+            .is_some_and(|r| self.utf16_chains.typed_array_u16_values.contains(&r))
+            || args
+                .first()
+                .is_some_and(|a| self.utf16_chains.typed_array_u16_values.contains(a))
+    }
+
+    fn ensure_temp_declared(&mut self, name: &str) {
+        if !self.state.temps.iter().any(|t| t == name) {
+            self.state.temps.push(name.to_owned());
+        }
+    }
+
+    /// Peels `Copy`/`Move`/`Cast::Subtype` on a `[u16; 1]` array argument to recover the single
+    /// `u16` SSA element when constructed by `Aggregate([v])` or `Repeat { v, .. }`.
+    fn single_u16_array_elem(&self, mut arr_v: ValueId) -> Option<ValueId> {
+        for _ in 0..8 {
+            let def = self.def_of(arr_v)?;
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: mires_object::jir::semantic::CastKind::Subtype,
+                    v: src,
+                    ..
+                } => arr_v = *src,
+                OpKind::Aggregate {
+                    variant: 0, fields, ..
+                } if fields.len() == 1 => return Some(fields[0]),
+                OpKind::Repeat { v, .. } => return Some(*v),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Canonicalizes a `u16` SSA value for dominating `String.fromCharCode` CSE, rejecting
+    /// constants and inlined `CellLoad`s (whose mutable cells could be overwritten between uses).
+    fn canonical_u16_cse_root(&self, mut v: ValueId) -> Option<ValueId> {
+        for _ in 0..8 {
+            let Some(def) = self.def_of(v) else {
+                break;
+            };
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: mires_object::jir::semantic::CastKind::Subtype,
+                    v: src,
+                    ..
+                } => v = *src,
+                OpKind::Const(_) => return None,
+                OpKind::CellLoad(_) if self.is_inline(v) => return None,
+                _ => break,
+            }
+        }
+        Some(v)
+    }
+
+    /// Extracts `(canonical_u16_root, is_unconditional_producer)` if `cand` is a `Utf16Str` op
+    /// that computes `String.fromCharCode(u16)`.
+    fn u16_from_char_code_site(&self, cand: &Op) -> Option<(ValueId, bool)> {
+        let OpKind::Call {
+            semantic: mires_object::jir::semantic::CallSemantic::Standard(std_op),
+            args,
+            ..
+        } = &cand.kind
+        else {
+            return None;
+        };
+        match *std_op {
+            StandardOperation::NativeVecPush => {
+                let [vec_ref, val_v] = args.as_slice() else {
+                    return None;
+                };
+                if self.utf16_chains.typed_array_u16_values.contains(vec_ref) {
+                    return None;
+                }
+                let vec_ty = value::pointee_of(self.table, self.ty_of(*vec_ref).ok()?)?;
+                if !crate::analysis::utf16_str::is_u16_vec_ty(self.table, vec_ty) {
+                    return None;
+                }
+                Some((self.canonical_u16_cse_root(*val_v)?, true))
+            }
+            StandardOperation::NativeVecFromArray => {
+                let [arr_v] = args.as_slice() else {
+                    return None;
+                };
+                if cand
+                    .result
+                    .is_some_and(|r| self.utf16_chains.typed_array_u16_values.contains(&r))
+                {
+                    return None;
+                }
+                let arr_ty = self.ty_of(*arr_v).ok()?;
+                let Some(TypeKind::Array { element, length: 1 }) =
+                    self.table.get(self.table.peeled(arr_ty)).map(|d| &d.kind)
+                else {
+                    return None;
+                };
+                if !crate::analysis::utf16_str::is_u16_ty(self.table, *element) {
+                    return None;
+                }
+                let u16_v = self.single_u16_array_elem(*arr_v)?;
+                Some((self.canonical_u16_cse_root(u16_v)?, true))
+            }
+            StandardOperation::VecResize => {
+                let [vec_ref, _, val_v] = args.as_slice() else {
+                    return None;
+                };
+                if self.utf16_chains.typed_array_u16_values.contains(vec_ref) {
+                    return None;
+                }
+                let vec_ty = value::pointee_of(self.table, self.ty_of(*vec_ref).ok()?)?;
+                if !crate::analysis::utf16_str::is_u16_vec_ty(self.table, vec_ty) {
+                    return None;
+                }
+                // `VecResize` only evaluates `String.fromCharCode` inside `if (nl > ol)`.
+                Some((self.canonical_u16_cse_root(*val_v)?, false))
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves `(block, op_index)` for `op` (handling inlined ops whose `cur_op_loc` points at
+    /// their consumer or `None` at a terminator).
+    fn locate_op_for_cse(&self, op: Option<&Op>) -> Option<(mires_jir_ssa::repr::RBlockId, u32)> {
+        if let Some(res) = op.and_then(|o| o.result) {
+            if let Some((bb, oi)) = self.state.cur_op_loc {
+                if self.func.blocks[bb]
+                    .all_ops()
+                    .nth(oi as usize)
+                    .is_some_and(|cand| cand.result == Some(res))
+                {
+                    return Some((bb, oi));
+                }
+            }
+            for (bb, block) in self.func.blocks.iter_enumerated() {
+                for (oi, cand) in block.all_ops().enumerate() {
+                    if cand.result == Some(res) {
+                        return Some((bb, oi as u32));
+                    }
+                }
+            }
+            return None;
+        }
+        self.state.cur_op_loc
+    }
+
+    /// Effective execution `(oi, is_invoke)` within `bb` for an op that is guaranteed to execute
+    /// unconditionally when `bb` runs (walking single-use inlined chains through eager ops).
+    fn unconditional_exec_loc_in_block(
+        &self,
+        bb: mires_jir_ssa::repr::RBlockId,
+        oi: u32,
+    ) -> Option<(u32, bool)> {
+        let block = &self.func.blocks[bb];
+        let mut cur_oi = oi as usize;
+        let op = block.all_ops().nth(cur_oi)?;
+        let Some(mut cur_val) = op.result else {
+            return Some((oi, block.is_invoke_op(cur_oi)));
+        };
+        if !self.is_inline(cur_val) {
+            return Some((oi, block.is_invoke_op(cur_oi)));
+        }
+        for _ in 0..16 {
+            let mut op_consumer: Option<(usize, &Op)> = None;
+            let mut op_use_count = 0usize;
+            for (ci, cand) in block.all_ops().enumerate() {
+                let mut hits = 0usize;
+                cand.kind.for_each_use(|u| {
+                    if u == cur_val {
+                        hits += 1;
+                    }
+                });
+                if hits > 0 {
+                    op_use_count += hits;
+                    op_consumer = Some((ci, cand));
+                }
+            }
+            let mut term_use_count = 0usize;
+            block.term.for_each_use(|u| {
+                if u == cur_val {
+                    term_use_count += 1;
+                }
+            });
+            if op_use_count + term_use_count != 1 {
+                return None;
+            }
+            if term_use_count == 1 {
+                let term_eager = match &block.term {
+                    mires_jir_ssa::repr::RTerm::Return(Some(v))
+                    | mires_jir_ssa::repr::RTerm::Throw(Some(v))
+                    | mires_jir_ssa::repr::RTerm::Switch { scrut: v, .. } => *v == cur_val,
+                    mires_jir_ssa::repr::RTerm::Goto(t) => t.args.contains(&cur_val),
+                    _ => false,
+                };
+                return term_eager.then_some((block.all_ops().count() as u32, false));
+            }
+            let (ci, cand) = op_consumer?;
+            if ci <= cur_oi {
+                return None;
+            }
+            let eager = matches!(
+                &cand.kind,
+                OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Cast { .. }
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::CellStore { .. }
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::Call {
+                        semantic: mires_object::jir::semantic::CallSemantic::Ordinary
+                            | mires_object::jir::semantic::CallSemantic::Standard(_),
+                        ..
+                    }
+            );
+            if !eager {
+                return None;
+            }
+            cur_oi = ci;
+            match cand.result {
+                Some(next_v) if self.is_inline(next_v) => cur_val = next_v,
+                _ => return Some((ci as u32, block.is_invoke_op(ci))),
+            }
+        }
+        None
+    }
+
+    fn u16_cse_temp_name(&self, canon: ValueId) -> String {
+        let mut name = format!("$fc{}", canon.0);
+        while self.plan.names.values().any(|n| n == &name)
+            || self.plan.cell_names.values().any(|n| n == &name)
+        {
+            name.push('_');
+        }
+        name
+    }
+
+    /// Common-subexpression elimination for repeated `String.fromCharCode(u16)` on the same
+    /// canonical `u16` SSA value across a basic block or dominating CFG path in optimized
+    /// `Utf16Str` mode. Returns either `$fcN` (dominated reuse) or `($fcN = String.fromCharCode(v))`
+    /// (first dominating producer), requiring zero prelude statements so it works cleanly for both
+    /// inlined and non-inlined calls.
+    fn try_cse_u16_from_char_code(
+        &mut self,
+        op: Option<&Op>,
+        val_v: ValueId,
+        val_expr: &Expr,
+        can_produce: bool,
+    ) -> Option<Expr> {
+        if !self.opts.is_optimized() || !self.utf16_str_enabled() {
+            return None;
+        }
+        if super::super::ast_util::expr_has_side_effect(val_expr) {
+            return None;
+        }
+        let canon = self.canonical_u16_cse_root(val_v)?;
+        let (cur_bb, cur_oi) = self.locate_op_for_cse(op)?;
+        let (cur_eff_oi, cur_is_invoke) = self.unconditional_exec_loc_in_block(cur_bb, cur_oi)?;
+        let cfg = crate::opt::cfg::Cfg::of(self.func);
+        let dominates_site = |prod_bb: mires_jir_ssa::repr::RBlockId,
+                              prod_eff_oi: u32,
+                              prod_is_invoke: bool,
+                              use_bb: mires_jir_ssa::repr::RBlockId,
+                              use_eff_oi: u32|
+         -> bool {
+            if prod_bb == use_bb {
+                return prod_eff_oi < use_eff_oi;
+            }
+            if !prod_is_invoke {
+                return cfg.doms.dominates(prod_bb, use_bb);
+            }
+            matches!(
+                &self.func.blocks[prod_bb].term,
+                mires_jir_ssa::repr::RTerm::Invoke { normal, unwind, .. }
+                    if normal.block != unwind.block && cfg.doms.dominates(normal.block, use_bb)
+            )
+        };
+
+        let temp_name = self.u16_cse_temp_name(canon);
+
+        // 1. Check whether any strictly dominating unconditional producer already computed `$fcN`.
+        let mut walk_bb = Some(cur_bb);
+        while let Some(bb) = walk_bb {
+            for (oi_usize, cand) in self.func.blocks[bb].all_ops().enumerate() {
+                let oi = oi_usize as u32;
+                let Some((cand_canon, is_prod)) = self.u16_from_char_code_site(cand) else {
+                    continue;
+                };
+                if !is_prod || cand_canon != canon {
+                    continue;
+                }
+                let Some((prod_eff_oi, prod_is_invoke)) =
+                    self.unconditional_exec_loc_in_block(bb, oi)
+                else {
+                    continue;
+                };
+                if dominates_site(bb, prod_eff_oi, prod_is_invoke, cur_bb, cur_eff_oi) {
+                    self.ensure_temp_declared(&temp_name);
+                    return Some(jsast::id(temp_name));
+                }
+            }
+            walk_bb = cfg.doms.idom[bb];
+        }
+
+        // 2. Otherwise, if THIS op is an unconditional producer and dominates at least one later
+        //    `String.fromCharCode(canon)` consumer, assign `$fcN` inline.
+        if !can_produce {
+            return None;
+        }
+        let mut has_later_dominated_use = false;
+        'scan: for (bb_id, block) in self.func.blocks.iter_enumerated() {
+            if bb_id != cur_bb && !cfg.doms.dominates(cur_bb, bb_id) {
+                continue;
+            }
+            for (oi_usize, cand) in block.all_ops().enumerate() {
+                let oi = oi_usize as u32;
+                let Some((cand_canon, _)) = self.u16_from_char_code_site(cand) else {
+                    continue;
+                };
+                if cand_canon != canon {
+                    continue;
+                }
+                let Some((use_eff_oi, _)) = self.unconditional_exec_loc_in_block(bb_id, oi) else {
+                    continue;
+                };
+                if dominates_site(cur_bb, cur_eff_oi, cur_is_invoke, bb_id, use_eff_oi) {
+                    has_later_dominated_use = true;
+                    break 'scan;
+                }
+            }
+        }
+        if !has_later_dominated_use {
+            return None;
+        }
+        self.ensure_temp_declared(&temp_name);
+        let call = jsast::method_call(jsast::id("String"), "fromCharCode", vec![val_expr.clone()]);
+        Some(jsast::assign(jsast::AssignTarget::ident(temp_name), call))
+    }
+
+    fn is_copy_of_array_val(&self, mut v: ValueId) -> bool {
+        for _ in 0..8 {
+            let Some(def) = self.def_of(v) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::Copy(_) => return true,
+                OpKind::Move(src) => v = *src,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Returns the shared frozen empty-array sentinel `__rt._nv_ea(align)`, hoisting it to a
+    /// module-level `const $nv_ea_{align}` binding in linked optimized builds.
+    fn nv_ea_expr(&mut self, align: u64) -> Expr {
+        let expr = call_rt(ShimHelper::NvEa, vec![jsast::num(align as f64)]);
+        if !self.plans.items.is_empty() && self.opts.is_optimized() {
+            let name = format!("$nv_ea_{align}");
+            self.state
+                .hoisted_consts
+                .entry(crate::item::JsName::from(name.as_str()))
+                .or_insert(expr);
+            jsast::id(name)
+        } else {
+            expr
+        }
+    }
+
+    /// Empty native `Vec<T, Global>` literal honoring `info.storage` (including per-vec
+    /// `TypedArray(U16)` overrides under `Utf16StrPlan` and hoisted `$nv_ea_{align}` sentinels).
+    fn empty_native_vec_expr_for_info(&mut self, info: &NativeVecInfo) -> Expr {
+        match info.storage {
+            NativeVecStorage::Zst => {
+                jsast::object_of(vec![("buf", jsast::undefined()), ("len", jsast::num(0))])
+            }
+            NativeVecStorage::Utf16Str => {
+                jsast::object_of(vec![("buf", jsast::string("")), ("len", jsast::num(0))])
+            }
+            NativeVecStorage::TypedArray(kind) => jsast::object_of(vec![
+                (
+                    "buf",
+                    call_rt(
+                        ShimHelper::NvEt,
+                        vec![jsast::num(f64::from(kind.raw_tag()))],
+                    ),
+                ),
+                ("len", jsast::num(0)),
+            ]),
+            NativeVecStorage::JsArray {
+                packed: true,
+                bare: true,
+                ..
+            } => jsast::array(Vec::new()),
+            NativeVecStorage::JsArray {
+                packed: true,
+                bare: false,
+                ..
+            } => jsast::object_of(vec![
+                ("buf", jsast::array(Vec::new())),
+                ("len", jsast::num(0)),
+            ]),
+            NativeVecStorage::JsArray { packed: false, .. } => {
+                let buf = self.nv_ea_expr(info.align);
+                jsast::object_of(vec![("buf", buf), ("len", jsast::num(0))])
+            }
+        }
+    }
+
     /// Lowers universal flat `Vec<T, Global>` hooks (`StandardOperation::is_native_vec`) directly
     /// at call sites when `self.heap().native_vec_enabled` holds.
     pub(in super::super) fn lower_native_vec_call(
@@ -4192,7 +5083,7 @@ impl JsCx<'_> {
         let Some(vec_ty) = resolve_vec_call_target(self, op, operation, args)? else {
             return Ok(None);
         };
-        let Some(info) = NativeVecInfo::from_vec_ty(self, vec_ty) else {
+        let Some(info) = NativeVecInfo::from_vec_ty_for_op(self, vec_ty, op, args) else {
             return Ok(None);
         };
         match operation {
@@ -4201,14 +5092,14 @@ impl JsCx<'_> {
             | StandardOperation::NativeVecFromElemZeroed
             | StandardOperation::NativeVecFromArray
             | StandardOperation::NativeVecFromRawParts => {
-                self.lower_native_vec_construct(&info, operation, args)
+                self.lower_native_vec_construct(op, &info, operation, args)
             }
             StandardOperation::NativeVecCapacity
             | StandardOperation::NativeVecAsPtr
             | StandardOperation::NativeVecAsMutPtr
             | StandardOperation::NativeVecAsSlice
             | StandardOperation::NativeVecAsMutSlice => {
-                self.lower_native_vec_slice_access(&info, operation, args)
+                self.lower_native_vec_slice_access(op, &info, operation, args)
             }
             StandardOperation::NativeVecReserve
             | StandardOperation::NativeVecReserveExact
@@ -4232,20 +5123,14 @@ impl JsCx<'_> {
 
     fn lower_native_vec_construct(
         &mut self,
+        op: &Op,
         info: &NativeVecInfo,
         operation: StandardOperation,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
         match operation {
             StandardOperation::NativeVecNew => {
-                let Some(empty) = value::empty_native_vec_expr_for_heap(
-                    self.table,
-                    self.interns,
-                    info.vec_ty,
-                    self.heap(),
-                ) else {
-                    return Ok(None);
-                };
+                let empty = self.empty_native_vec_expr_for_info(info);
                 Ok(Some(Lowered::value(empty)))
             }
             StandardOperation::NativeVecWithCapacity => {
@@ -4254,7 +5139,9 @@ impl JsCx<'_> {
             StandardOperation::NativeVecFromElemZeroed => {
                 self.lower_native_vec_from_elem_zeroed(info, args)
             }
-            StandardOperation::NativeVecFromArray => self.lower_native_vec_from_array(info, args),
+            StandardOperation::NativeVecFromArray => {
+                self.lower_native_vec_from_array(op, info, args)
+            }
             StandardOperation::NativeVecFromRawParts => {
                 self.lower_native_vec_from_raw_parts(info, args)
             }
@@ -4283,14 +5170,7 @@ impl JsCx<'_> {
         }
         if let Some(c) = self.const_scalar_u128(*cap_v) {
             if c == 0 {
-                let Some(empty) = value::empty_native_vec_expr_for_heap(
-                    self.table,
-                    self.interns,
-                    info.vec_ty,
-                    self.heap(),
-                ) else {
-                    return Ok(None);
-                };
+                let empty = self.empty_native_vec_expr_for_info(info);
                 return Ok(Some(Lowered::value(empty)));
             }
             if c <= u128::from(info.max_elems) {
@@ -4592,14 +5472,7 @@ impl JsCx<'_> {
                 if is_const_pos_zero {
                     if let Some(c) = self.const_scalar_u128_peeled(n_v) {
                         if c == 0 {
-                            let Some(empty) = value::empty_native_vec_expr_for_heap(
-                                self.table,
-                                self.interns,
-                                info.vec_ty,
-                                self.heap(),
-                            ) else {
-                                return Ok(None);
-                            };
+                            let empty = self.empty_native_vec_expr_for_info(info);
                             return Ok(Some(Lowered::value(empty)));
                         }
                         if c <= u128::from(info.max_elems) {
@@ -4617,14 +5490,7 @@ impl JsCx<'_> {
                 }
                 if let Some(c) = self.const_scalar_u128_peeled(n_v) {
                     if c == 0 {
-                        let Some(empty) = value::empty_native_vec_expr_for_heap(
-                            self.table,
-                            self.interns,
-                            info.vec_ty,
-                            self.heap(),
-                        ) else {
-                            return Ok(None);
-                        };
+                        let empty = self.empty_native_vec_expr_for_info(info);
                         let setup = if jsast::is_droppable(&elem_expr) {
                             Vec::new()
                         } else {
@@ -4697,14 +5563,8 @@ impl JsCx<'_> {
                     && self.const_scalar_u128_peeled(n_v) == Some(0)
                     && jsast::is_droppable(&elem_expr)
                 {
-                    if let Some(empty) = value::empty_native_vec_expr_for_heap(
-                        self.table,
-                        self.interns,
-                        info.vec_ty,
-                        self.heap(),
-                    ) {
-                        return Ok(Some(Lowered::value(empty)));
-                    }
+                    let empty = self.empty_native_vec_expr_for_info(info);
+                    return Ok(Some(Lowered::value(empty)));
                 }
                 let elem_val = if jsast::is_droppable(&elem_expr) {
                     elem_expr
@@ -4850,14 +5710,7 @@ impl JsCx<'_> {
                 ) {
                     if let Some(c) = self.const_scalar_u128(*n_v) {
                         if c == 0 {
-                            let Some(empty) = value::empty_native_vec_expr_for_heap(
-                                self.table,
-                                self.interns,
-                                info.vec_ty,
-                                self.heap(),
-                            ) else {
-                                return Ok(None);
-                            };
+                            let empty = self.empty_native_vec_expr_for_info(info);
                             return Ok(Some(Lowered::value(empty)));
                         }
                         if c <= u128::from(info.max_elems) {
@@ -4880,14 +5733,7 @@ impl JsCx<'_> {
                 };
                 if let Some(c) = self.const_scalar_u128(*n_v) {
                     if c == 0 {
-                        let Some(empty) = value::empty_native_vec_expr_for_heap(
-                            self.table,
-                            self.interns,
-                            info.vec_ty,
-                            self.heap(),
-                        ) else {
-                            return Ok(None);
-                        };
+                        let empty = self.empty_native_vec_expr_for_info(info);
                         return Ok(Some(Lowered::value(empty)));
                     }
                     if c <= u128::from(info.max_elems) {
@@ -5099,8 +5945,13 @@ impl JsCx<'_> {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles Zst, Utf16Str (literal + len<=8 + fallback), TypedArray, and packed/unpacked JsArray Vec::from([T; N])"
+    )]
     fn lower_native_vec_from_array(
         &mut self,
+        op: &Op,
         info: &NativeVecInfo,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
@@ -5134,19 +5985,25 @@ impl JsCx<'_> {
             if !jsast::is_droppable(&arr_e) {
                 setup.push(jsast::expr_stmt(arr_e));
             }
-            let Some(empty) = value::empty_native_vec_expr_for_heap(
-                table,
-                self.interns,
-                info.vec_ty,
-                self.heap(),
-            ) else {
-                return Ok(None);
-            };
+            let empty = self.empty_native_vec_expr_for_info(info);
             return Ok(Some(Lowered::Value(setup, empty)));
         }
         let mut pre_setup = Vec::new();
         let raw_arr = self.expr_of(*arr_v)?;
         let arr_expr = self.unpack_flat_standalone_array_arg(arr_ty, raw_arr, &mut pre_setup);
+        let strip_copy_slice = |expr: Expr, is_copy: bool| -> Expr {
+            if !is_copy {
+                return expr;
+            }
+            match expr {
+                Expr::Call(callee, args) if args.is_empty() => match *callee {
+                    Expr::Member(inner, prop) if prop == "slice" => *inner,
+                    other => Expr::Call(Box::new(other), args),
+                },
+                other => other,
+            }
+        };
+        let is_copy_arr = self.is_copy_of_array_val(*arr_v);
         let finish_val = |mut setup: Vec<Stmt>, expr: Expr| -> Lowered {
             if pre_setup.is_empty() {
                 if setup.is_empty() {
@@ -5163,54 +6020,132 @@ impl JsCx<'_> {
         match info.storage {
             NativeVecStorage::Zst => unreachable!("handled above"),
             NativeVecStorage::Utf16Str => {
-                if let Expr::Array(elems) = arr_expr {
-                    if elems.len() <= 32
-                        && elems
-                            .iter()
-                            .all(|e| matches!(e, jsast::ArgOrElem::Value(_)))
+                let arr_expr = strip_copy_slice(arr_expr, is_copy_arr);
+                let unwrapped_elems = match arr_expr {
+                    Expr::Array(elems) => Ok(elems),
+                    Expr::New(ctor, mut new_args)
+                        if matches!(
+                            ctor.as_ref(),
+                            Expr::Ident(n) if n == "Uint16Array" || n == "Array"
+                        ) && new_args.len() == 1
+                            && matches!(
+                                new_args.first(),
+                                Some(jsast::ArgOrElem::Value(Expr::Array(_)))
+                            ) =>
                     {
-                        let args: Vec<Expr> = elems
-                            .into_iter()
-                            .map(|e| match e {
-                                jsast::ArgOrElem::Value(v) => v,
-                                _ => unreachable!("checked above"),
-                            })
-                            .collect();
-                        let s = jsast::method_call(jsast::id("String"), "fromCharCode", args);
-                        return Ok(Some(finish_val(
-                            Vec::new(),
-                            jsast::object_of(vec![("buf", s), ("len", jsast::num(len as f64))]),
-                        )));
+                        match new_args.remove(0) {
+                            jsast::ArgOrElem::Value(Expr::Array(elems)) => Ok(elems),
+                            _ => unreachable!("checked above"),
+                        }
                     }
-                    return Ok(Some(finish_val(
+                    other => Err(other),
+                };
+                match unwrapped_elems {
+                    Ok(elems) => {
+                        if elems.len() <= 32
+                            && elems
+                                .iter()
+                                .all(|e| matches!(e, jsast::ArgOrElem::Value(_)))
+                        {
+                            let args: Vec<Expr> = elems
+                                .into_iter()
+                                .map(|e| match e {
+                                    jsast::ArgOrElem::Value(v) => v,
+                                    _ => unreachable!("checked above"),
+                                })
+                                .collect();
+                            let s = if args.len() == 1 {
+                                self.single_u16_array_elem(*arr_v)
+                                    .and_then(|u16_v| {
+                                        self.try_cse_u16_from_char_code(
+                                            Some(op),
+                                            u16_v,
+                                            &args[0],
+                                            true,
+                                        )
+                                    })
+                                    .unwrap_or_else(|| {
+                                        jsast::method_call(
+                                            jsast::id("String"),
+                                            "fromCharCode",
+                                            args,
+                                        )
+                                    })
+                            } else {
+                                jsast::method_call(jsast::id("String"), "fromCharCode", args)
+                            };
+                            return Ok(Some(finish_val(
+                                Vec::new(),
+                                jsast::object_of(vec![("buf", s), ("len", jsast::num(len as f64))]),
+                            )));
+                        }
+                        Ok(Some(finish_val(
+                            Vec::new(),
+                            jsast::object_of(vec![
+                                (
+                                    "buf",
+                                    call_rt(
+                                        ShimHelper::U16Key,
+                                        vec![
+                                            Expr::Array(elems),
+                                            jsast::num(0),
+                                            jsast::num(len as f64),
+                                        ],
+                                    ),
+                                ),
+                                ("len", jsast::num(len as f64)),
+                            ]),
+                        )))
+                    }
+                    Err(arr_expr) if len <= 8 => {
+                        let mut setup = Vec::new();
+                        let s = if len == 1 {
+                            let elem_expr = jsast::index(arr_expr, jsast::num(0));
+                            self.single_u16_array_elem(*arr_v)
+                                .and_then(|u16_v| {
+                                    self.try_cse_u16_from_char_code(
+                                        Some(op),
+                                        u16_v,
+                                        &elem_expr,
+                                        true,
+                                    )
+                                })
+                                .unwrap_or_else(|| {
+                                    jsast::method_call(
+                                        jsast::id("String"),
+                                        "fromCharCode",
+                                        vec![elem_expr],
+                                    )
+                                })
+                        } else {
+                            let a = self.bind_atom(&mut setup, arr_expr).into_expr();
+                            let args = (0..len)
+                                .map(|i| jsast::index(a.clone(), jsast::num(i as f64)))
+                                .collect();
+                            jsast::method_call(jsast::id("String"), "fromCharCode", args)
+                        };
+                        Ok(Some(finish_val(
+                            setup,
+                            jsast::object_of(vec![("buf", s), ("len", jsast::num(len as f64))]),
+                        )))
+                    }
+                    Err(arr_expr) => Ok(Some(finish_val(
                         Vec::new(),
                         jsast::object_of(vec![
                             (
                                 "buf",
                                 call_rt(
                                     ShimHelper::U16Key,
-                                    vec![Expr::Array(elems), jsast::num(0), jsast::num(len as f64)],
+                                    vec![arr_expr, jsast::num(0), jsast::num(len as f64)],
                                 ),
                             ),
                             ("len", jsast::num(len as f64)),
                         ]),
-                    )));
+                    ))),
                 }
-                Ok(Some(finish_val(
-                    Vec::new(),
-                    jsast::object_of(vec![
-                        (
-                            "buf",
-                            call_rt(
-                                ShimHelper::U16Key,
-                                vec![arr_expr, jsast::num(0), jsast::num(len as f64)],
-                            ),
-                        ),
-                        ("len", jsast::num(len as f64)),
-                    ]),
-                )))
             }
             NativeVecStorage::TypedArray(kind) => {
+                let arr_expr = strip_copy_slice(arr_expr, is_copy_arr);
                 if let Expr::Array(elems) = arr_expr {
                     if elems.len() <= 8
                         && elems
@@ -5372,6 +6307,7 @@ impl JsCx<'_> {
 
     fn lower_native_vec_slice_access(
         &mut self,
+        op: &Op,
         info: &NativeVecInfo,
         operation: StandardOperation,
         args: &[ValueId],
@@ -5384,6 +6320,20 @@ impl JsCx<'_> {
                 StandardOperation::NativeVecAsSlice => {
                     let v = self.expr_of(*v_v)?;
                     Ok(Some(Lowered::value(jsast::member(v, "buf"))))
+                }
+                StandardOperation::NativeVecAsPtr | StandardOperation::NativeVecAsMutPtr => {
+                    let v = self.expr_of(*v_v)?;
+                    Ok(Some(Lowered::value(ptr::slot(
+                        jsast::member(v, "buf"),
+                        jsast::num(0),
+                    ))))
+                }
+                StandardOperation::NativeVecCapacity => {
+                    let v = self.expr_of(*v_v)?;
+                    Ok(Some(Lowered::value(jsast::member(
+                        jsast::member(v, "buf"),
+                        "length",
+                    ))))
                 }
                 _ => Err(super::super::decline(
                     crate::jir::decline::OpClass::Call,
@@ -5424,6 +6374,31 @@ impl JsCx<'_> {
                 ))))
             }
             StandardOperation::NativeVecAsSlice | StandardOperation::NativeVecAsMutSlice => {
+                if operation == StandardOperation::NativeVecAsSlice
+                    && self.utf16_str_enabled()
+                    && crate::analysis::utf16_str::is_u16_ty(self.table, info.elem_ty)
+                {
+                    if op
+                        .result
+                        .is_some_and(|r| self.utf16_chains.typed_array_as_slice_elided.contains(&r))
+                    {
+                        return Ok(Some(Lowered::value(jsast::undefined())));
+                    }
+                    let mut setup = Vec::new();
+                    let v_expr = self.expr_of(*v_v)?;
+                    let v = self.bind_temp_if_needed(v_expr, &mut setup);
+                    return Ok(Some(Lowered::Value(
+                        setup,
+                        call_rt(
+                            ShimHelper::U16Key,
+                            vec![
+                                jsast::member(v.clone(), "buf"),
+                                jsast::num(0),
+                                jsast::member(v, "len"),
+                            ],
+                        ),
+                    )));
+                }
                 let mut setup = Vec::new();
                 let v_expr = self.expr_of(*v_v)?;
                 let v = self.bind_temp_if_needed(v_expr, &mut setup);
@@ -5722,6 +6697,10 @@ impl JsCx<'_> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches NativeVecPush/PushMut across Zst, Utf16Str (with push-pop save), TypedArray, and packed/unpacked JsArray"
+    )]
     fn lower_native_vec_push(
         &mut self,
         op: &Op,
@@ -5786,10 +6765,57 @@ impl JsCx<'_> {
                         "Vec::push_mut on Utf16Str Vec<u16>",
                     ));
                 }
+                if let Some(pair_id) = self
+                    .state
+                    .cur_op_loc
+                    .and_then(|loc| self.utf16_chains.push_saves.get(&loc).copied())
+                {
+                    let pb_name = format!("$u16pb{pair_id}");
+                    let pc_name = format!("$u16pc{pair_id}");
+                    self.ensure_temp_declared(&pb_name);
+                    self.ensure_temp_declared(&pc_name);
+                    setup.push(jsast::assign_stmt(
+                        jsast::AssignTarget::ident(pb_name),
+                        jsast::member(v.clone(), "buf"),
+                    ));
+                    setup.push(jsast::assign_stmt(
+                        jsast::AssignTarget::ident(pc_name.clone()),
+                        val_expr,
+                    ));
+                    let pc_expr = jsast::id(pc_name);
+                    let unit_str = self
+                        .try_cse_u16_from_char_code(Some(op), *val_v, &pc_expr, true)
+                        .unwrap_or_else(|| {
+                            jsast::method_call(jsast::id("String"), "fromCharCode", vec![pc_expr])
+                        });
+                    setup.push(jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Add,
+                        jsast::AssignTarget::member(v.clone(), "buf"),
+                        unit_str,
+                    )));
+                    setup.push(jsast::assign_stmt(
+                        jsast::AssignTarget::member(v.clone(), "len"),
+                        jsast::binary(
+                            jsast::BinOp::BitOr,
+                            jsast::binary(
+                                jsast::BinOp::Add,
+                                jsast::member(v, "len"),
+                                jsast::num(1),
+                            ),
+                            jsast::num(0),
+                        ),
+                    ));
+                    return Ok(Some(Lowered::Done(setup)));
+                }
+                let unit_str = self
+                    .try_cse_u16_from_char_code(Some(op), *val_v, &val_expr, true)
+                    .unwrap_or_else(|| {
+                        jsast::method_call(jsast::id("String"), "fromCharCode", vec![val_expr])
+                    });
                 setup.push(jsast::expr_stmt(jsast::compound_assign(
                     jsast::CompoundOp::Add,
                     jsast::AssignTarget::member(v.clone(), "buf"),
-                    jsast::method_call(jsast::id("String"), "fromCharCode", vec![val_expr]),
+                    unit_str,
                 )));
                 setup.push(jsast::assign_stmt(
                     jsast::AssignTarget::member(v.clone(), "len"),
@@ -6023,6 +7049,43 @@ impl JsCx<'_> {
         let mut setup = Vec::new();
         let v_expr = self.expr_of(*v_v)?;
         let v = self.bind_temp_if_needed(v_expr, &mut setup);
+        if matches!(info.storage, NativeVecStorage::Utf16Str) {
+            if let Some(pair_id) = self
+                .state
+                .cur_op_loc
+                .and_then(|loc| self.utf16_chains.pop_restores.get(&loc).copied())
+            {
+                let pb_name = format!("$u16pb{pair_id}");
+                let pc_name = format!("$u16pc{pair_id}");
+                self.ensure_temp_declared(&pb_name);
+                self.ensure_temp_declared(&pc_name);
+                let some_fields = match value::key_name(self.interns, some_key) {
+                    Some(k) => vec![(k, jsast::id(pc_name))],
+                    None => Vec::new(),
+                };
+                if let Some(some_expr) =
+                    value::enum_value(table, self.interns, ret_ty, some_idx, some_fields)
+                {
+                    setup.push(jsast::assign_stmt(
+                        jsast::AssignTarget::member(v.clone(), "len"),
+                        jsast::binary(
+                            jsast::BinOp::BitOr,
+                            jsast::binary(
+                                jsast::BinOp::Sub,
+                                jsast::member(v.clone(), "len"),
+                                jsast::num(1),
+                            ),
+                            jsast::num(0),
+                        ),
+                    ));
+                    setup.push(jsast::assign_stmt(
+                        jsast::AssignTarget::member(v, "buf"),
+                        jsast::id(pb_name),
+                    ));
+                    return Ok(Some(Lowered::Value(setup, some_expr)));
+                }
+            }
+        }
         let res_name = self.alloc_temp();
         let res_id = jsast::id(res_name.clone());
 
@@ -6136,6 +7199,28 @@ impl JsCx<'_> {
             let v_expr = self.expr_of(*v_v)?;
             return Ok(Some(Lowered::value(jsast::member(v_expr, "buf"))));
         }
+        if self.utf16_str_enabled()
+            && matches!(
+                info.storage,
+                NativeVecStorage::TypedArray(TypedArrayKind::U16)
+            )
+            && crate::analysis::utf16_str::is_u16_ty(self.table, info.elem_ty)
+        {
+            let mut setup = Vec::new();
+            let v_expr = self.expr_of(*v_v)?;
+            let v = self.bind_temp_if_needed(v_expr, &mut setup);
+            return Ok(Some(Lowered::Value(
+                setup,
+                call_rt(
+                    ShimHelper::U16Key,
+                    vec![
+                        jsast::member(v.clone(), "buf"),
+                        jsast::num(0),
+                        jsast::member(v, "len"),
+                    ],
+                ),
+            )));
+        }
         let mut setup = Vec::new();
         let v_expr = self.expr_of(*v_v)?;
         let v = self.bind_temp_if_needed(v_expr, &mut setup);
@@ -6175,19 +7260,23 @@ impl JsCx<'_> {
                 setup.push(bo);
                 out
             }
-            NativeVecStorage::JsArray { packed: true, .. } => jsast::cond(
-                jsast::binary(jsast::BinOp::StrictEq, l.clone(), jsast::num(0)),
-                call_rt(ShimHelper::NvEa, vec![jsast::num(info.align as f64)]),
-                info.buf_expr(v),
-            ),
+            NativeVecStorage::JsArray { packed: true, .. } => {
+                let empty_arr = self.nv_ea_expr(info.align);
+                jsast::cond(
+                    jsast::binary(jsast::BinOp::StrictEq, l.clone(), jsast::num(0)),
+                    empty_arr,
+                    info.buf_expr(v),
+                )
+            }
             NativeVecStorage::JsArray { packed: false, .. } => {
+                let empty_arr = self.nv_ea_expr(info.align);
                 let b_name = self.alloc_temp();
                 let b_id = jsast::id(b_name.clone());
                 setup.push(jsast::if_else(
                     jsast::binary(jsast::BinOp::StrictEq, l.clone(), jsast::num(0)),
                     vec![jsast::assign_stmt(
                         jsast::AssignTarget::ident(b_name.clone()),
-                        call_rt(ShimHelper::NvEa, vec![jsast::num(info.align as f64)]),
+                        empty_arr,
                     )],
                     vec![
                         jsast::assign_stmt(
@@ -6253,11 +7342,25 @@ impl JsCx<'_> {
                 };
                 Ok(Some(Lowered::value(res)))
             }
-            StandardOperation::VecShrinkToFit => {
+            StandardOperation::VecCapacity => {
                 let [v_v] = args else {
                     return Ok(None);
                 };
                 if !is_u16_vec_ref(*v_v)? {
+                    return Ok(None);
+                }
+                let v = self.expr_of(*v_v)?;
+                Ok(Some(Lowered::value(jsast::member(
+                    jsast::member(v, "buf"),
+                    "length",
+                ))))
+            }
+            StandardOperation::VecShrinkToFit => {
+                let [v_v] = args else {
+                    return Ok(None);
+                };
+                if !is_u16_vec_ref(*v_v)? || self.utf16_chains.typed_array_u16_values.contains(v_v)
+                {
                     return Ok(None);
                 }
                 let v = self.expr_of(*v_v)?;
@@ -6271,7 +7374,8 @@ impl JsCx<'_> {
                 let [v_v, n_v] = args else {
                     return Ok(None);
                 };
-                if !is_u16_vec_ref(*v_v)? {
+                if !is_u16_vec_ref(*v_v)? || self.utf16_chains.typed_array_u16_values.contains(v_v)
+                {
                     return Ok(None);
                 }
                 let mut setup = Vec::new();
@@ -6279,6 +7383,48 @@ impl JsCx<'_> {
                 let v = self.bind_atom(&mut setup, v_e).into_expr();
                 let n_e = self.expr_of(*n_v)?;
                 let n = self.bind_atom(&mut setup, n_e).into_expr();
+                if let Some(pair_id) = self
+                    .state
+                    .cur_op_loc
+                    .and_then(|loc| self.utf16_chains.trunc_restores.get(&loc).copied())
+                {
+                    let pb_name = format!("$u16pb{pair_id}");
+                    self.ensure_temp_declared(&pb_name);
+                    let (bl, l_id) = self.temp(jsast::member(v.clone(), "len"));
+                    setup.push(bl);
+                    setup.push(jsast::if_else(
+                        jsast::binary(
+                            jsast::BinOp::StrictEq,
+                            n.clone(),
+                            jsast::binary(jsast::BinOp::Sub, l_id.clone(), jsast::num(1)),
+                        ),
+                        vec![
+                            jsast::assign_stmt(
+                                jsast::AssignTarget::member(v.clone(), "buf"),
+                                jsast::id(pb_name),
+                            ),
+                            jsast::assign_stmt(
+                                jsast::AssignTarget::member(v.clone(), "len"),
+                                n.clone(),
+                            ),
+                        ],
+                        vec![jsast::if_(
+                            jsast::binary(jsast::BinOp::Lt, n.clone(), l_id),
+                            vec![
+                                jsast::assign_stmt(
+                                    jsast::AssignTarget::member(v.clone(), "buf"),
+                                    jsast::method_call(
+                                        jsast::member(v.clone(), "buf"),
+                                        "slice",
+                                        vec![jsast::num(0), n.clone()],
+                                    ),
+                                ),
+                                jsast::assign_stmt(jsast::AssignTarget::member(v, "len"), n),
+                            ],
+                        )],
+                    ));
+                    return Ok(Some(Lowered::Done(setup)));
+                }
                 setup.push(jsast::if_(
                     jsast::binary(jsast::BinOp::Lt, n.clone(), jsast::member(v.clone(), "len")),
                     vec![
@@ -6299,7 +7445,8 @@ impl JsCx<'_> {
                 let [v_v] = args else {
                     return Ok(None);
                 };
-                if !is_u16_vec_ref(*v_v)? {
+                if !is_u16_vec_ref(*v_v)? || self.utf16_chains.typed_array_u16_values.contains(v_v)
+                {
                     return Ok(None);
                 }
                 let mut setup = Vec::new();
@@ -6327,6 +7474,19 @@ impl JsCx<'_> {
                 let v = self.bind_atom(&mut setup, v_e).into_expr();
                 let s_e = self.expr_of(*s_v)?;
                 let s = self.bind_atom(&mut setup, s_e).into_expr();
+                if self.utf16_chains.typed_array_u16_values.contains(v_v) {
+                    setup.push(jsast::expr_stmt(call_rt(
+                        ShimHelper::HstrExtendU16Vec,
+                        vec![
+                            v,
+                            s.clone(),
+                            jsast::num(0),
+                            jsast::member(s, "length"),
+                            jsast::num(0),
+                        ],
+                    )));
+                    return Ok(Some(Lowered::Done(setup)));
+                }
                 setup.push(jsast::expr_stmt(jsast::compound_assign(
                     jsast::CompoundOp::Add,
                     jsast::AssignTarget::member(v.clone(), "buf"),
@@ -6599,6 +7759,10 @@ enum FastVecCloneElem {
     /// Uncommitted direct `Rc<T, Global>` / `Arc<T, Global>` (or `NullNiche Option<...>`):
     /// increments `e.$b[e.$o].<strong_path>` with exact Rust overflow abort.
     RcInnerDirect(UncommittedRcCloneMeta),
+    /// Direct `NativeRc` (`{ $rc, $wc, $v }` or `{ $p, $m }`) or `NullNiche Option<NativeRc>`.
+    NativeRcDirect { fat: bool, nullable: bool },
+    /// Direct `NativeWeak` (`{ $rc, $wc, $v }` or `{ $p, $m }`) or `NullNiche Option<NativeWeak>`.
+    NativeWeakDirect { fat: bool, nullable: bool },
 }
 
 #[cfg(test)]
@@ -6634,6 +7798,7 @@ mod v6_2d_tests {
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         };
 
         let table: &mut TypeTable = &mut interns.types;
@@ -6833,6 +7998,7 @@ mod v6_2d_tests {
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         };
 
         let elem_def = DefinitionId {
@@ -7023,6 +8189,7 @@ mod v6_2d_tests {
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         };
 
         let elem_def = DefinitionId {
@@ -7687,6 +8854,7 @@ function check(T, clone, extend, cutoff) {
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         };
         interns.types.insert(TypeDescriptor {
             id: elem_ty,
@@ -7864,6 +9032,7 @@ function check(T, clone, extend, cutoff) {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             };
             let table = &mut interns.types;
             table.insert(TypeDescriptor {
@@ -8560,6 +9729,7 @@ assert.strictEqual(v7.buf.length, 1);
                     crosses_transparent_union: false,
                     byte_element: false,
                     shape,
+                    is_freeze: false,
                 },
             }
         };
@@ -14664,6 +15834,1191 @@ assert.strictEqual(v7.buf.length, 1);
             .arg(&script)
             .output()
             .expect("node must execute Vec::append tests");
+        assert!(
+            out.status.success(),
+            "Node execution failed:\nstdout: {}\nstderr: {}\nscript:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            script
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs synthetic [u16; 1], [u16; 4], and Vec<(u16, u16)> types to verify small-len Utf16Str and _nv_ea hoisting"
+    )]
+    fn utf16_str_from_array_small_len_and_nv_ea_hoisting() {
+        use crate::lower::plan::{Plan, NO_ORIGIN};
+        use crate::lower::WholeProgramPlans;
+        use mires_object::jir::origin::CallerLocation;
+        use mires_object::jir::semantic::CallSemantic;
+        use mires_object::jir::types::NominalAbi;
+
+        let mut interns = Interns::default();
+        let sized =
+            |sz: u64, al: u64| LayoutFacts::sized(sz, std::num::NonZeroU64::new(al).unwrap());
+        let t_u16 = TypeId(10);
+        let t_arr1 = TypeId(11);
+        let t_arr4 = TypeId(12);
+        let t_vec_u16 = TypeId(13);
+        let t_pair = TypeId(14);
+        let t_vec_pair = TypeId(15);
+        interns.intern_type(TypeDescriptor {
+            id: t_u16,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16,
+            },
+            layout: sized(2, 2),
+            js: JsFacts::plain(t_u16),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_arr1,
+            name: None,
+            kind: TypeKind::Array {
+                element: t_u16,
+                length: 1,
+            },
+            layout: sized(2, 2),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(t_arr1)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_arr4,
+            name: None,
+            kind: TypeKind::Array {
+                element: t_u16,
+                length: 4,
+            },
+            layout: sized(8, 2),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(t_arr4)
+            },
+        });
+        let sym_vec = interns.intern_str("alloc::vec::Vec");
+        interns.intern_type(TypeDescriptor {
+            id: t_vec_u16,
+            name: Some(sym_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 13,
+                },
+                args: vec![t_u16],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_vec,
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta {
+                        candidate: mires_object::jir::types::StructCandidate::Vec(
+                            mires_object::jir::types::HeapAllocator::Global,
+                        ),
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(24, 8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_vec_u16)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_pair,
+            name: None,
+            kind: TypeKind::Tuple(vec![t_u16, t_u16]),
+            layout: sized(8, 8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_pair)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_vec_pair,
+            name: Some(sym_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 15,
+                },
+                args: vec![t_pair],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_vec,
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta {
+                        candidate: mires_object::jir::types::StructCandidate::Vec(
+                            mires_object::jir::types::HeapAllocator::Global,
+                        ),
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(24, 8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_vec_pair)
+            },
+        });
+
+        let sym_from_arr = interns.intern_str("nv_from_array");
+        let sym_new = interns.intern_str("nv_new");
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 99,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_arr1, t_arr4],
+                result: t_vec_pair,
+                abi: AbiSignature::default(),
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let a1 = b.param(t_arr1, NO_ORIGIN);
+        let a4 = b.param(t_arr4, NO_ORIGIN);
+        let a1_cp = b.op(e, OpKind::Copy(a1), t_arr1, NO_ORIGIN);
+        let v1 = b.op(
+            e,
+            OpKind::Call {
+                callee: mires_jir_ssa::repr::RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 1,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: sym_from_arr,
+                },
+                args: vec![a1_cp],
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecFromArray),
+                track_caller: CallerLocation::None,
+            },
+            t_vec_u16,
+            NO_ORIGIN,
+        );
+        let v4 = b.op(
+            e,
+            OpKind::Call {
+                callee: mires_jir_ssa::repr::RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 2,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: sym_from_arr,
+                },
+                args: vec![a4],
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecFromArray),
+                track_caller: CallerLocation::None,
+            },
+            t_vec_u16,
+            NO_ORIGIN,
+        );
+        let vp = b.op(
+            e,
+            OpKind::Call {
+                callee: mires_jir_ssa::repr::RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 3,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: sym_new,
+                },
+                args: Vec::new(),
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+                track_caller: CallerLocation::None,
+            },
+            t_vec_pair,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(vp)));
+        let func = b.finish();
+
+        let mut plan = Plan::default();
+        plan.names.insert(a1, "k".to_owned());
+        plan.names.insert(a4, "arr4".to_owned());
+        plan.inline.insert(a1_cp);
+        plan.names.insert(v1, "v1".to_owned());
+        plan.names.insert(v4, "v4".to_owned());
+        plan.names.insert(vp, "vp".to_owned());
+
+        let mut heap = HeapPlan::default().with_native_vec(true);
+        heap.set_utf16_str_enabled(true);
+        let mut items = crate::lower::js::host::ItemIndex::new();
+        items.insert(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            crate::lower::js::host::ItemEntry {
+                name: "dummy".to_owned(),
+                params: Some(0),
+                result: Some(t_u16),
+                arguments: Vec::new(),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let glue = crate::lower::js::host::DropGlueIndex::new();
+        let plans = WholeProgramPlans {
+            items: &items,
+            drop_glue: &glue,
+            heap: &heap,
+            ..WholeProgramPlans::default()
+        };
+        let opts = Opts::default().with_optimized();
+        let summary = ItemSummary::synthetic_available(crate::item::JsName::from("f"), None);
+        let mut cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+
+        let l1 = cx
+            .lower_native_vec_call(
+                &func.blocks[e].plain_ops[1],
+                StandardOperation::NativeVecFromArray,
+                &[a1_cp],
+            )
+            .unwrap()
+            .unwrap();
+        let js1 = match l1 {
+            Lowered::Value(_, expr) => jsast::expr_to_string(&expr),
+            _ => panic!("expected Value"),
+        };
+        assert_eq!(
+            js1, "{ buf: String.fromCharCode(k[0]), len: 1 }",
+            "len==1 Copy([u16; 1]) must strip .slice() and emit String.fromCharCode(k[0])"
+        );
+
+        let l4 = cx
+            .lower_native_vec_call(
+                &func.blocks[e].plain_ops[2],
+                StandardOperation::NativeVecFromArray,
+                &[a4],
+            )
+            .unwrap()
+            .unwrap();
+        let js4 = match l4 {
+            Lowered::Value(_, expr) => jsast::expr_to_string(&expr),
+            _ => panic!("expected Value"),
+        };
+        assert!(
+            js4.contains("String.fromCharCode(arr4[0], arr4[1], arr4[2], arr4[3])")
+                && !js4.contains("u16_key"),
+            "len==4 [u16; 4] must emit String.fromCharCode directly: {js4}"
+        );
+
+        let lp = cx
+            .lower_native_vec_call(
+                &func.blocks[e].plain_ops[3],
+                StandardOperation::NativeVecNew,
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        let jsp = match lp {
+            Lowered::Value(_, expr) => jsast::expr_to_string(&expr),
+            _ => panic!("expected Value"),
+        };
+        assert_eq!(jsp, "{ buf: $nv_ea_8, len: 0 }");
+        assert!(
+            cx.state.hoisted_consts.contains_key("$nv_ea_8"),
+            "constant _nv_ea(8) must be hoisted into hoisted_consts"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds multi-block Utf16Str function with NativeVecPush + NativeVecFromArray([unit]) to test dominating String.fromCharCode CSE and exact UTF-16 output in Node"
+    )]
+    fn utf16_str_from_char_code_cse_reuses_temp_across_dominated_blocks_and_matches_node() {
+        use crate::lower::WholeProgramPlans;
+        use mires_jir_ssa::repr::BlockTarget;
+        use mires_object::jir::origin::CallerLocation;
+        use mires_object::jir::semantic::CallSemantic;
+        use mires_object::jir::types::{
+            HeapAllocator, NominalAbi, StructBoundaryKind, StructCandidate, StructMeta,
+        };
+        use mires_object::jir::StrId;
+        let mut interns = Interns::default();
+        let sym_vec = interns.intern_str("Vec");
+        let sym_global = interns.intern_str("Global");
+        let sym_push = interns.intern_str("mires_vec_push");
+        let sym_from_arr = interns.intern_str("mires_vec_from_array");
+        let sized = |s: u64, a: u64| LayoutFacts::sized(s, std::num::NonZeroU64::new(a).unwrap());
+        let t_unit = TypeId(1);
+        let t_bool = TypeId(2);
+        let t_u16 = TypeId(3);
+        let t_global = TypeId(4);
+        let t_vec_u16 = TypeId(5);
+        let t_mut_vec_u16 = TypeId(6);
+        let t_arr1_u16 = TypeId(7);
+        interns.intern_type(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: sized(0, 1),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_bool,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: sized(1, 1),
+            js: JsFacts::plain(t_bool),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_u16,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16,
+            },
+            layout: sized(2, 2),
+            js: JsFacts::plain(t_u16),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_global,
+            name: Some(sym_global),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 4,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_global,
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(0, 1),
+            js: JsFacts::plain(t_global),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_vec_u16,
+            name: Some(sym_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 5,
+                },
+                args: vec![t_u16, t_global],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_vec,
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        boundary_kind: StructBoundaryKind::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(24, 8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_vec_u16)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_mut_vec_u16,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: true,
+                pointee: t_vec_u16,
+            },
+            layout: sized(8, 8),
+            js: JsFacts::plain(t_mut_vec_u16),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_arr1_u16,
+            name: None,
+            kind: TypeKind::Array {
+                element: t_u16,
+                length: 1,
+            },
+            layout: sized(2, 2),
+            js: JsFacts::plain(t_arr1_u16),
+        });
+
+        let mk_std = |h: u64, sym: StrId, op: StandardOperation, args: Vec<ValueId>| OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: h,
+                    },
+                    instantiation: 0,
+                },
+                link_name: sym,
+            },
+            args,
+            semantic: CallSemantic::Standard(op),
+            track_caller: CallerLocation::None,
+        };
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 55,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_mut_vec_u16, t_u16, t_bool],
+                result: t_vec_u16,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let b_then = b.block();
+        let b_else = b.block();
+        let v_ref = b.param(t_mut_vec_u16, OriginId(0));
+        let unit = b.param(t_u16, OriginId(0));
+        let cond = b.param(t_bool, OriginId(0));
+        // Entry block pushes `unit` onto `v_ref`, then branches; both dominated blocks construct
+        // `vec![unit]` via `NativeVecFromArray([unit])`.
+        b.effect(
+            e,
+            mk_std(
+                1,
+                sym_push,
+                StandardOperation::NativeVecPush,
+                vec![v_ref, unit],
+            ),
+            OriginId(0),
+        );
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: t_bool,
+                cases: vec![mires_jir_ssa::repr::SwitchCase::bare(1, b_then)],
+                default: BlockTarget::bare(b_else),
+            },
+        );
+        let arr_then = b.op(
+            b_then,
+            OpKind::Aggregate {
+                ty: t_arr1_u16,
+                variant: 0,
+                active_field: None,
+                fields: vec![unit],
+            },
+            t_arr1_u16,
+            OriginId(0),
+        );
+        let v_then = b.op(
+            b_then,
+            mk_std(
+                2,
+                sym_from_arr,
+                StandardOperation::NativeVecFromArray,
+                vec![arr_then],
+            ),
+            t_vec_u16,
+            OriginId(0),
+        );
+        b.terminate(b_then, RTerm::Return(Some(v_then)));
+
+        let arr_else = b.op(
+            b_else,
+            OpKind::Aggregate {
+                ty: t_arr1_u16,
+                variant: 0,
+                active_field: None,
+                fields: vec![unit],
+            },
+            t_arr1_u16,
+            OriginId(0),
+        );
+        let v_else = b.op(
+            b_else,
+            mk_std(
+                3,
+                sym_from_arr,
+                StandardOperation::NativeVecFromArray,
+                vec![arr_else],
+            ),
+            t_vec_u16,
+            OriginId(0),
+        );
+        b.terminate(b_else, RTerm::Return(Some(v_else)));
+
+        let func = b.finish();
+        let body =
+            mires_object::jir::semantic::Body::Function(mires_object::jir::semantic::FnBody {
+                item: func.item,
+                locals: mires_object::index_vec::IndexVec::new(),
+                blocks: mires_object::index_vec::IndexVec::new(),
+                semantic: mires_object::jir::semantic::BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+        let js_name = crate::item::JsName::new("cse_u16_fc".to_owned());
+        let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+        let opts = Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_profile(Some(crate::opts::Profile::ReleaseSpeed));
+        let items = crate::lower::js::host::ItemIndex::new();
+        let vtables = crate::lower::js::unsize::VtableIndex::new();
+        let mut heap = HeapPlan::default().with_native_vec(true);
+        heap.set_utf16_str_enabled(true);
+        let plans = WholeProgramPlans {
+            items: &items,
+            drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            heap: &heap,
+            track_panic_unwind: false,
+            ..WholeProgramPlans::default()
+        };
+        let input = crate::lower::LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            origin_object: None,
+            plans: &plans,
+            ascii: None,
+        };
+        let verified = func
+            .into_verified::<crate::jir::repr::AnyStage>(input.table)
+            .expect("valid func");
+        let js = jsast::stmt_to_string(
+            &crate::lower::lower_func_probe(&input, &verified)
+                .expect("lower")
+                .decl,
+        );
+        assert_eq!(
+            js.matches("String.fromCharCode").count(),
+            1,
+            "entry push + two dominated vec![unit] branches must emit ONE String.fromCharCode:\n{js}"
+        );
+        let script = format!(
+            "{js}\n\
+             const v = {{ buf: 'x', len: 1 }};\n\
+             const r1 = cse_u16_fc(v, 0xD83D, true);\n\
+             const r2 = cse_u16_fc(v, 0xDE00, false);\n\
+             console.log(JSON.stringify([v.buf.charCodeAt(1), v.buf.charCodeAt(2), v.len, r1.buf.charCodeAt(0), r2.buf.charCodeAt(0)]));"
+        );
+        let node = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node execution");
+        assert!(
+            node.status.success(),
+            "node failed: {}\njs:\n{js}",
+            String::from_utf8_lossy(&node.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&node.stdout).trim(),
+            "[55357,56832,3,55357,56832]"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs full JIR + SSA fixtures covering rcfree, counted-Rc, unproven, and indirect transparent newtype slice::to_vec with Node execution"
+    )]
+    fn transparent_newtype_rc_slice_to_vec_uses_slice_only_when_proven_pure() {
+        use crate::lower::js::host::{ItemEntry, ItemIndex};
+        use crate::lower::semantic_ops::map::MapInlineOp;
+        use crate::lower::WholeProgramPlans;
+        use crate::plan::rc_cell::{RcCellInlineOp, RcCountedDetail, RcPayloadKind};
+        use mires_jir_ssa::repr::{FuncBuilder, RTerm};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, BodySemantic, CallSemantic, DefinitionId, ItemId, Signature,
+            StandardOperation as SO,
+        };
+        use mires_object::jir::types::{
+            AdtKind, DropKind, EnumBoundaryKind, EnumMeta, EnumTagLayout, FieldDescriptor,
+            FieldIdx, FieldKey, HeapAllocator, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+            PinnedBoundary, PointerForm, SpecializedEnumRepr, StructCandidate, StructMeta,
+            TransparentField, TypeDescriptor, TypeKind, VariantDescriptor, VariantIdx,
+            WireEnumRepr,
+        };
+        use std::collections::BTreeMap;
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::default();
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let s_v = interns.intern_str("v");
+        let s_buf = interns.intern_str("buf");
+        let s_len = interns.intern_str("len");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("_0");
+        let s_hook = interns.intern_str("fallback_to_vec");
+
+        let usize_ty = TypeId(1);
+        let data_ty = TypeId(2);
+        let rc_free = TypeId(3);
+        let rc_counted = TypeId(4);
+        let proven_wrap = TypeId(5);
+        let unproven_wrap = TypeId(6);
+        let indirect_wrap = TypeId(7);
+        let counted_wrap = TypeId(8);
+        let opt_proven_wrap = TypeId(9);
+
+        let vec_proven = TypeId(10);
+        let vec_unproven = TypeId(11);
+        let vec_indirect = TypeId(12);
+        let vec_counted = TypeId(13);
+        let vec_opt_proven = TypeId(14);
+
+        let slice_proven = TypeId(20);
+        let ref_slice_proven = TypeId(21);
+        let slice_unproven = TypeId(22);
+        let ref_slice_unproven = TypeId(23);
+        let slice_indirect = TypeId(24);
+        let ref_slice_indirect = TypeId(25);
+        let slice_counted = TypeId(26);
+        let ref_slice_counted = TypeId(27);
+        let slice_opt_proven = TypeId(28);
+        let ref_slice_opt_proven = TypeId(29);
+
+        interns.intern_type(TypeDescriptor {
+            id: usize_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(usize_ty),
+        });
+        let mut data_js = JsFacts::plain(data_ty);
+        data_js.is_indirect = true;
+        interns.intern_type(TypeDescriptor {
+            id: data_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_v,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_v),
+                        ty: usize_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: data_js,
+        });
+        for (rc_id, hash) in [(rc_free, 11u64), (rc_counted, 12u64)] {
+            interns.intern_type(TypeDescriptor {
+                id: rc_id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: hash,
+                    },
+                    args: vec![data_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_v,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Rc(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Own),
+                js: JsFacts::plain(rc_id),
+            });
+        }
+        for (wrap_id, hash, inner_ty, is_indirect) in [
+            (proven_wrap, 13u64, rc_free, false),
+            (unproven_wrap, 14u64, rc_free, false),
+            (indirect_wrap, 15u64, rc_free, true),
+            (counted_wrap, 16u64, rc_counted, false),
+        ] {
+            let mut js = JsFacts::plain(wrap_id);
+            js.is_indirect = is_indirect;
+            js.peeled = inner_ty;
+            js.transparent = Some(TransparentField {
+                field: FieldIdx(0),
+                ty: inner_ty,
+            });
+            interns.intern_type(TypeDescriptor {
+                id: wrap_id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 3,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_v,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Transparent,
+                            ty: inner_ty,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Structural),
+                js,
+            });
+        }
+        let mut opt_js = JsFacts::plain(opt_proven_wrap);
+        opt_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        interns.intern_type(TypeDescriptor {
+            id: opt_proven_wrap,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 4,
+                    local_hash: 17,
+                },
+                args: vec![proven_wrap],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: proven_wrap,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Option,
+                        ..EnumMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Structural),
+            js: opt_js,
+        });
+        interns.types.set_specialized_enum_repr(
+            opt_proven_wrap,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+        for (vec_id, hash, elem_ty, sl_id, ref_sl_id) in [
+            (
+                vec_proven,
+                30u64,
+                proven_wrap,
+                slice_proven,
+                ref_slice_proven,
+            ),
+            (
+                vec_unproven,
+                31u64,
+                unproven_wrap,
+                slice_unproven,
+                ref_slice_unproven,
+            ),
+            (
+                vec_indirect,
+                32u64,
+                indirect_wrap,
+                slice_indirect,
+                ref_slice_indirect,
+            ),
+            (
+                vec_counted,
+                33u64,
+                counted_wrap,
+                slice_counted,
+                ref_slice_counted,
+            ),
+            (
+                vec_opt_proven,
+                34u64,
+                opt_proven_wrap,
+                slice_opt_proven,
+                ref_slice_opt_proven,
+            ),
+        ] {
+            let mut vjs = JsFacts::plain(vec_id);
+            vjs.is_indirect = true;
+            vjs.needs_clone = true;
+            interns.intern_type(TypeDescriptor {
+                id: vec_id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: hash,
+                    },
+                    args: vec![elem_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_buf,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_buf),
+                                ty: usize_ty,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_len),
+                                ty: usize_ty,
+                                offset: 4,
+                            },
+                        ]),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Vec(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(12, nz4).with_drop(DropKind::Own),
+                js: vjs,
+            });
+            interns.intern_type(TypeDescriptor {
+                id: sl_id,
+                name: None,
+                kind: TypeKind::Slice(elem_ty),
+                layout: LayoutFacts::unsized_layout(0, nz4),
+                js: JsFacts::plain(sl_id),
+            });
+            let mut rjs = JsFacts::plain(ref_sl_id);
+            rjs.shape = JsShape::Pointer(PointerForm::FatSlice);
+            interns.intern_type(TypeDescriptor {
+                id: ref_sl_id,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: sl_id,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, nz4),
+                js: rjs,
+            });
+        }
+
+        let mut rc_ops = BTreeMap::new();
+        let mut item_index = ItemIndex::new();
+        rc_ops.insert(
+            JsName::from("rc_free_new"),
+            RcCellInlineOp {
+                op: SO::RcNew,
+                payload_indirect: true,
+                payload_zst: false,
+                rc_payload: Some(RcPayloadKind::Sized {
+                    indirect: true,
+                    zst: false,
+                }),
+                rc_direct: true,
+                guard_direct: false,
+                lock_ok_repr: None,
+            },
+        );
+        item_index.insert(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 901,
+                },
+                instantiation: 0,
+            },
+            ItemEntry {
+                name: "rc_free_new".to_owned(),
+                params: None,
+                result: Some(rc_free),
+                arguments: vec![data_ty],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: Some(SO::RcNew),
+            },
+        );
+        rc_ops.insert(
+            JsName::from("rc_counted_new"),
+            RcCellInlineOp {
+                op: SO::RcNew,
+                payload_indirect: true,
+                payload_zst: false,
+                rc_payload: Some(RcPayloadKind::Counted {
+                    indirect: true,
+                    zst: false,
+                    intrusive: false,
+                    detail: RcCountedDetail::Basic,
+                }),
+                rc_direct: true,
+                guard_direct: false,
+                lock_ok_repr: None,
+            },
+        );
+        item_index.insert(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 902,
+                },
+                instantiation: 0,
+            },
+            ItemEntry {
+                name: "rc_counted_new".to_owned(),
+                params: None,
+                result: Some(rc_counted),
+                arguments: vec![data_ty],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: Some(SO::RcNew),
+            },
+        );
+
+        let mut map_inline_ops = BTreeMap::new();
+        map_inline_ops.insert(
+            JsName::from("proven_wrap_clone"),
+            MapInlineOp::PureTransparentClone {
+                outer_ty: proven_wrap,
+                inner_ty: rc_free,
+            },
+        );
+        map_inline_ops.insert(
+            JsName::from("counted_wrap_clone"),
+            MapInlineOp::PureTransparentClone {
+                outer_ty: counted_wrap,
+                inner_ty: rc_counted,
+            },
+        );
+        // Even if someone registered an indirect wrapper, `peel_pure_transparent_clone_ty` must
+        // refuse to peel `is_indirect == true`!
+        map_inline_ops.insert(
+            JsName::from("indirect_wrap_clone"),
+            MapInlineOp::PureTransparentClone {
+                outer_ty: indirect_wrap,
+                inner_ty: rc_free,
+            },
+        );
+
+        let heap = HeapPlan::default().with_native_vec(true);
+        let opts = Opts::default();
+        let whole_plans = WholeProgramPlans {
+            heap: &heap,
+            items: &item_index,
+            repr: crate::lower::CommittedReprBundle {
+                rc_cell_ops: Some(&rc_ops),
+                map_inline_ops: Some(&map_inline_ops),
+                ..crate::lower::CommittedReprBundle::default()
+            },
+            ..WholeProgramPlans::default()
+        };
+
+        let lower_tovec = |fn_name: &str, ref_sl: TypeId, vec_ty: TypeId| -> String {
+            let o = OriginId(0);
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 7,
+                        local_hash: 50,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![ref_sl],
+                    result: vec_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let s = b.param(ref_sl, o);
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 7,
+                                local_hash: 51,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_hook,
+                    },
+                    args: vec![s],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(SO::SliceToVec),
+                },
+                vec_ty,
+                o,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            let verified = b
+                .finish()
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("verify")
+                .into_abi_rewritten_unchanged();
+            let js_name = JsName::new(fn_name.to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+            let dummy =
+                mires_object::jir::semantic::Body::Function(mires_object::jir::semantic::FnBody {
+                    item: verified.item,
+                    signature: verified.sig.clone(),
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                    semantic: BodySemantic::Ordinary,
+                });
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                origin_object: None,
+                plans: &whole_plans,
+                ascii: None,
+            };
+            jsast::stmt_to_string(
+                &crate::lower::lower_func_probe(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
+        };
+
+        let js_proven = lower_tovec("tovec_proven", ref_slice_proven, vec_proven);
+        let js_opt_proven = lower_tovec("tovec_opt_proven", ref_slice_opt_proven, vec_opt_proven);
+        let js_counted = lower_tovec("tovec_counted", ref_slice_counted, vec_counted);
+        let js_unproven = lower_tovec("tovec_unproven", ref_slice_unproven, vec_unproven);
+        let js_indirect = lower_tovec("tovec_indirect", ref_slice_indirect, vec_indirect);
+
+        assert!(
+            js_proven.contains(".slice(") && !js_proven.contains("fallback_to_vec"),
+            "proven transparent rcfree newtype SliceToVec must emit .slice():\n{js_proven}"
+        );
+        assert!(
+            js_opt_proven.contains(".slice(") && !js_opt_proven.contains("fallback_to_vec"),
+            "NullNiche Option<proven transparent rcfree newtype> SliceToVec must emit .slice():\n{js_opt_proven}"
+        );
+        assert!(
+            js_counted.contains(".$rc") && !js_counted.contains("fallback_to_vec"),
+            "proven transparent counted Rc newtype SliceToVec must emit fast $rc++ loop:\n{js_counted}"
+        );
+        assert!(
+            js_unproven.contains("fallback_to_vec(") && !js_unproven.contains(".slice("),
+            "unproven transparent newtype MUST fail closed to fallback_to_vec:\n{js_unproven}"
+        );
+        assert!(
+            js_indirect.contains("fallback_to_vec(") && !js_indirect.contains(".slice("),
+            "indirect wrapper MUST fail closed to fallback_to_vec:\n{js_indirect}"
+        );
+
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             const emptyAlign4 = Object.freeze([]);\n\
+             const __rt = {{ _nv_ea: () => emptyAlign4 }};\n\
+             {js_proven}\n{js_opt_proven}\n{js_counted}\n\
+             const n1 = {{ v: 1 }}, n2 = {{ v: 2 }}, n3 = {{ v: 3 }};\n\
+             const src = [n1, n2, n3];\n\
+             const out = tovec_proven({{ $b: src, $o: 1, $l: 2 }});\n\
+             assert.strictEqual(out.len, 2);\n\
+             assert.strictEqual(out.buf[0], n2);\n\
+             assert.strictEqual(out.buf[1], n3);\n\
+             out.buf[0] = n1;\n\
+             assert.strictEqual(src[1], n2, 'mutating cloned vec must not alias source slice');\n\
+             const emptyOut = tovec_proven({{ $b: src, $o: 1, $l: 0 }});\n\
+             assert.strictEqual(emptyOut.buf, emptyAlign4);\n\
+             assert.strictEqual(emptyOut.len, 0);\n\
+             const optOut = tovec_opt_proven({{ $b: [null, n1, null], $o: 0, $l: 3 }});\n\
+             assert.strictEqual(optOut.len, 3);\n\
+             assert.strictEqual(optOut.buf[0], null);\n\
+             assert.strictEqual(optOut.buf[1], n1);\n\
+             const c1 = {{ $rc: 1, v: 10 }}, c2 = {{ $rc: 2, v: 20 }};\n\
+             const cOut = tovec_counted({{ $b: [c1, c2], $o: 0, $l: 2 }});\n\
+             assert.strictEqual(cOut.len, 2);\n\
+             assert.strictEqual(c1.$rc, 2);\n\
+             assert.strictEqual(c2.$rc, 3);\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run transparent newtype SliceToVec test");
         assert!(
             out.status.success(),
             "Node execution failed:\nstdout: {}\nstderr: {}\nscript:\n{}",

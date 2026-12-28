@@ -18,13 +18,14 @@ use crate::opts::Opts;
 use crate::plan::native_types::NativeBody;
 
 use super::{
-    HeapCalleeGuard, ItemHeapFact, PartitionHeapFacts, FLAG_FB_BOXES, FLAG_FB_BYTE_RETYPE,
-    FLAG_FB_RAW_ALLOC, FLAG_HAS_BYTE_RETYPE_CANDIDATE, FLAG_HAS_INT_TO_PTR,
+    HeapCalleeGuard, ItemHeapFact, PartRcHookTarget, PartitionHeapFacts, FLAG_FB_BOXES,
+    FLAG_FB_BYTE_RETYPE, FLAG_FB_RAW_ALLOC, FLAG_HAS_BYTE_RETYPE_CANDIDATE, FLAG_HAS_INT_TO_PTR,
     FLAG_HAS_MIXED_SCALAR_RETYPE, FLAG_HAS_OVER_ALIGNED, FLAG_HAS_PTR_MASK_OR_BITOP,
     FLAG_HAS_RC_RETYPE, FLAG_NATIVE_STR_CAPACITY, FLAG_NATIVE_STR_FROM_VEC,
     FLAG_NATIVE_STR_INTO_BYTES, FLAG_NATIVE_VEC_FROM_RAW_PARTS, FLAG_USES_STRING_INTERNALS,
     FLAG_USES_VEC_INTERNALS, FLAG_WEAK_GETRANDOM_FALLBACK,
 };
+use crate::analysis::heap::native_rc::RcFamilyEntry;
 use crate::analysis::heap::{debug_verbose, is_raw_alloc_shim_name, HeapReachFlags};
 
 /// Immutable dense reachability context shared across JIR and fallback item visitors.
@@ -33,6 +34,7 @@ struct DenseReachEnv<'a> {
     index: &'a DenseHeapIndex<'a>,
     policy: InterceptedOpPolicy,
     disqualified_vecs: &'a BTreeSet<TypeId>,
+    disqualified_rcs: &'a BTreeSet<TypeId>,
     retyped_rc_types: &'a BTreeSet<TypeId>,
 }
 
@@ -126,11 +128,14 @@ impl<'a> DenseReachEnv<'a> {
             let ref_fact = ref_item.fact;
             if dense_skips_hook_item(
                 self.facts,
+                self.index,
                 ref_item,
                 fallback_policy,
                 self.disqualified_vecs,
+                Some(self.disqualified_rcs),
                 self.retyped_rc_types,
             ) {
+                enqueue_skipped_rc_drop_item_glues(self.facts, self.index, ref_item, scratch);
                 continue;
             }
             if self.policy.native_string() && ref_fact.is_string_drop_glue() {
@@ -319,6 +324,49 @@ impl<'a> DenseReachEnv<'a> {
                 enqueue_two_color(&mut scratch.color, &mut scratch.queue, target, next_non_rc);
             }
         }
+        if let Some(rc_edges) = self.facts[item.part_idx as usize]
+            .item_rc_call_edges
+            .get(&item.local_idx)
+        {
+            for edge in rc_edges {
+                if self.policy.native_rc()
+                    && dense_hook_target_is_native_rc(
+                        self.index,
+                        edge.target,
+                        self.policy.fat_str(),
+                        Some(self.disqualified_rcs),
+                    )
+                {
+                    enqueue_rc_drop_tys(self.index, &edge.drop_tys, scratch);
+                    continue;
+                }
+                let resolved = str_map[edge.callee as usize];
+                let target = resolved & TARGET_IDX_MASK;
+                if target != TARGET_NONE {
+                    let target_item = &self.index.items[target as usize];
+                    let target_fact = target_item.fact;
+                    if self.policy.native_string() && target_fact.is_string_drop_glue() {
+                        continue;
+                    }
+                    if self.policy.native_vec()
+                        && target_fact.is_noop_vec_drop(self.policy.native_string())
+                        && !dense_item_vec_disqualified(
+                            self.facts,
+                            target_item,
+                            self.disqualified_vecs,
+                        )
+                    {
+                        continue;
+                    }
+                }
+                if (resolved & TARGET_RAW_ALLOC_BIT) != 0 {
+                    flags.raw_alloc_reach.record(next_non_rc);
+                }
+                if target != TARGET_NONE {
+                    enqueue_two_color(&mut scratch.color, &mut scratch.queue, target, next_non_rc);
+                }
+            }
+        }
         for query in &fact.unsize_vtable_queries {
             if let Some(&target) = self.index.vtables.get(query) {
                 if target != TARGET_NONE {
@@ -353,11 +401,14 @@ impl<'a> DenseReachEnv<'a> {
             let ref_fact = ref_item.fact;
             if dense_skips_hook_item(
                 self.facts,
+                self.index,
                 ref_item,
                 self.policy,
                 self.disqualified_vecs,
+                Some(self.disqualified_rcs),
                 self.retyped_rc_types,
             ) {
+                enqueue_skipped_rc_drop_item_glues(self.facts, self.index, ref_item, scratch);
                 continue;
             }
             if self.policy.native_string() && ref_fact.is_string_drop_glue() {
@@ -423,11 +474,17 @@ impl<'a> DenseReachEnv<'a> {
             }
             if dense_skips_hook_item(
                 self.facts,
+                self.index,
                 item,
                 pop_policy,
                 self.disqualified_vecs,
+                Some(self.disqualified_rcs),
                 self.retyped_rc_types,
-            ) || (self.policy.native_string() && fact.is_string_drop_glue())
+            ) {
+                enqueue_skipped_rc_drop_item_glues(self.facts, self.index, item, scratch);
+                continue;
+            }
+            if (self.policy.native_string() && fact.is_string_drop_glue())
                 || (self.policy.native_vec()
                     && fact.is_noop_vec_drop(self.policy.native_string())
                     && !dense_item_vec_disqualified(self.facts, item, self.disqualified_vecs))
@@ -457,6 +514,7 @@ pub(super) fn run_partition_heap_reachability_dense(
     index: &DenseHeapIndex<'_>,
     policy: InterceptedOpPolicy,
     disqualified_vecs: &BTreeSet<TypeId>,
+    disqualified_rcs: &BTreeSet<TypeId>,
     retyped_rc_types: &BTreeSet<TypeId>,
     scratch: &mut DenseReachScratch,
 ) -> HeapReachFlags {
@@ -465,6 +523,7 @@ pub(super) fn run_partition_heap_reachability_dense(
         index,
         policy,
         disqualified_vecs,
+        disqualified_rcs,
         retyped_rc_types,
     }
     .run(scratch)
@@ -501,6 +560,9 @@ pub(super) struct DenseHeapIndex<'a> {
     pub(super) items: Vec<IndexedItem<'a>>,
     pub(super) seeds: Vec<u32>,
     pub(super) vtables: LookupMap<(TypeId, Option<DefinitionId>), u32>,
+    pub(super) drop_glue_by_ty: LookupMap<TypeId, u32>,
+    pub(super) rc_catalog: LookupMap<TypeId, RcFamilyEntry>,
+    pub(super) rc_handles_by_pointee: LookupMap<TypeId, Vec<TypeId>>,
     pub(super) part_str_maps: Vec<Vec<u32>>,
     part_str_pools: Vec<&'a [JsName]>,
     pub(super) native_bodies: LookupMap<u32, NativeBodyResolved>,
@@ -618,6 +680,38 @@ impl<'a> DenseHeapIndex<'a> {
             }
         }
 
+        let mut drop_glue_by_ty: LookupMap<TypeId, u32> = LookupMap::new();
+        let mut rc_catalog: LookupMap<TypeId, RcFamilyEntry> = LookupMap::new();
+        let mut rc_handles_by_pointee: LookupMap<TypeId, Vec<TypeId>> = LookupMap::new();
+        for &part in facts {
+            let str_pool = &part.str_pool;
+            for &(ty, gname_idx) in &part.drop_glues {
+                let gname = str_pool[gname_idx as usize].as_str();
+                if let Some(&gidx) = name_to_item.get(gname) {
+                    drop_glue_by_ty.entry(ty).or_insert(gidx);
+                }
+            }
+            for entries in &part.rc_tables {
+                for &entry in entries {
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        rc_catalog.entry(entry.handle_ty)
+                    {
+                        e.insert(entry);
+                        rc_handles_by_pointee
+                            .entry(entry.pointee_ty)
+                            .or_default()
+                            .push(entry.handle_ty);
+                        if entry.peeled_pointee_ty != entry.pointee_ty {
+                            rc_handles_by_pointee
+                                .entry(entry.peeled_pointee_ty)
+                                .or_default()
+                                .push(entry.handle_ty);
+                        }
+                    }
+                }
+            }
+        }
+
         let part_str_pools: Vec<&'a [JsName]> =
             facts.iter().map(|part| part.str_pool.as_slice()).collect();
 
@@ -625,6 +719,9 @@ impl<'a> DenseHeapIndex<'a> {
             items,
             seeds,
             vtables,
+            drop_glue_by_ty,
+            rc_catalog,
+            rc_handles_by_pointee,
             part_str_maps,
             part_str_pools,
             native_bodies: resolved_native,
@@ -839,11 +936,87 @@ fn dense_item_rc_retyped(
             })
 }
 
+fn dense_hook_target_is_native_rc(
+    index: &DenseHeapIndex<'_>,
+    target: PartRcHookTarget,
+    fat_str: bool,
+    disqualified_rcs: Option<&BTreeSet<TypeId>>,
+) -> bool {
+    let Some(exact) = disqualified_rcs else {
+        return false;
+    };
+    match target {
+        PartRcHookTarget::Handle(handle_ty) => {
+            if exact.contains(&handle_ty) {
+                return false;
+            }
+            index
+                .rc_catalog
+                .get(&handle_ty)
+                .is_some_and(|e| e.is_eligible(fat_str))
+        }
+        PartRcHookTarget::Pointee {
+            pointee_ty,
+            peeled_pointee_ty,
+            elig_non_fat,
+            elig_fat,
+        } => {
+            if !(if fat_str { elig_fat } else { elig_non_fat }) {
+                return false;
+            }
+            if exact.is_empty() {
+                return true;
+            }
+            if let Some(handles) = index.rc_handles_by_pointee.get(&pointee_ty) {
+                if handles.iter().any(|h| exact.contains(h)) {
+                    return false;
+                }
+            }
+            if peeled_pointee_ty != pointee_ty {
+                if let Some(handles) = index.rc_handles_by_pointee.get(&peeled_pointee_ty) {
+                    if handles.iter().any(|h| exact.contains(h)) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+
+fn enqueue_rc_drop_tys(
+    index: &DenseHeapIndex<'_>,
+    drop_tys: &[TypeId],
+    scratch: &mut DenseReachScratch,
+) {
+    for &ty in drop_tys {
+        if let Some(&glue_idx) = index.drop_glue_by_ty.get(&ty) {
+            enqueue_two_color(&mut scratch.color, &mut scratch.queue, glue_idx, true);
+        }
+    }
+}
+
+fn enqueue_skipped_rc_drop_item_glues(
+    facts: &[&PartitionHeapFacts],
+    index: &DenseHeapIndex<'_>,
+    item: &IndexedItem<'_>,
+    scratch: &mut DenseReachScratch,
+) {
+    if let Some(hook) = facts[item.part_idx as usize]
+        .item_rc_hooks
+        .get(&item.local_idx)
+    {
+        enqueue_rc_drop_tys(index, &hook.drop_tys, scratch);
+    }
+}
+
 pub(super) fn dense_skips_hook_item(
     facts: &[&PartitionHeapFacts],
+    index: &DenseHeapIndex<'_>,
     item: &IndexedItem<'_>,
     policy: InterceptedOpPolicy,
     disqualified_vecs: &BTreeSet<TypeId>,
+    disqualified_rcs: Option<&BTreeSet<TypeId>>,
     retyped_rc_types: &BTreeSet<TypeId>,
 ) -> bool {
     let Some(op) = item.fact.std_op else {
@@ -857,12 +1030,22 @@ pub(super) fn dense_skips_hook_item(
     {
         return false;
     }
-    if matches!(
+    if op.is_native_rc_or_weak() {
+        let Some(hook) = facts[item.part_idx as usize]
+            .item_rc_hooks
+            .get(&item.local_idx)
+        else {
+            return false;
+        };
+        return dense_hook_target_is_native_rc(
+            index,
+            hook.target,
+            policy.fat_str(),
+            disqualified_rcs,
+        );
+    }
+    !(matches!(
         op,
         StandardOperation::RcAllocSlice | StandardOperation::ArcAllocSlice
-    ) && dense_item_rc_retyped(facts, item, retyped_rc_types)
-    {
-        return false;
-    }
-    true
+    ) && dense_item_rc_retyped(facts, item, retyped_rc_types))
 }

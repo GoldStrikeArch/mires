@@ -189,17 +189,7 @@ pub(crate) enum TxOutcome<T, S = AnyStage> {
     /// The mutation closure made no changes; the original function is untouched.
     Unchanged,
     /// The rewritten candidate passed carrier verification and evidence validation.
-    Committed {
-        func: VerifiedFunc<S>,
-        #[cfg_attr(
-            not(test),
-            expect(
-                dead_code,
-                reason = "transaction payload returned alongside committed VerifiedFunc for callers and tests"
-            )
-        )]
-        payload: T,
-    },
+    Committed { func: VerifiedFunc<S>, payload: T },
     /// Carrier/structural IR verification rejected the rewritten candidate. Recorded in
     /// [`invalid_ir_rollback_count`] and asserted loudly in debug/test builds unless opted out via
     /// `AllowInvalidIrGuard`.

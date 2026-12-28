@@ -440,9 +440,45 @@ impl<'a> JsCx<'a> {
         {
             return Err(value);
         }
+        let raw_byte_derefs = self.plans.byte_views.raw_byte_derefs();
         let mut ptr_expr = value;
         for _ in 0..unwrap_arrays {
-            ptr_expr = shim_call(ShimHelper::Unwindow, vec![ptr_expr]);
+            ptr_expr = if matches!(&ptr_expr, Expr::Array(_)) && !raw_byte_derefs {
+                ptr::slot(ptr_expr, jsast::num(0))
+            } else {
+                match super::super::ptr::unwrap_rt_box(super::super::ptr::unwrap_offset_cond(
+                    ptr_expr,
+                )) {
+                    Ok((prefix, inner)) if matches!(&inner, Expr::Array(_)) || !raw_byte_derefs => {
+                        super::super::ptr::sequenced_vec(prefix, ptr::slot(inner, jsast::num(0)))
+                    }
+                    Ok((prefix, inner)) => shim_call(
+                        ShimHelper::Unwindow,
+                        vec![super::super::ptr::sequenced_vec(
+                            prefix,
+                            shim_call(ShimHelper::Box, vec![inner]),
+                        )],
+                    ),
+                    Err(other) => match unwrap_plain_slot_literal(other) {
+                        Ok((prefix, inner))
+                            if matches!(&inner, Expr::Array(_)) || !raw_byte_derefs =>
+                        {
+                            super::super::ptr::sequenced_vec(
+                                prefix,
+                                ptr::slot(inner, jsast::num(0)),
+                            )
+                        }
+                        Ok((prefix, inner)) => shim_call(
+                            ShimHelper::Unwindow,
+                            vec![super::super::ptr::sequenced_vec(
+                                prefix,
+                                ptr::slot(jsast::array(vec![inner]), jsast::num(0)),
+                            )],
+                        ),
+                        Err(other) => shim_call(ShimHelper::Unwindow, vec![other]),
+                    },
+                }
+            };
         }
         let scaled = shim_call(
             ShimHelper::ScaleScalar,
@@ -561,10 +597,48 @@ impl<'a> JsCx<'a> {
 
     /// `Unsize` (`unsize.rs::coerce_unsized`), without the rows that need a vtable name.
     fn coerce_unsized(&mut self, value: Expr, from_ty: TypeId, to_ty: TypeId) -> Res<Expr> {
+        self.coerce_unsized_with(value, from_ty, to_ty, false)
+    }
+
+    fn coerce_unsized_with(
+        &mut self,
+        value: Expr,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        from_unboxed_box: bool,
+    ) -> Res<Expr> {
         let table = self.table;
+        if let Some(res) = self.try_coerce_rcfree_unsized(value.clone(), from_ty, to_ty) {
+            return res;
+        }
+        if self.plans.heap.native_rc_enabled()
+            && (self.plans.heap.is_native_rc_ty(table, from_ty)
+                || self.plans.heap.is_native_weak_ty(table, from_ty))
+        {
+            if let Some(res) = self.try_coerce_native_rc_unsized(value.clone(), from_ty, to_ty) {
+                return res;
+            }
+        }
         let from_kind = value::kind(table, from_ty);
         let to_kind = value::kind(table, to_ty);
         match (from_kind, to_kind) {
+            (
+                Some(TypeKind::Reference {
+                    pointee: source,
+                    mutable: false,
+                }),
+                Some(TypeKind::Reference {
+                    pointee: target,
+                    mutable: false,
+                }),
+            ) if self.utf16_str_enabled()
+                && crate::analysis::utf16_str::is_u16_slice_ty(table, *target)
+                && crate::analysis::utf16_str::is_u16_array_ty(table, *source).is_some() =>
+            {
+                let len = crate::analysis::utf16_str::is_u16_array_ty(table, *source)
+                    .expect("checked above");
+                self.lower_utf16_array_ref_to_str(value, len)
+            }
             (
                 Some(
                     TypeKind::Reference {
@@ -589,22 +663,78 @@ impl<'a> JsCx<'a> {
                     return self.fatten_tail(value, source, target);
                 }
                 let (source_tail, target_tail) = self.lockstep_tails(source, target)?;
-                self.fatten(value, source_tail, target_tail, raw)
+                self.fatten_with(value, source_tail, target_tail, raw, from_unboxed_box)
             }
             (Some(TypeKind::Adt { .. }), Some(TypeKind::Adt { .. })) => {
+                let unboxed_box = from_unboxed_box || self.heap().is_unboxed_box_ty(table, from_ty);
                 let (Some(from_field), Some(to_field)) = (
                     table.transparent_field(from_ty),
                     table.transparent_field(to_ty),
                 ) else {
                     return self.coerce_unsized_struct(value, from_ty, to_ty);
                 };
-                self.coerce_unsized(value, from_field.ty, to_field.ty)
+                self.coerce_unsized_with(value, from_field.ty, to_field.ty, unboxed_box)
             }
             _ => Err(decline(
                 OpClass::Unsize,
                 "an unsizing coercion between types that are neither pointers nor structs",
             )),
         }
+    }
+
+    /// Lowers `&[u16; N] -> &[u16]` unsizing coercion to a bare JS UTF-16 `string` when
+    /// `Utf16StrPlan` is active.
+    fn lower_utf16_array_ref_to_str(&mut self, value: Expr, len: u64) -> Res<Expr> {
+        if len == 0 {
+            let pre = (!jsast::is_droppable(&value)).then_some(value);
+            return Ok(super::super::ptr::sequenced(pre, jsast::string("")));
+        }
+        if let Expr::Array(elems) = value {
+            if elems.len() as u64 == len
+                && elems.len() <= 32
+                && elems
+                    .iter()
+                    .all(|e| matches!(e, jsast::ArgOrElem::Value(_)))
+            {
+                let args: Vec<Expr> = elems
+                    .into_iter()
+                    .map(|e| match e {
+                        jsast::ArgOrElem::Value(v) => v,
+                        jsast::ArgOrElem::Spread(_) => unreachable!("checked above"),
+                    })
+                    .collect();
+                return Ok(jsast::method_call(
+                    jsast::id("String"),
+                    "fromCharCode",
+                    args,
+                ));
+            }
+            return Ok(shim_call(
+                ShimHelper::U16Key,
+                vec![Expr::Array(elems), jsast::num(0), jsast::num(len as f64)],
+            ));
+        }
+        if len == 1 {
+            return Ok(jsast::method_call(
+                jsast::id("String"),
+                "fromCharCode",
+                vec![jsast::index(value, jsast::num(0))],
+            ));
+        }
+        if len <= 8 {
+            let (setup, arr) = self.reread(value, &[]);
+            let args = (0..len)
+                .map(|i| jsast::index(arr.clone(), jsast::num(i as f64)))
+                .collect();
+            return Ok(super::super::ptr::sequenced(
+                setup,
+                jsast::method_call(jsast::id("String"), "fromCharCode", args),
+            ));
+        }
+        Ok(shim_call(
+            ShimHelper::U16Key,
+            vec![value, jsast::num(0), jsast::num(len as f64)],
+        ))
     }
 
     /// The struct row of `coerce_unsized`: `Adt<..>` to the same `Adt<..>` with one field
@@ -751,6 +881,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// `unsize.rs::fatten`, without the `dyn` rows that need a vtable name.
+    #[cfg(test)]
     pub(super) fn fatten(
         &mut self,
         value: Expr,
@@ -758,7 +889,19 @@ impl<'a> JsCx<'a> {
         target: TypeId,
         raw: bool,
     ) -> Res<Expr> {
+        self.fatten_with(value, source, target, raw, false)
+    }
+
+    fn fatten_with(
+        &mut self,
+        value: Expr,
+        source: TypeId,
+        target: TypeId,
+        raw: bool,
+        from_unboxed_box: bool,
+    ) -> Res<Expr> {
         let table = self.table;
+        let raw_byte_derefs = self.plans.byte_views.raw_byte_derefs();
         match (value::kind(table, source), value::kind(table, target)) {
             (Some(TypeKind::Array { element, length }), Some(TypeKind::Slice(_))) => {
                 let len = *length;
@@ -794,6 +937,42 @@ impl<'a> JsCx<'a> {
                 if !raw || table.is_zst(*element) {
                     return Ok(ptr::fat_slice(value, jsast::num(0), jsast::num(len as f64)));
                 }
+                // Unboxed `Box<[T; N]>` (`len > 0`) or fresh array/zero-offset slot literals
+                // already hold a plain JS Array at `$o === 0`; skip `__rt.unwindow_slice`.
+                if (from_unboxed_box && len > 0 && !raw_byte_derefs)
+                    || (matches!(&value, Expr::Array(_)) && !raw_byte_derefs)
+                {
+                    return Ok(ptr::fat_slice(value, jsast::num(0), jsast::num(len as f64)));
+                }
+                let value = match super::super::ptr::unwrap_rt_box(
+                    super::super::ptr::unwrap_offset_cond(value),
+                ) {
+                    Ok((prefix, inner)) if matches!(&inner, Expr::Array(_)) || !raw_byte_derefs => {
+                        return Ok(super::super::ptr::sequenced_vec(
+                            prefix,
+                            ptr::fat_slice(inner, jsast::num(0), jsast::num(len as f64)),
+                        ));
+                    }
+                    Ok((prefix, inner)) => super::super::ptr::sequenced_vec(
+                        prefix,
+                        shim_call(ShimHelper::Box, vec![inner]),
+                    ),
+                    Err(other) => match unwrap_plain_slot_literal(other) {
+                        Ok((prefix, inner))
+                            if matches!(&inner, Expr::Array(_)) || !raw_byte_derefs =>
+                        {
+                            return Ok(super::super::ptr::sequenced_vec(
+                                prefix,
+                                ptr::fat_slice(inner, jsast::num(0), jsast::num(len as f64)),
+                            ));
+                        }
+                        Ok((prefix, inner)) => super::super::ptr::sequenced_vec(
+                            prefix,
+                            ptr::slot(jsast::array(vec![inner]), jsast::num(0)),
+                        ),
+                        Err(other) => other,
+                    },
+                };
                 Ok(shim_call(
                     ShimHelper::UnwindowSlice,
                     vec![value, jsast::num(len as f64)],
@@ -819,7 +998,7 @@ impl<'a> JsCx<'a> {
             (_, Some(TypeKind::Dynamic { principal, .. })) => {
                 let meta = jsast::id(self.vtable_name(source, *principal)?);
                 let value = if raw {
-                    self.raw_to_ref(source, value)
+                    self.raw_to_ref_for_dyn_unsize(source, value, from_unboxed_box)
                 } else {
                     value
                 };
@@ -830,6 +1009,54 @@ impl<'a> JsCx<'a> {
                 "an unsizing coercion with no known row",
             )),
         }
+    }
+
+    /// Lowers the data half of a raw-pointer `T -> dyn Trait` unsizing coercion (`Box<T> ->
+    /// Box<dyn Trait>`), collapsing ephemeral `__rt.array_ref(__rt.box(arr), n, es)` and untracked
+    /// `{ $b: [arr], $o: 0 }` flat-array wrappers directly to `arr`.
+    fn raw_to_ref_for_dyn_unsize(
+        &mut self,
+        source: TypeId,
+        value: Expr,
+        from_unboxed_box: bool,
+    ) -> Expr {
+        let raw_byte_derefs = self.plans.byte_views.raw_byte_derefs();
+        if self.flat_array_shape(source).is_some() {
+            if from_unboxed_box && !raw_byte_derefs {
+                return value;
+            }
+            let value = match super::super::ptr::unwrap_rt_box(
+                super::super::ptr::unwrap_offset_cond(value),
+            ) {
+                Ok((prefix, inner)) if matches!(&inner, Expr::Array(_)) || !raw_byte_derefs => {
+                    return super::super::ptr::sequenced_vec(prefix, inner);
+                }
+                Ok((prefix, inner)) => super::super::ptr::sequenced_vec(
+                    prefix,
+                    shim_call(ShimHelper::Box, vec![inner]),
+                ),
+                Err(other) => {
+                    if !self.heap().needs_box_tracking(self.table, source) {
+                        match unwrap_plain_slot_literal(other) {
+                            Ok((prefix, inner))
+                                if matches!(&inner, Expr::Array(_)) || !raw_byte_derefs =>
+                            {
+                                return super::super::ptr::sequenced_vec(prefix, inner);
+                            }
+                            Ok((prefix, inner)) => super::super::ptr::sequenced_vec(
+                                prefix,
+                                ptr::slot(jsast::array(vec![inner]), jsast::num(0)),
+                            ),
+                            Err(other) => other,
+                        }
+                    } else {
+                        other
+                    }
+                }
+            };
+            return self.raw_to_ref(source, value);
+        }
+        self.raw_to_ref(source, value)
     }
 
     /// Lowers a non-raw zero-length array-to-slice unsizing (`&[T; 0] -> &[T]` /
@@ -1489,6 +1716,51 @@ fn pack_array_expr_to_flat_fields_obj(src: Expr, keys: &[String]) -> Expr {
     }
 }
 
+/// If `expr` (optionally after a `Seq` setup) is a fresh plain zero-offset single-element slot
+/// literal `{ $b: [inner], $o: 0 }`, returns `Ok((prefix, inner))`.
+fn unwrap_plain_slot_literal(expr: Expr) -> Result<(Vec<Expr>, Expr), Expr> {
+    let (prefix, tail) = super::super::ptr::peel_seq(expr);
+    let matches_slot = if let Expr::Object(entries) = &tail {
+        if entries.len() == 2 {
+            let mut has_single_buf = false;
+            let mut has_zero_off = false;
+            for (k, v) in entries {
+                if k.as_str() == ptr::PtrProp::Buf.as_str() {
+                    if let Expr::Array(elems) = v {
+                        if matches!(elems.as_slice(), [jsast::ArgOrElem::Value(_)]) {
+                            has_single_buf = true;
+                        }
+                    }
+                } else if k.as_str() == ptr::PtrProp::Off.as_str()
+                    && matches!(v, Expr::Num(n) if *n == 0.0 && !n.is_sign_negative())
+                {
+                    has_zero_off = true;
+                }
+            }
+            has_single_buf && has_zero_off
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if matches_slot {
+        if let Expr::Object(entries) = tail {
+            for (k, v) in entries {
+                if k.as_str() == ptr::PtrProp::Buf.as_str() {
+                    if let Expr::Array(mut elems) = v {
+                        if let Some(jsast::ArgOrElem::Value(inner)) = elems.pop() {
+                            return Ok((prefix, inner));
+                        }
+                    }
+                }
+            }
+        }
+        unreachable!("verified single-element $b array slot");
+    }
+    Err(super::super::ptr::sequenced_vec(prefix, tail))
+}
+
 #[cfg(test)]
 mod bool_to_int_tests {
     use std::num::NonZeroU64;
@@ -1522,6 +1794,7 @@ mod bool_to_int_tests {
                 peeled: id,
                 byte_element: bytes == 1,
                 shape: mires_object::jir::types::JsShape::Int(IntFacts { signed, width }),
+                is_freeze: false,
             },
         }
     }
@@ -1547,6 +1820,7 @@ mod bool_to_int_tests {
                 peeled: t_bool,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         });
         interns.intern_type(int_desc(t_u8, false, IntWidth::W8, 1));
@@ -1698,6 +1972,7 @@ mod bool_to_int_tests {
                 peeled: t_f64,
                 byte_element: false,
                 shape: JsShape::Plain,
+                is_freeze: false,
             },
         });
         interns.intern_type(TypeDescriptor {
@@ -2130,5 +2405,256 @@ mod bool_to_int_tests {
             )
             .unwrap();
         assert_eq!(jsast::expr_to_string(&member_cast), "node.next_z >>> 0");
+    }
+
+    #[test]
+    fn fatten_flat_array_elides_array_ref_and_unwindow_slice_and_fails_closed() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, HeapAllocator, NominalAbi, PinnedBoundary,
+            PointerForm, RepresentationCandidate, StructMeta, TransparentField,
+        };
+
+        let mut interns = Interns::default();
+        let t_u32 = TypeId(1);
+        let t_arr1 = TypeId(2);
+        let t_slice = TypeId(3);
+        let t_dyn = TypeId(4);
+        let t_raw_arr1 = TypeId(5);
+        let t_raw_slice = TypeId(6);
+        let t_box_arr1 = TypeId(7);
+        let t_box_slice = TypeId(8);
+
+        interns
+            .types
+            .insert(int_desc(t_u32, false, IntWidth::W32, 4));
+        interns.types.insert(TypeDescriptor {
+            id: t_arr1,
+            name: None,
+            kind: TypeKind::Array {
+                element: t_u32,
+                length: 1,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                is_freeze: true,
+                ..JsFacts::plain(t_arr1)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_slice,
+            name: None,
+            kind: TypeKind::Slice(t_u32),
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(t_slice),
+        });
+        let principal = DefinitionId {
+            crate_id: 1,
+            local_hash: 77,
+        };
+        interns.types.insert(TypeDescriptor {
+            id: t_dyn,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(principal),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_dyn),
+        });
+        let mk_raw = |id: TypeId, pointee: TypeId, form: PointerForm| TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: mires_object::jir::types::JsShape::Pointer(form),
+                ..JsFacts::plain(id)
+            },
+        };
+        interns
+            .types
+            .insert(mk_raw(t_raw_arr1, t_arr1, PointerForm::Thin));
+        interns
+            .types
+            .insert(mk_raw(t_raw_slice, t_slice, PointerForm::FatSlice));
+
+        let box_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 88,
+        };
+        let box_name = interns.intern_str("Box");
+        let ptr_key = interns.intern_str("ptr");
+        let mk_box =
+            |id: TypeId, pointee: TypeId, inner_raw: TypeId, form: PointerForm| TypeDescriptor {
+                id,
+                name: Some(box_name),
+                kind: TypeKind::Adt {
+                    def: box_def,
+                    args: vec![pointee],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: box_name,
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(ptr_key),
+                            ty: inner_raw,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta {
+                            candidate: mires_object::jir::types::StructCandidate::Box(
+                                HeapAllocator::Global,
+                            ),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    transparent: Some(TransparentField {
+                        field: mires_object::jir::types::FieldIdx(0),
+                        ty: inner_raw,
+                    }),
+                    shape: mires_object::jir::types::JsShape::Pointer(form),
+                    ..JsFacts::plain(id)
+                },
+            };
+        interns
+            .types
+            .insert(mk_box(t_box_arr1, t_arr1, t_raw_arr1, PointerForm::Thin));
+        interns.types.insert(mk_box(
+            t_box_slice,
+            t_slice,
+            t_raw_slice,
+            PointerForm::FatSlice,
+        ));
+        assert_eq!(
+            interns.types.get(t_box_arr1).map(|d| d.candidate()),
+            Some(RepresentationCandidate::Box)
+        );
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 500,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: Vec::new(),
+                result: t_u32,
+                abi: AbiSignature::default(),
+            },
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let func = b.finish();
+        let plan = Plan::default();
+        let name = JsName::new("test_fatten_array".to_owned());
+        let summary = ItemSummary::synthetic_available(name.clone(), None);
+        let body =
+            mires_object::jir::semantic::Body::Function(mires_object::jir::semantic::FnBody {
+                item: func.item,
+                locals: mires_object::index_vec::IndexVec::new(),
+                blocks: mires_object::index_vec::IndexVec::new(),
+                semantic: mires_object::jir::semantic::BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+        let mut vtables = super::super::super::unsize::VtableIndex::new();
+        vtables.insert((t_arr1, Some(principal)), "vt_arr1".to_owned());
+
+        let run_case = |byte_views: crate::analysis::byte_views::ByteViewPlan,
+                        heap: &crate::analysis::heap::HeapPlan| {
+            let plans = crate::lower::WholeProgramPlans {
+                vtables: &vtables,
+                byte_views,
+                heap,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let call_retargets = BTreeMap::new();
+            let opts = Opts::default().with_optimized();
+            let input = crate::lower::LowerInput {
+                name: &name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                origin_object: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                plans: &plans,
+                call_retargets: &call_retargets,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                ascii: None,
+            };
+            let mut cx = JsCx::for_raw_test(
+                &func,
+                &plan,
+                &input,
+                crate::lower::LoweringPhase::Final {
+                    abi: None,
+                    bigints: None,
+                },
+            );
+            let rt_box_r = super::shim_call(super::ShimHelper::Box, vec![jsast::id("R")]);
+            let dyn_expr = cx.fatten(rt_box_r.clone(), t_arr1, t_dyn, true).unwrap();
+            let slice_from_box = cx.fatten(rt_box_r, t_arr1, t_slice, true).unwrap();
+            let slice_from_unboxed = cx
+                .coerce_unsized(jsast::id("R"), t_box_arr1, t_box_slice)
+                .unwrap();
+            let plain_slot = super::ptr::slot(jsast::array(vec![jsast::id("R")]), jsast::num(0));
+            let dyn_from_slot = cx.fatten(plain_slot, t_arr1, t_dyn, true).unwrap();
+            (
+                jsast::expr_to_string(&dyn_expr),
+                jsast::expr_to_string(&slice_from_box),
+                jsast::expr_to_string(&slice_from_unboxed),
+                jsast::expr_to_string(&dyn_from_slot),
+            )
+        };
+
+        // Positive: clean `ElideScaleScalar` + unboxed `Box<[u32; 1]>` elides `__rt.array_ref`,
+        // `__rt.box`, and `__rt.unwindow_slice`.
+        let heap_unboxed = crate::analysis::heap::HeapPlan::default()
+            .with_typed_heap_mode(crate::analysis::heap::TypedHeapMode::Unregistered)
+            .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None)
+            .with_unboxed_box_types(BTreeSet::from([t_box_arr1]));
+        let (dyn_fast, slice_fast, unboxed_fast, slot_fast) = run_case(
+            crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+            &heap_unboxed,
+        );
+        assert_eq!(dyn_fast, "{ $p: R, $m: vt_arr1 }");
+        assert_eq!(slice_fast, "{ $b: R, $o: 0, $l: 1 }");
+        assert_eq!(unboxed_fast, "{ $b: R, $o: 0, $l: 1 }");
+        assert_eq!(slot_fast, "{ $p: R, $m: vt_arr1 }");
+
+        // Negative (fail closed): `RawByteDerefs` + tracked box keeps `__rt.array_ref` and
+        // `__rt.unwindow_slice` for non-literal `R`.
+        let heap_tracked = crate::analysis::heap::HeapPlan::default();
+        let (dyn_raw, slice_raw, unboxed_raw, slot_raw) = run_case(
+            crate::analysis::byte_views::ByteViewPlan::RawByteDerefs,
+            &heap_tracked,
+        );
+        assert!(
+            dyn_raw.contains("__rt.array_ref(__rt.box(R)"),
+            "RawByteDerefs must fail closed and keep __rt.array_ref: {dyn_raw}"
+        );
+        assert!(
+            slice_raw.contains("__rt.unwindow_slice("),
+            "RawByteDerefs must fail closed and keep __rt.unwindow_slice: {slice_raw}"
+        );
+        assert!(
+            unboxed_raw.contains("__rt.unwindow_slice("),
+            "non-unboxed Box<[u32; 1]> must fail closed and keep __rt.unwindow_slice: {unboxed_raw}"
+        );
+        assert!(
+            slot_raw.contains("__rt.array_ref("),
+            "tracked plain slot under RawByteDerefs must keep __rt.array_ref: {slot_raw}"
+        );
     }
 }

@@ -1071,6 +1071,10 @@ fn exported_component_prop_validation_includes_component_and_js_prop_context() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers internal, exported, rest-only, and default-prop rest component expansions"
+)]
 fn rest_props_internal_and_exported_components_expand_cleanly() {
     // Internal component with HTML button mixin + declared prop collision (`disabled`).
     let internal = expand_ok(
@@ -1127,6 +1131,14 @@ fn rest_props_internal_and_exported_components_expand_cleanly() {
     assert!(
         !internal.contains("set_fresh_element_key") && !internal.contains("clone_element_with_key"),
         "rest-prop components must disable can_flatten:\n{internal}"
+    );
+    assert!(
+        internal.contains("props_assign_obj_val"),
+        "RestProps/JsObject spreads must use by-value guard-free props_assign_obj_val:\n{internal}"
+    );
+    assert!(
+        internal.contains("props_set_rest"),
+        "__mires_attr must use by-value props_set_rest:\n{internal}"
     );
     assert!(
         !internal.contains("register_component_with_ssr"),

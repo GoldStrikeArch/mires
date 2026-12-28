@@ -3050,3 +3050,251 @@ fn react_report_captures_renderers_reasons_and_plugins() {
     assert_eq!(pure.keyed_lists, 1);
     assert_eq!(pure.callbacks_stabilized, 3);
 }
+
+#[test]
+fn callback_scoped_traces_hooks_island_rewrites_and_browser_dom_only() {
+    for browser_only in [false, true] {
+        let mut fx = MiniFixture::new(browser_only);
+        fx.install_plugins(false);
+        let b_us = fx.extern_call_bytes("react", "useState");
+        let b_ext_store = fx.extern_call_bytes("react", "useSyncExternalStore");
+        let s_us = fx.interns.intern_str("useState");
+        let s_ext = fx.interns.intern_str("useSyncExternalStore");
+        let s_cb_scoped = fx
+            .interns
+            .intern_str(HostIntrinsic::CallbackScoped.section_name());
+        let s_call_once = fx.interns.intern_str("use_state_call_once");
+        let s_use_state_wrap = fx.interns.intern_str("use_state_wrapper");
+
+        // 1. `use_state_call_once(raw_cb) -> react::useState(raw_cb)`
+        let call_once_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(call_once_id, js_sig(vec![JS_VAL]));
+            let e = FuncBuilder::ENTRY;
+            let cb = b.param(JS_VAL, O);
+            let res = MiniFixture::emit_extern(&mut b, e, b_us, s_us, vec![cb], 990);
+            b.terminate(e, RTerm::Return(Some(res)));
+            fx.add_fn("use_state_call_once", call_once_id, b.finish(), &[], false);
+        }
+
+        // 2. `scoped_init_clos(env) -> undefined` (arg 0 of `CallbackScoped`)
+        let init_seed = fx.alloc_id();
+        let init_ty = fx.alloc_closure_ty(init_seed);
+        let init_id = fx.register_closure_item("scoped_init_clos", init_ty, init_seed.definition);
+        {
+            let mut b = FuncBuilder::new(init_id, js_sig(vec![init_ty]));
+            let e = FuncBuilder::ENTRY;
+            let _env = b.param(init_ty, O);
+            let undef = fx.emit_marker(&mut b, e, fx.s_null, vec![], JS_VAL, 991);
+            b.terminate(e, RTerm::Return(Some(undef)));
+            fx.add_fn("scoped_init_clos", init_id, b.finish(), &[], false);
+        }
+
+        // 3. `scoped_scope_clos(env, wrapped_cb) -> use_state_call_once(wrapped_cb)` (arg 1)
+        let scope_seed = fx.alloc_id();
+        let scope_ty = fx.alloc_closure_ty(scope_seed);
+        let scope_id =
+            fx.register_closure_item("scoped_scope_clos", scope_ty, scope_seed.definition);
+        {
+            let mut b = FuncBuilder::new(scope_id, js_sig(vec![scope_ty, JS_VAL]));
+            let e = FuncBuilder::ENTRY;
+            let _env = b.param(scope_ty, O);
+            let wrapped = b.param(JS_VAL, O);
+            let res = fx.emit_direct(&mut b, e, call_once_id, s_call_once, vec![wrapped]);
+            b.terminate(e, RTerm::Return(Some(res)));
+            fx.add_fn(
+                "scoped_scope_clos",
+                scope_id,
+                b.finish(),
+                &["use_state_call_once"],
+                false,
+            );
+        }
+
+        // 4. `use_state_wrapper() -> CallbackScoped(scoped_init_clos, scoped_scope_clos)`
+        let wrap_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(wrap_id, js_sig(vec![]));
+            let e = FuncBuilder::ENTRY;
+            let init_v = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: init_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![],
+                },
+                init_ty,
+                O,
+            );
+            let scope_v = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: scope_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![],
+                },
+                scope_ty,
+                O,
+            );
+            let pair = fx.emit_marker(&mut b, e, s_cb_scoped, vec![init_v, scope_v], JS_VAL, 992);
+            b.terminate(e, RTerm::Return(Some(pair)));
+            fx.add_fn(
+                "use_state_wrapper",
+                wrap_id,
+                b.finish(),
+                &["scoped_init_clos", "scoped_scope_clos"],
+                false,
+            );
+        }
+
+        // 5. `pure_body(raw) -> { use_state_wrapper(); <div /> }`
+        let pure_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(pure_id, js_sig(vec![JS_VAL]));
+            let e = FuncBuilder::ENTRY;
+            let _raw = b.param(JS_VAL, O);
+            let _pair = fx.emit_direct(&mut b, e, wrap_id, s_use_state_wrap, vec![]);
+            let el = fx.emit_host_el(&mut b, e, "div", None);
+            b.terminate(e, RTerm::Return(Some(el)));
+            fx.add_fn(
+                "pure_body",
+                pure_id,
+                b.finish(),
+                &["use_state_wrapper"],
+                false,
+            );
+        }
+        fx.add_exported_root_with_mode("ScopedPureApp", "pure_body", pure_id, 0);
+
+        // 6. Negative control: unsupported hook (`useSyncExternalStore`) inside `CallbackScoped`
+        //    scope closure must fail closed to `ReactVdom` with `UnsupportedHook`.
+        let bad_scope_seed = fx.alloc_id();
+        let bad_scope_ty = fx.alloc_closure_ty(bad_scope_seed);
+        let bad_scope_id = fx.register_closure_item(
+            "bad_scoped_scope_clos",
+            bad_scope_ty,
+            bad_scope_seed.definition,
+        );
+        {
+            let mut b = FuncBuilder::new(bad_scope_id, js_sig(vec![bad_scope_ty, JS_VAL]));
+            let e = FuncBuilder::ENTRY;
+            let _env = b.param(bad_scope_ty, O);
+            let wrapped = b.param(JS_VAL, O);
+            let res = MiniFixture::emit_extern(&mut b, e, b_ext_store, s_ext, vec![wrapped], 993);
+            b.terminate(e, RTerm::Return(Some(res)));
+            fx.add_fn(
+                "bad_scoped_scope_clos",
+                bad_scope_id,
+                b.finish(),
+                &[],
+                false,
+            );
+        }
+        let bad_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(bad_id, js_sig(vec![JS_VAL]));
+            let e = FuncBuilder::ENTRY;
+            let _raw = b.param(JS_VAL, O);
+            let init_v = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: init_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![],
+                },
+                init_ty,
+                O,
+            );
+            let bad_scope_v = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: bad_scope_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![],
+                },
+                bad_scope_ty,
+                O,
+            );
+            let _res = fx.emit_marker(
+                &mut b,
+                e,
+                s_cb_scoped,
+                vec![init_v, bad_scope_v],
+                JS_VAL,
+                994,
+            );
+            let el = fx.emit_host_el(&mut b, e, "div", None);
+            b.terminate(e, RTerm::Return(Some(el)));
+            fx.add_fn(
+                "bad_body",
+                bad_id,
+                b.finish(),
+                &["scoped_init_clos", "bad_scoped_scope_clos"],
+                false,
+            );
+        }
+        fx.add_exported_root_with_mode("ScopedBadApp", "bad_body", bad_id, 0);
+
+        fx.sync_all_interns();
+        let facts = analyze_program(&fx.table, &fx.funcs, &fx.live, &fx.items);
+        assert!(
+            facts
+                .calls_react_hook
+                .contains(&JsName::from("use_state_wrapper")),
+            "calls_react_hook must propagate through CallbackScoped scope closure"
+        );
+        assert!(
+            facts
+                .unconditional_custom_hooks
+                .contains(&JsName::from("use_state_wrapper")),
+            "unconditional_custom_hooks must propagate through CallbackScoped scope closure"
+        );
+
+        let out = run_with_report(
+            &mut fx.table,
+            &mut fx.funcs,
+            &fx.live,
+            &fx.items,
+            &facts,
+            &super::super::ReactMemoPassStats::default(),
+        );
+        assert!(
+            out.touched.contains(&JsName::from("use_state_call_once")),
+            "hook called inside CallbackScoped scope closure must be rewritten (browser_only={browser_only})"
+        );
+        let (react_hooks, rt_methods, truthy_guards) =
+            count_hook_shapes(&fx.table, &fx.funcs, "use_state_call_once", "us");
+        if browser_only {
+            assert_eq!(
+                (react_hooks, rt_methods, truthy_guards),
+                (0, 1, 0),
+                "browser-dom-only must rewrite CallbackScoped-exclusive useState directly to rt.us"
+            );
+        } else {
+            assert_eq!(
+                (react_hooks, rt_methods, truthy_guards),
+                (1, 1, 1),
+                "default mode must guard CallbackScoped useState with rt.a ? rt.us : useState"
+            );
+        }
+
+        let rep = out.report.expect("expected ReactArtifactReport");
+        let pure = rep
+            .components
+            .iter()
+            .find(|c| c.name == "ScopedPureApp")
+            .expect("ScopedPureApp report");
+        assert_eq!(pure.renderer, ReactRenderer::DirectDom);
+        let bad = rep
+            .components
+            .iter()
+            .find(|c| c.name == "ScopedBadApp")
+            .expect("ScopedBadApp report");
+        assert_eq!(bad.renderer, ReactRenderer::ReactVdom);
+        assert_eq!(bad.reason, Some(ReactRendererReason::UnsupportedHook));
+    }
+}

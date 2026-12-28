@@ -1585,3 +1585,1234 @@ fn accept_cached_partition_rejects_witness_failures_declines_and_mismatches() {
         "cached partition with mismatched item count must be rejected"
     );
 }
+
+struct BoxSymMetaFixture {
+    interns: Interns,
+    u32_ty: TypeId,
+    js_val: TypeId,
+    point_ty: TypeId,
+    ref_point_ty: TypeId,
+    ref_json_ref_ty: TypeId,
+    user_ty: TypeId,
+    opt_u32: TypeId,
+    res_u32_err: TypeId,
+    res_point_err: TypeId,
+    res_u32_js: TypeId,
+}
+
+fn insert_meta_test_option(interns: &mut Interns, id: TypeId, hash: u64, inner: TypeId) {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::semantic::DefinitionId;
+    use mires_object::jir::types::{
+        AdtKind, EnumBoundaryKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, JsFacts,
+        JsShape, LayoutFacts, NominalAbi, PinnedBoundary, TypeDescriptor, VariantDescriptor,
+        WireEnumRepr,
+    };
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_0 = interns.intern_str("_0");
+    interns.types.insert(TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: hash,
+            },
+            args: vec![inner],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        fields: IndexVec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_0),
+                            ty: inner,
+                            offset: 0,
+                        }]),
+                        logical_discr: 1,
+                    },
+                ]),
+                tag_layout: EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta {
+                    boundary_kind: EnumBoundaryKind::Option,
+                    ..EnumMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+            ..JsFacts::plain(id)
+        },
+    });
+}
+
+fn insert_meta_test_result(interns: &mut Interns, id: TypeId, hash: u64, ok: TypeId, err: TypeId) {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::semantic::DefinitionId;
+    use mires_object::jir::types::{
+        AdtKind, EnumBoundaryKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, JsFacts,
+        JsShape, LayoutFacts, NominalAbi, PinnedBoundary, TypeDescriptor, VariantDescriptor,
+        VariantIdx, WireEnumRepr,
+    };
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let s_ok = interns.intern_str("Ok");
+    let s_err = interns.intern_str("Err");
+    let s_0 = interns.intern_str("_0");
+    interns.types.insert(TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: hash,
+            },
+            args: vec![ok, err],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_ok,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_0),
+                            ty: ok,
+                            offset: 0,
+                        }]),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_err,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_0),
+                            ty: err,
+                            offset: 0,
+                        }]),
+                        logical_discr: 1,
+                    },
+                ]),
+                tag_layout: EnumTagLayout::None,
+                result_ok_variant: Some(VariantIdx(0)),
+                tag_key: None,
+                meta: EnumMeta {
+                    boundary_kind: EnumBoundaryKind::Result,
+                    ..EnumMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(16, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+            ..JsFacts::plain(id)
+        },
+    });
+}
+
+fn build_box_sym_meta_fixture() -> BoxSymMetaFixture {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::semantic::DefinitionId;
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts,
+        NominalAbi, PinnedBoundary, PointerForm, StructBoundaryKind, StructCandidate, StructMeta,
+        TypeDescriptor,
+    };
+
+    let mut interns = Interns::new();
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let u32_ty = TypeId(1);
+    let str_ty = TypeId(2);
+    let js_val = TypeId(3);
+    let point_ty = TypeId(4);
+    let ref_point_ty = TypeId(5);
+    let json_ref_ty = TypeId(6);
+    let ref_json_ref_ty = TypeId(7);
+    let user_ty = TypeId(8);
+    let opt_u32 = TypeId(9);
+    let js_error = TypeId(10);
+    let res_u32_err = TypeId(11);
+    let res_point_err = TypeId(12);
+    let res_u32_js = TypeId(13);
+
+    interns.types.insert(TypeDescriptor {
+        id: u32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            shape: JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            ..JsFacts::plain(u32_ty)
+        },
+    });
+    let s_string = interns.intern_str("String");
+    interns.types.insert(TypeDescriptor {
+        id: str_ty,
+        name: Some(s_string),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 1,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_string,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::String,
+                    boundary_kind: StructBoundaryKind::String,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            ..JsFacts::plain(str_ty)
+        },
+    });
+    let s_js_val = interns.intern_str("JsValue");
+    interns.types.insert(TypeDescriptor {
+        id: js_val,
+        name: Some(s_js_val),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 2,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Transparent,
+            boundary: PinnedBoundary::Host,
+            kind: AdtKind::Struct {
+                name: s_js_val,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::HostAny,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(js_val),
+    });
+    let mut insert_struct = |id: TypeId, hash: u64, name: &str, fname: &str, fty: TypeId| {
+        let s_name = interns.intern_str(name);
+        let s_f = interns.intern_str(fname);
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: Some(s_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f),
+                        ty: fty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(id)
+            },
+        });
+    };
+    insert_struct(point_ty, 3, "Point", "x", u32_ty);
+    insert_struct(user_ty, 5, "User", "name", str_ty);
+    insert_struct(js_error, 7, "JsError", "message", str_ty);
+    insert_struct(json_ref_ty, 4, "__MiresJsonRef", "_0", ref_point_ty);
+    for (id, pointee) in [(ref_point_ty, point_ty), (ref_json_ref_ty, json_ref_ty)] {
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(id)
+            },
+        });
+    }
+
+    insert_meta_test_option(&mut interns, opt_u32, 6, u32_ty);
+    insert_meta_test_result(&mut interns, res_u32_err, 8, u32_ty, js_error);
+    insert_meta_test_result(&mut interns, res_point_err, 9, point_ty, js_error);
+    insert_meta_test_result(&mut interns, res_u32_js, 10, u32_ty, js_val);
+    BoxSymMetaFixture {
+        interns,
+        u32_ty,
+        js_val,
+        point_ty,
+        ref_point_ty,
+        ref_json_ref_ty,
+        user_ty,
+        opt_u32,
+        res_u32_err,
+        res_point_err,
+        res_u32_js,
+    }
+}
+
+#[test]
+fn body_needs_box_sym_non_enum_matches_fresh_marshal_and_host_call_safety() {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::semantic::{
+        AbiSignature, BasicBlock, Call, CallSemantic, Callee, DefinitionId, DirectItemRef, FnBody,
+        HostPayload, ItemId, LocalId, Operand, OperandKind, Place, Signature, Unwind,
+    };
+
+    let mut fx = build_box_sym_meta_fixture();
+    let mk_marshal_body = |semantic, args: Vec<TypeId>, result: TypeId| {
+        Body::Function(FnBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 50,
+                },
+                instantiation: 0,
+            },
+            signature: Signature {
+                arguments: args,
+                result,
+                abi: AbiSignature::default(),
+            },
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic,
+        })
+    };
+
+    // Fresh marshaling helpers do NOT force NonEnumerable.
+    for (label, semantic, args, ret) in [
+        (
+            "JsCodecToJs(&Point)",
+            BodySemantic::JsCodecToJs,
+            vec![fx.ref_point_ty],
+            fx.js_val,
+        ),
+        (
+            "JsCodecFromJs -> Result<Point, JsError>",
+            BodySemantic::JsCodecFromJs,
+            vec![fx.js_val],
+            fx.res_point_err,
+        ),
+        (
+            "JsExportOut(Result<u32, JsError>)",
+            BodySemantic::JsExportOut,
+            vec![fx.res_u32_err],
+            fx.js_val,
+        ),
+        (
+            "JsMarshalToJs(&__MiresJsonRef<&Point>)",
+            BodySemantic::JsMarshalToJs,
+            vec![fx.ref_json_ref_ty],
+            fx.js_val,
+        ),
+        (
+            "JsMarshalFromJs -> User",
+            BodySemantic::JsMarshalFromJs,
+            vec![fx.js_val],
+            fx.user_ty,
+        ),
+    ] {
+        assert!(
+            !body_needs_box_sym_non_enum(
+                Some(&mk_marshal_body(semantic, args, ret)),
+                Some(&fx.interns),
+            ),
+            "`{label}` must allow FastDirect"
+        );
+    }
+
+    // Identity-escaping marshaling helpers MUST force NonEnumerable.
+    for (label, semantic, args, ret) in [
+        (
+            "JsExportOut(Point)",
+            BodySemantic::JsExportOut,
+            vec![fx.point_ty],
+            fx.js_val,
+        ),
+        (
+            "JsMarshalToJs(&Point)",
+            BodySemantic::JsMarshalToJs,
+            vec![fx.ref_point_ty],
+            fx.js_val,
+        ),
+        (
+            "JsMarshalFromJs -> Point",
+            BodySemantic::JsMarshalFromJs,
+            vec![fx.js_val],
+            fx.point_ty,
+        ),
+    ] {
+        assert!(
+            body_needs_box_sym_non_enum(
+                Some(&mk_marshal_body(semantic, args, ret)),
+                Some(&fx.interns),
+            ),
+            "`{label}` MUST force NonEnumerable"
+        );
+    }
+
+    // `#[js(nullable)]` and `#[js(fallible)]` extern calls inside ordinary bodies do NOT force
+    // NonEnumerable, while plain extern returning indirect `Option<u32>` DOES.
+    let encode_desc = |interns: &mut Interns, return_kind| {
+        let s = crate::descriptor::Descriptor {
+            op: crate::descriptor::JsOp::Call {
+                root: crate::descriptor::BindingRoot::Global,
+                return_kind,
+                variadic: false,
+            },
+            name: "hostCall".to_owned(),
+            slots: BTreeMap::new(),
+        }
+        .encode();
+        interns.intern_bytes(
+            s.strip_prefix(crate::descriptor::PREFIX)
+                .expect("prefix")
+                .as_bytes(),
+        )
+    };
+    let b_nullable = encode_desc(&mut fx.interns, crate::descriptor::ReturnKind::Nullable);
+    let b_fallible = encode_desc(&mut fx.interns, crate::descriptor::ReturnKind::Fallible);
+    let b_plain = encode_desc(&mut fx.interns, crate::descriptor::ReturnKind::Plain);
+    let link_name = fx.interns.intern_str("hostCall");
+    let mk_extern_body = |bytes, ret| {
+        Body::Function(FnBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 60,
+                },
+                instantiation: 0,
+            },
+            signature: Signature {
+                arguments: vec![fx.u32_ty],
+                result: ret,
+                abi: AbiSignature::default(),
+            },
+            locals: IndexVec::new(),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 61,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name,
+                    }),
+                    arguments: vec![Operand {
+                        kind: OperandKind::Copy(Place {
+                            local: LocalId(1),
+                            projection: Vec::new(),
+                            ty: fx.u32_ty,
+                        }),
+                        ty: fx.u32_ty,
+                    }],
+                    destination: Place {
+                        local: LocalId(0),
+                        projection: Vec::new(),
+                        ty: ret,
+                    },
+                    target: None,
+                    unwind: Unwind::Continue,
+                    semantic: CallSemantic::Host(HostPayload::Extern(bytes)),
+                    track_caller: mires_object::jir::origin::CallerLocation::None,
+                }),
+            }]),
+            semantic: BodySemantic::Ordinary,
+        })
+    };
+    assert!(!body_needs_box_sym_non_enum(
+        Some(&mk_extern_body(b_nullable, fx.opt_u32)),
+        Some(&fx.interns)
+    ));
+    assert!(!body_needs_box_sym_non_enum(
+        Some(&mk_extern_body(b_fallible, fx.res_u32_js)),
+        Some(&fx.interns)
+    ));
+    assert!(body_needs_box_sym_non_enum(
+        Some(&mk_extern_body(b_plain, fx.opt_u32)),
+        Some(&fx.interns)
+    ));
+}
+
+struct DerivedCodecMetaFixture {
+    interns: Interns,
+    js_val: TypeId,
+    vec_pair_f64: TypeId,
+    output_clean: TypeId,
+    output_with_tuples: TypeId,
+    output_with_identity_tuple: TypeId,
+    ref_output_with_tuples: TypeId,
+    input_with_tuples: TypeId,
+    res_input_err: TypeId,
+}
+
+fn insert_meta_test_vec(interns: &mut Interns, id: TypeId, hash: u64, elem: TypeId) {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::semantic::DefinitionId;
+    use mires_object::jir::types::{
+        AdtKind, HeapAllocator, JsFacts, LayoutFacts, NominalAbi, PinnedBoundary,
+        StructBoundaryKind, StructCandidate, StructMeta, TypeDescriptor,
+    };
+
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let s_vec = interns.intern_str("Vec");
+    interns.types.insert(TypeDescriptor {
+        id,
+        name: Some(s_vec),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: hash,
+            },
+            args: vec![elem],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    boundary_kind: StructBoundaryKind::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            ..JsFacts::plain(id)
+        },
+    });
+}
+
+fn insert_meta_test_struct(
+    interns: &mut Interns,
+    id: TypeId,
+    hash: u64,
+    name: &str,
+    fields: &[(&str, TypeId)],
+) {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::semantic::DefinitionId;
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, JsFacts, LayoutFacts, NominalAbi, PinnedBoundary,
+        StructMeta, TypeDescriptor,
+    };
+
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let s_name = interns.intern_str(name);
+    let fds: Vec<FieldDescriptor> = fields
+        .iter()
+        .enumerate()
+        .map(|(i, (fname, fty))| FieldDescriptor {
+            key: FieldKey::Name(interns.intern_str(fname)),
+            ty: *fty,
+            offset: (i * 4) as u64,
+        })
+        .collect();
+    interns.types.insert(TypeDescriptor {
+        id,
+        name: Some(s_name),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: hash,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_name,
+                fields: IndexVec::from(fds),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized((fields.len().max(1) * 4) as u64, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            ..JsFacts::plain(id)
+        },
+    });
+}
+
+fn build_derived_codec_meta_fixture() -> DerivedCodecMetaFixture {
+    use mires_object::jir::types::{
+        ExportFieldDefault, ExportFieldPolicy, ExportSchema, FieldIdx, FloatWidth, JsFacts,
+        JsShape, LayoutFacts, PointerForm, TypeDescriptor, VariantIdx,
+    };
+
+    let mut fx = build_box_sym_meta_fixture();
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let nz8 = std::num::NonZeroU64::new(8).unwrap();
+    let nz1 = std::num::NonZeroU64::new(1).unwrap();
+    let str_ty = TypeId(2);
+    let js_error = TypeId(10);
+
+    let bool_ty = TypeId(20);
+    fx.interns.types.insert(TypeDescriptor {
+        id: bool_ty,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, nz1),
+        js: JsFacts::plain(bool_ty),
+    });
+    let f64_ty = TypeId(21);
+    fx.interns.types.insert(TypeDescriptor {
+        id: f64_ty,
+        name: None,
+        kind: TypeKind::Float(FloatWidth::F64),
+        layout: LayoutFacts::sized(8, nz8),
+        js: JsFacts::plain(f64_ty),
+    });
+    let raw_str_ty = TypeId(22);
+    fx.interns.types.insert(TypeDescriptor {
+        id: raw_str_ty,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::default(),
+        js: JsFacts::plain(raw_str_ty),
+    });
+    let str_ref_ty = TypeId(23);
+    fx.interns.types.insert(TypeDescriptor {
+        id: str_ref_ty,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: raw_str_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Str),
+            ..JsFacts::plain(str_ref_ty)
+        },
+    });
+    let insert_tuple = |interns: &mut Interns, id: TypeId, elems: Vec<TypeId>| {
+        let len = elems.len();
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Tuple(elems),
+            layout: LayoutFacts::sized((len.max(1) * 4) as u64, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(id)
+            },
+        });
+    };
+
+    let pair_u32 = TypeId(24);
+    let pair_f64 = TypeId(25);
+    let triple_u32 = TypeId(26);
+    let pair_bool = TypeId(27);
+    insert_tuple(&mut fx.interns, pair_u32, vec![fx.u32_ty, fx.u32_ty]);
+    insert_tuple(&mut fx.interns, pair_f64, vec![f64_ty, f64_ty]);
+    insert_tuple(
+        &mut fx.interns,
+        triple_u32,
+        vec![fx.u32_ty, fx.u32_ty, fx.u32_ty],
+    );
+    insert_tuple(&mut fx.interns, pair_bool, vec![bool_ty, bool_ty]);
+
+    let vec_js_val = TypeId(28);
+    let vec_vec_js_val = TypeId(29);
+    let vec_pair_f64 = TypeId(30);
+    let vec_triple_u32 = TypeId(31);
+    let vec_pair_u32 = TypeId(32);
+    insert_meta_test_vec(&mut fx.interns, vec_js_val, 20, fx.js_val);
+    insert_meta_test_vec(&mut fx.interns, vec_vec_js_val, 21, vec_js_val);
+    insert_meta_test_vec(&mut fx.interns, vec_pair_f64, 22, pair_f64);
+    insert_meta_test_vec(&mut fx.interns, vec_triple_u32, 23, triple_u32);
+    insert_meta_test_vec(&mut fx.interns, vec_pair_u32, 24, pair_u32);
+
+    let elem_clean = TypeId(33);
+    insert_meta_test_struct(
+        &mut fx.interns,
+        elem_clean,
+        25,
+        "ElementOutputClean",
+        &[("id", str_ty), ("kind", str_ref_ty)],
+    );
+    let renamed_type = fx.interns.intern_str("type");
+    fx.interns.intern_export_schema(
+        elem_clean,
+        ExportSchema::try_new(
+            Vec::new(),
+            vec![(
+                VariantIdx(0),
+                FieldIdx(1),
+                ExportFieldPolicy::Wire {
+                    rename: Some(renamed_type),
+                    default: ExportFieldDefault::Required,
+                    skip_if_none: false,
+                },
+            )],
+        )
+        .expect("valid schema"),
+    );
+    let vec_elem_clean = TypeId(34);
+    let opt_vec_elem_clean = TypeId(35);
+    insert_meta_test_vec(&mut fx.interns, vec_elem_clean, 26, elem_clean);
+    insert_meta_test_option(&mut fx.interns, opt_vec_elem_clean, 27, vec_elem_clean);
+
+    let output_clean = TypeId(36);
+    insert_meta_test_struct(
+        &mut fx.interns,
+        output_clean,
+        28,
+        "OutputClean",
+        &[
+            ("phases", vec_vec_js_val),
+            ("elements", opt_vec_elem_clean),
+            ("screen", str_ref_ty),
+        ],
+    );
+    fx.interns.intern_export_schema(
+        output_clean,
+        ExportSchema::try_new(
+            Vec::new(),
+            vec![(
+                VariantIdx(0),
+                FieldIdx(1),
+                ExportFieldPolicy::Wire {
+                    rename: None,
+                    default: ExportFieldDefault::Required,
+                    skip_if_none: true,
+                },
+            )],
+        )
+        .expect("valid schema"),
+    );
+
+    let elem_with_points = TypeId(37);
+    insert_meta_test_struct(
+        &mut fx.interns,
+        elem_with_points,
+        29,
+        "ElementOutputPoints",
+        &[("kind", str_ref_ty), ("points", vec_pair_f64)],
+    );
+    let vec_elem_points = TypeId(38);
+    let opt_vec_elem_points = TypeId(39);
+    insert_meta_test_vec(&mut fx.interns, vec_elem_points, 30, elem_with_points);
+    insert_meta_test_option(&mut fx.interns, opt_vec_elem_points, 31, vec_elem_points);
+
+    let output_with_tuples = TypeId(40);
+    insert_meta_test_struct(
+        &mut fx.interns,
+        output_with_tuples,
+        32,
+        "OutputWithTuples",
+        &[
+            ("history", pair_u32),
+            ("operations", vec_triple_u32),
+            ("restored", pair_bool),
+            ("elements", opt_vec_elem_points),
+        ],
+    );
+    let ref_output_with_tuples = TypeId(41);
+    fx.interns.types.insert(TypeDescriptor {
+        id: ref_output_with_tuples,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: output_with_tuples,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Thin),
+            ..JsFacts::plain(ref_output_with_tuples)
+        },
+    });
+
+    let input_with_tuples = TypeId(42);
+    insert_meta_test_struct(
+        &mut fx.interns,
+        input_with_tuples,
+        33,
+        "InputWithTuples",
+        &[("prefix", str_ty), ("sizes", vec_pair_u32)],
+    );
+    let res_input_err = TypeId(43);
+    insert_meta_test_result(
+        &mut fx.interns,
+        res_input_err,
+        34,
+        input_with_tuples,
+        js_error,
+    );
+
+    let pair_point_u32 = TypeId(44);
+    insert_tuple(
+        &mut fx.interns,
+        pair_point_u32,
+        vec![fx.point_ty, fx.u32_ty],
+    );
+    let output_with_identity_tuple = TypeId(45);
+    insert_meta_test_struct(
+        &mut fx.interns,
+        output_with_identity_tuple,
+        35,
+        "OutputWithIdentityTuple",
+        &[("prefix", str_ty), ("pair", pair_point_u32)],
+    );
+
+    DerivedCodecMetaFixture {
+        interns: fx.interns,
+        js_val: fx.js_val,
+        vec_pair_f64,
+        output_clean,
+        output_with_tuples,
+        output_with_identity_tuple,
+        ref_output_with_tuples,
+        input_with_tuples,
+        res_input_err,
+    }
+}
+
+#[test]
+fn body_needs_box_sym_non_enum_models_derived_codec_nested_tuples_and_export_out_soundness() {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::semantic::{AbiSignature, DefinitionId, FnBody, ItemId, Signature};
+
+    let fx = build_derived_codec_meta_fixture();
+    let mk_body = |semantic, args: Vec<TypeId>, result: TypeId| {
+        Body::Function(FnBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 70,
+                },
+                instantiation: 0,
+            },
+            signature: Signature {
+                arguments: args,
+                result,
+                abi: AbiSignature::default(),
+            },
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic,
+        })
+    };
+
+    // Derived codecs (`JsCodecToJs` / `JsCodecFromJs`) and `JsExportOut` (including detached
+    // primitive tuples `(usize, usize)`, `Vec<(f64, f64)>`, `Vec<(u32, u32, u32)>`, `(bool, bool)`,
+    // nested `Option<Vec<ElementOutput>>`, `&'static str`, and `Vec<Vec<JsValue>>`) always
+    // allocate fresh JS containers -> safe for `FastDirect`.
+    for (label, semantic, args, ret) in [
+        (
+            "JsCodecToJs(&OutputWithTuples)",
+            BodySemantic::JsCodecToJs,
+            vec![fx.ref_output_with_tuples],
+            fx.js_val,
+        ),
+        (
+            "JsCodecFromJs -> Result<InputWithTuples, JsError>",
+            BodySemantic::JsCodecFromJs,
+            vec![fx.js_val],
+            fx.res_input_err,
+        ),
+        (
+            "JsExportOut(OutputClean)",
+            BodySemantic::JsExportOut,
+            vec![fx.output_clean],
+            fx.js_val,
+        ),
+        (
+            "JsExportOut(OutputWithTuples)",
+            BodySemantic::JsExportOut,
+            vec![fx.output_with_tuples],
+            fx.js_val,
+        ),
+        (
+            "JsExportOut(Vec<(f64, f64)>)",
+            BodySemantic::JsExportOut,
+            vec![fx.vec_pair_f64],
+            fx.js_val,
+        ),
+    ] {
+        assert!(
+            !body_needs_box_sym_non_enum(Some(&mk_body(semantic, args, ret)), Some(&fx.interns)),
+            "`{label}` must allow FastDirect"
+        );
+    }
+
+    // Unchecked `JsMarshalFromJs` on primitive tuples (passed by identity under unchecked
+    // `InputStyle::Export`) and `JsExportOut` on tuples containing an identity struct (`Point`)
+    // MUST fail closed to `NonEnumerable`.
+    for (label, semantic, args, ret) in [
+        (
+            "JsExportOut(OutputWithIdentityTuple)",
+            BodySemantic::JsExportOut,
+            vec![fx.output_with_identity_tuple],
+            fx.js_val,
+        ),
+        (
+            "unchecked JsMarshalFromJs -> InputWithTuples",
+            BodySemantic::JsMarshalFromJs,
+            vec![fx.js_val],
+            fx.input_with_tuples,
+        ),
+    ] {
+        assert!(
+            body_needs_box_sym_non_enum(Some(&mk_body(semantic, args, ret)), Some(&fx.interns)),
+            "`{label}` MUST fail closed to NonEnumerable"
+        );
+    }
+}
+
+#[test]
+fn body_needs_box_sym_non_enum_handles_zero_field_ok_result_variant() {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::semantic::{AbiSignature, DefinitionId, FnBody, ItemId, Signature};
+    use mires_object::jir::types::{
+        AdtKind, EnumBoundaryKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, JsFacts,
+        JsShape, LayoutFacts, NominalAbi, PinnedBoundary, TypeDescriptor, VariantDescriptor,
+        WireEnumRepr,
+    };
+
+    let mut fx = build_derived_codec_meta_fixture();
+    let res_zero_ok = TypeId(9901);
+    let res_name = fx.interns.intern_str("Result");
+    let ok_name = fx.interns.intern_str("Ok");
+    let err_name = fx.interns.intern_str("Err");
+    let mut err_fields = IndexVec::new();
+    err_fields.push(FieldDescriptor {
+        key: FieldKey::Index(0),
+        ty: fx.js_val,
+        offset: 0,
+    });
+    let mut variants = IndexVec::new();
+    variants.push(VariantDescriptor {
+        name: ok_name,
+        logical_discr: 0,
+        fields: IndexVec::new(),
+    });
+    variants.push(VariantDescriptor {
+        name: err_name,
+        logical_discr: 1,
+        fields: err_fields,
+    });
+    fx.interns.types.insert(TypeDescriptor {
+        id: res_zero_ok,
+        name: Some(res_name),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 9901,
+            },
+            args: vec![fx.js_val],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants,
+                tag_layout: EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta {
+                    boundary_kind: EnumBoundaryKind::Result,
+                    ..EnumMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+            ..JsFacts::plain(res_zero_ok)
+        },
+    });
+
+    let body = Body::Function(FnBody {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 71,
+            },
+            instantiation: 0,
+        },
+        signature: Signature {
+            arguments: vec![res_zero_ok],
+            result: fx.js_val,
+            abi: AbiSignature::default(),
+        },
+        locals: IndexVec::new(),
+        blocks: IndexVec::new(),
+        semantic: BodySemantic::JsExportOut,
+    });
+    assert!(
+        !body_needs_box_sym_non_enum(Some(&body), Some(&fx.interns)),
+        "JsExportOut on Result with 0-field ZST Ok variant and JsValue Err must allow FastDirect"
+    );
+}
+
+fn insert_meta_transparent_host(
+    interns: &mut Interns,
+    id: TypeId,
+    name: &str,
+    inner_ty: TypeId,
+    peeled_ty: TypeId,
+    args: Vec<TypeId>,
+    boundary_kind: mires_object::jir::types::StructBoundaryKind,
+) {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::semantic::DefinitionId;
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldIdx, FieldKey, JsFacts, LayoutFacts, NominalAbi,
+        PinnedBoundary, StructMeta, TransparentField, TypeDescriptor,
+    };
+
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let s_name = interns.intern_str(name);
+    let s_handle = interns.intern_str("handle");
+    interns.types.insert(TypeDescriptor {
+        id,
+        name: Some(s_name),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: id.0 as u64,
+            },
+            args,
+            abi: NominalAbi::Transparent,
+            boundary: PinnedBoundary::Host,
+            kind: AdtKind::Struct {
+                name: s_name,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_handle),
+                    ty: inner_ty,
+                    offset: 0,
+                }]),
+                meta: StructMeta {
+                    boundary_kind,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            transparent: Some(TransparentField {
+                field: FieldIdx(0),
+                ty: inner_ty,
+            }),
+            peeled: peeled_ty,
+            ..JsFacts::plain(id)
+        },
+    });
+}
+
+#[test]
+fn body_needs_box_sym_non_enum_handles_transparent_host_wrappers_and_rejects_peeled_host_box() {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::semantic::{AbiSignature, DefinitionId, FnBody, ItemId, Signature};
+    use mires_object::jir::types::{
+        JsFacts, JsShape, LayoutFacts, PointerForm, StructBoundaryKind, TypeDescriptor,
+    };
+
+    let mut fx = build_box_sym_meta_fixture();
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let str_ty = TypeId(2);
+
+    // `#[repr(transparent)] struct MyHandle(JsValue)` -> `PinnedBoundary::Host` + `BoundaryKind::None`
+    // with `transparent = Some(js_val)` and `peeled = js_val`.
+    let my_handle = TypeId(9910);
+    insert_meta_transparent_host(
+        &mut fx.interns,
+        my_handle,
+        "MyHandle",
+        fx.js_val,
+        fx.js_val,
+        Vec::new(),
+        StructBoundaryKind::None,
+    );
+
+    let struct_with_handle = TypeId(9911);
+    insert_meta_test_struct(
+        &mut fx.interns,
+        struct_with_handle,
+        9911,
+        "WithMyHandle",
+        &[("label", str_ty), ("node", my_handle)],
+    );
+    let ref_struct_with_handle = TypeId(9912);
+    fx.interns.types.insert(TypeDescriptor {
+        id: ref_struct_with_handle,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: struct_with_handle,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Thin),
+            ..JsFacts::plain(ref_struct_with_handle)
+        },
+    });
+
+    // `HostBox<Point>` peels transparently to `HostHandle`/`JsValue` in real rustc JIR metadata,
+    // yet carries internal Rust state and MUST fail closed — both directly and under another
+    // `#[repr(transparent)]` wrapper (`WrappedHostBox(HostBox<Point>)`).
+    let host_box_point = TypeId(9913);
+    insert_meta_transparent_host(
+        &mut fx.interns,
+        host_box_point,
+        "HostBox",
+        fx.js_val,
+        fx.js_val,
+        vec![fx.point_ty],
+        StructBoundaryKind::HostBox,
+    );
+    let wrapped_host_box = TypeId(9914);
+    insert_meta_transparent_host(
+        &mut fx.interns,
+        wrapped_host_box,
+        "WrappedHostBox",
+        host_box_point,
+        fx.js_val,
+        Vec::new(),
+        StructBoundaryKind::None,
+    );
+    let ref_wrapped_host_box = TypeId(9915);
+    fx.interns.types.insert(TypeDescriptor {
+        id: ref_wrapped_host_box,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: wrapped_host_box,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Thin),
+            ..JsFacts::plain(ref_wrapped_host_box)
+        },
+    });
+
+    let mk_body = |semantic, args: Vec<TypeId>, result: TypeId| {
+        Body::Function(FnBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 72,
+                },
+                instantiation: 0,
+            },
+            signature: Signature {
+                arguments: args,
+                result,
+                abi: AbiSignature::default(),
+            },
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic,
+        })
+    };
+
+    for (label, semantic, args, ret) in [
+        (
+            "JsExportOut(MyHandle)",
+            BodySemantic::JsExportOut,
+            vec![my_handle],
+            fx.js_val,
+        ),
+        (
+            "JsExportOut(WithMyHandle)",
+            BodySemantic::JsExportOut,
+            vec![struct_with_handle],
+            fx.js_val,
+        ),
+        (
+            "JsCodecToJs(&WithMyHandle)",
+            BodySemantic::JsCodecToJs,
+            vec![ref_struct_with_handle],
+            fx.js_val,
+        ),
+        (
+            "JsMarshalFromJs -> MyHandle",
+            BodySemantic::JsMarshalFromJs,
+            vec![fx.js_val],
+            my_handle,
+        ),
+    ] {
+        assert!(
+            !body_needs_box_sym_non_enum(Some(&mk_body(semantic, args, ret)), Some(&fx.interns)),
+            "`{label}` must allow FastDirect"
+        );
+    }
+
+    for (label, semantic, args, ret) in [
+        (
+            "JsExportOut(HostBox<Point>)",
+            BodySemantic::JsExportOut,
+            vec![host_box_point],
+            fx.js_val,
+        ),
+        (
+            "JsExportOut(WrappedHostBox)",
+            BodySemantic::JsExportOut,
+            vec![wrapped_host_box],
+            fx.js_val,
+        ),
+        (
+            "JsCodecToJs(&WrappedHostBox)",
+            BodySemantic::JsCodecToJs,
+            vec![ref_wrapped_host_box],
+            fx.js_val,
+        ),
+        (
+            "JsMarshalFromJs -> WrappedHostBox",
+            BodySemantic::JsMarshalFromJs,
+            vec![fx.js_val],
+            wrapped_host_box,
+        ),
+    ] {
+        assert!(
+            body_needs_box_sym_non_enum(Some(&mk_body(semantic, args, ret)), Some(&fx.interns)),
+            "`{label}` MUST fail closed to NonEnumerable"
+        );
+    }
+}

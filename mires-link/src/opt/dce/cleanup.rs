@@ -15,7 +15,7 @@ use crate::jir::types::TypeKind;
 use crate::jir::TypeTable;
 use crate::lower::fuse::{op_purity, Purity};
 
-use super::{is_rematerializable_const_ty, reset_index_vec, substitute, DceScratch};
+use super::{is_rematerializable_const_ty, reset_index_vec, substitute, CfgCache, DceScratch};
 
 fn is_pure_host_marker(payload: &HostPayload, interns: &Interns) -> bool {
     let HostPayload::Marker {
@@ -255,6 +255,8 @@ fn is_deletable_pure_standard_op(op: StandardOperation) -> bool {
             | StandardOperation::SliceIsAscii
             | StandardOperation::BTreeMapLen
             | StandardOperation::BTreeMapIsEmpty
+            | StandardOperation::RcDeref
+            | StandardOperation::NativeRcDeref
             | StandardOperation::TypeIdEq
             | StandardOperation::TypeIdPartialEq
             | StandardOperation::TypeIdPartialNe
@@ -845,7 +847,7 @@ fn scan_param_uses_and_edges<'a>(
     func: &'a Func,
     constant_merge: bool,
     scratch: &mut DceScratch,
-) -> Vec<&'a [ValueId]> {
+) -> Vec<(RBlockId, &'a [ValueId])> {
     let n_values = func.values.len();
     let n_blocks = func.blocks.len();
 
@@ -890,7 +892,7 @@ fn scan_param_uses_and_edges<'a>(
     edge_head.resize(param_blocks.len(), u32::MAX);
     let edge_next = &mut scratch.edge_next;
     edge_next.clear();
-    let mut edge_slices: Vec<&'a [ValueId]> = Vec::new();
+    let mut edge_slices: Vec<(RBlockId, &'a [ValueId])> = Vec::new();
 
     let mark_live = |v: ValueId,
                      param_of: &IndexVec<ValueId, DefLoc>,
@@ -976,7 +978,7 @@ fn scan_param_uses_and_edges<'a>(
             if let Some(&slot) = param_block_slot.get(target) {
                 if slot != u32::MAX {
                     let edge_idx = edge_slices.len() as u32;
-                    edge_slices.push(args);
+                    edge_slices.push((block_id, args));
                     edge_next.push(edge_head[slot as usize]);
                     edge_head[slot as usize] = edge_idx;
                 }
@@ -1008,7 +1010,7 @@ fn scan_param_uses_and_edges<'a>(
         }
         let mut cur = edge_head[slot as usize];
         while cur != u32::MAX {
-            if let Some(&arg) = edge_slices[cur as usize].get(pos) {
+            if let Some(&arg) = edge_slices[cur as usize].1.get(pos) {
                 mark_live(arg, param_of, flags, work);
             }
             cur = edge_next[cur as usize];
@@ -1018,50 +1020,165 @@ fn scan_param_uses_and_edges<'a>(
     edge_slices
 }
 
+/// Whether a single-predecessor, single-use `OpKind::Aggregate` defined directly in `pred_bb`
+/// can safely replace `param` without risking expression duplication in `fuse` or double moves:
+/// `pred_bb` is a non-`Invoke` sole predecessor (1-to-1 execution with `param`'s block), `first`
+/// has `uses == 1`, and every use of `param` across `func` is a pure projection, borrow, move, or
+/// no-op drop (never an `Invoke`, terminator, or multi-read expression consumer).
+fn can_collapse_single_pred_agg_handoff(
+    func: &Func,
+    param_bb: RBlockId,
+    pred_bb: RBlockId,
+    first: ValueId,
+    param: ValueId,
+) -> bool {
+    if pred_bb == param_bb
+        || func.values[first].carrier != Carrier::Baseline
+        || matches!(func.blocks[pred_bb].term, RTerm::Invoke { .. })
+    {
+        return false;
+    }
+    let is_pred_agg = func.blocks[pred_bb].plain_ops.iter().any(|op| {
+        op.result == Some(first)
+            && matches!(
+                &op.kind,
+                OpKind::Aggregate {
+                    active_field: None,
+                    fields,
+                    ..
+                } if !fields.is_empty()
+            )
+    });
+    if !is_pred_agg {
+        return false;
+    }
+    for (blk_id, block) in func.blocks.iter_enumerated() {
+        for op in &block.plain_ops {
+            let mut uses_param = false;
+            op.kind.for_each_use(|u| {
+                if u == param {
+                    uses_param = true;
+                }
+            });
+            if !uses_param {
+                continue;
+            }
+            if blk_id == pred_bb {
+                return false;
+            }
+            let ok = match &op.kind {
+                OpKind::Field { base, .. } | OpKind::Discriminant(base) if *base == param => true,
+                OpKind::Move(src) if *src == param => true,
+                OpKind::BorrowView {
+                    root: Root::Value(r),
+                    path,
+                    ..
+                } if *r == param
+                    && !path
+                        .iter()
+                        .any(|p| matches!(p, Proj::Index(i) if *i == param)) =>
+                {
+                    true
+                }
+                OpKind::Drop {
+                    root: Root::Value(r),
+                    path,
+                    glue: DropGlue::None,
+                } if *r == param && path.is_empty() => true,
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if let Some(inv) = block.invoke_op() {
+            let mut uses_param = false;
+            inv.kind.for_each_use(|u| {
+                if u == param {
+                    uses_param = true;
+                }
+            });
+            if uses_param {
+                return false;
+            }
+        }
+        let mut term_uses_param = false;
+        block.term.for_each_use(|u| {
+            if u == param {
+                term_uses_param = true;
+            }
+        });
+        if term_uses_param {
+            return false;
+        }
+    }
+    true
+}
+
 fn classify_trivial_param(
     func: &Func,
     table: &TypeTable,
     scratch: &DceScratch,
-    edge_slices: &[&[ValueId]],
-    slot: (u32, usize, ValueId),
+    edge_slices: &[(RBlockId, &[ValueId])],
+    slot: (RBlockId, u32, usize, ValueId),
     constant_merge: bool,
 ) -> Option<Replacement> {
-    let (head, position, param) = slot;
+    let (param_bb, head, position, param) = slot;
     let uses = &scratch.val_uses;
     let flags = &scratch.val_flags;
     let edge_next = &scratch.edge_next;
     let const_def_loc = &scratch.const_def_loc;
 
-    let mut first: Option<ValueId> = None;
+    let mut first: Option<(RBlockId, ValueId)> = None;
     let mut all_same = true;
     let mut passed_len = 0usize;
-    let mut has_self_edge = false;
+    let mut self_edges = 0usize;
     let mut cur = head;
     while cur != u32::MAX {
-        match edge_slices[cur as usize].get(position) {
+        let (pred_bb, args) = edge_slices[cur as usize];
+        match args.get(position) {
             None => return None,
             Some(&arg) if arg == param => {
-                has_self_edge = true;
+                self_edges += 1;
             }
             Some(&arg) => {
                 passed_len += 1;
                 match first {
-                    None => first = Some(arg),
-                    Some(f) if f == arg => {}
+                    None => first = Some((pred_bb, arg)),
+                    Some((_, f)) if f == arg => {}
                     Some(_) => all_same = false,
                 }
             }
         }
         cur = edge_next[cur as usize];
     }
-    let first = first?;
+    let has_self_edge = self_edges > 0;
+    let param_non_self_uses =
+        (uses.get(param).copied().unwrap_or(0) as usize).saturating_sub(self_edges);
+    let (first_pred, first) = first?;
     if all_same {
-        if (flags[first] & FLAG_MOVED) == 0
-            && (flags[param] & FLAG_MOVED) == 0
-            && (stays_named(uses, flags, first, passed_len)
-                || (passed_len == 1 && uses[first] == 1 && (flags[first] & FLAG_IS_VIEW) != 0))
-        {
-            return Some(Replacement::Value(first));
+        if (flags[first] & FLAG_MOVED) == 0 {
+            if (flags[param] & FLAG_MOVED) == 0
+                && (stays_named(
+                    uses,
+                    flags,
+                    first,
+                    passed_len,
+                    param_non_self_uses,
+                    has_self_edge,
+                ) || (passed_len == 1
+                    && uses[first] == 1
+                    && (flags[first] & FLAG_IS_VIEW) != 0))
+            {
+                return Some(Replacement::Value(first));
+            }
+            if passed_len == 1
+                && !has_self_edge
+                && uses[first] == 1
+                && can_collapse_single_pred_agg_handoff(func, param_bb, first_pred, first, param)
+            {
+                return Some(Replacement::Value(first));
+            }
         }
         return None;
     }
@@ -1091,7 +1208,7 @@ fn classify_trivial_param(
     }
     let mut c = head;
     while c != u32::MAX {
-        let arg = edge_slices[c as usize][position];
+        let arg = edge_slices[c as usize].1[position];
         if arg != param
             && (func.values[arg].ty != ty
                 || (flags[arg] & FLAG_MUTATED) != 0
@@ -1104,16 +1221,157 @@ fn classify_trivial_param(
     Some(Replacement::Constant(tree.clone(), ty))
 }
 
+type InvariantPhiCycle = (ValueId, Vec<(RBlockId, usize, ValueId)>);
+
+/// Finds a mutual loop-invariant phi component (2..=16 live non-entry block parameters) containing
+/// `start_param` where every edge entering the component from outside passes one single value
+/// `init` that strictly dominates every block in the component (with zero moved values).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "loop-invariant phi-cycle audit borrows CFG dominators, scratch arrays, and start param coordinates"
+)]
+fn find_invariant_phi_cycle(
+    func: &Func,
+    scratch: &DceScratch,
+    edge_slices: &[(RBlockId, &[ValueId])],
+    doms: &crate::jir::repr::Dominators,
+    def_block: &IndexVec<ValueId, Option<RBlockId>>,
+    start_param: ValueId,
+    start_head: u32,
+    start_pos: usize,
+) -> Option<InvariantPhiCycle> {
+    const MAX_CYCLE_PARAMS: usize = 16;
+
+    let flags = &scratch.val_flags;
+    let uses = &scratch.val_uses;
+    let param_of = &scratch.deletable_def;
+    let param_block_slot = &scratch.block_slots;
+    let edge_head = &scratch.edge_head;
+    let edge_next = &scratch.edge_next;
+
+    if (flags[start_param] & FLAG_MOVED) != 0 {
+        return None;
+    }
+
+    // Collect distinct direct incoming arguments of `start_param` (other than `start_param` itself)
+    // as candidate invariant `init` values.
+    let mut init_cands: Vec<ValueId> = Vec::new();
+    let mut cur = start_head;
+    while cur != u32::MAX {
+        let &arg = edge_slices[cur as usize].1.get(start_pos)?;
+        if arg != start_param && !init_cands.contains(&arg) {
+            init_cands.push(arg);
+        }
+        cur = edge_next[cur as usize];
+    }
+    if init_cands.len() < 2 {
+        return None;
+    }
+
+    let start_def = func.values[start_param];
+    for init in init_cands {
+        if (flags[init] & FLAG_MOVED) != 0 {
+            continue;
+        }
+        let init_def = func.values[init];
+        if init_def.ty != start_def.ty || init_def.carrier != start_def.carrier {
+            continue;
+        }
+        let Some(init_bb) = def_block[init] else {
+            continue;
+        };
+
+        let mut group: Vec<(RBlockId, usize, ValueId)> = Vec::new();
+        let Some((start_bb, _)) = param_of[start_param].get() else {
+            continue;
+        };
+        if start_bb == init_bb || !doms.dominates(init_bb, start_bb) {
+            continue;
+        }
+        group.push((start_bb, start_pos, start_param));
+        let mut cursor = 0usize;
+        let mut init_edges = 0usize;
+        let mut internal_edges = 0usize;
+        let mut ok = true;
+
+        while cursor < group.len() {
+            let (bb, pos, _p) = group[cursor];
+            cursor += 1;
+            let slot = param_block_slot[bb];
+            if slot == u32::MAX {
+                ok = false;
+                break;
+            }
+            let head = edge_head[slot as usize];
+            if head == u32::MAX {
+                ok = false;
+                break;
+            }
+            let mut e = head;
+            while e != u32::MAX {
+                let Some(&arg) = edge_slices[e as usize].1.get(pos) else {
+                    ok = false;
+                    break;
+                };
+                if arg == init {
+                    init_edges += 1;
+                } else if group.iter().any(|&(_, _, gp)| gp == arg) {
+                    // Internal edge within the invariant phi component.
+                    internal_edges += 1;
+                } else if let Some((arg_bb, arg_pos)) = param_of[arg].get() {
+                    if (flags[arg] & FLAG_MOVED) != 0
+                        || (flags[arg] & FLAG_LIVE_PARAM) == 0
+                        || func.values[arg].ty != init_def.ty
+                        || func.values[arg].carrier != init_def.carrier
+                        || arg_bb == init_bb
+                        || !doms.dominates(init_bb, arg_bb)
+                        || group.len() >= MAX_CYCLE_PARAMS
+                    {
+                        ok = false;
+                        break;
+                    }
+                    internal_edges += 1;
+                    group.push((arg_bb, arg_pos, arg));
+                } else {
+                    ok = false;
+                    break;
+                }
+                e = edge_next[e as usize];
+            }
+            if !ok {
+                break;
+            }
+        }
+
+        let group_external_uses: usize = group
+            .iter()
+            .map(|&(_, _, gp)| uses.get(gp).copied().unwrap_or(0) as usize)
+            .sum::<usize>()
+            .saturating_sub(internal_edges);
+        if ok
+            && group.len() >= 2
+            && init_edges > 0
+            && (stays_named(uses, flags, init, init_edges, group_external_uses, true)
+                || (init_edges == 1 && uses[init] == 1 && (flags[init] & FLAG_IS_VIEW) != 0))
+        {
+            return Some((init, group));
+        }
+    }
+    None
+}
+
 /// Collects dead non-entry block parameters and trivial replacement candidates in one analysis pass.
 fn collect_trivial_param_candidates(
     func: &Func,
     table: &TypeTable,
     constant_merge: bool,
+    cfg: &mut CfgCache,
     scratch: &mut DceScratch,
 ) -> TrivialParamCandidates {
     let edge_slices = scan_param_uses_and_edges(func, constant_merge, scratch);
     let mut dead_params: Vec<(RBlockId, usize)> = Vec::new();
     let mut candidates: Vec<(RBlockId, usize, ValueId, Replacement)> = Vec::new();
+    let mut unresolved: Vec<(RBlockId, usize, ValueId, u32)> = Vec::new();
     for (slot_idx, &block_id) in scratch.param_blocks.iter().enumerate() {
         let block = &func.blocks[block_id];
         let head = scratch.edge_head[slot_idx];
@@ -1130,10 +1388,54 @@ fn collect_trivial_param_candidates(
                 table,
                 scratch,
                 &edge_slices,
-                (head, position, param),
+                (block_id, head, position, param),
                 constant_merge,
             ) {
                 candidates.push((block_id, position, param, replacement));
+            } else if (scratch.val_flags[param] & FLAG_MOVED) == 0 {
+                unresolved.push((block_id, position, param, head));
+            }
+        }
+    }
+    if unresolved.len() >= 2 {
+        let doms = cfg.doms(func);
+        let mut def_block: IndexVec<ValueId, Option<RBlockId>> =
+            IndexVec::from_elem(None, func.values.len());
+        for (bb, block) in func.blocks.iter_enumerated() {
+            for &p in &block.params {
+                def_block[p] = Some(bb);
+            }
+            for op in block.all_ops() {
+                if let Some(res) = op.result {
+                    def_block[res] = Some(bb);
+                }
+            }
+        }
+        let mut claimed: IndexVec<ValueId, bool> = IndexVec::from_elem(false, func.values.len());
+        for &(_, _, param, _) in &candidates {
+            claimed[param] = true;
+        }
+        for (_, pos, param, head) in unresolved {
+            if claimed[param] {
+                continue;
+            }
+            if let Some((init, group)) = find_invariant_phi_cycle(
+                func,
+                scratch,
+                &edge_slices,
+                doms,
+                &def_block,
+                param,
+                head,
+                pos,
+            ) {
+                if group.iter().any(|&(_, _, gp)| claimed[gp]) {
+                    continue;
+                }
+                for (bb, gpos, gp) in group {
+                    claimed[gp] = true;
+                    candidates.push((bb, gpos, gp, Replacement::Value(init)));
+                }
             }
         }
     }
@@ -1151,6 +1453,7 @@ pub(super) fn remove_trivial_params(
     func: &mut FuncMut<'_>,
     table: &TypeTable,
     constant_merge: bool,
+    cfg: &mut CfgCache,
     scratch: &mut DceScratch,
 ) -> bool {
     if func.blocks.iter().skip(1).all(|b| b.params.is_empty()) {
@@ -1158,7 +1461,7 @@ pub(super) fn remove_trivial_params(
     }
     let n_values = func.values.len();
     let (dead_params, candidates) =
-        collect_trivial_param_candidates(func, table, constant_merge, scratch);
+        collect_trivial_param_candidates(func, table, constant_merge, cfg, scratch);
 
     if candidates.is_empty() && dead_params.is_empty() {
         return false;
@@ -1236,25 +1539,37 @@ pub(super) fn remove_trivial_params(
     true
 }
 
-/// Whether replacing a trivial parameter by `value` leaves `value` spelled as a name.
+/// Whether replacing trivial parameter(s) by `value` leaves `value` spelled as a name.
 ///
 /// A block parameter is always a name, so removing one and putting an *expression* where it stood
-/// hands that expression to `fuse`, which inlines a single-use value into its reader — and a reader
-/// may spell its operand more than once (`js/value.rs` rebuilds an enum out of three reads of the
-/// same operand). Nest that a few deep and one parameter's removal multiplies the printed text: on
-/// `core-tests/39_native_vec_drop` it took `RawVec::grow_amortized` from 4.2 KB to 10.9 KB.
+/// hands that expression to `fuse`, which inlines a single-use value into its reader (within the
+/// same block or a single-predecessor `Goto` chain) — and a reader may spell its operand more than
+/// once (`js/value.rs` rebuilds an enum out of three reads of the same operand). Nest that a few
+/// deep and one parameter's removal multiplies the printed text: on `core-tests/39_native_vec_drop`
+/// it took `RawVec::grow_amortized` from 4.2 KB to 10.9 KB.
 ///
-/// So the replacement is made only when it cannot start that: `value` is itself a parameter or a
-/// constant (a name or a literal either way), or it has a use besides the edge arguments this
-/// removes, which leaves it with two and `fuse` names anything used twice.
+/// So the replacement is made only when `value` stays named after substitution:
+/// - `value` is itself a parameter or a constant (`FLAG_LEAF`, a name or literal either way),
+/// - after removing the `edges` arguments carrying `value` and inheriting `inherited_uses` non-self
+///   uses from the removed parameter(s), `value` has at least two remaining uses (`fuse` names
+///   anything used twice), or
+/// - `is_loop_invariant` is true (a loop-header self-edge or mutual phi cycle): `value` strictly
+///   dominates a multi-predecessor loop header, so `fuse`'s same-block / single-pred `chain_next`
+///   inliner never inlines `value` into the loop body — and eliminating the trivial phi unlocks SSA
+///   LICM on invariant loads, borrows, and slice metadata derived from `value`.
 fn stays_named(
     uses: &IndexVec<ValueId, u32>,
     flags: &IndexVec<ValueId, u8>,
     value: ValueId,
     edges: usize,
+    inherited_uses: usize,
+    is_loop_invariant: bool,
 ) -> bool {
-    flags.get(value).is_some_and(|f| (f & FLAG_LEAF) != 0)
-        || uses.get(value).copied().unwrap_or(0) as usize > edges
+    if flags.get(value).is_some_and(|f| (f & FLAG_LEAF) != 0) {
+        return true;
+    }
+    let remaining_uses = (uses.get(value).copied().unwrap_or(0) as usize).saturating_sub(edges);
+    remaining_uses.saturating_add(inherited_uses) >= 2 || is_loop_invariant
 }
 
 /// Drops the value-table entries of every definition the rounds above deleted.
@@ -1321,5 +1636,374 @@ pub(super) fn compact_values_with_scratch(func: &mut FuncMut<'_>, scratch: &mut 
             op.visit_values_mut(|v| *v = renumber(*v));
         }
         block.term.visit_values_mut(|v| *v = renumber(*v));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jir::origin::OriginId;
+    use crate::jir::repr::{BlockTarget, FuncBuilder, SwitchCase};
+    use crate::jir::semantic::{
+        AbiSignature, BinaryOp, DefinitionId, InlineHint, ItemId, Signature,
+    };
+    use crate::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts,
+        NominalAbi, PinnedBoundary, StructMeta, TypeDescriptor, TypeKind,
+    };
+    use crate::opt::dce::{run_with, Options};
+    use mires_object::jir::interns::StrId;
+    use std::num::NonZeroU64;
+
+    const O: OriginId = OriginId(0);
+    const U32: TypeId = TypeId(1);
+    const BOOL: TypeId = TypeId(2);
+    const PAIR: TypeId = TypeId(3);
+
+    fn make_table() -> TypeTable {
+        let mut t = TypeTable::new();
+        let sz4 = LayoutFacts::sized(4, NonZeroU64::new(4).unwrap());
+        t.insert(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: sz4,
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(U32)
+            },
+        });
+        t.insert(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(BOOL),
+        });
+        t.insert(TypeDescriptor {
+            id: PAIR,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 77,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(0),
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: U32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Index(1),
+                            ty: U32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(PAIR)
+            },
+        });
+        t
+    }
+
+    fn mk_builder(args: Vec<TypeId>, result: TypeId, hash: u64) -> FuncBuilder {
+        FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: args.len() as u16,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: args,
+                result,
+            },
+        )
+    }
+
+    #[test]
+    fn trivial_loop_invariant_field_param_collapses_and_straight_line_single_use_stays_named() {
+        let table = make_table();
+
+        // 1. Positive (prosemirror match_nodes shape): `v10 = Field(pair, 0)` has `uses == 1`
+        //    entering loop header `bb1(v12, cnt)` with self-edge `bb2 -> bb1(v12, next_cnt)`.
+        //    Test both 1 loop-body use and 2 loop-body uses of `v12`: both must collapse `v12 -> v10`!
+        for double_use in [false, true] {
+            let mut b = mk_builder(vec![PAIR, U32], U32, 900 + u64::from(double_use));
+            let entry = FuncBuilder::ENTRY;
+            let pair = b.param(PAIR, O);
+            let n = b.param(U32, O);
+            let v10 = b.op(
+                entry,
+                OpKind::Field {
+                    base: pair,
+                    variant: None,
+                    field: 0,
+                },
+                U32,
+                O,
+            );
+            let c1 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let hdr = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let p_inv = b.block_param(hdr, U32, O);
+            let p_cnt = b.block_param(hdr, U32, O);
+            b.terminate(entry, RTerm::Goto(BlockTarget::new(hdr, vec![v10, n])));
+            let cond = b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: p_cnt,
+                    r: p_inv,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let step = if double_use {
+                b.op(
+                    body,
+                    OpKind::Binary {
+                        op: BinaryOp::Add,
+                        l: p_cnt,
+                        r: p_inv,
+                        ty: U32,
+                    },
+                    U32,
+                    O,
+                )
+            } else {
+                b.op(
+                    body,
+                    OpKind::Binary {
+                        op: BinaryOp::Add,
+                        l: p_cnt,
+                        r: c1,
+                        ty: U32,
+                    },
+                    U32,
+                    O,
+                )
+            };
+            b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![p_inv, step])));
+            b.terminate(exit, RTerm::Return(Some(p_cnt)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre-dce verifies");
+            let mut witnesses = Vec::new();
+            assert!(run_with(
+                &mut func,
+                &table,
+                &Options::default(),
+                &mut witnesses
+            ));
+            func.verify(&table).expect("post-dce verifies");
+            for w in &witnesses {
+                w.check(&table).expect("witness verifies");
+            }
+            assert_eq!(
+                func.blocks[RBlockId(1)].params.len(),
+                1,
+                "loop-invariant `Field` param must collapse (double_use={double_use}): {:?}",
+                func.blocks[RBlockId(1)].params
+            );
+        }
+
+        // 2. Positive: non-loop trivial param whose `first` has 1 edge use, while `param` has 2
+        //    uses -> post-substitution `uses[first] == 2` so `fuse` keeps `first` named -> collapses!
+        {
+            let mut b = mk_builder(vec![PAIR, BOOL], U32, 902);
+            let entry = FuncBuilder::ENTRY;
+            let pair = b.param(PAIR, O);
+            let flag = b.param(BOOL, O);
+            let v10 = b.op(
+                entry,
+                OpKind::Field {
+                    base: pair,
+                    variant: None,
+                    field: 0,
+                },
+                U32,
+                O,
+            );
+            let b1 = b.block();
+            let b2 = b.block();
+            let join = b.block();
+            let p = b.block_param(join, U32, O);
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: flag,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, b1)],
+                    default: BlockTarget::bare(b2),
+                },
+            );
+            b.terminate(b1, RTerm::Goto(BlockTarget::new(join, vec![v10])));
+            b.terminate(b2, RTerm::Goto(BlockTarget::new(join, vec![v10])));
+            let sum = b.op(
+                join,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: p,
+                    r: p,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(join, RTerm::Return(Some(sum)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre-dce verifies");
+            let mut cfg = CfgCache::new();
+            let mut scratch = DceScratch::default();
+            let (changed, _) = FuncMut::track(&mut func, |fm| {
+                remove_trivial_params(fm, &table, true, &mut cfg, &mut scratch)
+            });
+            assert!(
+                changed,
+                "post-sub use count >= 2 must collapse trivial param"
+            );
+            compact_values(&mut func);
+            func.verify(&table).expect("post-dce verifies");
+            assert!(func.blocks[join].params.is_empty());
+        }
+
+        // 3. Negative (RawVec::grow_amortized protection): non-loop trivial param with
+        //    `uses[first] == 1` and `param_non_self_uses == 1` (post-sub use count == 1!) MUST NOT
+        //    collapse so `fuse` cannot cascade-inline expressions across merged blocks.
+        {
+            let mut b = mk_builder(vec![PAIR], U32, 903);
+            let entry = FuncBuilder::ENTRY;
+            let pair = b.param(PAIR, O);
+            let v10 = b.op(
+                entry,
+                OpKind::Field {
+                    base: pair,
+                    variant: None,
+                    field: 0,
+                },
+                U32,
+                O,
+            );
+            let next = b.block();
+            let p = b.block_param(next, U32, O);
+            b.terminate(entry, RTerm::Goto(BlockTarget::new(next, vec![v10])));
+            b.terminate(next, RTerm::Return(Some(p)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre-dce verifies");
+            let mut cfg = CfgCache::new();
+            let mut scratch = DceScratch::default();
+            let (changed, _) = FuncMut::track(&mut func, |fm| {
+                remove_trivial_params(fm, &table, true, &mut cfg, &mut scratch)
+            });
+            assert!(
+                !changed && func.blocks[next].params.len() == 1,
+                "single-use non-loop trivial param must NOT collapse (protects fuse from expression blowup)"
+            );
+        }
+
+        // 4. Negative: loop-invariant trivial param where `param` is MOVED inside the loop MUST
+        //    NOT collapse (would introduce UseAfterMove).
+        {
+            let mut b = mk_builder(vec![PAIR, U32], U32, 904);
+            let entry = FuncBuilder::ENTRY;
+            let pair = b.param(PAIR, O);
+            let n = b.param(U32, O);
+            let v10 = b.op(
+                entry,
+                OpKind::Field {
+                    base: pair,
+                    variant: None,
+                    field: 0,
+                },
+                U32,
+                O,
+            );
+            let hdr = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let p_inv = b.block_param(hdr, U32, O);
+            b.terminate(entry, RTerm::Goto(BlockTarget::new(hdr, vec![v10])));
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: n,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let _sum = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: p_inv,
+                    r: n,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![p_inv])));
+            let mv = b.op(exit, OpKind::Move(p_inv), U32, O);
+            b.terminate(exit, RTerm::Return(Some(mv)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre-dce verifies");
+            let mut cfg = CfgCache::new();
+            let mut scratch = DceScratch::default();
+            let (changed, _) = FuncMut::track(&mut func, |fm| {
+                remove_trivial_params(fm, &table, true, &mut cfg, &mut scratch)
+            });
+            assert!(
+                !changed && func.blocks[hdr].params.len() == 1,
+                "moved loop-invariant param MUST fail closed"
+            );
+        }
     }
 }

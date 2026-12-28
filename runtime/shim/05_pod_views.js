@@ -3645,6 +3645,16 @@ function _unscale_slow(p, size, mk, cl, tfp) {
         }
       }
     }
+    if (globalThis.__rt._uninit_owner !== null && p.$o === 0) {
+      const own = globalThis.__rt._uninit_owner.get(p.$b);
+      if (own !== undefined && own.size === size) {
+        let untouched = true;
+        for (let i = 0; i < p.$b.length; i++) {
+          if (p.$b[i] !== undefined) { untouched = false; break; }
+        }
+        if (untouched) return { $b: own.buf, $o: own.off };
+      }
+    }
     return { $b: globalThis.__rt._unscale_refuse_view(p.$b, p.$o, size), $o: 0 };
   }
   throw __rt.abort_error(new Error(
@@ -3743,6 +3753,16 @@ function _unscale_scalar_slow(p, size, mk, kind, tfp) {
         return globalThis.__rt._scalar_view(p, size, kind);
       }
       if (block === undefined) {
+        if (globalThis.__rt._uninit_owner !== null && p.$o === 0) {
+          const own = globalThis.__rt._uninit_owner.get(p.$b);
+          if (own !== undefined && own.size === size) {
+            let untouched = true;
+            for (let i = 0; i < p.$b.length; i++) {
+              if (p.$b[i] !== undefined) { untouched = false; break; }
+            }
+            if (untouched) return { $b: own.buf, $o: own.off };
+          }
+        }
         return globalThis.__rt._scalar_view(p, size, kind);
       }
       if (block.typed !== undefined && p.$b !== block.typed && block.hdr === undefined
@@ -3757,6 +3777,16 @@ function _unscale_scalar_slow(p, size, mk, kind, tfp) {
         return p;
       }
       return globalThis.__rt._retype(p, block, size, mk, kind, undefined, globalThis.__rt._scalar_view);
+    }
+    if (globalThis.__rt._uninit_owner !== null && p.$o === 0) {
+      const own = globalThis.__rt._uninit_owner.get(p.$b);
+      if (own !== undefined && own.size === size) {
+        let untouched = true;
+        for (let i = 0; i < p.$b.length; i++) {
+          if (p.$b[i] !== undefined) { untouched = false; break; }
+        }
+        if (untouched) return { $b: own.buf, $o: own.off };
+      }
     }
     return globalThis.__rt._scalar_view(p, size, kind);
   }
@@ -3784,6 +3814,16 @@ globalThis.__rt.unscale_pod_scalar = (p, elemSize, count, kind, dag, tfp) => {
   const mk = () => globalThis.__rt._dag_init(dag, root);
   const cl = (v) => globalThis.__rt._dag_clone(dag, root, v);
   if (p !== null && typeof p === "object" && p.$s === undefined && typeof p.$b !== "number") {
+    if (globalThis.__rt._uninit_owner !== null && p.$o === 0) {
+      const own = globalThis.__rt._uninit_owner.get(p.$b);
+      if (own !== undefined && own.size === size) {
+        let untouched = true;
+        for (let i = 0; i < p.$b.length; i++) {
+          if (p.$b[i] !== undefined) { untouched = false; break; }
+        }
+        if (untouched) return { $b: own.buf, $o: own.off };
+      }
+    }
     if (globalThis.__rt._blocks !== null) {
       const rawBuf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.unwrap_buf(p.$b) : p.$b;
       const block = globalThis.__rt._heap_block(rawBuf);

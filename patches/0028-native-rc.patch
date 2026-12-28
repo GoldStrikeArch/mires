@@ -1,0 +1,4074 @@
+--- a/library/alloc/src/rcs/arc.rs
++++ b/library/alloc/src/rcs/arc.rs
+@@ -421,7 +421,1277 @@
+ 
+ unsafe impl<T: ?Sized + Sync + Send> Send for ArcInner<T> {}
+ unsafe impl<T: ?Sized + Sync + Send> Sync for ArcInner<T> {}
++
++// Compiler-recognized native `Arc<T, Global>` and `Weak<T, Global>` hooks.
++// Every fallback body implements the exact upstream `ArcInner` behavior so dev, custom-allocator,
++// and fallback builds remain 100% identical.
++
++#[cfg(not(no_global_oom_handling))]
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_new"]
++fn mires_arc_new<T>(data: T) -> Arc<T> {
++    let x: Box<_> = Box::new(ArcInner {
++        strong: atomic::AtomicUsize::new(1),
++        weak: atomic::AtomicUsize::new(1),
++        data,
++    });
++    // SAFETY: Pointer is valid.
++    unsafe { Arc::from_inner(Box::into_non_null(x)) }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_clone"]
++fn mires_arc_clone<T: ?Sized>(this: &Arc<T>) -> Arc<T> {
++    let old_size = this.inner().strong.fetch_add(1, Relaxed);
++    if old_size > MAX_REFCOUNT {
++        intrinsics::abort_immediate();
++    }
++    // SAFETY: Pointer is valid & allocator is Global.
++    unsafe { Arc::from_inner(this.ptr) }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_deref"]
++fn mires_arc_deref<T: ?Sized>(this: &Arc<T>) -> &T {
++    &this.inner().data
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_drop"]
++fn mires_arc_drop<T: ?Sized>(this: &mut Arc<T>) {
++    if this.inner().strong.fetch_sub(1, Release) != 1 {
++        return;
++    }
++    acquire!(this.inner().strong);
++    debug_assert!(
++        !ptr::addr_eq(this.ptr.as_ptr(), &STATIC_INNER_SLICE.inner),
++        "Arcs backed by a static should never reach a strong count of 0. \
++        Likely decrement_strong_count or from_raw were called too many times.",
++    );
++    // ignore-tidy-undocumented-unsafe
++    unsafe {
++        this.drop_slow();
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_strong_count"]
++fn mires_arc_strong_count<T: ?Sized>(this: &Arc<T>) -> usize {
++    this.inner().strong.load(Relaxed)
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_weak_count"]
++fn mires_arc_weak_count<T: ?Sized>(this: &Arc<T>) -> usize {
++    let cnt = this.inner().weak.load(Relaxed);
++    if cnt == usize::MAX { 0 } else { cnt - 1 }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_downgrade"]
++fn mires_arc_downgrade<T: ?Sized>(this: &Arc<T>) -> Weak<T> {
++    let mut cur = this.inner().weak.load(Relaxed);
++
++    loop {
++        if cur == usize::MAX {
++            hint::spin_loop();
++            cur = this.inner().weak.load(Relaxed);
++            continue;
++        }
++        if cur > MAX_REFCOUNT {
++            panic_arc_overflow();
++        }
++        match this.inner().weak.compare_exchange_weak(cur, cur + 1, Acquire, Relaxed) {
++            Ok(_) => {
++                debug_assert!(!is_dangling(this.ptr.as_ptr()));
++                return Weak { ptr: this.ptr, alloc: Global };
++            }
++            Err(old) => cur = old,
++        }
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_get_mut_unchecked"]
++unsafe fn mires_arc_get_mut_unchecked<T: ?Sized>(this: &mut Arc<T>) -> &mut T {
++    // SAFETY: Exclusivity is upheld by the caller.
++    unsafe { &mut (*this.ptr.as_ptr()).data }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_is_unique"]
++fn mires_arc_is_unique<T: ?Sized>(this: &Arc<T>) -> bool {
++    if this.inner().weak.compare_exchange(1, usize::MAX, Acquire, Relaxed).is_ok() {
++        let unique = this.inner().strong.load(Acquire) == 1;
++        this.inner().weak.store(1, Release);
++        unique
++    } else {
++        false
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_detach_weak"]
++fn mires_arc_detach_weak<T: ?Sized>(this: &mut Arc<T>) {
++    let data_ref: &T = &this.inner().data;
++    let size_of_val = size_of_val::<T>(data_ref);
++    let mut in_progress: UniqueArcUninit<T, Global> = UniqueArcUninit::new(data_ref, Global);
++    // ignore-tidy-undocumented-unsafe
++    unsafe {
++        ptr::copy_nonoverlapping(
++            ptr::from_ref(data_ref).cast::<u8>(),
++            in_progress.data_ptr().cast::<u8>(),
++            size_of_val,
++        );
++        this.inner().strong.store(0, Release);
++        // Drop our implicit strong-weak reference via `&Global` (uses default `ArcInner` path).
++        let _weak = Weak { ptr: this.ptr, alloc: &Global };
++        ptr::write(this, in_progress.into_arc());
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_try_take"]
++fn mires_arc_try_take<T>(this: Arc<T>) -> Result<T, Arc<T>> {
++    if this.inner().strong.compare_exchange(1, 0, Relaxed, Relaxed).is_err() {
++        return Err(this);
++    }
++
++    acquire!(this.inner().strong);
++
++    let this = ManuallyDrop::new(this);
++    // SAFETY: Pointer is valid for reads, contains initialized memory, and is not dropped twice.
++    let elem: T = unsafe { ptr::read(&this.ptr.as_ref().data) };
++    let _weak = Weak { ptr: this.ptr, alloc: &Global };
++
++    Ok(elem)
++}
++
++#[cfg(not(no_global_oom_handling))]
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_from_vec"]
++fn mires_arc_from_vec<T>(v: Vec<T>) -> Arc<[T]> {
++    // ignore-tidy-undocumented-unsafe
++    unsafe {
++        let (vec_ptr, len, cap, alloc) = v.into_raw_parts_with_allocator();
++        let rc_ptr = Arc::<[T]>::allocate_for_slice_in(len, &alloc);
++        ptr::copy_nonoverlapping(vec_ptr, (&raw mut (*rc_ptr).data) as *mut T, len);
++        let _ = Vec::from_raw_parts_in(vec_ptr, 0, cap, &alloc);
++        Arc::from_ptr_in(rc_ptr, alloc)
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_from_slice_copy"]
++unsafe fn mires_arc_from_slice_copy<T>(v: &[T]) -> Arc<[T]> {
++    // ignore-tidy-undocumented-unsafe
++    unsafe {
++        let ptr = Arc::<[T]>::allocate_for_slice(v.len());
++        ptr::copy_nonoverlapping(v.as_ptr(), (&raw mut (*ptr).data) as *mut T, v.len());
++        Arc::from_ptr(ptr)
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_from_str"]
++fn mires_arc_from_str(v: &str) -> Arc<str> {
++    let arc = Arc::<[u8]>::from(v.as_bytes());
++    let ptr = arc.ptr.as_ptr() as *mut ArcInner<str>;
++    core::mem::forget(arc);
++    // ignore-tidy-undocumented-unsafe
++    unsafe { Arc::from_ptr(ptr) }
++}
++
++#[cfg(not(no_global_oom_handling))]
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_from_string"]
++fn mires_arc_from_string(v: String) -> Arc<str> {
++    Arc::from(&v[..])
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_as_ptr"]
++fn mires_arc_as_ptr<T: ?Sized>(this: &Arc<T>) -> *const T {
++    let ptr: *mut ArcInner<T> = NonNull::as_ptr(this.ptr);
++    // SAFETY: Preserves raw/mut provenance without going through Deref.
++    unsafe { &raw mut (*ptr).data }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_into_raw"]
++fn mires_arc_into_raw<T: ?Sized>(this: Arc<T>) -> *const T {
++    let this = ManuallyDrop::new(this);
++    let ptr: *mut ArcInner<T> = NonNull::as_ptr(this.ptr);
++    // SAFETY: Preserves raw/mut provenance without going through Deref.
++    unsafe { &raw mut (*ptr).data }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_from_raw"]
++unsafe fn mires_arc_from_raw<T: ?Sized>(ptr: *const T) -> Arc<T> {
++    // SAFETY: Upheld by caller.
++    unsafe {
++        let offset = data_offset(ptr);
++        let arc_ptr = ptr.byte_sub(offset) as *mut ArcInner<T>;
++        Arc::from_ptr(arc_ptr)
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_inc_strong"]
++unsafe fn mires_arc_inc_strong<T: ?Sized>(ptr: *const T) {
++    // SAFETY: Upheld by caller.
++    let offset = unsafe { data_offset(ptr) };
++    // ignore-tidy-undocumented-unsafe
++    let arc_ptr = unsafe { ptr.byte_sub(offset) as *mut ArcInner<T> };
++    // ignore-tidy-undocumented-unsafe
++    let old_size = unsafe { (*arc_ptr).strong.fetch_add(1, Relaxed) };
++    if old_size > MAX_REFCOUNT {
++        intrinsics::abort_immediate();
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_dec_strong"]
++unsafe fn mires_arc_dec_strong<T: ?Sized>(ptr: *const T) {
++    // SAFETY: Upheld by caller.
++    let offset = unsafe { data_offset(ptr) };
++    // ignore-tidy-undocumented-unsafe
++    let arc_ptr = unsafe { ptr.byte_sub(offset) as *mut ArcInner<T> };
++    // ignore-tidy-undocumented-unsafe
++    let mut arc = ManuallyDrop::new(unsafe { Arc::from_ptr(arc_ptr) });
++    if arc.inner().strong.fetch_sub(1, Release) != 1 {
++        return;
++    }
++    acquire!(arc.inner().strong);
++    debug_assert!(
++        !ptr::addr_eq(arc.ptr.as_ptr(), &STATIC_INNER_SLICE.inner),
++        "Arcs backed by a static should never reach a strong count of 0. \
++        Likely decrement_strong_count or from_raw were called too many times.",
++    );
++    // ignore-tidy-undocumented-unsafe
++    unsafe { arc.drop_slow() };
++}
++
++#[cfg(not(no_global_oom_handling))]
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_new_cyclic_alloc"]
++fn mires_arc_new_cyclic_alloc<T>() -> Weak<T> {
++    let uninit_ptr = Box::into_non_null(Box::new(ArcInner {
++        strong: atomic::AtomicUsize::new(0),
++        weak: atomic::AtomicUsize::new(1),
++        data: mem::MaybeUninit::<T>::uninit(),
++    }));
++    let init_ptr: NonNull<ArcInner<T>> = uninit_ptr.cast();
++    Weak { ptr: init_ptr, alloc: Global }
++}
++
++#[cfg(not(no_global_oom_handling))]
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_new_cyclic_init"]
++unsafe fn mires_arc_new_cyclic_init<T>(weak: Weak<T>, data: T) -> Arc<T> {
++    let weak = ManuallyDrop::new(weak);
++    let init_ptr = weak.ptr;
++    let inner = init_ptr.as_ptr();
++    // ignore-tidy-undocumented-unsafe
++    unsafe {
++        ptr::write(&raw mut (*inner).data, data);
++        let prev_value = (*inner).strong.fetch_add(1, Release);
++        debug_assert_eq!(prev_value, 0, "No prior strong references should exist");
++        Arc::from_inner(init_ptr)
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_downcast_unchecked"]
++unsafe fn mires_arc_downcast_unchecked<T: Any>(this: Arc<dyn Any + Send + Sync>) -> Arc<T> {
++    // SAFETY: Caller ensures typecast is correct.
++    unsafe {
++        let (ptr, alloc) = Arc::into_inner_with_allocator(this);
++        Arc::from_inner_in(ptr.cast(), alloc)
++    }
++}
++
++trait NativeArcDowncastOps<T: Any>: Allocator + Sized {
++    unsafe fn arc_downcast_unchecked(this: Arc<dyn Any + Send + Sync, Self>) -> Arc<T, Self>;
++}
++
++impl<T: Any, A: Allocator> NativeArcDowncastOps<T> for A {
++    #[inline]
++    default unsafe fn arc_downcast_unchecked(
++        this: Arc<dyn Any + Send + Sync, Self>,
++    ) -> Arc<T, Self> {
++        // SAFETY: Caller ensures typecast is correct.
++        unsafe {
++            let (ptr, alloc) = Arc::into_inner_with_allocator(this);
++            Arc::from_inner_in(ptr.cast(), alloc)
++        }
++    }
++}
++
++impl<T: Any> NativeArcDowncastOps<T> for Global {
++    #[inline(always)]
++    unsafe fn arc_downcast_unchecked(this: Arc<dyn Any + Send + Sync, Self>) -> Arc<T, Self> {
++        // SAFETY: Caller ensures typecast is correct.
++        unsafe { mires_arc_downcast_unchecked(this) }
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_weak_new"]
++const fn mires_arc_weak_new<T>() -> Weak<T> {
++    Weak { ptr: NonNull::without_provenance(NonZeroUsize::MAX), alloc: Global }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_weak_clone"]
++fn mires_arc_weak_clone<T: ?Sized>(this: &Weak<T>) -> Weak<T> {
++    if let Some(inner) = this.inner() {
++        let old_size = inner.weak.fetch_add(1, Relaxed);
++        if old_size > MAX_REFCOUNT {
++            intrinsics::abort_immediate();
++        }
++    }
++    Weak { ptr: this.ptr, alloc: Global }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_weak_drop"]
++fn mires_arc_weak_drop<T: ?Sized>(this: &mut Weak<T>) {
++    let inner = if let Some(inner) = this.inner() { inner } else { return };
++
++    if inner.weak.fetch_sub(1, Release) == 1 {
++        acquire!(inner.weak);
++        debug_assert!(
++            !ptr::addr_eq(this.ptr.as_ptr(), &STATIC_INNER_SLICE.inner),
++            "Arc/Weaks backed by a static should never be deallocated. \
++            Likely decrement_strong_count or from_raw were called too many times.",
++        );
++        // ignore-tidy-undocumented-unsafe
++        unsafe {
++            crate::alloc::ManagedDealloc::deallocate_managed(
++                &this.alloc,
++                this.ptr.cast(),
++                Layout::for_value_raw(this.ptr.as_ptr()),
++            )
++        }
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_weak_upgrade"]
++fn mires_arc_weak_upgrade<T: ?Sized>(this: &Weak<T>) -> Option<Arc<T>> {
++    #[inline]
++    fn checked_increment(n: usize) -> Option<usize> {
++        if n == 0 {
++            return None;
++        }
++        if n > MAX_REFCOUNT {
++            panic_arc_overflow();
++        }
++        Some(n + 1)
++    }
++
++    if this.inner()?.strong.try_update(Acquire, Relaxed, checked_increment).is_ok() {
++        // SAFETY: pointer is not null, verified in checked_increment
++        unsafe { Some(Arc::from_inner(this.ptr)) }
++    } else {
++        None
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_weak_strong_count"]
++fn mires_arc_weak_strong_count<T: ?Sized>(this: &Weak<T>) -> usize {
++    if let Some(inner) = this.inner() { inner.strong.load(Relaxed) } else { 0 }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_weak_weak_count"]
++fn mires_arc_weak_weak_count<T: ?Sized>(this: &Weak<T>) -> usize {
++    if let Some(inner) = this.inner() {
++        let weak = inner.weak.load(Acquire);
++        let strong = inner.strong.load(Relaxed);
++        if strong == 0 { 0 } else { weak - 1 }
++    } else {
++        0
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_weak_ptr_eq"]
++fn mires_arc_weak_ptr_eq<T: ?Sized>(this: &Weak<T>, other: &Weak<T>) -> bool {
++    ptr::addr_eq(this.ptr.as_ptr(), other.ptr.as_ptr())
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_weak_as_ptr"]
++fn mires_arc_weak_as_ptr<T: ?Sized>(this: &Weak<T>) -> *const T {
++    let ptr: *mut ArcInner<T> = NonNull::as_ptr(this.ptr);
++
++    if is_dangling(ptr) {
++        ptr as *const T
++    } else {
++        // SAFETY: `is_dangling` is false so `ptr` is dereferenceable; preserve provenance.
++        unsafe { &raw mut (*ptr).data }
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_weak_into_raw"]
++fn mires_arc_weak_into_raw<T: ?Sized>(this: Weak<T>) -> *const T {
++    let this = ManuallyDrop::new(this);
++    let ptr: *mut ArcInner<T> = NonNull::as_ptr(this.ptr);
++
++    if is_dangling(ptr) {
++        ptr as *const T
++    } else {
++        // SAFETY: `is_dangling` is false so `ptr` is dereferenceable; preserve provenance.
++        unsafe { &raw mut (*ptr).data }
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_weak_from_raw"]
++unsafe fn mires_arc_weak_from_raw<T: ?Sized>(ptr: *const T) -> Weak<T> {
++    let ptr = if is_dangling(ptr) {
++        ptr as *mut ArcInner<T>
++    } else {
++        // ignore-tidy-undocumented-unsafe
++        let offset = unsafe { data_offset(ptr) };
++        // ignore-tidy-undocumented-unsafe
++        unsafe { ptr.byte_sub(offset) as *mut ArcInner<T> }
++    };
++
++    // SAFETY: Recovered the original Weak pointer.
++    Weak { ptr: unsafe { NonNull::new_unchecked(ptr) }, alloc: Global }
++}
++
++trait NativeArcOps<T: ?Sized>: Allocator + Sized {
++    fn arc_allocator(this: &Arc<T, Self>) -> &Self;
++    fn arc_deref(this: &Arc<T, Self>) -> &T;
++    fn arc_drop(this: &mut Arc<T, Self>);
++    fn arc_strong_count(this: &Arc<T, Self>) -> usize;
++    fn arc_weak_count(this: &Arc<T, Self>) -> usize;
++    fn arc_is_unique(this: &Arc<T, Self>) -> bool;
++    unsafe fn arc_get_mut_unchecked(this: &mut Arc<T, Self>) -> &mut T;
++    fn arc_as_ptr(this: &Arc<T, Self>) -> *const T;
++    fn arc_into_raw_with_allocator(this: Arc<T, Self>) -> (*const T, Self);
++    unsafe fn arc_from_raw_in(ptr: *const T, alloc: Self) -> Arc<T, Self>;
++    unsafe fn arc_dec_strong_in(ptr: *const T, alloc: Self);
++    fn weak_allocator(this: &Weak<T, Self>) -> &Self;
++    fn weak_drop(this: &mut Weak<T, Self>);
++    fn weak_strong_count(this: &Weak<T, Self>) -> usize;
++    fn weak_weak_count(this: &Weak<T, Self>) -> usize;
++    fn weak_ptr_eq(this: &Weak<T, Self>, other: &Weak<T, Self>) -> bool;
++    fn weak_as_ptr(this: &Weak<T, Self>) -> *const T;
++    fn weak_into_raw_with_allocator(this: Weak<T, Self>) -> (*const T, Self);
++    unsafe fn weak_from_raw_in(ptr: *const T, alloc: Self) -> Weak<T, Self>;
++}
++
++impl<T: ?Sized, A: Allocator> NativeArcOps<T> for A {
++    #[inline]
++    default fn arc_allocator(this: &Arc<T, Self>) -> &Self {
++        &this.alloc
++    }
++    #[inline]
++    default fn arc_deref(this: &Arc<T, Self>) -> &T {
++        &this.inner().data
++    }
++    #[inline]
++    default fn arc_drop(this: &mut Arc<T, Self>) {
++        if this.inner().strong.fetch_sub(1, Release) != 1 {
++            return;
++        }
++        acquire!(this.inner().strong);
++        debug_assert!(
++            !ptr::addr_eq(this.ptr.as_ptr(), &STATIC_INNER_SLICE.inner),
++            "Arcs backed by a static should never reach a strong count of 0. \
++            Likely decrement_strong_count or from_raw were called too many times.",
++        );
++        // ignore-tidy-undocumented-unsafe
++        unsafe {
++            this.drop_slow();
++        }
++    }
++    #[inline]
++    default fn arc_strong_count(this: &Arc<T, Self>) -> usize {
++        this.inner().strong.load(Relaxed)
++    }
++    #[inline]
++    default fn arc_weak_count(this: &Arc<T, Self>) -> usize {
++        let cnt = this.inner().weak.load(Relaxed);
++        if cnt == usize::MAX { 0 } else { cnt - 1 }
++    }
++    #[inline]
++    default fn arc_is_unique(this: &Arc<T, Self>) -> bool {
++        if this.inner().weak.compare_exchange(1, usize::MAX, Acquire, Relaxed).is_ok() {
++            let unique = this.inner().strong.load(Acquire) == 1;
++            this.inner().weak.store(1, Release);
++            unique
++        } else {
++            false
++        }
++    }
++    #[inline]
++    default unsafe fn arc_get_mut_unchecked(this: &mut Arc<T, Self>) -> &mut T {
++        // ignore-tidy-undocumented-unsafe
++        unsafe { &mut (*this.ptr.as_ptr()).data }
++    }
++    #[inline]
++    default fn arc_as_ptr(this: &Arc<T, Self>) -> *const T {
++        let ptr: *mut ArcInner<T> = NonNull::as_ptr(this.ptr);
++        // SAFETY: Preserves raw/mut provenance without going through Deref.
++        unsafe { &raw mut (*ptr).data }
++    }
++    #[inline]
++    default fn arc_into_raw_with_allocator(this: Arc<T, Self>) -> (*const T, Self) {
++        let this = mem::ManuallyDrop::new(this);
++        let ptr = Arc::as_ptr(&this);
++        // SAFETY: `this` is ManuallyDrop so the allocator will not be double-dropped.
++        let alloc = unsafe { ptr::read(&this.alloc) };
++        (ptr, alloc)
++    }
++    #[inline]
++    default unsafe fn arc_from_raw_in(ptr: *const T, alloc: Self) -> Arc<T, Self> {
++        // SAFETY: Upheld by caller.
++        unsafe {
++            let offset = data_offset(ptr);
++            let arc_ptr = ptr.byte_sub(offset) as *mut ArcInner<T>;
++            Arc::from_ptr_in(arc_ptr, alloc)
++        }
++    }
++    #[inline]
++    default unsafe fn arc_dec_strong_in(ptr: *const T, alloc: Self) {
++        // SAFETY: Upheld by caller.
++        unsafe { drop(Arc::from_raw_in(ptr, alloc)) };
++    }
++    #[inline]
++    default fn weak_allocator(this: &Weak<T, Self>) -> &Self {
++        &this.alloc
++    }
++    #[inline]
++    default fn weak_drop(this: &mut Weak<T, Self>) {
++        let inner = if let Some(inner) = this.inner() { inner } else { return };
++
++        if inner.weak.fetch_sub(1, Release) == 1 {
++            acquire!(inner.weak);
++            debug_assert!(
++                !ptr::addr_eq(this.ptr.as_ptr(), &STATIC_INNER_SLICE.inner),
++                "Arc/Weaks backed by a static should never be deallocated. \
++                Likely decrement_strong_count or from_raw were called too many times.",
++            );
++            // ignore-tidy-undocumented-unsafe
++            unsafe {
++                crate::alloc::ManagedDealloc::deallocate_managed(
++                    &this.alloc,
++                    this.ptr.cast(),
++                    Layout::for_value_raw(this.ptr.as_ptr()),
++                )
++            }
++        }
++    }
++    #[inline]
++    default fn weak_strong_count(this: &Weak<T, Self>) -> usize {
++        if let Some(inner) = this.inner() { inner.strong.load(Relaxed) } else { 0 }
++    }
++    #[inline]
++    default fn weak_weak_count(this: &Weak<T, Self>) -> usize {
++        if let Some(inner) = this.inner() {
++            let weak = inner.weak.load(Acquire);
++            let strong = inner.strong.load(Relaxed);
++            if strong == 0 { 0 } else { weak - 1 }
++        } else {
++            0
++        }
++    }
++    #[inline]
++    default fn weak_ptr_eq(this: &Weak<T, Self>, other: &Weak<T, Self>) -> bool {
++        ptr::addr_eq(this.ptr.as_ptr(), other.ptr.as_ptr())
++    }
++    #[inline]
++    default fn weak_as_ptr(this: &Weak<T, Self>) -> *const T {
++        let ptr: *mut ArcInner<T> = NonNull::as_ptr(this.ptr);
++
++        if is_dangling(ptr) {
++            ptr as *const T
++        } else {
++            // SAFETY: `is_dangling` is false so `ptr` is dereferenceable.
++            unsafe { &raw mut (*ptr).data }
++        }
++    }
++    #[inline]
++    default fn weak_into_raw_with_allocator(this: Weak<T, Self>) -> (*const T, Self) {
++        let this = mem::ManuallyDrop::new(this);
++        let result = this.as_ptr();
++        // SAFETY: `this` is ManuallyDrop so the allocator will not be double-dropped.
++        let alloc = unsafe { ptr::read(&this.alloc) };
++        (result, alloc)
++    }
++    #[inline]
++    default unsafe fn weak_from_raw_in(ptr: *const T, alloc: Self) -> Weak<T, Self> {
++        let ptr = if is_dangling(ptr) {
++            ptr as *mut ArcInner<T>
++        } else {
++            // ignore-tidy-undocumented-unsafe
++            let offset = unsafe { data_offset(ptr) };
++            // ignore-tidy-undocumented-unsafe
++            unsafe { ptr.byte_sub(offset) as *mut ArcInner<T> }
++        };
++
++        // SAFETY: Recovered the original Weak pointer.
++        Weak { ptr: unsafe { NonNull::new_unchecked(ptr) }, alloc }
++    }
++}
++
++impl<T: ?Sized> NativeArcOps<T> for Global {
++    #[inline(always)]
++    fn arc_allocator(_this: &Arc<T, Self>) -> &Self {
++        const { &Global }
++    }
++    #[inline(always)]
++    fn arc_deref(this: &Arc<T, Self>) -> &T {
++        mires_arc_deref(this)
++    }
++    #[inline(always)]
++    fn arc_drop(this: &mut Arc<T, Self>) {
++        mires_arc_drop(this);
++    }
++    #[inline(always)]
++    fn arc_strong_count(this: &Arc<T, Self>) -> usize {
++        mires_arc_strong_count(this)
++    }
++    #[inline(always)]
++    fn arc_weak_count(this: &Arc<T, Self>) -> usize {
++        mires_arc_weak_count(this)
++    }
++    #[inline(always)]
++    fn arc_is_unique(this: &Arc<T, Self>) -> bool {
++        mires_arc_is_unique(this)
++    }
++    #[inline(always)]
++    unsafe fn arc_get_mut_unchecked(this: &mut Arc<T, Self>) -> &mut T {
++        // SAFETY: Upheld by caller.
++        unsafe { mires_arc_get_mut_unchecked(this) }
++    }
++    #[inline(always)]
++    fn arc_as_ptr(this: &Arc<T, Self>) -> *const T {
++        mires_arc_as_ptr(this)
++    }
++    #[inline(always)]
++    fn arc_into_raw_with_allocator(this: Arc<T, Self>) -> (*const T, Self) {
++        (mires_arc_into_raw(this), Global)
++    }
++    #[inline(always)]
++    unsafe fn arc_from_raw_in(ptr: *const T, _alloc: Self) -> Arc<T, Self> {
++        // SAFETY: Upheld by caller.
++        unsafe { mires_arc_from_raw(ptr) }
++    }
++    #[inline(always)]
++    unsafe fn arc_dec_strong_in(ptr: *const T, _alloc: Self) {
++        // SAFETY: Upheld by caller.
++        unsafe { mires_arc_dec_strong(ptr) };
++    }
++    #[inline(always)]
++    fn weak_allocator(_this: &Weak<T, Self>) -> &Self {
++        const { &Global }
++    }
++    #[inline(always)]
++    fn weak_drop(this: &mut Weak<T, Self>) {
++        mires_arc_weak_drop(this);
++    }
++    #[inline(always)]
++    fn weak_strong_count(this: &Weak<T, Self>) -> usize {
++        mires_arc_weak_strong_count(this)
++    }
++    #[inline(always)]
++    fn weak_weak_count(this: &Weak<T, Self>) -> usize {
++        mires_arc_weak_weak_count(this)
++    }
++    #[inline(always)]
++    fn weak_ptr_eq(this: &Weak<T, Self>, other: &Weak<T, Self>) -> bool {
++        mires_arc_weak_ptr_eq(this, other)
++    }
++    #[inline(always)]
++    fn weak_as_ptr(this: &Weak<T, Self>) -> *const T {
++        mires_arc_weak_as_ptr(this)
++    }
++    #[inline(always)]
++    fn weak_into_raw_with_allocator(this: Weak<T, Self>) -> (*const T, Self) {
++        (mires_arc_weak_into_raw(this), Global)
++    }
++    #[inline(always)]
++    unsafe fn weak_from_raw_in(ptr: *const T, _alloc: Self) -> Weak<T, Self> {
++        // SAFETY: Upheld by caller.
++        unsafe { mires_arc_weak_from_raw(ptr) }
++    }
++}
++
++trait NativeArcCloneOps<T: ?Sized>: AllocatorClone + Sized {
++    fn arc_clone(this: &Arc<T, Self>) -> Arc<T, Self>;
++    fn arc_downgrade(this: &Arc<T, Self>) -> Weak<T, Self>;
++    unsafe fn arc_inc_strong_in(ptr: *const T, alloc: Self);
++    fn weak_clone(this: &Weak<T, Self>) -> Weak<T, Self>;
++    fn weak_upgrade(this: &Weak<T, Self>) -> Option<Arc<T, Self>>;
++}
++
++impl<T: ?Sized, A: AllocatorClone> NativeArcCloneOps<T> for A {
++    #[inline]
++    default fn arc_clone(this: &Arc<T, Self>) -> Arc<T, Self> {
++        let old_size = this.inner().strong.fetch_add(1, Relaxed);
++        if old_size > MAX_REFCOUNT {
++            intrinsics::abort_immediate();
++        }
++        // SAFETY: Pointer is valid & allocator corresponds to the one used to allocate it.
++        unsafe { Arc::from_inner_in(this.ptr, this.alloc.clone()) }
++    }
++    #[inline]
++    default fn arc_downgrade(this: &Arc<T, Self>) -> Weak<T, Self> {
++        let mut cur = this.inner().weak.load(Relaxed);
++
++        loop {
++            if cur == usize::MAX {
++                hint::spin_loop();
++                cur = this.inner().weak.load(Relaxed);
++                continue;
++            }
++            if cur > MAX_REFCOUNT {
++                panic_arc_overflow();
++            }
++            match this.inner().weak.compare_exchange_weak(cur, cur + 1, Acquire, Relaxed) {
++                Ok(_) => {
++                    debug_assert!(!is_dangling(this.ptr.as_ptr()));
++                    return Weak { ptr: this.ptr, alloc: this.alloc.clone() };
++                }
++                Err(old) => cur = old,
++            }
++        }
++    }
++    #[inline]
++    default unsafe fn arc_inc_strong_in(ptr: *const T, alloc: Self) {
++        // SAFETY: Upheld by caller.
++        let arc = unsafe { mem::ManuallyDrop::new(Arc::from_raw_in(ptr, alloc)) };
++        let _arc_clone: mem::ManuallyDrop<_> = arc.clone();
++    }
++    #[inline]
++    default fn weak_clone(this: &Weak<T, Self>) -> Weak<T, Self> {
++        if let Some(inner) = this.inner() {
++            let old_size = inner.weak.fetch_add(1, Relaxed);
++            if old_size > MAX_REFCOUNT {
++                intrinsics::abort_immediate();
++            }
++        }
++        Weak { ptr: this.ptr, alloc: this.alloc.clone() }
++    }
++    #[inline]
++    default fn weak_upgrade(this: &Weak<T, Self>) -> Option<Arc<T, Self>> {
++        #[inline]
++        fn checked_increment(n: usize) -> Option<usize> {
++            if n == 0 {
++                return None;
++            }
++            if n > MAX_REFCOUNT {
++                panic_arc_overflow();
++            }
++            Some(n + 1)
++        }
++
++        if this.inner()?.strong.try_update(Acquire, Relaxed, checked_increment).is_ok() {
++            // SAFETY: pointer is not null, verified in checked_increment
++            unsafe { Some(Arc::from_inner_in(this.ptr, this.alloc.clone())) }
++        } else {
++            None
++        }
++    }
++}
++
++impl<T: ?Sized> NativeArcCloneOps<T> for Global {
++    #[inline(always)]
++    fn arc_clone(this: &Arc<T, Self>) -> Arc<T, Self> {
++        mires_arc_clone(this)
++    }
++    #[inline(always)]
++    fn arc_downgrade(this: &Arc<T, Self>) -> Weak<T, Self> {
++        mires_arc_downgrade(this)
++    }
++    #[inline(always)]
++    unsafe fn arc_inc_strong_in(ptr: *const T, _alloc: Self) {
++        // SAFETY: Upheld by caller.
++        unsafe { mires_arc_inc_strong(ptr) };
++    }
++    #[inline(always)]
++    fn weak_clone(this: &Weak<T, Self>) -> Weak<T, Self> {
++        mires_arc_weak_clone(this)
++    }
++    #[inline(always)]
++    fn weak_upgrade(this: &Weak<T, Self>) -> Option<Arc<T, Self>> {
++        mires_arc_weak_upgrade(this)
++    }
++}
++
++trait NativeArcSizedOps<T>: Allocator + Sized {
++    #[cfg(not(no_global_oom_handling))]
++    fn arc_new_in(data: T, alloc: Self) -> Arc<T, Self>;
++    #[cfg(not(no_global_oom_handling))]
++    fn arc_new_cyclic_in<F>(data_fn: F, alloc: Self) -> Arc<T, Self>
++    where
++        F: FnOnce(&Weak<T, Self>) -> T;
++    fn arc_try_unwrap(this: Arc<T, Self>) -> Result<T, Arc<T, Self>>;
++    fn arc_into_inner(this: Arc<T, Self>) -> Option<T>;
++    fn weak_new_in(alloc: Self) -> Weak<T, Self>;
++}
++
++impl<T, A: Allocator> NativeArcSizedOps<T> for A {
++    #[cfg(not(no_global_oom_handling))]
++    #[inline]
++    default fn arc_new_in(data: T, alloc: Self) -> Arc<T, Self> {
++        let x = Box::new_in(
++            ArcInner {
++                strong: atomic::AtomicUsize::new(1),
++                weak: atomic::AtomicUsize::new(1),
++                data,
++            },
++            alloc,
++        );
++        let (ptr, alloc) = Box::into_non_null_with_allocator(x);
++        // SAFETY: Pointer is valid.
++        unsafe { Arc::from_inner_in(ptr, alloc) }
++    }
++    #[cfg(not(no_global_oom_handling))]
++    #[inline]
++    default fn arc_new_cyclic_in<F>(data_fn: F, alloc: Self) -> Arc<T, Self>
++    where
++        F: FnOnce(&Weak<T, Self>) -> T,
++    {
++        let (uninit_ptr, alloc) = Box::into_non_null_with_allocator(Box::new_in(
++            ArcInner {
++                strong: atomic::AtomicUsize::new(0),
++                weak: atomic::AtomicUsize::new(1),
++                data: mem::MaybeUninit::<T>::uninit(),
++            },
++            alloc,
++        ));
++        let init_ptr: NonNull<ArcInner<T>> = uninit_ptr.cast();
++
++        let weak = Weak { ptr: init_ptr, alloc };
++
++        let data = data_fn(&weak);
++
++        let inner = init_ptr.as_ptr();
++        // ignore-tidy-undocumented-unsafe
++        unsafe {
++            ptr::write(&raw mut (*inner).data, data);
++
++            let prev_value = (*inner).strong.fetch_add(1, Release);
++            debug_assert_eq!(prev_value, 0, "No prior strong references should exist");
++
++            let alloc = weak.into_raw_with_allocator().1;
++
++            Arc::from_inner_in(init_ptr, alloc)
++        }
++    }
++    #[inline]
++    default fn arc_try_unwrap(this: Arc<T, Self>) -> Result<T, Arc<T, Self>> {
++        if this.inner().strong.compare_exchange(1, 0, Relaxed, Relaxed).is_err() {
++            return Err(this);
++        }
++
++        acquire!(this.inner().strong);
++
++        let this = ManuallyDrop::new(this);
++        // SAFETY: Pointer is valid for reads, contains initialized memory, and is not dropped twice.
++        let elem: T = unsafe { ptr::read(&this.ptr.as_ref().data) };
++        let alloc: Self = unsafe { ptr::read(&this.alloc) };
++
++        let _weak = Weak { ptr: this.ptr, alloc };
++
++        Ok(elem)
++    }
++    #[inline]
++    default fn arc_into_inner(this: Arc<T, Self>) -> Option<T> {
++        let mut this = mem::ManuallyDrop::new(this);
++
++        if this.inner().strong.fetch_sub(1, Release) != 1 {
++            // SAFETY: `this` is not used after this, so the allocator is dropped only once.
++            unsafe { ptr::drop_in_place(&mut this.alloc) };
++            return None;
++        }
++
++        acquire!(this.inner().strong);
+ 
++        let inner = unsafe { ptr::read(Arc::get_mut_unchecked(&mut this)) };
++        // SAFETY: Pointer is valid for reads.
++        let alloc = unsafe { ptr::read(&this.alloc) };
++
++        drop(Weak { ptr: this.ptr, alloc });
++
++        Some(inner)
++    }
++    #[inline]
++    default fn weak_new_in(alloc: Self) -> Weak<T, Self> {
++        Weak { ptr: NonNull::without_provenance(NonZeroUsize::MAX), alloc }
++    }
++}
++
++impl<T> NativeArcSizedOps<T> for Global {
++    #[cfg(not(no_global_oom_handling))]
++    #[inline(always)]
++    fn arc_new_in(data: T, _alloc: Self) -> Arc<T, Self> {
++        mires_arc_new(data)
++    }
++    #[cfg(not(no_global_oom_handling))]
++    #[inline(always)]
++    fn arc_new_cyclic_in<F>(data_fn: F, _alloc: Self) -> Arc<T, Self>
++    where
++        F: FnOnce(&Weak<T, Self>) -> T,
++    {
++        // `weak` owns the uninitialized allocation and drops via `Weak::drop` if `data_fn` panics.
++        let weak = mires_arc_new_cyclic_alloc::<T>();
++        let data = data_fn(&weak);
++        // SAFETY: `weak` came directly from `mires_arc_new_cyclic_alloc::<T>()` with strong == 0.
++        unsafe { mires_arc_new_cyclic_init(weak, data) }
++    }
++    #[inline(always)]
++    fn arc_try_unwrap(this: Arc<T, Self>) -> Result<T, Arc<T, Self>> {
++        mires_arc_try_take(this)
++    }
++    #[inline(always)]
++    fn arc_into_inner(this: Arc<T, Self>) -> Option<T> {
++        mires_arc_try_take(this).ok()
++    }
++    #[inline(always)]
++    fn weak_new_in(_alloc: Self) -> Weak<T, Self> {
++        mires_arc_weak_new()
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++trait ArcCloneFromRef: CloneToUninit {
++    fn clone_to_arc_global(&self) -> Arc<Self>;
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T: ?Sized + CloneToUninit> ArcCloneFromRef for T {
++    #[inline(always)]
++    default fn clone_to_arc_global(&self) -> Arc<Self> {
++        let mut in_progress: UniqueArcUninit<T, Global> = UniqueArcUninit::new(self, Global);
++        // ignore-tidy-undocumented-unsafe
++        unsafe {
++            self.clone_to_uninit(in_progress.data_ptr().cast());
++            in_progress.into_arc()
++        }
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T: CloneToUninit> ArcCloneFromRef for T {
++    #[inline(always)]
++    fn clone_to_arc_global(&self) -> Arc<Self> {
++        let mut slot = mem::MaybeUninit::<T>::uninit();
++        // ignore-tidy-undocumented-unsafe
++        unsafe {
++            self.clone_to_uninit(slot.as_mut_ptr().cast::<u8>());
++            mires_arc_new(slot.assume_init())
++        }
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T> ArcCloneFromRef for [T]
++where
++    [T]: CloneToUninit,
++{
++    #[inline(always)]
++    fn clone_to_arc_global(&self) -> Arc<Self> {
++        let mut v = Vec::<T>::with_capacity(self.len());
++        // ignore-tidy-undocumented-unsafe
++        unsafe {
++            self.clone_to_uninit(v.as_mut_ptr().cast::<u8>());
++            v.set_len(self.len());
++        }
++        mires_arc_from_vec(v)
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl ArcCloneFromRef for str {
++    #[inline(always)]
++    fn clone_to_arc_global(&self) -> Arc<Self> {
++        mires_arc_from_str(self)
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++trait NativeArcCloneFromRefIn<T: ?Sized + CloneToUninit>: Allocator + Sized {
++    fn arc_clone_from_ref_in(value: &T, alloc: Self) -> Arc<T, Self>;
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T: ?Sized + CloneToUninit, A: Allocator> NativeArcCloneFromRefIn<T> for A {
++    #[inline]
++    default fn arc_clone_from_ref_in(value: &T, alloc: Self) -> Arc<T, Self> {
++        let mut in_progress: UniqueArcUninit<T, Self> = UniqueArcUninit::new(value, alloc);
++        // ignore-tidy-undocumented-unsafe
++        unsafe {
++            value.clone_to_uninit(in_progress.data_ptr().cast());
++            in_progress.into_arc()
++        }
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T: ?Sized + CloneToUninit> NativeArcCloneFromRefIn<T> for Global {
++    #[inline(always)]
++    fn arc_clone_from_ref_in(value: &T, _alloc: Self) -> Arc<T, Self> {
++        <T as ArcCloneFromRef>::clone_to_arc_global(value)
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++trait NativeArcMakeMutOps<T: ?Sized + CloneToUninit>: AllocatorClone + Sized {
++    fn arc_make_mut(this: &mut Arc<T, Self>) -> &mut T;
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T: ?Sized + CloneToUninit, A: AllocatorClone> NativeArcMakeMutOps<T> for A {
++    #[inline]
++    default fn arc_make_mut(this: &mut Arc<T, Self>) -> &mut T {
++        let size_of_val = size_of_val::<T>(&**this);
++
++        if this.inner().strong.compare_exchange(1, 0, Acquire, Relaxed).is_err() {
++            *this = Arc::clone_from_ref_in(&**this, this.alloc.clone());
++        } else if this.inner().weak.load(Relaxed) != 1 {
++            struct Guard<'a, T: ?Sized> {
++                inner: &'a ArcInner<T>,
++            }
++            impl<'a, T: ?Sized> Drop for Guard<'a, T> {
++                fn drop(&mut self) {
++                    self.inner.strong.store(1, Release);
++                }
++            }
++            let guard = Guard { inner: this.inner() };
++
++            let mut in_progress: UniqueArcUninit<T, Self> =
++                UniqueArcUninit::new(&**this, this.alloc.clone());
++
++            // ignore-tidy-undocumented-unsafe
++            unsafe {
++                ptr::copy_nonoverlapping(
++                    ptr::from_ref(&**this).cast::<u8>(),
++                    in_progress.data_ptr().cast::<u8>(),
++                    size_of_val,
++                );
++
++                mem::forget(guard);
++
++                let _weak = Weak { ptr: this.ptr, alloc: ptr::read(&this.alloc) };
++
++                ptr::write(this, in_progress.into_arc());
++            }
++        } else {
++            this.inner().strong.store(1, Release);
++        }
++
++        // SAFETY: Strong count is 1 and weak count is 0.
++        unsafe { Arc::get_mut_unchecked(this) }
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T: ?Sized + CloneToUninit> NativeArcMakeMutOps<T> for Global {
++    #[inline(always)]
++    fn arc_make_mut(this: &mut Arc<T, Self>) -> &mut T {
++        if mires_arc_strong_count(this) != 1 {
++            // Clone before mutating `*this` so a panicking or re-entrant `clone` leaves `*this`
++            // intact and valid; assigning `*this = ...` then drops the old `Arc` cleanly.
++            *this = <T as ArcCloneFromRef>::clone_to_arc_global(&**this);
++        } else if mires_arc_weak_count(this) != 0 {
++            mires_arc_detach_weak(this);
++        }
++        // SAFETY: Strong count is 1 and weak count is 0.
++        unsafe { mires_arc_get_mut_unchecked(this) }
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++trait NativeArcFromVec<T>: AllocatorNightly + Sized {
++    fn arc_from_vec(v: Vec<T, Self>) -> Arc<[T], Self>;
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T, A: AllocatorNightly> NativeArcFromVec<T> for A {
++    #[inline]
++    default fn arc_from_vec(v: Vec<T, Self>) -> Arc<[T], Self> {
++        // ignore-tidy-undocumented-unsafe
++        unsafe {
++            let (vec_ptr, len, cap, alloc) = v.into_raw_parts_with_allocator();
++
++            let rc_ptr = Arc::<[T], Self>::allocate_for_slice_in(len, &alloc);
++            ptr::copy_nonoverlapping(vec_ptr, (&raw mut (*rc_ptr).data) as *mut T, len);
++
++            // Create a `Vec<T, &A>` with length 0, to deallocate the buffer
++            // without dropping its contents or the allocator
++            let _ = Vec::from_raw_parts_in(vec_ptr, 0, cap, &alloc);
++
++            Arc::from_ptr_in(rc_ptr, alloc)
++        }
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T> NativeArcFromVec<T> for Global {
++    #[inline(always)]
++    fn arc_from_vec(v: Vec<T, Self>) -> Arc<[T], Self> {
++        mires_arc_from_vec(v)
++    }
++}
++
++trait ArcPtrEqGlobal {
++    fn arc_ptr_eq_global(this: &Arc<Self>, other: &Arc<Self>) -> bool;
++}
++
++impl<T: ?Sized> ArcPtrEqGlobal for T {
++    #[inline(always)]
++    default fn arc_ptr_eq_global(this: &Arc<Self>, other: &Arc<Self>) -> bool {
++        let a = mires_arc_downgrade(this);
++        let b = mires_arc_downgrade(other);
++        mires_arc_weak_ptr_eq(&a, &b)
++    }
++}
++
++impl<T> ArcPtrEqGlobal for T {
++    #[inline(always)]
++    fn arc_ptr_eq_global(this: &Arc<Self>, other: &Arc<Self>) -> bool {
++        mires_arc_ptr_eq(this, other)
++    }
++}
++
++impl<T> ArcPtrEqGlobal for [T] {
++    #[inline(always)]
++    fn arc_ptr_eq_global(this: &Arc<Self>, other: &Arc<Self>) -> bool {
++        mires_arc_ptr_eq(this, other)
++    }
++}
++
++impl ArcPtrEqGlobal for str {
++    #[inline(always)]
++    fn arc_ptr_eq_global(this: &Arc<Self>, other: &Arc<Self>) -> bool {
++        mires_arc_ptr_eq(this, other)
++    }
++}
++
++trait NativeArcPtrEqOps<T: ?Sized>: Allocator + Sized {
++    fn arc_ptr_eq(this: &Arc<T, Self>, other: &Arc<T, Self>) -> bool;
++}
++
++impl<T: ?Sized, A: Allocator> NativeArcPtrEqOps<T> for A {
++    #[inline]
++    default fn arc_ptr_eq(this: &Arc<T, Self>, other: &Arc<T, Self>) -> bool {
++        mires_arc_ptr_eq(this, other)
++    }
++}
++
++impl<T: ?Sized> NativeArcPtrEqOps<T> for Global {
++    #[inline(always)]
++    fn arc_ptr_eq(this: &Arc<T, Self>, other: &Arc<T, Self>) -> bool {
++        <T as ArcPtrEqGlobal>::arc_ptr_eq_global(this, other)
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++trait ArcFromBoxGlobal {
++    fn arc_from_box_global(src: Box<Self, Global>) -> Arc<Self, Global>;
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T: ?Sized> ArcFromBoxGlobal for T {
++    #[inline]
++    default fn arc_from_box_global(src: Box<Self, Global>) -> Arc<Self, Global> {
++        Arc::from_box_in(src)
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T> ArcFromBoxGlobal for T {
++    #[inline(always)]
++    fn arc_from_box_global(src: Box<Self, Global>) -> Arc<Self, Global> {
++        mires_arc_new(*src)
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T> ArcFromBoxGlobal for [T] {
++    #[inline(always)]
++    fn arc_from_box_global(src: Box<Self, Global>) -> Arc<Self, Global> {
++        mires_arc_from_vec(src.into_vec())
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl ArcFromBoxGlobal for str {
++    #[inline(always)]
++    fn arc_from_box_global(src: Box<Self, Global>) -> Arc<Self, Global> {
++        mires_arc_from_str(&src)
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++trait NativeArcFromBox<T: ?Sized>: AllocatorNightly + Sized {
++    fn arc_from_box(src: Box<T, Self>) -> Arc<T, Self>;
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T: ?Sized, A: AllocatorNightly> NativeArcFromBox<T> for A {
++    #[inline]
++    default fn arc_from_box(src: Box<T, Self>) -> Arc<T, Self> {
++        Arc::from_box_in(src)
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T: ?Sized> NativeArcFromBox<T> for Global {
++    #[inline(always)]
++    fn arc_from_box(src: Box<T, Self>) -> Arc<T, Self> {
++        <T as ArcFromBoxGlobal>::arc_from_box_global(src)
++    }
++}
++
+ impl<T> Arc<T> {
+     /// Constructs a new `Arc<T>`.
+     ///
+@@ -436,15 +1706,7 @@
+     #[inline]
+     #[stable(feature = "rust1", since = "1.0.0")]
+     pub fn new(data: T) -> Arc<T> {
+-        // Start the weak pointer count as 1 which is the weak pointer that's
+-        // held by all the strong pointers (kinda), see std/rc.rs for more info
+-        let x: Box<_> = Box::new(ArcInner {
+-            strong: atomic::AtomicUsize::new(1),
+-            weak: atomic::AtomicUsize::new(1),
+-            data,
+-        });
+-        // SAFETY: Pointer is valid.
+-        unsafe { Self::from_inner(Box::into_non_null(x)) }
++        mires_arc_new(data)
+     }
+ 
+     /// Constructs a new `Arc<T>` while giving you a `Weak<T>` to the allocation,
+@@ -505,7 +1767,11 @@
+     where
+         F: FnOnce(&Weak<T>) -> T,
+     {
+-        Self::new_cyclic_in(data_fn, Global)
++        // `weak` owns the uninitialized allocation and drops via `Weak::drop` if `data_fn` panics.
++        let weak = mires_arc_new_cyclic_alloc::<T>();
++        let data = data_fn(&weak);
++        // SAFETY: `weak` came directly from `mires_arc_new_cyclic_alloc::<T>()` with strong == 0.
++        unsafe { mires_arc_new_cyclic_init(weak, data) }
+     }
+ 
+     /// Constructs a new `Arc` with uninitialized contents.
+@@ -698,19 +1964,7 @@
+     #[cfg(not(no_global_oom_handling))]
+     #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+     pub fn new_in(data: T, alloc: A) -> Arc<T, A> {
+-        // Start the weak pointer count as 1 which is the weak pointer that's
+-        // held by all the strong pointers (kinda), see std/rc.rs for more info
+-        let x = Box::new_in(
+-            ArcInner {
+-                strong: atomic::AtomicUsize::new(1),
+-                weak: atomic::AtomicUsize::new(1),
+-                data,
+-            },
+-            alloc,
+-        );
+-        let (ptr, alloc) = Box::into_non_null_with_allocator(x);
+-        // SAFETY: Pointer is valid.
+-        unsafe { Self::from_inner_in(ptr, alloc) }
++        <A as NativeArcSizedOps<T>>::arc_new_in(data, alloc)
+     }
+ 
+     /// Constructs a new `Arc` with uninitialized contents in the provided allocator.
+@@ -826,58 +2080,7 @@
+     where
+         F: FnOnce(&Weak<T, A>) -> T,
+     {
+-        // Construct the inner in the "uninitialized" state with a single
+-        // weak reference.
+-        let (uninit_ptr, alloc) = Box::into_non_null_with_allocator(Box::new_in(
+-            ArcInner {
+-                strong: atomic::AtomicUsize::new(0),
+-                weak: atomic::AtomicUsize::new(1),
+-                data: mem::MaybeUninit::<T>::uninit(),
+-            },
+-            alloc,
+-        ));
+-        let init_ptr: NonNull<ArcInner<T>> = uninit_ptr.cast();
+-
+-        let weak = Weak { ptr: init_ptr, alloc };
+-
+-        // It's important we don't give up ownership of the weak pointer, or
+-        // else the memory might be freed by the time `data_fn` returns. If
+-        // we really wanted to pass ownership, we could create an additional
+-        // weak pointer for ourselves, but this would result in additional
+-        // updates to the weak reference count which might not be necessary
+-        // otherwise.
+-        let data = data_fn(&weak);
+-
+-        // Now we can properly initialize the inner value and turn our weak
+-        // reference into a strong reference.
+-        let inner = init_ptr.as_ptr();
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe {
+-            ptr::write(&raw mut (*inner).data, data);
+-
+-            // The above write to the data field must be visible to any threads which
+-            // observe a non-zero strong count. Therefore we need at least "Release" ordering
+-            // in order to synchronize with the `compare_exchange_weak` in `Weak::upgrade`.
+-            //
+-            // "Acquire" ordering is not required. When considering the possible behaviors
+-            // of `data_fn` we only need to look at what it could do with a reference to a
+-            // non-upgradeable `Weak`:
+-            // - It can *clone* the `Weak`, increasing the weak reference count.
+-            // - It can drop those clones, decreasing the weak reference count (but never to zero).
+-            //
+-            // These side effects do not impact us in any way, and no other side effects are
+-            // possible with safe code alone.
+-            let prev_value = (*inner).strong.fetch_add(1, Release);
+-            debug_assert_eq!(prev_value, 0, "No prior strong references should exist");
+-
+-            // Strong references should collectively own a shared weak reference,
+-            // so don't run the destructor for our old weak reference.
+-            // Calling into_raw_with_allocator has the double effect of giving us back the allocator,
+-            // and forgetting the weak reference.
+-            let alloc = weak.into_raw_with_allocator().1;
+-
+-            Arc::from_inner_in(init_ptr, alloc)
+-        }
++        <A as NativeArcSizedOps<T>>::arc_new_cyclic_in(data_fn, alloc)
+     }
+ 
+     /// Constructs a new `Pin<Arc<T, A>>` in the provided allocator. If `T` does not implement `Unpin`,
+@@ -1050,24 +2253,7 @@
+     #[inline]
+     #[stable(feature = "arc_unique", since = "1.4.0")]
+     pub fn try_unwrap(this: Self) -> Result<T, Self> {
+-        if this.inner().strong.compare_exchange(1, 0, Relaxed, Relaxed).is_err() {
+-            return Err(this);
+-        }
+-
+-        acquire!(this.inner().strong);
+-
+-        let this = ManuallyDrop::new(this);
+-        // SAFETY: Pointer is valid for reads, contains initialised memory,
+-        // and not dropped multiple times (we return it).
+-        let elem: T = unsafe { ptr::read(&this.ptr.as_ref().data) };
+-        // SAFETY: As above, but we explicitly drop the allocator only once
+-        // upon creating and dropping a weak pointer.
+-        let alloc: A = unsafe { ptr::read(&this.alloc) }; // copy the allocator
+-
+-        // Make a weak pointer to clean up the implicit strong-weak reference
+-        let _weak = Weak { ptr: this.ptr, alloc };
+-
+-        Ok(elem)
++        <A as NativeArcSizedOps<T>>::arc_try_unwrap(this)
+     }
+ 
+     /// Returns the inner value, if the `Arc` has exactly one strong reference.
+@@ -1169,32 +2355,7 @@
+     #[inline]
+     #[stable(feature = "arc_into_inner", since = "1.70.0")]
+     pub fn into_inner(this: Self) -> Option<T> {
+-        // Make sure that the ordinary `Drop` implementation isn’t called as well
+-        let mut this = mem::ManuallyDrop::new(this);
+-
+-        // Following the implementation of `drop` and `drop_slow`
+-        if this.inner().strong.fetch_sub(1, Release) != 1 {
+-            // SAFETY: `this` is not used after this, so the allocator is dropped only once.
+-            unsafe { ptr::drop_in_place(&mut this.alloc) };
+-            return None;
+-        }
+-
+-        acquire!(this.inner().strong);
+-
+-        // SAFETY: This mirrors the line
+-        //
+-        //     unsafe { ptr::drop_in_place(Self::get_mut_unchecked(self)) };
+-        //
+-        // in `drop_slow`. Instead of dropping the value behind the pointer,
+-        // it is read and eventually returned; `ptr::read` has the same
+-        // safety conditions as `ptr::drop_in_place`.
+-        let inner = unsafe { ptr::read(Self::get_mut_unchecked(&mut this)) };
+-        // SAFETY: Pointer is valid for reads.
+-        let alloc = unsafe { ptr::read(&this.alloc) };
+-
+-        drop(Weak { ptr: this.ptr, alloc });
+-
+-        Some(inner)
++        <A as NativeArcSizedOps<T>>::arc_into_inner(this)
+     }
+ 
+     /// Maps the value in an `Arc`, reusing the allocation if possible.
+@@ -1514,9 +2675,10 @@
+     /// let hello: Arc<str> = Arc::clone_from_ref("hello");
+     /// ```
+     #[cfg(not(no_global_oom_handling))]
++    #[inline]
+     #[unstable(feature = "clone_from_ref", issue = "149075")]
+     pub fn clone_from_ref(value: &T) -> Arc<T> {
+-        Arc::clone_from_ref_in(value, Global)
++        <T as ArcCloneFromRef>::clone_to_arc_global(value)
+     }
+ 
+     /// Constructs a new `Arc<T>` with a clone of `value`, returning an error if allocation fails
+@@ -1551,20 +2713,11 @@
+     /// let hello: Arc<str, System> = Arc::clone_from_ref_in("hello", System);
+     /// ```
+     #[cfg(not(no_global_oom_handling))]
++    #[inline]
+     #[unstable(feature = "clone_from_ref", issue = "149075")]
+     //#[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+     pub fn clone_from_ref_in(value: &T, alloc: A) -> Arc<T, A> {
+-        // `in_progress` drops the allocation if we panic before finishing initializing it.
+-        let mut in_progress: UniqueArcUninit<T, A> = UniqueArcUninit::new(value, alloc);
+-
+-        // Initialize with clone of value.
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe {
+-            // Clone. If the clone panics, `in_progress` will be dropped and clean up.
+-            value.clone_to_uninit(in_progress.data_ptr().cast());
+-            // Cast type of pointer, now that it is initialized.
+-            in_progress.into_arc()
+-        }
++        <A as NativeArcCloneFromRefIn<T>>::arc_clone_from_ref_in(value, alloc)
+     }
+ 
+     /// Constructs a new `Arc<T>` with a clone of `value` in the provided allocator, returning an error if allocation fails
+@@ -1708,7 +2861,7 @@
+     #[stable(feature = "rc_raw", since = "1.17.0")]
+     pub unsafe fn from_raw(ptr: *const T) -> Self {
+         // SAFETY: Upheld by caller.
+-        unsafe { Arc::from_raw_in(ptr, Global) }
++        unsafe { mires_arc_from_raw(ptr) }
+     }
+ 
+     /// Consumes the `Arc`, returning the wrapped pointer.
+@@ -1731,8 +2884,7 @@
+     #[stable(feature = "rc_raw", since = "1.17.0")]
+     #[lint::never_returns_null_ptr]
+     pub fn into_raw(this: Self) -> *const T {
+-        let this = ManuallyDrop::new(this);
+-        Self::as_ptr(&*this)
++        mires_arc_into_raw(this)
+     }
+ 
+     /// Increments the strong reference count on the `Arc<T>` associated with the
+@@ -1771,7 +2923,7 @@
+     #[stable(feature = "arc_mutate_strong_count", since = "1.51.0")]
+     pub unsafe fn increment_strong_count(ptr: *const T) {
+         // SAFETY: Upheld by caller.
+-        unsafe { Arc::increment_strong_count_in(ptr, Global) }
++        unsafe { mires_arc_inc_strong(ptr) }
+     }
+ 
+     /// Decrements the strong reference count on the `Arc<T>` associated with the
+@@ -1812,7 +2964,7 @@
+     #[stable(feature = "arc_mutate_strong_count", since = "1.51.0")]
+     pub unsafe fn decrement_strong_count(ptr: *const T) {
+         // SAFETY: Upheld by caller.
+-        unsafe { Arc::decrement_strong_count_in(ptr, Global) }
++        unsafe { mires_arc_dec_strong(ptr) }
+     }
+ 
+     /// Gets the number of strong (`Arc`) pointers to the allocation behind the given raw
+@@ -1877,7 +3029,7 @@
+     #[inline]
+     #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+     pub fn allocator(this: &Self) -> &A {
+-        &this.alloc
++        <A as NativeArcOps<T>>::arc_allocator(this)
+     }
+ 
+     /// Consumes the `Arc`, returning the wrapped pointer and allocator.
+@@ -1901,11 +3053,7 @@
+     #[must_use = "losing the pointer will leak memory"]
+     #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+     pub fn into_raw_with_allocator(this: Self) -> (*const T, A) {
+-        let this = mem::ManuallyDrop::new(this);
+-        let ptr = Self::as_ptr(&this);
+-        // SAFETY: `this` is ManuallyDrop so the allocator will not be double-dropped
+-        let alloc = unsafe { ptr::read(&this.alloc) };
+-        (ptr, alloc)
++        <A as NativeArcOps<T>>::arc_into_raw_with_allocator(this)
+     }
+ 
+     /// Provides a raw pointer to the data.
+@@ -1928,12 +3076,7 @@
+     #[stable(feature = "rc_as_ptr", since = "1.45.0")]
+     #[lint::never_returns_null_ptr]
+     pub fn as_ptr(this: &Self) -> *const T {
+-        let ptr: *mut ArcInner<T> = NonNull::as_ptr(this.ptr);
+-
+-        // SAFETY: This cannot go through Deref::deref or ArcInnerPtr::inner because
+-        // this is required to retain raw/mut provenance such that e.g. `get_mut` can
+-        // write through the pointer after the Arc is recovered through `from_raw`.
+-        unsafe { &raw mut (*ptr).data }
++        <A as NativeArcOps<T>>::arc_as_ptr(this)
+     }
+ 
+     /// Constructs an `Arc<T, A>` from a raw pointer.
+@@ -2010,14 +3153,7 @@
+     #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+     pub unsafe fn from_raw_in(ptr: *const T, alloc: A) -> Self {
+         // SAFETY: Upheld by caller.
+-        unsafe {
+-            let offset = data_offset(ptr);
+-
+-            // Reverse the offset to find the original ArcInner.
+-            let arc_ptr = ptr.byte_sub(offset) as *mut ArcInner<T>;
+-
+-            Self::from_ptr_in(arc_ptr, alloc)
+-        }
++        unsafe { <A as NativeArcOps<T>>::arc_from_raw_in(ptr, alloc) }
+     }
+ 
+     /// Creates a new [`Weak`] pointer to this allocation.
+@@ -2038,38 +3174,7 @@
+     where
+         A: AllocatorClone,
+     {
+-        // This Relaxed is OK because we're checking the value in the CAS
+-        // below.
+-        let mut cur = this.inner().weak.load(Relaxed);
+-
+-        loop {
+-            // check if the weak counter is currently "locked"; if so, spin.
+-            if cur == usize::MAX {
+-                hint::spin_loop();
+-                cur = this.inner().weak.load(Relaxed);
+-                continue;
+-            }
+-
+-            // We can't allow the refcount to increase much past `MAX_REFCOUNT`.
+-            if cur > MAX_REFCOUNT {
+-                panic_arc_overflow();
+-            }
+-            // NOTE: this code currently ignores the possibility of overflow
+-            // into usize::MAX; in general both Rc and Arc need to be adjusted
+-            // to deal with overflow.
+-
+-            // Unlike with Clone(), we need this to be an Acquire read to
+-            // synchronize with the write coming from `is_unique`, so that the
+-            // events prior to that write happen before this read.
+-            match this.inner().weak.compare_exchange_weak(cur, cur + 1, Acquire, Relaxed) {
+-                Ok(_) => {
+-                    // Make sure we do not create a dangling Weak
+-                    debug_assert!(!is_dangling(this.ptr.as_ptr()));
+-                    return Weak { ptr: this.ptr, alloc: this.alloc.clone() };
+-                }
+-                Err(old) => cur = old,
+-            }
+-        }
++        <A as NativeArcCloneOps<T>>::arc_downgrade(this)
+     }
+ 
+     /// Gets the number of [`Weak`] pointers to this allocation.
+@@ -2096,10 +3201,7 @@
+     #[must_use]
+     #[stable(feature = "arc_counts", since = "1.15.0")]
+     pub fn weak_count(this: &Self) -> usize {
+-        let cnt = this.inner().weak.load(Relaxed);
+-        // If the weak count is currently locked, the value of the
+-        // count was 0 just before taking the lock.
+-        if cnt == usize::MAX { 0 } else { cnt - 1 }
++        <A as NativeArcOps<T>>::arc_weak_count(this)
+     }
+ 
+     /// Gets the number of strong (`Arc`) pointers to this allocation.
+@@ -2126,7 +3228,7 @@
+     #[must_use]
+     #[stable(feature = "arc_counts", since = "1.15.0")]
+     pub fn strong_count(this: &Self) -> usize {
+-        this.inner().strong.load(Relaxed)
++        <A as NativeArcOps<T>>::arc_strong_count(this)
+     }
+ 
+     /// Increments the strong reference count on the `Arc<T>` associated with the
+@@ -2170,11 +3272,8 @@
+     where
+         A: AllocatorClone,
+     {
+-        // Retain Arc, but don't touch refcount by wrapping in ManuallyDrop
+         // SAFETY: Upheld by caller.
+-        let arc = unsafe { mem::ManuallyDrop::new(Arc::from_raw_in(ptr, alloc)) };
+-        // Now increase refcount, but don't drop new refcount either
+-        let _arc_clone: mem::ManuallyDrop<_> = arc.clone();
++        unsafe { <A as NativeArcCloneOps<T>>::arc_inc_strong_in(ptr, alloc) };
+     }
+ 
+     /// Decrements the strong reference count on the `Arc<T>` associated with the
+@@ -2218,7 +3317,7 @@
+     #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+     pub unsafe fn decrement_strong_count_in(ptr: *const T, alloc: A) {
+         // SAFETY: Upheld by caller.
+-        unsafe { drop(Arc::from_raw_in(ptr, alloc)) };
++        unsafe { <A as NativeArcOps<T>>::arc_dec_strong_in(ptr, alloc) };
+     }
+ 
+     #[inline]
+@@ -2269,7 +3368,7 @@
+     #[must_use]
+     #[stable(feature = "ptr_eq", since = "1.17.0")]
+     pub fn ptr_eq(this: &Self, other: &Self) -> bool {
+-        mires_arc_ptr_eq(this, other)
++        <A as NativeArcPtrEqOps<T>>::arc_ptr_eq(this, other)
+     }
+ }
+ 
+@@ -2446,13 +3545,7 @@
+     #[cfg(not(no_global_oom_handling))]
+     unsafe fn copy_from_slice(v: &[T]) -> Arc<[T]> {
+         // ignore-tidy-undocumented-unsafe
+-        unsafe {
+-            let ptr = Self::allocate_for_slice(v.len());
+-
+-            ptr::copy_nonoverlapping(v.as_ptr(), (&raw mut (*ptr).data) as *mut T, v.len());
+-
+-            Self::from_ptr(ptr)
+-        }
++        unsafe { mires_arc_from_slice_copy(v) }
+     }
+ 
+     /// Constructs an `Arc<[T]>` from an iterator known to be of a certain size.
+@@ -2558,40 +3651,7 @@
+     /// ```
+     #[inline]
+     fn clone(&self) -> Arc<T, A> {
+-        // Using a relaxed ordering is alright here, as knowledge of the
+-        // original reference prevents other threads from erroneously deleting
+-        // the object.
+-        //
+-        // As explained in the [Boost documentation][1], Increasing the
+-        // reference counter can always be done with memory_order_relaxed: New
+-        // references to an object can only be formed from an existing
+-        // reference, and passing an existing reference from one thread to
+-        // another must already provide any required synchronization.
+-        //
+-        // [1]: (www.boost.org/doc/libs/1_55_0/doc/html/atomic/usage_examples.html)
+-        let old_size = self.inner().strong.fetch_add(1, Relaxed);
+-
+-        // However we need to guard against massive refcounts in case someone is `mem::forget`ing
+-        // Arcs. If we don't do this the count can overflow and users will use-after free. This
+-        // branch will never be taken in any realistic program. We abort because such a program is
+-        // incredibly degenerate, and we don't care to support it.
+-        //
+-        // This check is not 100% water-proof: we error when the refcount grows beyond `isize::MAX`.
+-        // But we do that check *after* having done the increment, so there is a chance here that
+-        // the worst already happened and we actually do overflow the `usize` counter. However, that
+-        // requires the counter to grow from `isize::MAX` to `usize::MAX` between the increment
+-        // above and the `abort` below, which seems exceedingly unlikely.
+-        //
+-        // This is a global invariant, and also applies when using a compare-exchange loop to increment
+-        // counters in other methods.
+-        // Otherwise, the counter could be brought to an almost-overflow using a compare-exchange loop,
+-        // and then overflow using a few `fetch_add`s.
+-        if old_size > MAX_REFCOUNT {
+-            intrinsics::abort_immediate();
+-        }
+-
+-        // SAFETY: Pointer is valid & allocator corresponds to the one used to allocate it.
+-        unsafe { Self::from_inner_in(self.ptr, self.alloc.clone()) }
++        <A as NativeArcCloneOps<T>>::arc_clone(self)
+     }
+ }
+ 
+@@ -2607,7 +3667,7 @@
+ 
+     #[inline]
+     fn deref(&self) -> &T {
+-        &self.inner().data
++        <A as NativeArcOps<T>>::arc_deref(self)
+     }
+ }
+ 
+@@ -2683,84 +3743,7 @@
+     #[inline]
+     #[stable(feature = "arc_unique", since = "1.4.0")]
+     pub fn make_mut(this: &mut Self) -> &mut T {
+-        let size_of_val = size_of_val::<T>(&**this);
+-
+-        // Note that we hold both a strong reference and a weak reference.
+-        // Thus, releasing our strong reference only will not, by itself, cause
+-        // the memory to be deallocated.
+-        //
+-        // Use Acquire to ensure that we see any writes to `weak` that happen
+-        // before release writes (i.e., decrements) to `strong`. Since we hold a
+-        // weak count, there's no chance the ArcInner itself could be
+-        // deallocated.
+-        if this.inner().strong.compare_exchange(1, 0, Acquire, Relaxed).is_err() {
+-            // Another strong pointer exists, so we must clone.
+-            *this = Arc::clone_from_ref_in(&**this, this.alloc.clone());
+-        } else if this.inner().weak.load(Relaxed) != 1 {
+-            // Relaxed suffices in the above because this is fundamentally an
+-            // optimization: we are always racing with weak pointers being
+-            // dropped. Worst case, we end up allocated a new Arc unnecessarily.
+-
+-            // We removed the last strong ref, but there are additional weak
+-            // refs remaining. We'll move the contents to a new Arc, and
+-            // invalidate the other weak refs.
+-
+-            // Note that it is not possible for the read of `weak` to yield
+-            // usize::MAX (i.e., locked), since the weak count can only be
+-            // locked by a thread with a strong reference.
+-
+-            // Guard against panics while using the allocator.
+-            // If we unwind before the Arc is overwritten, we expose a strong
+-            // count of 0, resulting in a UAF (#155746, #157203).
+-            // Until the new Arc is written, the old Arc must remain valid
+-            struct Guard<'a, T: ?Sized> {
+-                inner: &'a ArcInner<T>,
+-            }
+-            impl<'a, T: ?Sized> Drop for Guard<'a, T> {
+-                fn drop(&mut self) {
+-                    self.inner.strong.store(1, Release);
+-                }
+-            }
+-            let guard = Guard { inner: this.inner() };
+-
+-            // Can just steal the data, all that's left is Weaks
+-            // Note that this can panic in two ways:
+-            // - The allocation can fail
+-            // - The allocator clone can fail
+-            let mut in_progress: UniqueArcUninit<T, A> =
+-                UniqueArcUninit::new(&**this, this.alloc.clone());
+-
+-            // ignore-tidy-undocumented-unsafe
+-            unsafe {
+-                // Initialize `in_progress` with move of **this.
+-                // We have to express this in terms of bytes because `T: ?Sized`; there is no
+-                // operation that just copies a value based on its `size_of_val()`.
+-                ptr::copy_nonoverlapping(
+-                    ptr::from_ref(&**this).cast::<u8>(),
+-                    in_progress.data_ptr().cast::<u8>(),
+-                    size_of_val,
+-                );
+-
+-                // We are now safe from panics.
+-                mem::forget(guard);
+-
+-                // Materialize our own implicit weak pointer, so that it can clean
+-                // up the ArcInner as needed.
+-                // Make sure the allocator is not leaked when the Arc is overwritten.
+-                // Only drop at the end of the scope to avoid panics.
+-                let _weak = Weak { ptr: this.ptr, alloc: ptr::read(&this.alloc) };
+-
+-                ptr::write(this, in_progress.into_arc());
+-            }
+-        } else {
+-            // We were the sole reference of either kind; bump back up the
+-            // strong ref count.
+-            this.inner().strong.store(1, Release);
+-        }
+-
+-        // SAFETY: As with `get_mut()`, our reference was
+-        // either unique to begin with, or became one upon cloning the contents.
+-        unsafe { Self::get_mut_unchecked(this) }
++        <A as NativeArcMakeMutOps<T>>::arc_make_mut(this)
+     }
+ }
+ 
+@@ -2903,10 +3886,8 @@
+     #[inline]
+     #[unstable(feature = "get_mut_unchecked", issue = "63292")]
+     pub unsafe fn get_mut_unchecked(this: &mut Self) -> &mut T {
+-        // We are careful to *not* create a reference covering the "count" fields, as
+-        // this would alias with concurrent access to the reference counts (e.g. by `Weak`).
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe { &mut (*this.ptr.as_ptr()).data }
++        // SAFETY: Exclusivity is upheld by the caller.
++        unsafe { <A as NativeArcOps<T>>::arc_get_mut_unchecked(this) }
+     }
+ 
+     /// Determine whether this is the unique reference to the underlying data.
+@@ -2977,27 +3958,7 @@
+     #[inline]
+     #[unstable(feature = "arc_is_unique", issue = "138938")]
+     pub fn is_unique(this: &Self) -> bool {
+-        // lock the weak pointer count if we appear to be the sole weak pointer
+-        // holder.
+-        //
+-        // The acquire label here ensures a happens-before relationship with any
+-        // writes to `strong` (in particular in `Weak::upgrade`) prior to decrements
+-        // of the `weak` count (via `Weak::drop`, which uses release). If the upgraded
+-        // weak ref was never dropped, the CAS here will fail so we do not care to synchronize.
+-        if this.inner().weak.compare_exchange(1, usize::MAX, Acquire, Relaxed).is_ok() {
+-            // This needs to be an `Acquire` to synchronize with the decrement of the `strong`
+-            // counter in `drop` -- the only access that happens when any but the last reference
+-            // is being dropped.
+-            let unique = this.inner().strong.load(Acquire) == 1;
+-
+-            // The release write here synchronizes with a read in `downgrade`,
+-            // effectively preventing the above read of `strong` from happening
+-            // after the write.
+-            this.inner().weak.store(1, Release); // release the lock
+-            unique
+-        } else {
+-            false
+-        }
++        <A as NativeArcOps<T>>::arc_is_unique(this)
+     }
+ }
+ 
+@@ -3030,55 +3991,7 @@
+     /// ```
+     #[inline]
+     fn drop(&mut self) {
+-        // Because `fetch_sub` is already atomic, we do not need to synchronize
+-        // with other threads unless we are going to delete the object. This
+-        // same logic applies to the below `fetch_sub` to the `weak` count.
+-        if self.inner().strong.fetch_sub(1, Release) != 1 {
+-            return;
+-        }
+-
+-        // This fence is needed to prevent reordering of use of the data and
+-        // deletion of the data. Because it is marked `Release`, the decreasing
+-        // of the reference count synchronizes with this `Acquire` fence. This
+-        // means that use of the data happens before decreasing the reference
+-        // count, which happens before this fence, which happens before the
+-        // deletion of the data.
+-        //
+-        // As explained in the [Boost documentation][1],
+-        //
+-        // > It is important to enforce any possible access to the object in one
+-        // > thread (through an existing reference) to *happen before* deleting
+-        // > the object in a different thread. This is achieved by a "release"
+-        // > operation after dropping a reference (any access to the object
+-        // > through this reference must obviously happened before), and an
+-        // > "acquire" operation before deleting the object.
+-        //
+-        // In particular, while the contents of an Arc are usually immutable, it's
+-        // possible to have interior writes to something like a Mutex<T>. Since a
+-        // Mutex is not acquired when it is deleted, we can't rely on its
+-        // synchronization logic to make writes in thread A visible to a destructor
+-        // running in thread B.
+-        //
+-        // Also note that the Acquire fence here could probably be replaced with an
+-        // Acquire load, which could improve performance in highly-contended
+-        // situations. See [2].
+-        //
+-        // [1]: (www.boost.org/doc/libs/1_55_0/doc/html/atomic/usage_examples.html)
+-        // [2]: (https://github.com/rust-lang/rust/pull/41714)
+-        acquire!(self.inner().strong);
+-
+-        // Make sure we aren't trying to "drop" the shared static for empty slices
+-        // used by Default::default.
+-        debug_assert!(
+-            !ptr::addr_eq(self.ptr.as_ptr(), &STATIC_INNER_SLICE.inner),
+-            "Arcs backed by a static should never reach a strong count of 0. \
+-            Likely decrement_strong_count or from_raw were called too many times.",
+-        );
+-
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe {
+-            self.drop_slow();
+-        }
++        <A as NativeArcOps<T>>::arc_drop(self);
+     }
+ }
+ 
+@@ -3109,10 +4022,7 @@
+     {
+         if (*self).is::<T>() {
+             // SAFETY: Check ensures the typecast is okay.
+-            unsafe {
+-                let (ptr, alloc) = Arc::into_inner_with_allocator(self);
+-                Ok(Arc::from_inner_in(ptr.cast(), alloc))
+-            }
++            unsafe { Ok(<A as NativeArcDowncastOps<T>>::arc_downcast_unchecked(self)) }
+         } else {
+             Err(self)
+         }
+@@ -3151,10 +4061,7 @@
+         T: Any,
+     {
+         // SAFETY: Upheld by caller.
+-        unsafe {
+-            let (ptr, alloc) = Arc::into_inner_with_allocator(self);
+-            Arc::from_inner_in(ptr.cast(), alloc)
+-        }
++        unsafe { <A as NativeArcDowncastOps<T>>::arc_downcast_unchecked(self) }
+     }
+ }
+ 
+@@ -3177,7 +4084,7 @@
+     #[rustc_const_stable(feature = "const_weak_new", since = "1.73.0")]
+     #[must_use]
+     pub const fn new() -> Weak<T> {
+-        Weak { ptr: NonNull::without_provenance(NonZeroUsize::MAX), alloc: Global }
++        mires_arc_weak_new()
+     }
+ }
+ 
+@@ -3202,7 +4109,7 @@
+     #[inline]
+     #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+     pub fn new_in(alloc: A) -> Weak<T, A> {
+-        Weak { ptr: NonNull::without_provenance(NonZeroUsize::MAX), alloc }
++        <A as NativeArcSizedOps<T>>::weak_new_in(alloc)
+     }
+ }
+ 
+@@ -3259,7 +4166,7 @@
+     #[stable(feature = "weak_into_raw", since = "1.45.0")]
+     pub unsafe fn from_raw(ptr: *const T) -> Self {
+         // SAFETY: Upheld by caller.
+-        unsafe { Weak::from_raw_in(ptr, Global) }
++        unsafe { mires_arc_weak_from_raw(ptr) }
+     }
+ 
+     /// Consumes the `Weak<T>` and turns it into a raw pointer.
+@@ -3292,7 +4199,7 @@
+     #[must_use = "losing the pointer will leak memory"]
+     #[stable(feature = "weak_into_raw", since = "1.45.0")]
+     pub fn into_raw(self) -> *const T {
+-        ManuallyDrop::new(self).as_ptr()
++        mires_arc_weak_into_raw(self)
+     }
+ }
+ 
+@@ -3301,7 +4208,7 @@
+     #[inline]
+     #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+     pub fn allocator(&self) -> &A {
+-        &self.alloc
++        <A as NativeArcOps<T>>::weak_allocator(self)
+     }
+ 
+     /// Returns a raw pointer to the object `T` pointed to by this `Weak<T>`.
+@@ -3332,18 +4239,7 @@
+     #[must_use]
+     #[stable(feature = "weak_into_raw", since = "1.45.0")]
+     pub fn as_ptr(&self) -> *const T {
+-        let ptr: *mut ArcInner<T> = NonNull::as_ptr(self.ptr);
+-
+-        if is_dangling(ptr) {
+-            // If the pointer is dangling, we return the sentinel directly. This cannot be
+-            // a valid payload address, as the payload is at least as aligned as ArcInner (usize).
+-            ptr as *const T
+-        } else {
+-            // SAFETY: if is_dangling returns false, then the pointer is dereferenceable.
+-            // The payload may be dropped at this point, and we have to maintain provenance,
+-            // so use raw pointer manipulation.
+-            unsafe { &raw mut (*ptr).data }
+-        }
++        <A as NativeArcOps<T>>::weak_as_ptr(self)
+     }
+ 
+     /// Consumes the `Weak<T>`, returning the wrapped pointer and allocator.
+@@ -3378,11 +4274,7 @@
+     #[must_use = "losing the pointer will leak memory"]
+     #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+     pub fn into_raw_with_allocator(self) -> (*const T, A) {
+-        let this = mem::ManuallyDrop::new(self);
+-        let result = this.as_ptr();
+-        // SAFETY: `this` is ManuallyDrop so the allocator will not be double-dropped
+-        let alloc = unsafe { ptr::read(&this.alloc) };
+-        (result, alloc)
++        <A as NativeArcOps<T>>::weak_into_raw_with_allocator(self)
+     }
+ 
+     /// Converts a raw pointer previously created by [`into_raw`] back into `Weak<T>` in the provided
+@@ -3430,22 +4322,8 @@
+     #[inline]
+     #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+     pub unsafe fn from_raw_in(ptr: *const T, alloc: A) -> Self {
+-        // See Weak::as_ptr for context on how the input pointer is derived.
+-
+-        let ptr = if is_dangling(ptr) {
+-            // This is a dangling Weak.
+-            ptr as *mut ArcInner<T>
+-        } else {
+-            // Otherwise, we're guaranteed the pointer came from a nondangling Weak.
+-            // SAFETY: data_offset is safe to call, as ptr references a real (potentially dropped) T.
+-            let offset = unsafe { data_offset(ptr) };
+-            // Thus, we reverse the offset to get the whole ArcInner.
+-            // SAFETY: the pointer originated from a Weak, so this offset is safe.
+-            unsafe { ptr.byte_sub(offset) as *mut ArcInner<T> }
+-        };
+-
+-        // SAFETY: we now have recovered the original Weak pointer, so can create the Weak.
+-        Weak { ptr: unsafe { NonNull::new_unchecked(ptr) }, alloc }
++        // SAFETY: Upheld by caller.
++        unsafe { <A as NativeArcOps<T>>::weak_from_raw_in(ptr, alloc) }
+     }
+ }
+ 
+@@ -3486,33 +4364,7 @@
+     where
+         A: AllocatorClone,
+     {
+-        #[inline]
+-        fn checked_increment(n: usize) -> Option<usize> {
+-            // Any write of 0 we can observe leaves the field in permanently zero state.
+-            if n == 0 {
+-                return None;
+-            }
+-            // See comments in `Arc::clone` for why we do this (for `mem::forget`).
+-            if n > MAX_REFCOUNT {
+-                panic_arc_overflow();
+-            }
+-            Some(n + 1)
+-        }
+-
+-        // We use a CAS loop to increment the strong count instead of a
+-        // fetch_add as this function should never take the reference count
+-        // from zero to one.
+-        //
+-        // Relaxed is fine for the failure case because we don't have any expectations about the new state.
+-        // Acquire is necessary for the success case to synchronise with `Arc::new_cyclic`, when the inner
+-        // value can be initialized after `Weak` references have already been created. In that case, we
+-        // expect to observe the fully initialized value.
+-        if self.inner()?.strong.try_update(Acquire, Relaxed, checked_increment).is_ok() {
+-            // SAFETY: pointer is not null, verified in checked_increment
+-            unsafe { Some(Arc::from_inner_in(self.ptr, self.alloc.clone())) }
+-        } else {
+-            None
+-        }
++        <A as NativeArcCloneOps<T>>::weak_upgrade(self)
+     }
+ 
+     /// Gets the number of strong (`Arc`) pointers pointing to this allocation.
+@@ -3521,7 +4373,7 @@
+     #[must_use]
+     #[stable(feature = "weak_counts", since = "1.41.0")]
+     pub fn strong_count(&self) -> usize {
+-        if let Some(inner) = self.inner() { inner.strong.load(Relaxed) } else { 0 }
++        <A as NativeArcOps<T>>::weak_strong_count(self)
+     }
+ 
+     /// Gets an approximation of the number of `Weak` pointers pointing to this
+@@ -3538,22 +4390,7 @@
+     #[must_use]
+     #[stable(feature = "weak_counts", since = "1.41.0")]
+     pub fn weak_count(&self) -> usize {
+-        if let Some(inner) = self.inner() {
+-            let weak = inner.weak.load(Acquire);
+-            let strong = inner.strong.load(Relaxed);
+-            if strong == 0 {
+-                0
+-            } else {
+-                // Since we observed that there was at least one strong pointer
+-                // after reading the weak count, we know that the implicit weak
+-                // reference (present whenever any strong references are alive)
+-                // was still around when we observed the weak count, and can
+-                // therefore safely subtract it.
+-                weak - 1
+-            }
+-        } else {
+-            0
+-        }
++        <A as NativeArcOps<T>>::weak_weak_count(self)
+     }
+ 
+     /// Returns `None` when the pointer is dangling and there is no allocated `ArcInner`,
+@@ -3617,7 +4454,7 @@
+     #[must_use]
+     #[stable(feature = "weak_ptr_eq", since = "1.39.0")]
+     pub fn ptr_eq(&self, other: &Self) -> bool {
+-        ptr::addr_eq(self.ptr.as_ptr(), other.ptr.as_ptr())
++        <A as NativeArcOps<T>>::weak_ptr_eq(self, other)
+     }
+ }
+ 
+@@ -3636,20 +4473,7 @@
+     /// ```
+     #[inline]
+     fn clone(&self) -> Weak<T, A> {
+-        if let Some(inner) = self.inner() {
+-            // See comments in Arc::clone() for why this is relaxed. This can use a
+-            // fetch_add (ignoring the lock) because the weak count is only locked
+-            // where are *no other* weak pointers in existence. (So we can't be
+-            // running this code in that case).
+-            let old_size = inner.weak.fetch_add(1, Relaxed);
+-
+-            // See comments in Arc::clone() for why we do this (for mem::forget).
+-            if old_size > MAX_REFCOUNT {
+-                intrinsics::abort_immediate();
+-            }
+-        }
+-
+-        Weak { ptr: self.ptr, alloc: self.alloc.clone() }
++        <A as NativeArcCloneOps<T>>::weak_clone(self)
+     }
+ }
+ 
+@@ -3704,36 +4528,7 @@
+     /// assert!(other_weak_foo.upgrade().is_none());
+     /// ```
+     fn drop(&mut self) {
+-        // If we find out that we were the last weak pointer, then its time to
+-        // deallocate the data entirely. See the discussion in Arc::drop() about
+-        // the memory orderings
+-        //
+-        // It's not necessary to check for the locked state here, because the
+-        // weak count can only be locked if there was precisely one weak ref,
+-        // meaning that drop could only subsequently run ON that remaining weak
+-        // ref, which can only happen after the lock is released.
+-        let inner = if let Some(inner) = self.inner() { inner } else { return };
+-
+-        if inner.weak.fetch_sub(1, Release) == 1 {
+-            acquire!(inner.weak);
+-
+-            // Make sure we aren't trying to "deallocate" the shared static for empty slices
+-            // used by Default::default.
+-            debug_assert!(
+-                !ptr::addr_eq(self.ptr.as_ptr(), &STATIC_INNER_SLICE.inner),
+-                "Arc/Weaks backed by a static should never be deallocated. \
+-                Likely decrement_strong_count or from_raw were called too many times.",
+-            );
+-
+-            // ignore-tidy-undocumented-unsafe
+-            unsafe {
+-                crate::alloc::ManagedDealloc::deallocate_managed(
+-                    &self.alloc,
+-                    self.ptr.cast(),
+-                    Layout::for_value_raw(self.ptr.as_ptr()),
+-                )
+-            }
+-        }
++        <A as NativeArcOps<T>>::weak_drop(self);
+     }
+ }
+ 
+@@ -4161,10 +4956,7 @@
+     /// ```
+     #[inline(never)]
+     fn from(v: &str) -> Arc<str> {
+-        let arc = Arc::<[u8]>::from(v.as_bytes());
+-        let ptr = arc.ptr.as_ptr() as *mut ArcInner<str>;
+-        core::mem::forget(arc);
+-        unsafe { Arc::from_ptr(ptr) }
++        mires_arc_from_str(v)
+     }
+ }
+ 
+@@ -4203,7 +4995,7 @@
+     /// ```
+     #[inline(never)]
+     fn from(v: String) -> Arc<str> {
+-        Arc::from(&v[..])
++        mires_arc_from_string(v)
+     }
+ }
+ 
+@@ -4222,7 +5014,7 @@
+     /// ```
+     #[inline]
+     fn from(v: Box<T, A>) -> Arc<T, A> {
+-        Arc::from_box_in(v)
++        <A as NativeArcFromBox<T>>::arc_from_box(v)
+     }
+ }
+ 
+@@ -4241,19 +5033,7 @@
+     /// ```
+     #[inline]
+     fn from(v: Vec<T, A>) -> Arc<[T], A> {
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe {
+-            let (vec_ptr, len, cap, alloc) = v.into_raw_parts_with_allocator();
+-
+-            let rc_ptr = Self::allocate_for_slice_in(len, &alloc);
+-            ptr::copy_nonoverlapping(vec_ptr, (&raw mut (*rc_ptr).data) as *mut T, len);
+-
+-            // Create a `Vec<T, &A>` with length 0, to deallocate the buffer
+-            // without dropping its contents or the allocator
+-            let _ = Vec::from_raw_parts_in(vec_ptr, 0, cap, &alloc);
+-
+-            Self::from_ptr_in(rc_ptr, alloc)
+-        }
++        <A as NativeArcFromVec<T>>::arc_from_vec(v)
+     }
+ }
+ 
+--- a/library/alloc/src/rcs/rc.rs
++++ b/library/alloc/src/rcs/rc.rs
+@@ -356,7 +356,1142 @@
+ // SAFETY: `Rc::clone` doesn't access any `Cell`s which could contain the `Rc` being cloned.
+ #[unstable(feature = "cell_get_cloned", issue = "145329")]
+ unsafe impl<T: ?Sized> CloneFromCell for Rc<T> {}
++
++// Compiler-recognized native `Rc<T, Global>` and `Weak<T, Global>` hooks.
++// Every fallback body implements the exact upstream `RcInner` behavior so dev, custom-allocator,
++// and fallback builds remain 100% identical.
++
++#[cfg(not(no_global_oom_handling))]
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_new"]
++fn mires_rc_new<T>(value: T) -> Rc<T> {
++    // SAFETY: There is an implicit weak pointer owned by all the strong
++    // pointers, which ensures that the weak destructor never frees
++    // the allocation while the strong destructor is running, even
++    // if the weak pointer is stored inside the strong one.
++    unsafe {
++        Rc::from_inner(Box::into_non_null(Box::new(RcInner {
++            strong: Cell::new(1),
++            weak: Cell::new(1),
++            value,
++        })))
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_clone"]
++fn mires_rc_clone<T: ?Sized>(this: &Rc<T>) -> Rc<T> {
++    this.inner().inc_strong();
++    // SAFETY: `ptr` comes from `this.ptr`.
++    unsafe { Rc::from_inner(this.ptr) }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_deref"]
++fn mires_rc_deref<T: ?Sized>(this: &Rc<T>) -> &T {
++    &this.inner().value
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_drop"]
++fn mires_rc_drop<T: ?Sized>(this: &mut Rc<T>) {
++    this.inner().dec_strong();
++    if this.inner().strong() == 0 {
++        // SAFETY: `this` is not accessed after this call.
++        unsafe {
++            this.drop_slow();
++        }
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_strong_count"]
++fn mires_rc_strong_count<T: ?Sized>(this: &Rc<T>) -> usize {
++    this.inner().strong()
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_weak_count"]
++fn mires_rc_weak_count<T: ?Sized>(this: &Rc<T>) -> usize {
++    this.inner().weak() - 1
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_downgrade"]
++fn mires_rc_downgrade<T: ?Sized>(this: &Rc<T>) -> Weak<T> {
++    this.inner().inc_weak();
++    // Make sure we do not create a dangling Weak
++    debug_assert!(!is_dangling(this.ptr.as_ptr()));
++    Weak { ptr: this.ptr, alloc: Global }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_get_mut_unchecked"]
++unsafe fn mires_rc_get_mut_unchecked<T: ?Sized>(this: &mut Rc<T>) -> &mut T {
++    // SAFETY: Exclusivity is upheld by the caller.
++    unsafe { &mut (*this.ptr.as_ptr()).value }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_is_unique"]
++fn mires_rc_is_unique<T: ?Sized>(this: &Rc<T>) -> bool {
++    this.inner().weak() == 1 && this.inner().strong() == 1
++}
++
++#[cfg(not(no_global_oom_handling))]
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_detach_weak"]
++fn mires_rc_detach_weak<T: ?Sized>(this: &mut Rc<T>) {
++    let value_ref: &T = &this.inner().value;
++    let size_of_val = size_of_val::<T>(value_ref);
++    let mut in_progress: UniqueRcUninit<T, Global> = UniqueRcUninit::new(value_ref, Global);
++    // ignore-tidy-undocumented-unsafe
++    unsafe {
++        ptr::copy_nonoverlapping(
++            ptr::from_ref(value_ref).cast::<u8>(),
++            in_progress.data_ptr().cast::<u8>(),
++            size_of_val,
++        );
++        // This leaves 0 strong refs, so the data has effectively been moved to the new Rc.
++        this.inner().dec_strong();
++        // Drop our implicit strong-weak reference via `&Global` (uses default `RcInner` path).
++        let _weak = Weak { ptr: this.ptr, alloc: &Global };
++        ptr::write(this, in_progress.into_rc());
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_try_take"]
++fn mires_rc_try_take<T>(this: Rc<T>) -> Result<T, Rc<T>> {
++    if this.inner().strong() == 1 {
++        let this = ManuallyDrop::new(this);
++        // SAFETY: `this` is ManuallyDrop so the value will not be double-dropped.
++        let val: T = unsafe { ptr::read(&(*this.ptr.as_ptr()).value) };
++        this.inner().dec_strong();
++        let _weak = Weak { ptr: this.ptr, alloc: &Global };
++        Ok(val)
++    } else {
++        Err(this)
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_from_vec"]
++fn mires_rc_from_vec<T>(v: Vec<T>) -> Rc<[T]> {
++    // ignore-tidy-undocumented-unsafe
++    unsafe {
++        let (vec_ptr, len, cap, alloc) = v.into_raw_parts_with_allocator();
++        let rc_ptr = Rc::<[T]>::allocate_for_slice_in(len, &alloc);
++        ptr::copy_nonoverlapping(vec_ptr, (&raw mut (*rc_ptr).value) as *mut T, len);
++        let _ = Vec::from_raw_parts_in(vec_ptr, 0, cap, &alloc);
++        Rc::from_ptr_in(rc_ptr, alloc)
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_from_slice_copy"]
++unsafe fn mires_rc_from_slice_copy<T>(v: &[T]) -> Rc<[T]> {
++    // ignore-tidy-undocumented-unsafe
++    unsafe {
++        let ptr = Rc::<[T]>::allocate_for_slice(v.len());
++        ptr::copy_nonoverlapping(v.as_ptr(), (&raw mut (*ptr).value) as *mut T, v.len());
++        Rc::from_ptr(ptr)
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_from_str"]
++fn mires_rc_from_str(v: &str) -> Rc<str> {
++    let rc = Rc::<[u8]>::from(v.as_bytes());
++    let ptr = rc.ptr.as_ptr() as *mut RcInner<str>;
++    core::mem::forget(rc);
++    // ignore-tidy-undocumented-unsafe
++    unsafe { Rc::from_ptr(ptr) }
++}
++
++#[cfg(not(no_global_oom_handling))]
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_from_string"]
++fn mires_rc_from_string(v: String) -> Rc<str> {
++    Rc::from(&v[..])
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_as_ptr"]
++fn mires_rc_as_ptr<T: ?Sized>(this: &Rc<T>) -> *const T {
++    let ptr: *mut RcInner<T> = NonNull::as_ptr(this.ptr);
++    // SAFETY: Preserves raw/mut provenance without going through Deref.
++    unsafe { &raw mut (*ptr).value }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_into_raw"]
++fn mires_rc_into_raw<T: ?Sized>(this: Rc<T>) -> *const T {
++    let this = ManuallyDrop::new(this);
++    let ptr: *mut RcInner<T> = NonNull::as_ptr(this.ptr);
++    // SAFETY: Preserves raw/mut provenance without going through Deref.
++    unsafe { &raw mut (*ptr).value }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_from_raw"]
++unsafe fn mires_rc_from_raw<T: ?Sized>(ptr: *const T) -> Rc<T> {
++    // ignore-tidy-undocumented-unsafe
++    let offset = unsafe { data_offset(ptr) };
++    // ignore-tidy-undocumented-unsafe
++    let rc_ptr = unsafe { ptr.byte_sub(offset) as *mut RcInner<T> };
++    // ignore-tidy-undocumented-unsafe
++    unsafe { Rc::from_ptr(rc_ptr) }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_inc_strong"]
++unsafe fn mires_rc_inc_strong<T: ?Sized>(ptr: *const T) {
++    // ignore-tidy-undocumented-unsafe
++    let offset = unsafe { data_offset(ptr) };
++    // ignore-tidy-undocumented-unsafe
++    let rc_ptr = unsafe { ptr.byte_sub(offset) as *mut RcInner<T> };
++    // ignore-tidy-undocumented-unsafe
++    unsafe { (*rc_ptr).inc_strong() };
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_dec_strong"]
++unsafe fn mires_rc_dec_strong<T: ?Sized>(ptr: *const T) {
++    // ignore-tidy-undocumented-unsafe
++    let offset = unsafe { data_offset(ptr) };
++    // ignore-tidy-undocumented-unsafe
++    let rc_ptr = unsafe { ptr.byte_sub(offset) as *mut RcInner<T> };
++    // ignore-tidy-undocumented-unsafe
++    let mut rc = ManuallyDrop::new(unsafe { Rc::from_ptr(rc_ptr) });
++    rc.inner().dec_strong();
++    if rc.inner().strong() == 0 {
++        // SAFETY: `rc` is not accessed after this call.
++        unsafe { rc.drop_slow() };
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_new_cyclic_alloc"]
++fn mires_rc_new_cyclic_alloc<T>() -> Weak<T> {
++    let uninit_ptr = Box::into_non_null(Box::new(RcInner {
++        strong: Cell::new(0),
++        weak: Cell::new(1),
++        value: mem::MaybeUninit::<T>::uninit(),
++    }));
++    let init_ptr: NonNull<RcInner<T>> = uninit_ptr.cast();
++    Weak { ptr: init_ptr, alloc: Global }
++}
++
++#[cfg(not(no_global_oom_handling))]
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_new_cyclic_init"]
++unsafe fn mires_rc_new_cyclic_init<T>(weak: Weak<T>, value: T) -> Rc<T> {
++    let weak = ManuallyDrop::new(weak);
++    let init_ptr = weak.ptr;
++    // ignore-tidy-undocumented-unsafe
++    unsafe {
++        let inner = init_ptr.as_ptr();
++        ptr::write(&raw mut (*inner).value, value);
++
++        let prev_value = (*inner).strong.get();
++        debug_assert_eq!(prev_value, 0, "No prior strong references should exist");
++        (*inner).strong.set(1);
++
++        Rc::from_inner(init_ptr)
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_weak_new"]
++const fn mires_weak_new<T>() -> Weak<T> {
++    Weak { ptr: NonNull::without_provenance(NonZeroUsize::MAX), alloc: Global }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_weak_clone"]
++fn mires_weak_clone<T: ?Sized>(this: &Weak<T>) -> Weak<T> {
++    if let Some(inner) = this.inner() {
++        inner.inc_weak();
++    }
++    Weak { ptr: this.ptr, alloc: Global }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_weak_drop"]
++fn mires_weak_drop<T: ?Sized>(this: &mut Weak<T>) {
++    let inner = if let Some(inner) = this.inner() { inner } else { return };
++
++    inner.dec_weak();
++    if inner.weak() == 0 {
++        // ignore-tidy-undocumented-unsafe
++        unsafe {
++            crate::alloc::ManagedDealloc::deallocate_managed(
++                &this.alloc,
++                this.ptr.cast(),
++                Layout::for_value_raw(this.ptr.as_ptr()),
++            );
++        }
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_weak_upgrade"]
++fn mires_weak_upgrade<T: ?Sized>(this: &Weak<T>) -> Option<Rc<T>> {
++    let inner = this.inner()?;
++
++    if inner.strong() == 0 {
++        None
++    } else {
++        // ignore-tidy-undocumented-unsafe
++        unsafe {
++            inner.inc_strong();
++            Some(Rc::from_inner(this.ptr))
++        }
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_downcast_unchecked"]
++unsafe fn mires_rc_downcast_unchecked<T: Any>(this: Rc<dyn Any>) -> Rc<T> {
++    // SAFETY: Caller ensures typecast is correct.
++    unsafe {
++        let (ptr, alloc) = Rc::into_inner_with_allocator(this);
++        Rc::from_inner_in(ptr.cast(), alloc)
++    }
++}
++
++trait NativeRcDowncastOps<T: Any>: Allocator + Sized {
++    unsafe fn rc_downcast_unchecked(this: Rc<dyn Any, Self>) -> Rc<T, Self>;
++}
++
++impl<T: Any, A: Allocator> NativeRcDowncastOps<T> for A {
++    #[inline]
++    default unsafe fn rc_downcast_unchecked(this: Rc<dyn Any, Self>) -> Rc<T, Self> {
++        // SAFETY: Caller ensures typecast is correct.
++        unsafe {
++            let (ptr, alloc) = Rc::into_inner_with_allocator(this);
++            Rc::from_inner_in(ptr.cast(), alloc)
++        }
++    }
++}
++
++impl<T: Any> NativeRcDowncastOps<T> for Global {
++    #[inline(always)]
++    unsafe fn rc_downcast_unchecked(this: Rc<dyn Any, Self>) -> Rc<T, Self> {
++        // SAFETY: Caller ensures typecast is correct.
++        unsafe { mires_rc_downcast_unchecked(this) }
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_weak_strong_count"]
++fn mires_weak_strong_count<T: ?Sized>(this: &Weak<T>) -> usize {
++    if let Some(inner) = this.inner() { inner.strong() } else { 0 }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_weak_weak_count"]
++fn mires_weak_weak_count<T: ?Sized>(this: &Weak<T>) -> usize {
++    if let Some(inner) = this.inner() {
++        if inner.strong() > 0 { inner.weak() - 1 } else { 0 }
++    } else {
++        0
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_weak_ptr_eq"]
++fn mires_weak_ptr_eq<T: ?Sized>(this: &Weak<T>, other: &Weak<T>) -> bool {
++    ptr::addr_eq(this.ptr.as_ptr(), other.ptr.as_ptr())
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_weak_as_ptr"]
++fn mires_weak_as_ptr<T: ?Sized>(this: &Weak<T>) -> *const T {
++    let ptr: *mut RcInner<T> = NonNull::as_ptr(this.ptr);
++
++    if is_dangling(ptr) {
++        ptr as *const T
++    } else {
++        // SAFETY: `is_dangling` is false so `ptr` is dereferenceable; preserve provenance.
++        unsafe { &raw mut (*ptr).value }
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_weak_into_raw"]
++fn mires_weak_into_raw<T: ?Sized>(this: Weak<T>) -> *const T {
++    let this = mem::ManuallyDrop::new(this);
++    let ptr: *mut RcInner<T> = NonNull::as_ptr(this.ptr);
++
++    if is_dangling(ptr) {
++        ptr as *const T
++    } else {
++        // SAFETY: `is_dangling` is false so `ptr` is dereferenceable; preserve provenance.
++        unsafe { &raw mut (*ptr).value }
++    }
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_weak_from_raw"]
++unsafe fn mires_weak_from_raw<T: ?Sized>(ptr: *const T) -> Weak<T> {
++    let ptr = if is_dangling(ptr) {
++        ptr as *mut RcInner<T>
++    } else {
++        // ignore-tidy-undocumented-unsafe
++        let offset = unsafe { data_offset(ptr) };
++        // ignore-tidy-undocumented-unsafe
++        unsafe { ptr.byte_sub(offset) as *mut RcInner<T> }
++    };
++
++    // SAFETY: Recovered the original Weak pointer.
++    Weak { ptr: unsafe { NonNull::new_unchecked(ptr) }, alloc: Global }
++}
++
++trait NativeRcOps<T: ?Sized>: Allocator + Sized {
++    fn rc_allocator(this: &Rc<T, Self>) -> &Self;
++    fn rc_deref(this: &Rc<T, Self>) -> &T;
++    fn rc_drop(this: &mut Rc<T, Self>);
++    fn rc_strong_count(this: &Rc<T, Self>) -> usize;
++    fn rc_weak_count(this: &Rc<T, Self>) -> usize;
++    fn rc_is_unique(this: &Rc<T, Self>) -> bool;
++    unsafe fn rc_get_mut_unchecked(this: &mut Rc<T, Self>) -> &mut T;
++    fn rc_as_ptr(this: &Rc<T, Self>) -> *const T;
++    fn rc_into_raw_with_allocator(this: Rc<T, Self>) -> (*const T, Self);
++    unsafe fn rc_from_raw_in(ptr: *const T, alloc: Self) -> Rc<T, Self>;
++    unsafe fn rc_dec_strong_in(ptr: *const T, alloc: Self);
++    fn weak_allocator(this: &Weak<T, Self>) -> &Self;
++    fn weak_drop(this: &mut Weak<T, Self>);
++    fn weak_strong_count(this: &Weak<T, Self>) -> usize;
++    fn weak_weak_count(this: &Weak<T, Self>) -> usize;
++    fn weak_ptr_eq(this: &Weak<T, Self>, other: &Weak<T, Self>) -> bool;
++    fn weak_as_ptr(this: &Weak<T, Self>) -> *const T;
++    fn weak_into_raw_with_allocator(this: Weak<T, Self>) -> (*const T, Self);
++    unsafe fn weak_from_raw_in(ptr: *const T, alloc: Self) -> Weak<T, Self>;
++}
++
++impl<T: ?Sized, A: Allocator> NativeRcOps<T> for A {
++    #[inline]
++    default fn rc_allocator(this: &Rc<T, Self>) -> &Self {
++        &this.alloc
++    }
++    #[inline]
++    default fn rc_deref(this: &Rc<T, Self>) -> &T {
++        &this.inner().value
++    }
++    #[inline]
++    default fn rc_drop(this: &mut Rc<T, Self>) {
++        this.inner().dec_strong();
++        if this.inner().strong() == 0 {
++            // SAFETY: `this` is not accessed after this call.
++            unsafe {
++                this.drop_slow();
++            }
++        }
++    }
++    #[inline]
++    default fn rc_strong_count(this: &Rc<T, Self>) -> usize {
++        this.inner().strong()
++    }
++    #[inline]
++    default fn rc_weak_count(this: &Rc<T, Self>) -> usize {
++        this.inner().weak() - 1
++    }
++    #[inline]
++    default fn rc_is_unique(this: &Rc<T, Self>) -> bool {
++        Rc::weak_count(this) == 0 && Rc::strong_count(this) == 1
++    }
++    #[inline]
++    default unsafe fn rc_get_mut_unchecked(this: &mut Rc<T, Self>) -> &mut T {
++        // SAFETY: Exclusivity is upheld by the caller.
++        unsafe { &mut (*this.ptr.as_ptr()).value }
++    }
++    #[inline]
++    default fn rc_as_ptr(this: &Rc<T, Self>) -> *const T {
++        let ptr: *mut RcInner<T> = NonNull::as_ptr(this.ptr);
++        // SAFETY: Preserves raw/mut provenance without going through Deref.
++        unsafe { &raw mut (*ptr).value }
++    }
++    #[inline]
++    default fn rc_into_raw_with_allocator(this: Rc<T, Self>) -> (*const T, Self) {
++        let this = mem::ManuallyDrop::new(this);
++        let ptr = Rc::as_ptr(&this);
++        // SAFETY: `this` is ManuallyDrop so the allocator will not be double-dropped.
++        let alloc = unsafe { ptr::read(&this.alloc) };
++        (ptr, alloc)
++    }
++    #[inline]
++    default unsafe fn rc_from_raw_in(ptr: *const T, alloc: Self) -> Rc<T, Self> {
++        // ignore-tidy-undocumented-unsafe
++        let offset = unsafe { data_offset(ptr) };
++        // ignore-tidy-undocumented-unsafe
++        let rc_ptr = unsafe { ptr.byte_sub(offset) as *mut RcInner<T> };
++        // ignore-tidy-undocumented-unsafe
++        unsafe { Rc::from_ptr_in(rc_ptr, alloc) }
++    }
++    #[inline]
++    default unsafe fn rc_dec_strong_in(ptr: *const T, alloc: Self) {
++        // SAFETY: Upheld by caller.
++        unsafe { drop(Rc::from_raw_in(ptr, alloc)) };
++    }
++    #[inline]
++    default fn weak_allocator(this: &Weak<T, Self>) -> &Self {
++        &this.alloc
++    }
++    #[inline]
++    default fn weak_drop(this: &mut Weak<T, Self>) {
++        let inner = if let Some(inner) = this.inner() { inner } else { return };
++
++        inner.dec_weak();
++        if inner.weak() == 0 {
++            // ignore-tidy-undocumented-unsafe
++            unsafe {
++                crate::alloc::ManagedDealloc::deallocate_managed(
++                    &this.alloc,
++                    this.ptr.cast(),
++                    Layout::for_value_raw(this.ptr.as_ptr()),
++                );
++            }
++        }
++    }
++    #[inline]
++    default fn weak_strong_count(this: &Weak<T, Self>) -> usize {
++        if let Some(inner) = this.inner() { inner.strong() } else { 0 }
++    }
++    #[inline]
++    default fn weak_weak_count(this: &Weak<T, Self>) -> usize {
++        if let Some(inner) = this.inner() {
++            if inner.strong() > 0 { inner.weak() - 1 } else { 0 }
++        } else {
++            0
++        }
++    }
++    #[inline]
++    default fn weak_ptr_eq(this: &Weak<T, Self>, other: &Weak<T, Self>) -> bool {
++        ptr::addr_eq(this.ptr.as_ptr(), other.ptr.as_ptr())
++    }
++    #[inline]
++    default fn weak_as_ptr(this: &Weak<T, Self>) -> *const T {
++        let ptr: *mut RcInner<T> = NonNull::as_ptr(this.ptr);
++
++        if is_dangling(ptr) {
++            ptr as *const T
++        } else {
++            // SAFETY: `is_dangling` is false so `ptr` is dereferenceable.
++            unsafe { &raw mut (*ptr).value }
++        }
++    }
++    #[inline]
++    default fn weak_into_raw_with_allocator(this: Weak<T, Self>) -> (*const T, Self) {
++        let this = mem::ManuallyDrop::new(this);
++        let result = this.as_ptr();
++        // SAFETY: `this` is ManuallyDrop so the allocator will not be double-dropped.
++        let alloc = unsafe { ptr::read(&this.alloc) };
++        (result, alloc)
++    }
++    #[inline]
++    default unsafe fn weak_from_raw_in(ptr: *const T, alloc: Self) -> Weak<T, Self> {
++        let ptr = if is_dangling(ptr) {
++            ptr as *mut RcInner<T>
++        } else {
++            // ignore-tidy-undocumented-unsafe
++            let offset = unsafe { data_offset(ptr) };
++            // ignore-tidy-undocumented-unsafe
++            unsafe { ptr.byte_sub(offset) as *mut RcInner<T> }
++        };
++
++        // SAFETY: Recovered the original Weak pointer.
++        Weak { ptr: unsafe { NonNull::new_unchecked(ptr) }, alloc }
++    }
++}
++
++impl<T: ?Sized> NativeRcOps<T> for Global {
++    #[inline(always)]
++    fn rc_allocator(_this: &Rc<T, Self>) -> &Self {
++        const { &Global }
++    }
++    #[inline(always)]
++    fn rc_deref(this: &Rc<T, Self>) -> &T {
++        mires_rc_deref(this)
++    }
++    #[inline(always)]
++    fn rc_drop(this: &mut Rc<T, Self>) {
++        mires_rc_drop(this);
++    }
++    #[inline(always)]
++    fn rc_strong_count(this: &Rc<T, Self>) -> usize {
++        mires_rc_strong_count(this)
++    }
++    #[inline(always)]
++    fn rc_weak_count(this: &Rc<T, Self>) -> usize {
++        mires_rc_weak_count(this)
++    }
++    #[inline(always)]
++    fn rc_is_unique(this: &Rc<T, Self>) -> bool {
++        mires_rc_is_unique(this)
++    }
++    #[inline(always)]
++    unsafe fn rc_get_mut_unchecked(this: &mut Rc<T, Self>) -> &mut T {
++        // SAFETY: Upheld by caller.
++        unsafe { mires_rc_get_mut_unchecked(this) }
++    }
++    #[inline(always)]
++    fn rc_as_ptr(this: &Rc<T, Self>) -> *const T {
++        mires_rc_as_ptr(this)
++    }
++    #[inline(always)]
++    fn rc_into_raw_with_allocator(this: Rc<T, Self>) -> (*const T, Self) {
++        (mires_rc_into_raw(this), Global)
++    }
++    #[inline(always)]
++    unsafe fn rc_from_raw_in(ptr: *const T, _alloc: Self) -> Rc<T, Self> {
++        // SAFETY: Upheld by caller.
++        unsafe { mires_rc_from_raw(ptr) }
++    }
++    #[inline(always)]
++    unsafe fn rc_dec_strong_in(ptr: *const T, _alloc: Self) {
++        // SAFETY: Upheld by caller.
++        unsafe { mires_rc_dec_strong(ptr) };
++    }
++    #[inline(always)]
++    fn weak_allocator(_this: &Weak<T, Self>) -> &Self {
++        const { &Global }
++    }
++    #[inline(always)]
++    fn weak_drop(this: &mut Weak<T, Self>) {
++        mires_weak_drop(this);
++    }
++    #[inline(always)]
++    fn weak_strong_count(this: &Weak<T, Self>) -> usize {
++        mires_weak_strong_count(this)
++    }
++    #[inline(always)]
++    fn weak_weak_count(this: &Weak<T, Self>) -> usize {
++        mires_weak_weak_count(this)
++    }
++    #[inline(always)]
++    fn weak_ptr_eq(this: &Weak<T, Self>, other: &Weak<T, Self>) -> bool {
++        mires_weak_ptr_eq(this, other)
++    }
++    #[inline(always)]
++    fn weak_as_ptr(this: &Weak<T, Self>) -> *const T {
++        mires_weak_as_ptr(this)
++    }
++    #[inline(always)]
++    fn weak_into_raw_with_allocator(this: Weak<T, Self>) -> (*const T, Self) {
++        (mires_weak_into_raw(this), Global)
++    }
++    #[inline(always)]
++    unsafe fn weak_from_raw_in(ptr: *const T, _alloc: Self) -> Weak<T, Self> {
++        // SAFETY: Upheld by caller.
++        unsafe { mires_weak_from_raw(ptr) }
++    }
++}
++
++trait NativeRcCloneOps<T: ?Sized>: AllocatorClone + Sized {
++    fn rc_clone(this: &Rc<T, Self>) -> Rc<T, Self>;
++    fn rc_downgrade(this: &Rc<T, Self>) -> Weak<T, Self>;
++    unsafe fn rc_inc_strong_in(ptr: *const T, alloc: Self);
++    fn weak_clone(this: &Weak<T, Self>) -> Weak<T, Self>;
++    fn weak_upgrade(this: &Weak<T, Self>) -> Option<Rc<T, Self>>;
++}
++
++impl<T: ?Sized, A: AllocatorClone> NativeRcCloneOps<T> for A {
++    #[inline]
++    default fn rc_clone(this: &Rc<T, Self>) -> Rc<T, Self> {
++        this.inner().inc_strong();
++        // SAFETY: `ptr` comes from `this.ptr`.
++        unsafe { Rc::from_inner_in(this.ptr, this.alloc.clone()) }
++    }
++    #[inline]
++    default fn rc_downgrade(this: &Rc<T, Self>) -> Weak<T, Self> {
++        this.inner().inc_weak();
++        // Make sure we do not create a dangling Weak
++        debug_assert!(!is_dangling(this.ptr.as_ptr()));
++        Weak { ptr: this.ptr, alloc: this.alloc.clone() }
++    }
++    #[inline]
++    default unsafe fn rc_inc_strong_in(ptr: *const T, alloc: Self) {
++        // Retain Rc, but don't touch refcount by wrapping in ManuallyDrop
++        // ignore-tidy-undocumented-unsafe
++        let rc = unsafe { mem::ManuallyDrop::new(Rc::<T, Self>::from_raw_in(ptr, alloc)) };
++        // Now increase refcount, but don't drop new refcount either
++        let _rc_clone: mem::ManuallyDrop<_> = rc.clone();
++    }
++    #[inline]
++    default fn weak_clone(this: &Weak<T, Self>) -> Weak<T, Self> {
++        if let Some(inner) = this.inner() {
++            inner.inc_weak();
++        }
++        Weak { ptr: this.ptr, alloc: this.alloc.clone() }
++    }
++    #[inline]
++    default fn weak_upgrade(this: &Weak<T, Self>) -> Option<Rc<T, Self>> {
++        let inner = this.inner()?;
++
++        if inner.strong() == 0 {
++            None
++        } else {
++            // ignore-tidy-undocumented-unsafe
++            unsafe {
++                inner.inc_strong();
++                Some(Rc::from_inner_in(this.ptr, this.alloc.clone()))
++            }
++        }
++    }
++}
++
++impl<T: ?Sized> NativeRcCloneOps<T> for Global {
++    #[inline(always)]
++    fn rc_clone(this: &Rc<T, Self>) -> Rc<T, Self> {
++        mires_rc_clone(this)
++    }
++    #[inline(always)]
++    fn rc_downgrade(this: &Rc<T, Self>) -> Weak<T, Self> {
++        mires_rc_downgrade(this)
++    }
++    #[inline(always)]
++    unsafe fn rc_inc_strong_in(ptr: *const T, _alloc: Self) {
++        // SAFETY: Upheld by caller.
++        unsafe { mires_rc_inc_strong(ptr) };
++    }
++    #[inline(always)]
++    fn weak_clone(this: &Weak<T, Self>) -> Weak<T, Self> {
++        mires_weak_clone(this)
++    }
++    #[inline(always)]
++    fn weak_upgrade(this: &Weak<T, Self>) -> Option<Rc<T, Self>> {
++        mires_weak_upgrade(this)
++    }
++}
++
++trait NativeRcSizedOps<T>: Allocator + Sized {
++    #[cfg(not(no_global_oom_handling))]
++    fn rc_new_in(value: T, alloc: Self) -> Rc<T, Self>;
++    #[cfg(not(no_global_oom_handling))]
++    fn rc_new_cyclic_in<F>(data_fn: F, alloc: Self) -> Rc<T, Self>
++    where
++        F: FnOnce(&Weak<T, Self>) -> T;
++    fn rc_try_unwrap(this: Rc<T, Self>) -> Result<T, Rc<T, Self>>;
++    fn weak_new_in(alloc: Self) -> Weak<T, Self>;
++}
++
++impl<T, A: Allocator> NativeRcSizedOps<T> for A {
++    #[cfg(not(no_global_oom_handling))]
++    #[inline]
++    default fn rc_new_in(value: T, alloc: Self) -> Rc<T, Self> {
++        match Rc::try_new_in(value, alloc) {
++            Ok(m) => m,
++            Err(_) => handle_alloc_error(Layout::new::<RcInner<T>>()),
++        }
++    }
++    #[cfg(not(no_global_oom_handling))]
++    #[inline]
++    default fn rc_new_cyclic_in<F>(data_fn: F, alloc: Self) -> Rc<T, Self>
++    where
++        F: FnOnce(&Weak<T, Self>) -> T,
++    {
++        let (uninit_ptr, alloc) = Box::into_non_null_with_allocator(Box::new_in(
++            RcInner {
++                strong: Cell::new(0),
++                weak: Cell::new(1),
++                value: mem::MaybeUninit::<T>::uninit(),
++            },
++            alloc,
++        ));
++        let init_ptr: NonNull<RcInner<T>> = uninit_ptr.cast();
++
++        let weak = Weak { ptr: init_ptr, alloc };
++
++        let data = data_fn(&weak);
++
++        // ignore-tidy-undocumented-unsafe
++        unsafe {
++            let inner = init_ptr.as_ptr();
++            ptr::write(&raw mut (*inner).value, data);
++
++            let prev_value = (*inner).strong.get();
++            debug_assert_eq!(prev_value, 0, "No prior strong references should exist");
++            (*inner).strong.set(1);
++
++            let alloc = weak.into_raw_with_allocator().1;
++
++            Rc::from_inner_in(init_ptr, alloc)
++        }
++    }
++    #[inline]
++    default fn rc_try_unwrap(this: Rc<T, Self>) -> Result<T, Rc<T, Self>> {
++        if Rc::strong_count(&this) == 1 {
++            let this = ManuallyDrop::new(this);
++
++            // SAFETY: `this` is ManuallyDrop so the value will not be double-dropped.
++            let val: T = unsafe { ptr::read(&**this) };
++
++            // SAFETY: `this` is ManuallyDrop so the allocator will not be double-dropped.
++            let alloc: Self = unsafe { ptr::read(&this.alloc) };
++
++            this.inner().dec_strong();
++            let _weak = Weak { ptr: this.ptr, alloc };
++            Ok(val)
++        } else {
++            Err(this)
++        }
++    }
++    #[inline]
++    default fn weak_new_in(alloc: Self) -> Weak<T, Self> {
++        Weak { ptr: NonNull::without_provenance(NonZeroUsize::MAX), alloc }
++    }
++}
++
++impl<T> NativeRcSizedOps<T> for Global {
++    #[cfg(not(no_global_oom_handling))]
++    #[inline(always)]
++    fn rc_new_in(value: T, _alloc: Self) -> Rc<T, Self> {
++        mires_rc_new(value)
++    }
++    #[cfg(not(no_global_oom_handling))]
++    #[inline(always)]
++    fn rc_new_cyclic_in<F>(data_fn: F, _alloc: Self) -> Rc<T, Self>
++    where
++        F: FnOnce(&Weak<T, Self>) -> T,
++    {
++        // `weak` owns the uninitialized allocation and drops via `Weak::drop` if `data_fn` panics.
++        let weak = mires_rc_new_cyclic_alloc::<T>();
++        let data = data_fn(&weak);
++        // SAFETY: `weak` came directly from `mires_rc_new_cyclic_alloc::<T>()` with strong == 0.
++        unsafe { mires_rc_new_cyclic_init(weak, data) }
++    }
++    #[inline(always)]
++    fn rc_try_unwrap(this: Rc<T, Self>) -> Result<T, Rc<T, Self>> {
++        mires_rc_try_take(this)
++    }
++    #[inline(always)]
++    fn weak_new_in(_alloc: Self) -> Weak<T, Self> {
++        mires_weak_new()
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++trait RcCloneFromRef: CloneToUninit {
++    fn clone_to_rc_global(&self) -> Rc<Self>;
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T: ?Sized + CloneToUninit> RcCloneFromRef for T {
++    #[inline(always)]
++    default fn clone_to_rc_global(&self) -> Rc<Self> {
++        let mut in_progress: UniqueRcUninit<T, Global> = UniqueRcUninit::new(self, Global);
++        // ignore-tidy-undocumented-unsafe
++        unsafe {
++            self.clone_to_uninit(in_progress.data_ptr().cast());
++            in_progress.into_rc()
++        }
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T: CloneToUninit> RcCloneFromRef for T {
++    #[inline(always)]
++    fn clone_to_rc_global(&self) -> Rc<Self> {
++        let mut slot = mem::MaybeUninit::<T>::uninit();
++        // ignore-tidy-undocumented-unsafe
++        unsafe {
++            self.clone_to_uninit(slot.as_mut_ptr().cast::<u8>());
++            mires_rc_new(slot.assume_init())
++        }
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T> RcCloneFromRef for [T]
++where
++    [T]: CloneToUninit,
++{
++    #[inline(always)]
++    fn clone_to_rc_global(&self) -> Rc<Self> {
++        let mut v = Vec::<T>::with_capacity(self.len());
++        // ignore-tidy-undocumented-unsafe
++        unsafe {
++            self.clone_to_uninit(v.as_mut_ptr().cast::<u8>());
++            v.set_len(self.len());
++        }
++        mires_rc_from_vec(v)
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl RcCloneFromRef for str {
++    #[inline(always)]
++    fn clone_to_rc_global(&self) -> Rc<Self> {
++        mires_rc_from_str(self)
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++trait NativeRcCloneFromRefIn<T: ?Sized + CloneToUninit>: Allocator + Sized {
++    fn rc_clone_from_ref_in(value: &T, alloc: Self) -> Rc<T, Self>;
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T: ?Sized + CloneToUninit, A: Allocator> NativeRcCloneFromRefIn<T> for A {
++    #[inline]
++    default fn rc_clone_from_ref_in(value: &T, alloc: Self) -> Rc<T, Self> {
++        let mut in_progress: UniqueRcUninit<T, Self> = UniqueRcUninit::new(value, alloc);
++        // ignore-tidy-undocumented-unsafe
++        unsafe {
++            value.clone_to_uninit(in_progress.data_ptr().cast());
++            in_progress.into_rc()
++        }
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T: ?Sized + CloneToUninit> NativeRcCloneFromRefIn<T> for Global {
++    #[inline(always)]
++    fn rc_clone_from_ref_in(value: &T, _alloc: Self) -> Rc<T, Self> {
++        <T as RcCloneFromRef>::clone_to_rc_global(value)
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++trait NativeRcMakeMutOps<T: ?Sized + CloneToUninit>: AllocatorClone + Sized {
++    fn rc_make_mut(this: &mut Rc<T, Self>) -> &mut T;
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T: ?Sized + CloneToUninit, A: AllocatorClone> NativeRcMakeMutOps<T> for A {
++    #[inline]
++    default fn rc_make_mut(this: &mut Rc<T, Self>) -> &mut T {
++        let size_of_val = size_of_val::<T>(&**this);
++
++        if Rc::strong_count(this) != 1 {
++            // Gotta clone the data, there are other Rcs.
++            *this = Rc::clone_from_ref_in(&**this, this.alloc.clone());
++        } else if Rc::weak_count(this) != 0 {
++            // Can just steal the data, all that's left is Weaks
++            let mut in_progress: UniqueRcUninit<T, Self> =
++                UniqueRcUninit::new(&**this, this.alloc.clone());
++            // ignore-tidy-undocumented-unsafe
++            unsafe {
++                ptr::copy_nonoverlapping(
++                    ptr::from_ref(&**this).cast::<u8>(),
++                    in_progress.data_ptr().cast::<u8>(),
++                    size_of_val,
++                );
++
++                this.inner().dec_strong();
++                this.inner().dec_weak();
++
++                let _alloc = ptr::read(&this.alloc);
++
++                ptr::write(this, in_progress.into_rc());
++            }
++        }
++        // SAFETY: Strong count is 1 and weak count is 0.
++        unsafe { &mut this.ptr.as_mut().value }
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T: ?Sized + CloneToUninit> NativeRcMakeMutOps<T> for Global {
++    #[inline(always)]
++    fn rc_make_mut(this: &mut Rc<T, Self>) -> &mut T {
++        if mires_rc_strong_count(this) != 1 {
++            // Clone before mutating `*this` so a panicking or re-entrant `clone` leaves `*this`
++            // intact and valid; assigning `*this = ...` then drops the old `Rc` cleanly.
++            *this = <T as RcCloneFromRef>::clone_to_rc_global(&**this);
++        } else if mires_rc_weak_count(this) != 0 {
++            mires_rc_detach_weak(this);
++        }
++        // SAFETY: Strong count is 1 and weak count is 0.
++        unsafe { mires_rc_get_mut_unchecked(this) }
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++trait NativeRcFromVec<T>: AllocatorNightly + Sized {
++    fn rc_from_vec(v: Vec<T, Self>) -> Rc<[T], Self>;
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T, A: AllocatorNightly> NativeRcFromVec<T> for A {
++    #[inline]
++    default fn rc_from_vec(v: Vec<T, Self>) -> Rc<[T], Self> {
++        // ignore-tidy-undocumented-unsafe
++        unsafe {
++            let (vec_ptr, len, cap, alloc) = v.into_raw_parts_with_allocator();
++
++            let rc_ptr = Rc::<[T], Self>::allocate_for_slice_in(len, &alloc);
++            ptr::copy_nonoverlapping(vec_ptr, (&raw mut (*rc_ptr).value) as *mut T, len);
++
++            // Create a `Vec<T, &A>` with length 0, to deallocate the buffer
++            // without dropping its contents or the allocator
++            let _ = Vec::from_raw_parts_in(vec_ptr, 0, cap, &alloc);
++
++            Rc::from_ptr_in(rc_ptr, alloc)
++        }
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T> NativeRcFromVec<T> for Global {
++    #[inline(always)]
++    fn rc_from_vec(v: Vec<T, Self>) -> Rc<[T], Self> {
++        mires_rc_from_vec(v)
++    }
++}
++
++trait RcPtrEqGlobal {
++    fn rc_ptr_eq_global(this: &Rc<Self>, other: &Rc<Self>) -> bool;
++}
++
++impl<T: ?Sized> RcPtrEqGlobal for T {
++    #[inline(always)]
++    default fn rc_ptr_eq_global(this: &Rc<Self>, other: &Rc<Self>) -> bool {
++        // `dyn Trait` (and custom DSTs): `mires_rc_ptr_eq` is only tagged `StandardOperation::RcPtrEq`
++        // for `Sized`/`[T]`/`str`, whereas `mires_rc_downgrade` + `mires_weak_ptr_eq` handle all
++        // `T: ?Sized` without touching `Rc.ptr` / `RcInner`.
++        let a = mires_rc_downgrade(this);
++        let b = mires_rc_downgrade(other);
++        mires_weak_ptr_eq(&a, &b)
++    }
++}
++
++impl<T> RcPtrEqGlobal for T {
++    #[inline(always)]
++    fn rc_ptr_eq_global(this: &Rc<Self>, other: &Rc<Self>) -> bool {
++        mires_rc_ptr_eq(this, other)
++    }
++}
++
++impl<T> RcPtrEqGlobal for [T] {
++    #[inline(always)]
++    fn rc_ptr_eq_global(this: &Rc<Self>, other: &Rc<Self>) -> bool {
++        mires_rc_ptr_eq(this, other)
++    }
++}
++
++impl RcPtrEqGlobal for str {
++    #[inline(always)]
++    fn rc_ptr_eq_global(this: &Rc<Self>, other: &Rc<Self>) -> bool {
++        mires_rc_ptr_eq(this, other)
++    }
++}
++
++trait NativeRcPtrEqOps<T: ?Sized>: Allocator + Sized {
++    fn rc_ptr_eq(this: &Rc<T, Self>, other: &Rc<T, Self>) -> bool;
++}
++
++impl<T: ?Sized, A: Allocator> NativeRcPtrEqOps<T> for A {
++    #[inline]
++    default fn rc_ptr_eq(this: &Rc<T, Self>, other: &Rc<T, Self>) -> bool {
++        mires_rc_ptr_eq(this, other)
++    }
++}
++
++impl<T: ?Sized> NativeRcPtrEqOps<T> for Global {
++    #[inline(always)]
++    fn rc_ptr_eq(this: &Rc<T, Self>, other: &Rc<T, Self>) -> bool {
++        <T as RcPtrEqGlobal>::rc_ptr_eq_global(this, other)
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++trait RcFromBoxGlobal {
++    fn rc_from_box_global(src: Box<Self, Global>) -> Rc<Self, Global>;
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T: ?Sized> RcFromBoxGlobal for T {
++    #[inline]
++    default fn rc_from_box_global(src: Box<Self, Global>) -> Rc<Self, Global> {
++        Rc::from_box_in(src)
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T> RcFromBoxGlobal for T {
++    #[inline(always)]
++    fn rc_from_box_global(src: Box<Self, Global>) -> Rc<Self, Global> {
++        mires_rc_new(*src)
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T> RcFromBoxGlobal for [T] {
++    #[inline(always)]
++    fn rc_from_box_global(src: Box<Self, Global>) -> Rc<Self, Global> {
++        mires_rc_from_vec(src.into_vec())
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl RcFromBoxGlobal for str {
++    #[inline(always)]
++    fn rc_from_box_global(src: Box<Self, Global>) -> Rc<Self, Global> {
++        mires_rc_from_str(&src)
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++trait NativeRcFromBox<T: ?Sized>: AllocatorNightly + Sized {
++    fn rc_from_box(src: Box<T, Self>) -> Rc<T, Self>;
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T: ?Sized, A: AllocatorNightly> NativeRcFromBox<T> for A {
++    #[inline]
++    default fn rc_from_box(src: Box<T, Self>) -> Rc<T, Self> {
++        Rc::from_box_in(src)
++    }
++}
+ 
++#[cfg(not(no_global_oom_handling))]
++impl<T: ?Sized> NativeRcFromBox<T> for Global {
++    #[inline(always)]
++    fn rc_from_box(src: Box<T, Self>) -> Rc<T, Self> {
++        <T as RcFromBoxGlobal>::rc_from_box_global(src)
++    }
++}
++
+ impl<T: ?Sized> Rc<T> {
+     #[inline]
+     unsafe fn from_inner(ptr: NonNull<RcInner<T>>) -> Self {
+@@ -427,17 +1562,7 @@
+     #[cfg(not(no_global_oom_handling))]
+     #[stable(feature = "rust1", since = "1.0.0")]
+     pub fn new(value: T) -> Rc<T> {
+-        // SAFETY: There is an implicit weak pointer owned by all the strong
+-        // pointers, which ensures that the weak destructor never frees
+-        // the allocation while the strong destructor is running, even
+-        // if the weak pointer is stored inside the strong one.
+-        unsafe {
+-            Self::from_inner(Box::into_non_null(Box::new(RcInner {
+-                strong: Cell::new(1),
+-                weak: Cell::new(1),
+-                value,
+-            })))
+-        }
++        mires_rc_new(value)
+     }
+ 
+     /// Constructs a new `Rc<T>` while giving you a `Weak<T>` to the allocation,
+@@ -497,7 +1622,11 @@
+     where
+         F: FnOnce(&Weak<T>) -> T,
+     {
+-        Self::new_cyclic_in(data_fn, Global)
++        // `weak` owns the uninitialized allocation and drops via `Weak::drop` if `data_fn` panics.
++        let weak = mires_rc_new_cyclic_alloc::<T>();
++        let data = data_fn(&weak);
++        // SAFETY: `weak` came directly from `mires_rc_new_cyclic_alloc::<T>()` with strong == 0.
++        unsafe { mires_rc_new_cyclic_init(weak, data) }
+     }
+ 
+     /// Constructs a new `Rc` with uninitialized contents.
+@@ -680,12 +1809,7 @@
+     #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+     #[inline]
+     pub fn new_in(value: T, alloc: A) -> Rc<T, A> {
+-        // NOTE: Prefer match over unwrap_or_else since closure sometimes not inlineable.
+-        // That would make code size bigger.
+-        match Self::try_new_in(value, alloc) {
+-            Ok(m) => m,
+-            Err(_) => handle_alloc_error(Layout::new::<RcInner<T>>()),
+-        }
++        <A as NativeRcSizedOps<T>>::rc_new_in(value, alloc)
+     }
+ 
+     /// Constructs a new `Rc` with uninitialized contents in the provided allocator.
+@@ -800,45 +1924,7 @@
+     where
+         F: FnOnce(&Weak<T, A>) -> T,
+     {
+-        // Construct the inner in the "uninitialized" state with a single
+-        // weak reference.
+-        let (uninit_ptr, alloc) = Box::into_non_null_with_allocator(Box::new_in(
+-            RcInner {
+-                strong: Cell::new(0),
+-                weak: Cell::new(1),
+-                value: mem::MaybeUninit::<T>::uninit(),
+-            },
+-            alloc,
+-        ));
+-        let init_ptr: NonNull<RcInner<T>> = uninit_ptr.cast();
+-
+-        let weak = Weak { ptr: init_ptr, alloc };
+-
+-        // It's important we don't give up ownership of the weak pointer, or
+-        // else the memory might be freed by the time `data_fn` returns. If
+-        // we really wanted to pass ownership, we could create an additional
+-        // weak pointer for ourselves, but this would result in additional
+-        // updates to the weak reference count which might not be necessary
+-        // otherwise.
+-        let data = data_fn(&weak);
+-
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe {
+-            let inner = init_ptr.as_ptr();
+-            ptr::write(&raw mut (*inner).value, data);
+-
+-            let prev_value = (*inner).strong.get();
+-            debug_assert_eq!(prev_value, 0, "No prior strong references should exist");
+-            (*inner).strong.set(1);
+-
+-            // Strong references should collectively own a shared weak reference,
+-            // so don't run the destructor for our old weak reference.
+-            // Calling into_raw_with_allocator has the double effect of giving us back the allocator,
+-            // and forgetting the weak reference.
+-            let alloc = weak.into_raw_with_allocator().1;
+-
+-            Rc::from_inner_in(init_ptr, alloc)
+-        }
++        <A as NativeRcSizedOps<T>>::rc_new_cyclic_in(data_fn, alloc)
+     }
+ 
+     /// Constructs a new `Rc<T>` in the provided allocator, returning an error if the allocation
+@@ -983,25 +2069,7 @@
+     #[inline]
+     #[stable(feature = "rc_unique", since = "1.4.0")]
+     pub fn try_unwrap(this: Self) -> Result<T, Self> {
+-        if Rc::strong_count(&this) == 1 {
+-            let this = ManuallyDrop::new(this);
+-
+-            // SAFETY: `this` is ManuallyDrop so the value will not be double-dropped.
+-            let val: T = unsafe { ptr::read(&**this) }; // copy the contained object
+-
+-            // SAFETY: `this` is ManuallyDrop so the allocator will not be double-dropped.
+-            let alloc: A = unsafe { ptr::read(&this.alloc) }; // copy the allocator
+-
+-            // Indicate to Weaks that they can't be promoted by decrementing
+-            // the strong count, and then remove the implicit "strong weak"
+-            // pointer while also handling drop logic by just crafting a
+-            // fake Weak.
+-            this.inner().dec_strong();
+-            let _weak = Weak { ptr: this.ptr, alloc };
+-            Ok(val)
+-        } else {
+-            Err(this)
+-        }
++        <A as NativeRcSizedOps<T>>::rc_try_unwrap(this)
+     }
+ 
+     /// Returns the inner value, if the `Rc` has exactly one strong reference.
+@@ -1353,9 +2421,10 @@
+     /// let hello: Rc<str> = Rc::clone_from_ref("hello");
+     /// ```
+     #[cfg(not(no_global_oom_handling))]
++    #[inline]
+     #[unstable(feature = "clone_from_ref", issue = "149075")]
+     pub fn clone_from_ref(value: &T) -> Rc<T> {
+-        Rc::clone_from_ref_in(value, Global)
++        <T as RcCloneFromRef>::clone_to_rc_global(value)
+     }
+ 
+     /// Constructs a new `Rc<T>` with a clone of `value`, returning an error if allocation fails
+@@ -1390,20 +2459,11 @@
+     /// let hello: Rc<str, System> = Rc::clone_from_ref_in("hello", System);
+     /// ```
+     #[cfg(not(no_global_oom_handling))]
++    #[inline]
+     #[unstable(feature = "clone_from_ref", issue = "149075")]
+     //#[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+     pub fn clone_from_ref_in(value: &T, alloc: A) -> Rc<T, A> {
+-        // `in_progress` drops the allocation if we panic before finishing initializing it.
+-        let mut in_progress: UniqueRcUninit<T, A> = UniqueRcUninit::new(value, alloc);
+-
+-        // Initialize with clone of value.
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe {
+-            // Clone. If the clone panics, `in_progress` will be dropped and clean up.
+-            value.clone_to_uninit(in_progress.data_ptr().cast());
+-            // Cast type of pointer, now that it is initialized.
+-            in_progress.into_rc()
+-        }
++        <A as NativeRcCloneFromRefIn<T>>::rc_clone_from_ref_in(value, alloc)
+     }
+ 
+     /// Constructs a new `Rc<T>` with a clone of `value` in the provided allocator, returning an error if allocation fails
+@@ -1546,7 +2606,7 @@
+     #[stable(feature = "rc_raw", since = "1.17.0")]
+     pub unsafe fn from_raw(ptr: *const T) -> Self {
+         // ignore-tidy-undocumented-unsafe
+-        unsafe { Self::from_raw_in(ptr, Global) }
++        unsafe { mires_rc_from_raw(ptr) }
+     }
+ 
+     /// Consumes the `Rc`, returning the wrapped pointer.
+@@ -1569,8 +2629,7 @@
+     #[stable(feature = "rc_raw", since = "1.17.0")]
+     #[lint::never_returns_null_ptr]
+     pub fn into_raw(this: Self) -> *const T {
+-        let this = ManuallyDrop::new(this);
+-        Self::as_ptr(&*this)
++        mires_rc_into_raw(this)
+     }
+ 
+     /// Increments the strong reference count on the `Rc<T>` associated with the
+@@ -1605,7 +2664,7 @@
+     #[stable(feature = "rc_mutate_strong_count", since = "1.53.0")]
+     pub unsafe fn increment_strong_count(ptr: *const T) {
+         // ignore-tidy-undocumented-unsafe
+-        unsafe { Self::increment_strong_count_in(ptr, Global) }
++        unsafe { mires_rc_inc_strong(ptr) }
+     }
+ 
+     /// Decrements the strong reference count on the `Rc<T>` associated with the
+@@ -1643,7 +2702,7 @@
+     #[stable(feature = "rc_mutate_strong_count", since = "1.53.0")]
+     pub unsafe fn decrement_strong_count(ptr: *const T) {
+         // ignore-tidy-undocumented-unsafe
+-        unsafe { Self::decrement_strong_count_in(ptr, Global) }
++        unsafe { mires_rc_dec_strong(ptr) }
+     }
+ 
+     /// Gets the number of strong (`Rc`) pointers to the allocation behind the given raw pointer.
+@@ -1701,7 +2760,7 @@
+     #[inline]
+     #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+     pub fn allocator(this: &Self) -> &A {
+-        &this.alloc
++        <A as NativeRcOps<T>>::rc_allocator(this)
+     }
+ 
+     /// Consumes the `Rc`, returning the wrapped pointer and allocator.
+@@ -1725,11 +2784,7 @@
+     #[must_use = "losing the pointer will leak memory"]
+     #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+     pub fn into_raw_with_allocator(this: Self) -> (*const T, A) {
+-        let this = mem::ManuallyDrop::new(this);
+-        let ptr = Self::as_ptr(&this);
+-        // SAFETY: `this` is ManuallyDrop so the allocator will not be double-dropped
+-        let alloc = unsafe { ptr::read(&this.alloc) };
+-        (ptr, alloc)
++        <A as NativeRcOps<T>>::rc_into_raw_with_allocator(this)
+     }
+ 
+     /// Provides a raw pointer to the data.
+@@ -1751,12 +2806,7 @@
+     #[stable(feature = "weak_into_raw", since = "1.45.0")]
+     #[lint::never_returns_null_ptr]
+     pub fn as_ptr(this: &Self) -> *const T {
+-        let ptr: *mut RcInner<T> = NonNull::as_ptr(this.ptr);
+-
+-        // SAFETY: This cannot go through Deref::deref or Rc::inner because
+-        // this is required to retain raw/mut provenance such that e.g. `get_mut` can
+-        // write through the pointer after the Rc is recovered through `from_raw`.
+-        unsafe { &raw mut (*ptr).value }
++        <A as NativeRcOps<T>>::rc_as_ptr(this)
+     }
+ 
+     /// Constructs an `Rc<T, A>` from a raw pointer in the provided allocator.
+@@ -1832,14 +2882,7 @@
+     #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+     pub unsafe fn from_raw_in(ptr: *const T, alloc: A) -> Self {
+         // ignore-tidy-undocumented-unsafe
+-        let offset = unsafe { data_offset(ptr) };
+-
+-        // Reverse the offset to find the original RcInner.
+-        // ignore-tidy-undocumented-unsafe
+-        let rc_ptr = unsafe { ptr.byte_sub(offset) as *mut RcInner<T> };
+-
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe { Self::from_ptr_in(rc_ptr, alloc) }
++        unsafe { <A as NativeRcOps<T>>::rc_from_raw_in(ptr, alloc) }
+     }
+ 
+     /// Creates a new [`Weak`] pointer to this allocation.
+@@ -1860,10 +2903,7 @@
+     where
+         A: AllocatorClone,
+     {
+-        this.inner().inc_weak();
+-        // Make sure we do not create a dangling Weak
+-        debug_assert!(!is_dangling(this.ptr.as_ptr()));
+-        Weak { ptr: this.ptr, alloc: this.alloc.clone() }
++        <A as NativeRcCloneOps<T>>::rc_downgrade(this)
+     }
+ 
+     /// Gets the number of [`Weak`] pointers to this allocation.
+@@ -1882,7 +2922,7 @@
+     #[must_use]
+     #[stable(feature = "rc_counts", since = "1.15.0")]
+     pub fn weak_count(this: &Self) -> usize {
+-        this.inner().weak() - 1
++        <A as NativeRcOps<T>>::rc_weak_count(this)
+     }
+ 
+     /// Gets the number of strong (`Rc`) pointers to this allocation.
+@@ -1901,7 +2941,7 @@
+     #[must_use]
+     #[stable(feature = "rc_counts", since = "1.15.0")]
+     pub fn strong_count(this: &Self) -> usize {
+-        this.inner().strong()
++        <A as NativeRcOps<T>>::rc_strong_count(this)
+     }
+ 
+     /// Increments the strong reference count on the `Rc<T>` associated with the
+@@ -1943,11 +2983,8 @@
+     where
+         A: AllocatorClone,
+     {
+-        // Retain Rc, but don't touch refcount by wrapping in ManuallyDrop
+-        // ignore-tidy-undocumented-unsafe
+-        let rc = unsafe { mem::ManuallyDrop::new(Rc::<T, A>::from_raw_in(ptr, alloc)) };
+-        // Now increase refcount, but don't drop new refcount either
+-        let _rc_clone: mem::ManuallyDrop<_> = rc.clone();
++        // SAFETY: Upheld by caller.
++        unsafe { <A as NativeRcCloneOps<T>>::rc_inc_strong_in(ptr, alloc) };
+     }
+ 
+     /// Decrements the strong reference count on the `Rc<T>` associated with the
+@@ -1988,7 +3025,7 @@
+     #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+     pub unsafe fn decrement_strong_count_in(ptr: *const T, alloc: A) {
+         // SAFETY: Upheld by caller.
+-        unsafe { drop(Rc::from_raw_in(ptr, alloc)) };
++        unsafe { <A as NativeRcOps<T>>::rc_dec_strong_in(ptr, alloc) };
+     }
+ 
+     /// Determine whether this is the unique reference to the underlying data.
+@@ -2050,7 +3087,7 @@
+     #[inline]
+     #[unstable(feature = "arc_is_unique", issue = "138938")]
+     pub fn is_unique(this: &Self) -> bool {
+-        Rc::weak_count(this) == 0 && Rc::strong_count(this) == 1
++        <A as NativeRcOps<T>>::rc_is_unique(this)
+     }
+ 
+     /// Returns a mutable reference into the given `Rc`, if there are
+@@ -2147,10 +3184,8 @@
+     #[inline]
+     #[unstable(feature = "get_mut_unchecked", issue = "63292")]
+     pub unsafe fn get_mut_unchecked(this: &mut Self) -> &mut T {
+-        // SAFETY: We are careful to *not* create a reference covering the "count" fields,
+-        // as this would conflict with accesses to the reference counts (e.g. by `Weak`).
+-        // Otherwise, exclusivity is upheld by the caller.
+-        unsafe { &mut (*this.ptr.as_ptr()).value }
++        // SAFETY: Exclusivity is upheld by the caller.
++        unsafe { <A as NativeRcOps<T>>::rc_get_mut_unchecked(this) }
+     }
+ 
+     /// Returns `true` if the two `Rc`s point to the same allocation in a vein similar to
+@@ -2171,7 +3206,7 @@
+     #[inline]
+     #[stable(feature = "ptr_eq", since = "1.17.0")]
+     pub fn ptr_eq(this: &Self, other: &Self) -> bool {
+-        mires_rc_ptr_eq(this, other)
++        <A as NativeRcPtrEqOps<T>>::rc_ptr_eq(this, other)
+     }
+ }
+ 
+@@ -2237,49 +3272,7 @@
+     #[inline]
+     #[stable(feature = "rc_unique", since = "1.4.0")]
+     pub fn make_mut(this: &mut Self) -> &mut T {
+-        let size_of_val = size_of_val::<T>(&**this);
+-
+-        if Rc::strong_count(this) != 1 {
+-            // Gotta clone the data, there are other Rcs.
+-            *this = Rc::clone_from_ref_in(&**this, this.alloc.clone());
+-        } else if Rc::weak_count(this) != 0 {
+-            // Can just steal the data, all that's left is Weaks
+-
+-            let mut in_progress: UniqueRcUninit<T, A> =
+-                UniqueRcUninit::new(&**this, this.alloc.clone());
+-            // ignore-tidy-undocumented-unsafe
+-            unsafe {
+-                // Initialize `in_progress` with move of **this.
+-                // We have to express this in terms of bytes because `T: ?Sized`; there is no
+-                // operation that just copies a value based on its `size_of_val()`.
+-                ptr::copy_nonoverlapping(
+-                    ptr::from_ref(&**this).cast::<u8>(),
+-                    in_progress.data_ptr().cast::<u8>(),
+-                    size_of_val,
+-                );
+-
+-                // This leaves us with 0 strong refs, so the data has
+-                // effectively been moved to the new rc.
+-                this.inner().dec_strong();
+-
+-                // Remove implicit strong-weak ref (no need to craft a fake
+-                // Weak here -- we know other Weaks can clean up for us)
+-                this.inner().dec_weak();
+-
+-                // Last chance to not accidentally forget the allocator.
+-                // Only drop at the end of the scope to avoid panics.
+-                let _alloc = ptr::read(&this.alloc);
+-
+-                // Replace `this` with newly constructed Rc that has the moved data.
+-                ptr::write(this, in_progress.into_rc());
+-            }
+-        }
+-        // SAFETY: We're guaranteed that the pointer
+-        // returned is the *only* pointer that will ever be returned to T. Our
+-        // reference count is guaranteed to be 1 at this point, and we required
+-        // the `Rc<T>` itself to be `mut`, so we're returning the only possible
+-        // reference to the allocation.
+-        unsafe { &mut this.ptr.as_mut().value }
++        <A as NativeRcMakeMutOps<T>>::rc_make_mut(this)
+     }
+ }
+ 
+@@ -2342,11 +3335,8 @@
+     #[stable(feature = "rc_downcast", since = "1.29.0")]
+     pub fn downcast<T: Any>(self) -> Result<Rc<T, A>, Self> {
+         if (*self).is::<T>() {
+-            // SAFETY: Check ensures typecast is corrext.
+-            unsafe {
+-                let (ptr, alloc) = Rc::into_inner_with_allocator(self);
+-                Ok(Rc::from_inner_in(ptr.cast(), alloc))
+-            }
++            // SAFETY: Check ensures typecast is correct.
++            unsafe { Ok(<A as NativeRcDowncastOps<T>>::rc_downcast_unchecked(self)) }
+         } else {
+             Err(self)
+         }
+@@ -2381,10 +3371,7 @@
+     #[unstable(feature = "downcast_unchecked", issue = "90850")]
+     pub unsafe fn downcast_unchecked<T: Any>(self) -> Rc<T, A> {
+         // SAFETY: Caller ensures typecast is correct.
+-        unsafe {
+-            let (ptr, alloc) = Rc::into_inner_with_allocator(self);
+-            Rc::from_inner_in(ptr.cast(), alloc)
+-        }
++        unsafe { <A as NativeRcDowncastOps<T>>::rc_downcast_unchecked(self) }
+     }
+ }
+ 
+@@ -2544,11 +3531,7 @@
+     #[cfg(not(no_global_oom_handling))]
+     unsafe fn copy_from_slice(v: &[T]) -> Rc<[T]> {
+         // ignore-tidy-undocumented-unsafe
+-        unsafe {
+-            let ptr = Self::allocate_for_slice(v.len());
+-            ptr::copy_nonoverlapping(v.as_ptr(), (&raw mut (*ptr).value) as *mut T, v.len());
+-            Self::from_ptr(ptr)
+-        }
++        unsafe { mires_rc_from_slice_copy(v) }
+     }
+ 
+     /// Constructs an `Rc<[T]>` from an iterator known to be of a certain size.
+@@ -2643,7 +3626,7 @@
+ 
+     #[inline(always)]
+     fn deref(&self) -> &T {
+-        &self.inner().value
++        <A as NativeRcOps<T>>::rc_deref(self)
+     }
+ }
+ 
+@@ -2700,13 +3683,7 @@
+     /// ```
+     #[inline]
+     fn drop(&mut self) {
+-        self.inner().dec_strong();
+-        if self.inner().strong() == 0 {
+-            // SAFETY: `self` is not accessed after this call.
+-            unsafe {
+-                self.drop_slow();
+-            }
+-        }
++        <A as NativeRcOps<T>>::rc_drop(self);
+     }
+ }
+ 
+@@ -2728,9 +3705,7 @@
+     /// ```
+     #[inline]
+     fn clone(&self) -> Self {
+-        self.inner().inc_strong();
+-        // SAFETY: `ptr` comes from `self.ptr`.
+-        unsafe { Self::from_inner_in(self.ptr, self.alloc.clone()) }
++        <A as NativeRcCloneOps<T>>::rc_clone(self)
+     }
+ }
+ 
+@@ -3139,10 +4114,7 @@
+     /// ```
+     #[inline(never)]
+     fn from(v: &str) -> Rc<str> {
+-        let rc = Rc::<[u8]>::from(v.as_bytes());
+-        let ptr = rc.ptr.as_ptr() as *mut RcInner<str>;
+-        core::mem::forget(rc);
+-        unsafe { Rc::from_ptr(ptr) }
++        mires_rc_from_str(v)
+     }
+ }
+ 
+@@ -3181,7 +4153,7 @@
+     /// ```
+     #[inline(never)]
+     fn from(v: String) -> Rc<str> {
+-        Rc::from(&v[..])
++        mires_rc_from_string(v)
+     }
+ }
+ 
+@@ -3200,7 +4172,7 @@
+     /// ```
+     #[inline]
+     fn from(v: Box<T, A>) -> Rc<T, A> {
+-        Rc::from_box_in(v)
++        <A as NativeRcFromBox<T>>::rc_from_box(v)
+     }
+ }
+ 
+@@ -3219,19 +4191,7 @@
+     /// ```
+     #[inline]
+     fn from(v: Vec<T, A>) -> Rc<[T], A> {
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe {
+-            let (vec_ptr, len, cap, alloc) = v.into_raw_parts_with_allocator();
+-
+-            let rc_ptr = Self::allocate_for_slice_in(len, &alloc);
+-            ptr::copy_nonoverlapping(vec_ptr, (&raw mut (*rc_ptr).value) as *mut T, len);
+-
+-            // Create a `Vec<T, &A>` with length 0, to deallocate the buffer
+-            // without dropping its contents or the allocator
+-            let _ = Vec::from_raw_parts_in(vec_ptr, 0, cap, &alloc);
+-
+-            Self::from_ptr_in(rc_ptr, alloc)
+-        }
++        <A as NativeRcFromVec<T>>::rc_from_vec(v)
+     }
+ }
+ 
+@@ -3452,7 +4412,7 @@
+     #[rustc_const_stable(feature = "const_weak_new", since = "1.73.0")]
+     #[must_use]
+     pub const fn new() -> Weak<T> {
+-        Weak { ptr: NonNull::without_provenance(NonZeroUsize::MAX), alloc: Global }
++        mires_weak_new()
+     }
+ }
+ 
+@@ -3475,7 +4435,7 @@
+     #[inline]
+     #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+     pub fn new_in(alloc: A) -> Weak<T, A> {
+-        Weak { ptr: NonNull::without_provenance(NonZeroUsize::MAX), alloc }
++        <A as NativeRcSizedOps<T>>::weak_new_in(alloc)
+     }
+ }
+ 
+@@ -3537,7 +4497,7 @@
+     #[stable(feature = "weak_into_raw", since = "1.45.0")]
+     pub unsafe fn from_raw(ptr: *const T) -> Self {
+         // SAFETY: Upheld by caller.
+-        unsafe { Self::from_raw_in(ptr, Global) }
++        unsafe { mires_weak_from_raw(ptr) }
+     }
+ 
+     /// Consumes the `Weak<T>` and turns it into a raw pointer.
+@@ -3570,7 +4530,7 @@
+     #[must_use = "losing the pointer will leak memory"]
+     #[stable(feature = "weak_into_raw", since = "1.45.0")]
+     pub fn into_raw(self) -> *const T {
+-        mem::ManuallyDrop::new(self).as_ptr()
++        mires_weak_into_raw(self)
+     }
+ }
+ 
+@@ -3579,7 +4539,7 @@
+     #[inline]
+     #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+     pub fn allocator(&self) -> &A {
+-        &self.alloc
++        <A as NativeRcOps<T>>::weak_allocator(self)
+     }
+ 
+     /// Returns a raw pointer to the object `T` pointed to by this `Weak<T>`.
+@@ -3610,18 +4570,7 @@
+     #[must_use]
+     #[stable(feature = "rc_as_ptr", since = "1.45.0")]
+     pub fn as_ptr(&self) -> *const T {
+-        let ptr: *mut RcInner<T> = NonNull::as_ptr(self.ptr);
+-
+-        if is_dangling(ptr) {
+-            // If the pointer is dangling, we return the sentinel directly. This cannot be
+-            // a valid payload address, as the payload is at least as aligned as RcInner (usize).
+-            ptr as *const T
+-        } else {
+-            // SAFETY: if is_dangling returns false, then the pointer is dereferenceable.
+-            // The payload may be dropped at this point, and we have to maintain provenance,
+-            // so use raw pointer manipulation.
+-            unsafe { &raw mut (*ptr).value }
+-        }
++        <A as NativeRcOps<T>>::weak_as_ptr(self)
+     }
+ 
+     /// Consumes the `Weak<T>`, returning the wrapped pointer and allocator.
+@@ -3657,11 +4606,7 @@
+     #[inline]
+     #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+     pub fn into_raw_with_allocator(self) -> (*const T, A) {
+-        let this = mem::ManuallyDrop::new(self);
+-        let result = this.as_ptr();
+-        // SAFETY: `this` is ManuallyDrop so the allocator will not be double-dropped
+-        let alloc = unsafe { ptr::read(&this.alloc) };
+-        (result, alloc)
++        <A as NativeRcOps<T>>::weak_into_raw_with_allocator(self)
+     }
+ 
+     /// Converts a raw pointer previously created by [`into_raw`] back into `Weak<T>`.
+@@ -3709,22 +4654,8 @@
+     #[inline]
+     #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+     pub unsafe fn from_raw_in(ptr: *const T, alloc: A) -> Self {
+-        // See Weak::as_ptr for context on how the input pointer is derived.
+-
+-        let ptr = if is_dangling(ptr) {
+-            // This is a dangling Weak.
+-            ptr as *mut RcInner<T>
+-        } else {
+-            // Otherwise, we're guaranteed the pointer came from a nondangling Weak.
+-            // SAFETY: data_offset is safe to call, as ptr references a real (potentially dropped) T.
+-            let offset = unsafe { data_offset(ptr) };
+-            // Thus, we reverse the offset to get the whole RcInner.
+-            // SAFETY: the pointer originated from a Weak, so this offset is safe.
+-            unsafe { ptr.byte_sub(offset) as *mut RcInner<T> }
+-        };
+-
+-        // SAFETY: we now have recovered the original Weak pointer, so can create the Weak.
+-        Weak { ptr: unsafe { NonNull::new_unchecked(ptr) }, alloc }
++        // SAFETY: Upheld by caller.
++        unsafe { <A as NativeRcOps<T>>::weak_from_raw_in(ptr, alloc) }
+     }
+ 
+     /// Attempts to upgrade the `Weak` pointer to an [`Rc`], delaying
+@@ -3763,17 +4694,7 @@
+     where
+         A: AllocatorClone,
+     {
+-        let inner = self.inner()?;
+-
+-        if inner.strong() == 0 {
+-            None
+-        } else {
+-            // ignore-tidy-undocumented-unsafe
+-            unsafe {
+-                inner.inc_strong();
+-                Some(Rc::from_inner_in(self.ptr, self.alloc.clone()))
+-            }
+-        }
++        <A as NativeRcCloneOps<T>>::weak_upgrade(self)
+     }
+ 
+     /// Gets the number of strong (`Rc`) pointers pointing to this allocation.
+@@ -3782,7 +4703,7 @@
+     #[must_use]
+     #[stable(feature = "weak_counts", since = "1.41.0")]
+     pub fn strong_count(&self) -> usize {
+-        if let Some(inner) = self.inner() { inner.strong() } else { 0 }
++        <A as NativeRcOps<T>>::weak_strong_count(self)
+     }
+ 
+     /// Gets the number of `Weak` pointers pointing to this allocation.
+@@ -3791,15 +4712,7 @@
+     #[must_use]
+     #[stable(feature = "weak_counts", since = "1.41.0")]
+     pub fn weak_count(&self) -> usize {
+-        if let Some(inner) = self.inner() {
+-            if inner.strong() > 0 {
+-                inner.weak() - 1 // subtract the implicit weak ptr
+-            } else {
+-                0
+-            }
+-        } else {
+-            0
+-        }
++        <A as NativeRcOps<T>>::weak_weak_count(self)
+     }
+ 
+     /// Returns `None` when the pointer is dangling and there is no allocated `RcInner`,
+@@ -3864,7 +4777,7 @@
+     #[must_use]
+     #[stable(feature = "weak_ptr_eq", since = "1.39.0")]
+     pub fn ptr_eq(&self, other: &Self) -> bool {
+-        ptr::addr_eq(self.ptr.as_ptr(), other.ptr.as_ptr())
++        <A as NativeRcOps<T>>::weak_ptr_eq(self, other)
+     }
+ }
+ 
+@@ -3895,21 +4808,7 @@
+     /// assert!(other_weak_foo.upgrade().is_none());
+     /// ```
+     fn drop(&mut self) {
+-        let inner = if let Some(inner) = self.inner() { inner } else { return };
+-
+-        inner.dec_weak();
+-        // the weak count starts at 1, and will only go to zero if all
+-        // the strong pointers have disappeared.
+-        if inner.weak() == 0 {
+-            // ignore-tidy-undocumented-unsafe
+-            unsafe {
+-                crate::alloc::ManagedDealloc::deallocate_managed(
+-                    &self.alloc,
+-                    self.ptr.cast(),
+-                    Layout::for_value_raw(self.ptr.as_ptr()),
+-                );
+-            }
+-        }
++        <A as NativeRcOps<T>>::weak_drop(self);
+     }
+ }
+ 
+@@ -3928,10 +4827,7 @@
+     /// ```
+     #[inline]
+     fn clone(&self) -> Weak<T, A> {
+-        if let Some(inner) = self.inner() {
+-            inner.inc_weak()
+-        }
+-        Weak { ptr: self.ptr, alloc: self.alloc.clone() }
++        <A as NativeRcCloneOps<T>>::weak_clone(self)
+     }
+ }
+ 

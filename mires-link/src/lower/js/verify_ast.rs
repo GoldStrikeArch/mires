@@ -2004,92 +2004,11 @@ fn expr_is_pure_non_clobbering(expr: &Expr, scopes: &[BTreeMap<String, BindingKi
 
 /// Leaf `__rt.*` runtime helpers guaranteed never to invoke user Rust/JS callbacks or mutate
 /// `$__mires_i64_*` / `$r1..$rN` scratch registers.
+///
+/// Delegates to [`ShimHelper::is_scratch_safe_leaf`], the single exhaustive runtime-registry
+/// classification verified in lockstep against `runtime/shim.js`.
 fn is_pure_leaf_rt_helper(member: &str) -> bool {
-    let Some(helper) = ShimHelper::from_name(member) else {
-        return false;
-    };
-    matches!(
-        helper,
-        ShimHelper::Box
-            | ShimHelper::Addr
-            | ShimHelper::AddrDiff
-            | ShimHelper::PtrAlignMask
-            | ShimHelper::PtrIsNull
-            | ShimHelper::TailRef
-            | ShimHelper::Sfp
-            | ShimHelper::SliceFromParts
-            | ShimHelper::BstrBytes
-            | ShimHelper::BstrBytesConst
-            | ShimHelper::BstrBytesMut
-            | ShimHelper::BstrOf
-            | ShimHelper::BstrIn
-            | ShimHelper::BstrOut
-            | ShimHelper::HstrIn
-            | ShimHelper::HstrTrim
-            | ShimHelper::HstrTrimStart
-            | ShimHelper::HstrTrimEnd
-            | ShimHelper::HstrCmp
-            | ShimHelper::HstrFromUtf16
-            | ShimHelper::BstrFromUtf16
-            | ShimHelper::HstrFromUtf16Lossy
-            | ShimHelper::BstrFromUtf16Lossy
-            | ShimHelper::StrEqIgnoreAsciiCase
-            | ShimHelper::StrTrimAscii
-            | ShimHelper::StrTrimAsciiStart
-            | ShimHelper::StrTrimAsciiEnd
-            | ShimHelper::HstrReplace
-            | ShimHelper::HstrCharsNext
-            | ShimHelper::HstrCharsNextBack
-            | ShimHelper::HstrCharsCount
-            | ShimHelper::BstrFindChar
-            | ShimHelper::BstrRfindChar
-            | ShimHelper::BstrFindStr
-            | ShimHelper::BstrRfindStr
-            | ShimHelper::BstrSliceIndexOf
-            | ShimHelper::BstrSliceContains
-            | ShimHelper::BstrSliceStartsWith
-            | ShimHelper::BstrSliceEndsWith
-            | ShimHelper::SliceIndexOfU8
-            | ShimHelper::HstrToU16Vec
-            | ShimHelper::BstrToU16Vec
-            | ShimHelper::HstrExtendU16Vec
-            | ShimHelper::BstrExtendU16Vec
-            | ShimHelper::U16Key
-            | ShimHelper::T1New
-            | ShimHelper::T1FindU32
-            | ShimHelper::T1FindI32
-            | ShimHelper::T1FindF64
-            | ShimHelper::T1PutU32
-            | ShimHelper::T1PutI32
-            | ShimHelper::T1PutF64
-            | ShimHelper::T1DelU32
-            | ShimHelper::T1DelI32
-            | ShimHelper::T1DelF64
-            | ShimHelper::T1Clear
-            | ShimHelper::T1Reserve
-            | ShimHelper::T1NextSlot
-            | ShimHelper::FstrOut
-            | ShimHelper::BstrBoundary
-            | ShimHelper::F2i
-            | ShimHelper::F2iBig
-            | ShimHelper::I2f32Big
-            | ShimHelper::Fmaf32
-            | ShimHelper::Fmaf64
-            | ShimHelper::Alloc
-            | ShimHelper::AllocZeroed
-            | ShimHelper::Realloc
-            | ShimHelper::Dealloc
-            | ShimHelper::Copy
-            | ShimHelper::CopyNonoverlapping
-            | ShimHelper::WriteBytes
-            | ShimHelper::CompareBytes
-            | ShimHelper::Unwindow
-            | ShimHelper::ReadArray
-            | ShimHelper::ArrayRef
-            | ShimHelper::ByteSliceRef
-            | ShimHelper::Register
-            | ShimHelper::SyncBoxes
-    )
+    ShimHelper::from_name(member).is_some_and(ShimHelper::is_scratch_safe_leaf)
 }
 
 #[cfg(test)]
@@ -2799,5 +2718,121 @@ mod tests {
                 label: "NO_SUCH".to_owned(),
             }]
         );
+    }
+
+    #[test]
+    fn scratch_safe_leaf_rt_helpers_preserve_spills_while_callback_helpers_clobber() {
+        let spills = [JsName::new("$r1".to_owned())];
+        let cfg = VerifyConfig {
+            spills: &spills,
+            spills_exact: true,
+            sentinel_err: None,
+            known_globals: BTreeSet::from(["__rt"]),
+        };
+
+        // Regression test (`486_str_subslice_ptr_provenance` under ThinLTO + release-size):
+        // flat-ABI `from_new_leaf` writes `$r1`, followed by a raw-slot init guard calling
+        // `__rt._put` before reading `$r1` into the stored aggregate.
+        let put_guard_decl = jsast::function(
+            "btree_insert_raw_put_guard",
+            vec!["slot".to_owned(), "leaf".to_owned()],
+            vec![
+                jsast::let_(
+                    "height",
+                    jsast::call(jsast::id("from_new_leaf"), vec![jsast::id("leaf")]),
+                ),
+                jsast::if_(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::index(
+                            jsast::member(jsast::id("slot"), "$b"),
+                            jsast::member(jsast::id("slot"), "$o"),
+                        ),
+                        Expr::Undefined,
+                    ),
+                    vec![jsast::expr_stmt(jsast::call(
+                        jsast::member(jsast::id("__rt"), "_put"),
+                        vec![
+                            jsast::member(jsast::id("slot"), "$b"),
+                            jsast::member(jsast::id("slot"), "$o"),
+                            jsast::object(vec![]),
+                        ],
+                    ))],
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::member(
+                        jsast::index(
+                            jsast::member(jsast::id("slot"), "$b"),
+                            jsast::member(jsast::id("slot"), "$o"),
+                        ),
+                        "root",
+                    ),
+                    jsast::object(vec![
+                        ("height".to_owned(), jsast::id("height")),
+                        ("node".to_owned(), jsast::id("$r1")),
+                    ]),
+                ),
+            ],
+        );
+        verify_decl(&put_guard_decl, &cfg)
+            .unwrap_or_else(|e| panic!("__rt._put guard must not clobber $r1: {e:?}"));
+
+        // Other verified zero-callback leaf helpers emitted around stores and projections must
+        // likewise preserve live flat-ABI spill registers.
+        for helper_name in ["_put", "_put_tracked", "overwrite", "prefix", "unproject"] {
+            let decl = jsast::function(
+                "leaf_helper_preserves_r1",
+                vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
+                vec![
+                    jsast::let_(
+                        "head",
+                        jsast::call(jsast::id("flat_producer"), vec![jsast::id("a")]),
+                    ),
+                    jsast::expr_stmt(jsast::call(
+                        jsast::member(jsast::id("__rt"), helper_name),
+                        vec![jsast::id("a"), jsast::id("b"), jsast::id("c")],
+                    )),
+                    jsast::ret(jsast::object(vec![
+                        ("head".to_owned(), jsast::id("head")),
+                        ("tail".to_owned(), jsast::id("$r1")),
+                    ])),
+                ],
+            );
+            verify_decl(&decl, &cfg).unwrap_or_else(|e| {
+                panic!("zero-callback leaf helper `__rt.{helper_name}` must not clobber $r1: {e:?}")
+            });
+        }
+
+        // Fail closed: callback-invoking runtime helpers MUST still clobber `$r1`.
+        for clobber_helper in ["bt_get", "slice_sort_val", "js_catch_unwind", "box_mut"] {
+            let bad_decl = jsast::function(
+                "callback_helper_clobbers_r1",
+                vec!["a".to_owned(), "b".to_owned(), "cb".to_owned()],
+                vec![
+                    jsast::let_(
+                        "head",
+                        jsast::call(jsast::id("flat_producer"), vec![jsast::id("a")]),
+                    ),
+                    jsast::expr_stmt(jsast::call(
+                        jsast::member(jsast::id("__rt"), clobber_helper),
+                        vec![jsast::id("a"), jsast::id("b"), jsast::id("cb")],
+                    )),
+                    jsast::ret(jsast::object(vec![
+                        ("head".to_owned(), jsast::id("head")),
+                        ("tail".to_owned(), jsast::id("$r1")),
+                    ])),
+                ],
+            );
+            let Err(errs) = verify_decl(&bad_decl, &cfg) else {
+                panic!("callback helper `__rt.{clobber_helper}` must clobber $r1");
+            };
+            assert!(
+                errs.iter().any(|e| matches!(
+                    e,
+                    AstVerifyError::CrossCallScratchGlobal { name, .. } if name == "$r1"
+                )),
+                "expected CrossCallScratchGlobal for $r1 on `__rt.{clobber_helper}`, got: {errs:?}"
+            );
+        }
     }
 }

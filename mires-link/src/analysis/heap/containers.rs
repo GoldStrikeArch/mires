@@ -8,9 +8,11 @@ use std::ops::ControlFlow;
 use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId};
 use mires_marker_abi::descriptor::{BindingRoot, Descriptor, JsOp};
+use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
-    BodySemantic, CallSemantic, CastKind, ConstTree, DropGlue, HostPayload,
+    Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, HostPayload,
+    VtableMethod,
 };
 use mires_object::jir::types::{
     AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, FloatWidth, IntWidth,
@@ -1266,112 +1268,1670 @@ pub fn ty_effectively_needs_drop_with_rcfree(
     )
 }
 
+/// Peels transparent single-field wrappers from `ty` while verifying that no wrapper along the
+/// chain defines its own `impl Drop` (`has_own_drop`). Returns `None` if a wrapper has its own
+/// drop, a cycle occurs, or a type descriptor is missing.
+fn peel_transparent_without_own_drop(table: &TypeTable, mut ty: TypeId) -> Option<TypeId> {
+    for _ in 0..16 {
+        let desc = table.get(ty)?;
+        // `TypeKind::Dynamic` itself carries `DropKind::Own`; return it intact so callers can
+        // consult closed-world CHA while transparent ADT wrappers with `impl Drop` still fail closed.
+        if matches!(desc.kind, TypeKind::Dynamic { .. }) {
+            return Some(ty);
+        }
+        if desc.layout.has_own_drop() {
+            return None;
+        }
+        if let Some(inner) = desc.js.transparent {
+            if inner.ty != ty {
+                ty = inner.ty;
+                continue;
+            }
+        }
+        return Some(ty);
+    }
+    None
+}
+
 /// Like [`ty_effectively_needs_drop_with_rcfree`], consulting per-`TypeId`
-/// [`super::HeapPlan::is_native_vec_ty`] on every `Vec<T, Global>` so disqualified `Vec`s always
-/// retain their drop glue while qualified `Vec`s recurse into their element type.
+/// [`super::HeapPlan::is_native_vec_ty`] on every `Vec<T, Global>`,
+/// [`super::HeapPlan::native_rc_is_count_observed`] on every `NativeRc<T>`,
+/// [`super::HeapPlan::typed_heap_enabled`] on every `Box<T, Global>`, and closed-world CHA
+/// [`super::HeapPlan::is_noop_drop_dyn_principal`] on every `dyn Trait` payload.
+///
+/// Uses an iterative coinductive worklist so recursive structs/enums/boxes/vecs/rcs terminate
+/// cleanly without stack overflow while failing closed on any custom `impl Drop`, non-native
+/// container, count-observed `Rc`/`Arc`, or unverified/droppable `dyn Trait`.
 pub fn ty_effectively_needs_drop_for_heap(
     table: &TypeTable,
     ty: TypeId,
     heap: &super::HeapPlan,
     committed_rcfree: &BTreeSet<TypeId>,
 ) -> bool {
-    fn go(
-        table: &TypeTable,
-        ty: TypeId,
-        heap: &super::HeapPlan,
-        committed_rcfree: &BTreeSet<TypeId>,
-        visiting: &mut BTreeSet<TypeId>,
-        known_no_drop: &mut BTreeSet<TypeId>,
-    ) -> bool {
-        let Some(desc) = table.get(ty) else {
-            return true;
-        };
-        if !desc.layout.needs_drop()
-            || known_no_drop.contains(&ty)
-            || (!committed_rcfree.is_empty()
-                && (committed_rcfree.contains(&ty) || committed_rcfree.contains(&table.peeled(ty))))
-        {
-            return false;
-        }
-        if !visiting.insert(ty) {
-            return true;
-        }
-        let res = if desc.candidate() == RepresentationCandidate::String {
-            !heap.native_string_enabled()
-        } else if desc.candidate() == RepresentationCandidate::Vec {
-            if desc.allocator() == AllocatorIdentity::Global && heap.is_native_vec_ty(table, ty) {
-                match &desc.kind {
-                    TypeKind::Adt { args, .. } => args.first().is_none_or(|&elem| {
-                        go(table, elem, heap, committed_rcfree, visiting, known_no_drop)
-                    }),
-                    _ => true,
-                }
-            } else {
-                true
-            }
-        } else if desc.layout.has_own_drop() {
-            true
-        } else {
-            match &desc.kind {
-                TypeKind::Tuple(elems) => {
-                    elems.is_empty()
-                        || elems
-                            .iter()
-                            .any(|&e| go(table, e, heap, committed_rcfree, visiting, known_no_drop))
-                }
-                TypeKind::Array { element, .. } | TypeKind::Slice(element) => go(
-                    table,
-                    *element,
-                    heap,
-                    committed_rcfree,
-                    visiting,
-                    known_no_drop,
-                ),
-                TypeKind::Adt {
-                    kind: AdtKind::Struct { fields, .. },
-                    ..
-                } => {
-                    fields.is_empty()
-                        || fields.iter().any(|f| {
-                            go(table, f.ty, heap, committed_rcfree, visiting, known_no_drop)
-                        })
-                }
-                TypeKind::Adt {
-                    kind: AdtKind::Enum { variants, .. },
-                    ..
-                } => {
-                    variants.iter().all(|v| v.fields.is_empty())
-                        || variants.iter().any(|v| {
-                            v.fields.iter().any(|f| {
-                                go(table, f.ty, heap, committed_rcfree, visiting, known_no_drop)
-                            })
-                        })
-                }
-                TypeKind::Closure { upvars, .. } => {
-                    upvars.is_empty()
-                        || upvars
-                            .iter()
-                            .any(|&u| go(table, u, heap, committed_rcfree, visiting, known_no_drop))
-                }
-                _ => true,
-            }
-        };
-        visiting.remove(&ty);
-        if !res {
-            known_no_drop.insert(ty);
-        }
-        res
-    }
-    let mut visiting = BTreeSet::new();
-    let mut known_no_drop = BTreeSet::new();
-    go(
+    ty_effectively_needs_drop_for_heap_with_rc_plan(
         table,
         ty,
         heap,
         committed_rcfree,
-        &mut visiting,
-        &mut known_no_drop,
+        heap.native_rc_plan(),
     )
+}
+
+pub(super) fn ty_effectively_needs_drop_for_heap_with_rc_plan(
+    table: &TypeTable,
+    ty: TypeId,
+    heap: &super::HeapPlan,
+    committed_rcfree: &BTreeSet<TypeId>,
+    rc_plan: Option<&super::native_rc::NativeRcPlan>,
+) -> bool {
+    fn push_pointee(
+        table: &TypeTable,
+        heap: &super::HeapPlan,
+        pointee: TypeId,
+        work: &mut Vec<TypeId>,
+    ) -> bool {
+        let Some(desc) = table.get(pointee) else {
+            return false;
+        };
+        if desc.layout.is_sized() {
+            work.push(pointee);
+            return true;
+        }
+        let Some(inner) = peel_transparent_without_own_drop(table, pointee) else {
+            return false;
+        };
+        match table.get(inner).map(|d| &d.kind) {
+            Some(TypeKind::Str) => true,
+            Some(TypeKind::Slice(elem)) => {
+                work.push(*elem);
+                true
+            }
+            Some(TypeKind::Dynamic {
+                principal: Some(_), ..
+            }) => heap.is_noop_drop_dyn_ty(table, inner),
+            // Auto-trait-only `dyn` (`principal: None`), custom DSTs, and opaque/foreign types
+            // must fail closed.
+            _ => false,
+        }
+    }
+
+    let mut visited = BTreeSet::new();
+    let mut work = vec![ty];
+    while let Some(cur) = work.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        let Some(desc) = table.get(cur) else {
+            return true;
+        };
+        if !desc.layout.needs_drop()
+            || (!committed_rcfree.is_empty()
+                && (committed_rcfree.contains(&cur)
+                    || committed_rcfree.contains(&table.peeled(cur))))
+        {
+            continue;
+        }
+        if desc.candidate() == RepresentationCandidate::String {
+            if !heap.native_string_enabled() {
+                return true;
+            }
+            continue;
+        }
+        if desc.candidate() == RepresentationCandidate::Vec {
+            if desc.allocator() == AllocatorIdentity::Global && heap.is_native_vec_ty(table, cur) {
+                match &desc.kind {
+                    TypeKind::Adt { args, .. } => {
+                        let Some(&elem) = args.first() else {
+                            return true;
+                        };
+                        work.push(elem);
+                        continue;
+                    }
+                    _ => return true,
+                }
+            }
+            return true;
+        }
+        if matches!(
+            desc.candidate(),
+            RepresentationCandidate::Rc | RepresentationCandidate::Arc
+        ) {
+            if heap.is_native_rc_ty(table, cur)
+                && rc_plan.is_some_and(|plan| !plan.is_count_observed(cur))
+            {
+                match &desc.kind {
+                    TypeKind::Adt { args, .. } => {
+                        let Some(&pointee) = args.first() else {
+                            return true;
+                        };
+                        if !push_pointee(table, heap, pointee, &mut work) {
+                            return true;
+                        }
+                        continue;
+                    }
+                    _ => return true,
+                }
+            }
+            return true;
+        }
+        if desc.candidate() == RepresentationCandidate::Box {
+            if desc.allocator() == AllocatorIdentity::Global
+                && heap.typed_heap_enabled()
+                && !heap.non_rc_raw_alloc_reachable()
+            {
+                match &desc.kind {
+                    TypeKind::Adt { args, .. } => {
+                        let Some(&pointee) = args.first() else {
+                            return true;
+                        };
+                        if !push_pointee(table, heap, pointee, &mut work) {
+                            return true;
+                        }
+                        continue;
+                    }
+                    _ => return true,
+                }
+            }
+            return true;
+        }
+        // JS-backed `HostHashMap`/`HostHashSet` and default-allocator `StdHashMap`/`StdHashSet`
+        // under unregistered typed heap only need dropping when their keys/values/hasher do.
+        if let TypeKind::Adt { args, .. } = &desc.kind {
+            match desc.boundary_kind() {
+                BoundaryKind::HostHashMap if args.len() == 2 => {
+                    work.push(args[0]);
+                    work.push(args[1]);
+                    continue;
+                }
+                BoundaryKind::HostHashSet if args.len() == 1 => {
+                    work.push(args[0]);
+                    continue;
+                }
+                BoundaryKind::StdHashMap
+                    if args.len() == 3
+                        && desc.allocator() != AllocatorIdentity::Custom
+                        && heap.typed_heap_enabled()
+                        && !heap.non_rc_raw_alloc_reachable() =>
+                {
+                    work.push(args[0]);
+                    work.push(args[1]);
+                    work.push(args[2]);
+                    continue;
+                }
+                BoundaryKind::StdHashSet
+                    if args.len() == 2
+                        && desc.allocator() != AllocatorIdentity::Custom
+                        && heap.typed_heap_enabled()
+                        && !heap.non_rc_raw_alloc_reachable() =>
+                {
+                    work.push(args[0]);
+                    work.push(args[1]);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        // Check `TypeKind::Dynamic` before `has_own_drop()` because trait objects may carry
+        // `DropKind::Own`; closed-world CHA proves every concrete vtable's drop is a no-op.
+        if let TypeKind::Dynamic {
+            principal: Some(_), ..
+        } = &desc.kind
+        {
+            if !heap.is_noop_drop_dyn_ty(table, cur) {
+                return true;
+            }
+            continue;
+        }
+        if desc.layout.has_own_drop() {
+            return true;
+        }
+        match &desc.kind {
+            TypeKind::Tuple(elems) => {
+                if elems.is_empty() {
+                    return true;
+                }
+                work.extend(elems.iter().copied());
+            }
+            TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+                work.push(*element);
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => {
+                if fields.is_empty() {
+                    return true;
+                }
+                work.extend(fields.iter().map(|f| f.ty));
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } => {
+                if variants.iter().all(|v| v.fields.is_empty()) {
+                    return true;
+                }
+                for v in variants {
+                    work.extend(v.fields.iter().map(|f| f.ty));
+                }
+            }
+            TypeKind::Closure { upvars, .. } => {
+                if upvars.is_empty() {
+                    return true;
+                }
+                work.extend(upvars.iter().copied());
+            }
+            TypeKind::Str => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
+// -------------------------------------------------------------------------------------------
+// Closed-world CHA `dyn Trait` drop-freeness analysis (Monolithic + ThinLTO shared core)
+// -------------------------------------------------------------------------------------------
+
+/// Static drop-effect dependencies of one reachable vtable's `drop_in_place` glue, extracted
+/// from its `TypeTable` so Monolithic and ThinLTO run the exact same fixpoint solver.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four orthogonal static container-mode requirements for vtable drop-freeness"
+)]
+pub(super) struct VtableDropDeps {
+    pub(super) always_needs_drop: bool,
+    pub(super) needs_native_string: bool,
+    pub(super) needs_unregistered_box: bool,
+    pub(super) needs_non_fat_rc: bool,
+    pub(super) req_native_vecs: Vec<TypeId>,
+    pub(super) req_unobserved_native_rcs: Vec<TypeId>,
+    pub(super) req_noop_dyn_principals: Vec<DefinitionId>,
+    /// Monomorphized `(dyn_ty, principal_def)` dependencies for per-signature CHA solving.
+    pub(super) req_noop_dyn_tys: Vec<(TypeId, DefinitionId)>,
+}
+
+/// Per-item `dyn Trait` drop-freeness hazard facts scanned from one reachable function or static.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct DynDropFuncFacts {
+    pub(super) fail_closed_all: bool,
+    pub(super) disqualified: Vec<DefinitionId>,
+    pub(super) upcast_edges: Vec<(DefinitionId, DefinitionId)>,
+    /// Specific monomorphized `dyn Trait<Args>` `TypeId`s disqualified by boundary/forging hazards.
+    pub(super) disqualified_dyn_tys: Vec<TypeId>,
+    /// Observed concrete-to-`dyn` unsize edges `(dyn_ty, principal_def, concrete_ty)` from
+    /// `CastKind::PointerCoercion` and `ConstTree::Dyn`.
+    pub(super) unsize_edges: Vec<(TypeId, DefinitionId, TypeId)>,
+    /// Monomorphized `DynUpcast` edges `((from_dyn_ty, from_def), (to_dyn_ty, to_def))`.
+    pub(super) dyn_ty_upcast_edges: Vec<((TypeId, DefinitionId), (TypeId, DefinitionId))>,
+    /// Principals whose `dyn` coercions had an unresolvable target shape (fail closed for all
+    /// monomorphizations of that principal).
+    pub(super) opaque_unsize_principals: Vec<DefinitionId>,
+}
+
+impl DynDropFuncFacts {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        !self.fail_closed_all
+            && self.disqualified.is_empty()
+            && self.upcast_edges.is_empty()
+            && self.disqualified_dyn_tys.is_empty()
+            && self.unsize_edges.is_empty()
+            && self.dyn_ty_upcast_edges.is_empty()
+            && self.opaque_unsize_principals.is_empty()
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        self.fail_closed_all |= other.fail_closed_all;
+        self.disqualified.extend(other.disqualified);
+        self.upcast_edges.extend(other.upcast_edges);
+        self.disqualified_dyn_tys.extend(other.disqualified_dyn_tys);
+        self.unsize_edges.extend(other.unsize_edges);
+        self.dyn_ty_upcast_edges.extend(other.dyn_ty_upcast_edges);
+        self.opaque_unsize_principals
+            .extend(other.opaque_unsize_principals);
+    }
+}
+
+/// Per-vtable `dyn Trait` drop-freeness fact parameterized by supertrait vtable reference type
+/// (`JsName` in Monolithic, `u32` string-pool index in ThinLTO).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct DynDropVtableFact<N> {
+    pub(super) concrete: Option<TypeId>,
+    pub(super) trait_ref: Option<DefinitionId>,
+    pub(super) opaque: bool,
+    pub(super) drop_deps: VtableDropDeps,
+    pub(super) super_vtables: Vec<N>,
+}
+
+/// Extracts static [`VtableDropDeps`] for `concrete_ty` using the same coinductive structural
+/// rules as [`ty_effectively_needs_drop_for_heap`].
+pub(super) fn extract_vtable_drop_deps(table: &TypeTable, concrete_ty: TypeId) -> VtableDropDeps {
+    fn push_pointee(
+        table: &TypeTable,
+        pointee: TypeId,
+        work: &mut Vec<TypeId>,
+        deps: &mut VtableDropDeps,
+    ) -> bool {
+        let Some(desc) = table.get(pointee) else {
+            return false;
+        };
+        if desc.layout.is_sized() {
+            work.push(pointee);
+            return true;
+        }
+        let Some(inner) = peel_transparent_without_own_drop(table, pointee) else {
+            return false;
+        };
+        match table.get(inner).map(|d| &d.kind) {
+            Some(TypeKind::Str) => true,
+            Some(TypeKind::Slice(elem)) => {
+                work.push(*elem);
+                true
+            }
+            Some(TypeKind::Dynamic {
+                principal: Some(def),
+                ..
+            }) => {
+                deps.req_noop_dyn_principals.push(*def);
+                deps.req_noop_dyn_tys.push((inner, *def));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    let mut deps = VtableDropDeps::default();
+    let mut visited = BTreeSet::new();
+    let mut work = vec![concrete_ty];
+    while let Some(cur) = work.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        let Some(desc) = table.get(cur) else {
+            deps.always_needs_drop = true;
+            return deps;
+        };
+        if !desc.layout.needs_drop() {
+            continue;
+        }
+        if desc.candidate() == RepresentationCandidate::String {
+            deps.needs_native_string = true;
+            continue;
+        }
+        if desc.candidate() == RepresentationCandidate::Vec {
+            if desc.allocator() == AllocatorIdentity::Global {
+                if let TypeKind::Adt { args, .. } = &desc.kind {
+                    if let Some(&elem) = args.first() {
+                        deps.req_native_vecs.push(table.peeled(cur));
+                        work.push(elem);
+                        continue;
+                    }
+                }
+            }
+            deps.always_needs_drop = true;
+            return deps;
+        }
+        if matches!(
+            desc.candidate(),
+            RepresentationCandidate::Rc | RepresentationCandidate::Arc
+        ) {
+            if desc.allocator() == AllocatorIdentity::Global {
+                if let TypeKind::Adt { args, .. } = &desc.kind {
+                    if let Some(&pointee) = args.first() {
+                        // Fail closed on `Rc<[u16]>` so late `utf16_str` activation can never
+                        // invalidate solved `noop_drop_dyn_principals`, and require `!fat_str`
+                        // whenever `Rc<str>` is present.
+                        let Some(pt_desc) = table.get(pointee) else {
+                            deps.always_needs_drop = true;
+                            return deps;
+                        };
+                        if !pt_desc.layout.is_sized() {
+                            match table.get(table.peeled(pointee)).map(|d| &d.kind) {
+                                Some(TypeKind::Str) => {
+                                    deps.needs_non_fat_rc = true;
+                                }
+                                Some(TypeKind::Slice(elem)) => {
+                                    if !table.get(*elem).is_some_and(|d| d.layout.is_sized())
+                                        || crate::analysis::utf16_str::is_u16_ty(table, *elem)
+                                    {
+                                        deps.always_needs_drop = true;
+                                        return deps;
+                                    }
+                                }
+                                Some(TypeKind::Dynamic {
+                                    principal: Some(_), ..
+                                }) => {}
+                                _ => {
+                                    deps.always_needs_drop = true;
+                                    return deps;
+                                }
+                            }
+                        }
+                        deps.req_unobserved_native_rcs.push(cur);
+                        if !push_pointee(table, pointee, &mut work, &mut deps) {
+                            deps.always_needs_drop = true;
+                            return deps;
+                        }
+                        continue;
+                    }
+                }
+            }
+            deps.always_needs_drop = true;
+            return deps;
+        }
+        if desc.candidate() == RepresentationCandidate::Box {
+            if desc.allocator() == AllocatorIdentity::Global {
+                if let TypeKind::Adt { args, .. } = &desc.kind {
+                    if let Some(&pointee) = args.first() {
+                        deps.needs_unregistered_box = true;
+                        if !push_pointee(table, pointee, &mut work, &mut deps) {
+                            deps.always_needs_drop = true;
+                            return deps;
+                        }
+                        continue;
+                    }
+                }
+            }
+            deps.always_needs_drop = true;
+            return deps;
+        }
+        if let TypeKind::Adt { args, .. } = &desc.kind {
+            match desc.boundary_kind() {
+                BoundaryKind::HostHashMap if args.len() == 2 => {
+                    work.push(args[0]);
+                    work.push(args[1]);
+                    continue;
+                }
+                BoundaryKind::HostHashSet if args.len() == 1 => {
+                    work.push(args[0]);
+                    continue;
+                }
+                BoundaryKind::StdHashMap
+                    if args.len() == 3 && desc.allocator() != AllocatorIdentity::Custom =>
+                {
+                    deps.needs_unregistered_box = true;
+                    work.push(args[0]);
+                    work.push(args[1]);
+                    work.push(args[2]);
+                    continue;
+                }
+                BoundaryKind::StdHashSet
+                    if args.len() == 2 && desc.allocator() != AllocatorIdentity::Custom =>
+                {
+                    deps.needs_unregistered_box = true;
+                    work.push(args[0]);
+                    work.push(args[1]);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let TypeKind::Dynamic {
+            principal: Some(def),
+            ..
+        } = &desc.kind
+        {
+            deps.req_noop_dyn_principals.push(*def);
+            deps.req_noop_dyn_tys.push((table.peeled(cur), *def));
+            continue;
+        }
+        if desc.layout.has_own_drop() {
+            deps.always_needs_drop = true;
+            return deps;
+        }
+        match &desc.kind {
+            TypeKind::Tuple(elems) => {
+                if elems.is_empty() {
+                    deps.always_needs_drop = true;
+                    return deps;
+                }
+                work.extend(elems.iter().copied());
+            }
+            TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+                work.push(*element);
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => {
+                if fields.is_empty() {
+                    deps.always_needs_drop = true;
+                    return deps;
+                }
+                work.extend(fields.iter().map(|f| f.ty));
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } => {
+                if variants.iter().all(|v| v.fields.is_empty()) {
+                    deps.always_needs_drop = true;
+                    return deps;
+                }
+                for v in variants {
+                    work.extend(v.fields.iter().map(|f| f.ty));
+                }
+            }
+            TypeKind::Closure { upvars, .. } => {
+                if upvars.is_empty() {
+                    deps.always_needs_drop = true;
+                    return deps;
+                }
+                work.extend(upvars.iter().copied());
+            }
+            TypeKind::Str => {}
+            _ => {
+                deps.always_needs_drop = true;
+                return deps;
+            }
+        }
+    }
+    deps.req_native_vecs.sort_unstable();
+    deps.req_native_vecs.dedup();
+    deps.req_unobserved_native_rcs.sort_unstable();
+    deps.req_unobserved_native_rcs.dedup();
+    deps.req_noop_dyn_principals.sort_unstable();
+    deps.req_noop_dyn_principals.dedup();
+    deps.req_noop_dyn_tys.sort_unstable();
+    deps.req_noop_dyn_tys.dedup();
+    deps
+}
+
+/// Scans one `ItemKind::Vtable` item into a [`DynDropVtableFact`]. Fails closed (`opaque: true`)
+/// whenever the vtable body, interns, or any `TraitVPtr` supertrait link name is unavailable.
+pub(super) fn scan_vtable_dyn_drop_fact(item: &LinkItem) -> DynDropVtableFact<JsName> {
+    let (Some(vt), Some(interns)) = (
+        item.jir.body().and_then(Body::as_vtable),
+        item.jir.interns(),
+    ) else {
+        let thin_vt = item
+            .jir
+            .summary()
+            .and_then(|s| s.thin())
+            .and_then(mires_object::jir::summary::ThinSummary::as_vtable);
+        let trait_ref = thin_vt.and_then(|v| v.trait_ref);
+        let concrete = thin_vt.map(|v| v.concrete);
+        return DynDropVtableFact {
+            concrete,
+            trait_ref,
+            opaque: true,
+            drop_deps: VtableDropDeps {
+                always_needs_drop: true,
+                ..VtableDropDeps::default()
+            },
+            super_vtables: Vec::new(),
+        };
+    };
+    let mut opaque = false;
+    let mut super_vtables = Vec::new();
+    for m in &vt.methods {
+        if let VtableMethod::TraitVPtr(super_name) = m {
+            if let Some(s) = interns.str(*super_name) {
+                super_vtables.push(JsName::new(s.to_owned()));
+            } else {
+                opaque = true;
+            }
+        }
+    }
+    let drop_deps = extract_vtable_drop_deps(&interns.types, vt.concrete);
+    DynDropVtableFact {
+        concrete: Some(vt.concrete),
+        trait_ref: vt.trait_ref,
+        opaque,
+        drop_deps,
+        super_vtables,
+    }
+}
+
+fn collect_dyn_principals_in_types(
+    types: &TypeTable,
+    interns: &Interns,
+    roots: impl IntoIterator<Item = TypeId>,
+    disqualified: &mut BTreeSet<DefinitionId>,
+    disqualified_dyn_tys: &mut BTreeSet<TypeId>,
+) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut stack: Vec<TypeId> = roots.into_iter().collect();
+    let mut ok = true;
+    while let Some(ty) = stack.pop() {
+        if !visited.insert(ty) {
+            continue;
+        }
+        let Some(desc) = types.get(ty) else {
+            ok = false;
+            continue;
+        };
+        if let Some(inner) = desc.js.transparent {
+            if inner.ty != ty {
+                stack.push(inner.ty);
+            }
+        }
+        match &desc.kind {
+            TypeKind::Dynamic { principal, .. } => match principal {
+                Some(def) => {
+                    disqualified.insert(*def);
+                    disqualified_dyn_tys.insert(types.peeled(ty));
+                }
+                None => {
+                    ok = false;
+                }
+            },
+            TypeKind::Reference { pointee, .. }
+            | TypeKind::RawPointer { pointee, .. }
+            | TypeKind::Array {
+                element: pointee, ..
+            }
+            | TypeKind::Slice(pointee)
+            | TypeKind::Pattern(pointee) => {
+                stack.push(*pointee);
+            }
+            TypeKind::Tuple(elems) => stack.extend(elems.iter().copied()),
+            TypeKind::Adt { args, kind, .. } => {
+                stack.extend(args.iter().copied());
+                match kind {
+                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                        stack.extend(fields.iter().map(|f| f.ty));
+                    }
+                    AdtKind::Enum { variants, .. } => {
+                        for v in variants {
+                            stack.extend(v.fields.iter().map(|f| f.ty));
+                        }
+                    }
+                    AdtKind::Opaque => {}
+                }
+            }
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                stack.extend(upvars.iter().copied());
+            }
+            TypeKind::Coroutine(cd) => {
+                stack.extend(cd.upvars.iter().copied());
+                stack.extend(cd.saved_locals.iter().map(|l| l.ty));
+            }
+            TypeKind::FnPtr { sig } => {
+                if let Some(sd) = interns.sig(*sig) {
+                    stack.extend(sd.inputs.iter().copied());
+                    stack.push(sd.output);
+                } else {
+                    ok = false;
+                }
+            }
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::Foreign(_) => {}
+        }
+    }
+    ok
+}
+
+fn direct_dyn_ty_and_principal(
+    types: &TypeTable,
+    mut ty: TypeId,
+) -> Option<(TypeId, DefinitionId)> {
+    let mut seen = BTreeSet::new();
+    while seen.insert(ty) {
+        let peeled = types.peeled(ty);
+        let desc = types.get(peeled)?;
+        if matches!(
+            desc.candidate(),
+            RepresentationCandidate::Box
+                | RepresentationCandidate::Rc
+                | RepresentationCandidate::Arc
+        ) {
+            if let TypeKind::Adt { args, .. } = &desc.kind {
+                ty = *args.first()?;
+                continue;
+            }
+            return None;
+        }
+        match &desc.kind {
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                ty = *pointee;
+            }
+            TypeKind::Pattern(base) => {
+                ty = *base;
+            }
+            TypeKind::Dynamic {
+                principal: Some(def),
+                ..
+            } => return Some((peeled, *def)),
+            _ => {
+                if let Some(tail) = types.unsized_tail(peeled) {
+                    ty = tail.ty;
+                    continue;
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+type DynTyUpcastEdge = ((TypeId, DefinitionId), (TypeId, DefinitionId));
+
+struct DynUnsizeAcc<'a> {
+    unsize_edges: &'a mut BTreeSet<(TypeId, DefinitionId, TypeId)>,
+    dyn_ty_upcast_edges: &'a mut BTreeSet<DynTyUpcastEdge>,
+    upcast_edges: &'a mut BTreeSet<(DefinitionId, DefinitionId)>,
+    opaque_unsize_principals: &'a mut BTreeSet<DefinitionId>,
+}
+
+/// Extracts monomorphized `(dyn_ty, principal_def, concrete_ty)` edges from a
+/// `CastKind::PointerCoercion` (mirroring `collect_unsize_vtables_with` across `&`/`*`,
+/// smart pointers `Box`/`Rc`/`Arc`, `CoerceUnsized` wrappers, and unsized DST tails).
+fn collect_dyn_unsize_edges(
+    types: &TypeTable,
+    src_ty: TypeId,
+    dst_ty: TypeId,
+    acc: &mut DynUnsizeAcc<'_>,
+    depth: u32,
+) -> bool {
+    if depth >= 8 || src_ty == dst_ty {
+        return false;
+    }
+    let check_pointee = |concrete: TypeId, target: TypeId, acc: &mut DynUnsizeAcc<'_>| -> bool {
+        let dst_peeled = types.peeled(target);
+        let Some(TypeKind::Dynamic {
+            principal: Some(def),
+            ..
+        }) = types.get(dst_peeled).map(|d| &d.kind)
+        else {
+            return false;
+        };
+        let conc_peeled = types.peeled(concrete);
+        if conc_peeled == dst_peeled {
+            return true;
+        }
+        match types.get(conc_peeled).map(|d| &d.kind) {
+            Some(TypeKind::Dynamic {
+                principal: Some(from_def),
+                ..
+            }) => {
+                acc.upcast_edges.insert((*from_def, *def));
+                acc.dyn_ty_upcast_edges
+                    .insert(((conc_peeled, *from_def), (dst_peeled, *def)));
+            }
+            Some(TypeKind::Dynamic {
+                principal: None, ..
+            })
+            | None => {
+                acc.opaque_unsize_principals.insert(*def);
+            }
+            Some(_) => {
+                acc.unsize_edges.insert((dst_peeled, *def, concrete));
+            }
+        }
+        true
+    };
+
+    if let (Some(src_pt), Some(dst_pt)) = (
+        value::pointee_of(types, src_ty),
+        value::pointee_of(types, dst_ty),
+    ) {
+        let mut matched = false;
+        let (mut source, mut target) = (src_pt, dst_pt);
+        for _ in 0..16 {
+            if check_pointee(source, target, acc) {
+                matched = true;
+            }
+            let step_pair = |a_id: TypeId, b_id: TypeId| -> Option<(TypeId, TypeId)> {
+                let (a, b) = (types.get(a_id)?, types.get(b_id)?);
+                match (&a.kind, &b.kind) {
+                    (
+                        TypeKind::Adt {
+                            def: def_a,
+                            kind: AdtKind::Struct { fields: fa, .. },
+                            ..
+                        },
+                        TypeKind::Adt {
+                            def: def_b,
+                            kind: AdtKind::Struct { fields: fb, .. },
+                            ..
+                        },
+                    ) if def_a == def_b => Some((fa.last()?.ty, fb.last()?.ty)),
+                    (TypeKind::Tuple(ta), TypeKind::Tuple(tb)) if ta.len() == tb.len() => {
+                        Some((*ta.last()?, *tb.last()?))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((ns, nt)) = step_pair(source, target) {
+                source = ns;
+                target = nt;
+                continue;
+            }
+            let (ps, pt) = (types.peeled(source), types.peeled(target));
+            if let Some((ns, nt)) = step_pair(ps, pt) {
+                source = ns;
+                target = nt;
+                continue;
+            }
+            break;
+        }
+        if let (Some(st), Some(dt)) = (types.unsized_tail(src_pt), types.unsized_tail(dst_pt)) {
+            if check_pointee(st.ty, dt.ty, acc) {
+                matched = true;
+            }
+        }
+        return matched;
+    }
+
+    let s_peeled = types.peeled(src_ty);
+    let d_peeled = types.peeled(dst_ty);
+    if let (Some(s_fields), Some(d_fields)) =
+        (types.struct_fields(s_peeled), types.struct_fields(d_peeled))
+    {
+        if !s_fields.is_empty() && s_fields.len() == d_fields.len() {
+            let mut matched = false;
+            for (sf, df) in s_fields.iter().zip(d_fields.iter()) {
+                if sf.ty != df.ty && collect_dyn_unsize_edges(types, sf.ty, df.ty, acc, depth + 1) {
+                    matched = true;
+                }
+            }
+            if matched {
+                return true;
+            }
+        }
+    }
+    // Synthetic/opaque-field smart-pointer coercions (`Box<C> -> Box<dyn Tr>`, `Rc<C> -> Rc<dyn Tr>`).
+    if let (Some(sd), Some(dd)) = (types.get(s_peeled), types.get(d_peeled)) {
+        if sd.candidate() == dd.candidate()
+            && matches!(
+                sd.candidate(),
+                RepresentationCandidate::Box
+                    | RepresentationCandidate::Rc
+                    | RepresentationCandidate::Arc
+            )
+        {
+            if let (TypeKind::Adt { args: sa, .. }, TypeKind::Adt { args: da, .. }) =
+                (&sd.kind, &dd.kind)
+            {
+                if let (Some(&s0), Some(&d0)) = (sa.first(), da.first()) {
+                    if check_pointee(s0, d0, acc) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Scans a `ConstTree` alongside its expected `TypeId` (when known) for `ConstTree::Dyn` sites,
+/// recording exact `(dyn_ty, principal_def, concrete)` edges or failing closed when the target
+/// `dyn` type cannot be resolved.
+fn scan_const_tree_dyn_facts(
+    types: &TypeTable,
+    interns: &Interns,
+    root: &ConstTree,
+    root_ty: Option<TypeId>,
+    unsize_edges: &mut BTreeSet<(TypeId, DefinitionId, TypeId)>,
+    opaque_unsize_principals: &mut BTreeSet<DefinitionId>,
+    fail_closed_all: &mut bool,
+) {
+    let mut stack: Vec<(&ConstTree, Option<TypeId>)> = vec![(root, root_ty)];
+    while let Some((node, ty_opt)) = stack.pop() {
+        match node {
+            ConstTree::Dyn {
+                data,
+                concrete,
+                vtable,
+            } => {
+                if interns.str(*vtable).is_none() {
+                    *fail_closed_all = true;
+                } else if let Some((dyn_ty, def)) =
+                    ty_opt.and_then(|t| direct_dyn_ty_and_principal(types, t))
+                {
+                    unsize_edges.insert((dyn_ty, def, *concrete));
+                } else {
+                    *fail_closed_all = true;
+                }
+                stack.push((data, Some(*concrete)));
+            }
+            ConstTree::Aggregate(fs) => {
+                let mut pushed = false;
+                if let Some(ty) = ty_opt {
+                    let peeled = types.peeled(ty);
+                    for check_ty in [ty, peeled] {
+                        let Some(desc) = types.get(check_ty) else {
+                            continue;
+                        };
+                        match &desc.kind {
+                            TypeKind::Adt {
+                                kind: AdtKind::Struct { fields, .. },
+                                ..
+                            } if fields.len() == fs.len() => {
+                                for (f_node, f_desc) in fs.iter().zip(fields) {
+                                    stack.push((f_node, Some(f_desc.ty)));
+                                }
+                                pushed = true;
+                                break;
+                            }
+                            TypeKind::Tuple(elems) if elems.len() == fs.len() => {
+                                for (f_node, &e_ty) in fs.iter().zip(elems) {
+                                    stack.push((f_node, Some(e_ty)));
+                                }
+                                pushed = true;
+                                break;
+                            }
+                            TypeKind::Array { element, .. } => {
+                                for f_node in fs {
+                                    stack.push((f_node, Some(*element)));
+                                }
+                                pushed = true;
+                                break;
+                            }
+                            TypeKind::Closure { upvars, .. }
+                            | TypeKind::CoroutineClosure { upvars, .. }
+                                if upvars.len() == fs.len() =>
+                            {
+                                for (f_node, &u_ty) in fs.iter().zip(upvars) {
+                                    stack.push((f_node, Some(u_ty)));
+                                }
+                                pushed = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !pushed {
+                    for f_node in fs {
+                        stack.push((f_node, None));
+                    }
+                }
+            }
+            ConstTree::Variant { variant, fields } => {
+                let mut pushed = false;
+                if let Some(ty) = ty_opt {
+                    if let Some(TypeKind::Adt {
+                        kind: AdtKind::Enum { variants, .. },
+                        ..
+                    }) = types.get(types.peeled(ty)).map(|d| &d.kind)
+                    {
+                        if let Some(v) = variants.get(*variant) {
+                            if v.fields.len() == fields.len() {
+                                for (f_node, f_desc) in fields.iter().zip(&v.fields) {
+                                    stack.push((f_node, Some(f_desc.ty)));
+                                }
+                                pushed = true;
+                            }
+                        }
+                    }
+                }
+                if !pushed {
+                    for f_node in fields {
+                        stack.push((f_node, None));
+                    }
+                }
+            }
+            ConstTree::Slice(fs) => {
+                let elem_ty =
+                    ty_opt.and_then(|ty| match types.get(types.peeled(ty)).map(|d| &d.kind) {
+                        Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => Some(*e),
+                        _ => None,
+                    });
+                for f_node in fs {
+                    stack.push((f_node, elem_ty));
+                }
+            }
+            ConstTree::ConstSlot { elements, .. } => {
+                let elem_ty = ty_opt.and_then(|ty| {
+                    let pt = value::pointee_of(types, ty)?;
+                    match types.get(types.peeled(pt)).map(|d| &d.kind) {
+                        Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => Some(*e),
+                        _ => Some(pt),
+                    }
+                });
+                for f_node in elements {
+                    stack.push((f_node, elem_ty));
+                }
+            }
+            ConstTree::Reference(inner) => {
+                let pt = ty_opt.and_then(|ty| value::pointee_of(types, ty));
+                stack.push((inner, pt));
+            }
+            ConstTree::Unit
+            | ConstTree::Scalar { .. }
+            | ConstTree::Str(_)
+            | ConstTree::Address(_)
+            | ConstTree::SliceAddress { .. }
+            | ConstTree::Global { .. }
+            | ConstTree::StaticField { .. }
+            | ConstTree::StaticSlice { .. } => {}
+        }
+    }
+    let _ = opaque_unsize_principals;
+}
+
+fn same_dyn_pointee_pointer(types: &TypeTable, from: TypeId, to: TypeId) -> bool {
+    fn direct_dyn_pointee(types: &TypeTable, ty: TypeId) -> Option<TypeId> {
+        let peeled = types.peeled(ty);
+        let desc = types.get(peeled)?;
+        let inner = if desc.candidate() == RepresentationCandidate::Box {
+            let TypeKind::Adt { args, .. } = &desc.kind else {
+                return None;
+            };
+            *args.first()?
+        } else {
+            match &desc.kind {
+                TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                    *pointee
+                }
+                _ => return None,
+            }
+        };
+        let inner_peeled = types.peeled(inner);
+        matches!(
+            types.get(inner_peeled).map(|d| &d.kind),
+            Some(TypeKind::Dynamic {
+                principal: Some(_),
+                ..
+            })
+        )
+        .then_some(inner_peeled)
+    }
+    matches!(
+        (direct_dyn_pointee(types, from), direct_dyn_pointee(types, to)),
+        (Some(pf), Some(pt)) if pf == pt
+    )
+}
+
+/// True iff `payload` is a representation-opaque Rust-owned carrier (`HostBox`, `Callback*`,
+/// `mires.map.*`, async/module markers, or pure primitive/one-way ops) that can never forge or
+/// synthesize a Rust `dyn Trait` fat-pointer vtable from untrusted JavaScript.
+fn host_payload_cannot_forge_dyn(interns: &Interns, payload: &HostPayload) -> bool {
+    match payload {
+        HostPayload::Map { marker } => interns
+            .str(*marker)
+            .and_then(MapIntrinsic::from_marker)
+            .is_some(),
+        HostPayload::Marker { section, .. } => interns
+            .str(*section)
+            .and_then(HostIntrinsic::from_section)
+            .is_some_and(|intrinsic| {
+                matches!(
+                    intrinsic,
+                    HostIntrinsic::BoxNew
+                        | HostIntrinsic::BoxRef
+                        | HostIntrinsic::BoxMut
+                        | HostIntrinsic::BoxVal
+                        | HostIntrinsic::BoxTake
+                        | HostIntrinsic::BoxDrop
+                        | HostIntrinsic::BoxAlive
+                        | HostIntrinsic::Callback0
+                        | HostIntrinsic::Callback1
+                        | HostIntrinsic::Callback2
+                        | HostIntrinsic::Callback3
+                        | HostIntrinsic::Callback4
+                        | HostIntrinsic::CallbackMut
+                        | HostIntrinsic::CallbackOnce
+                        | HostIntrinsic::CallbackDisposable
+                        | HostIntrinsic::CallbackScoped
+                        | HostIntrinsic::CallbackScopedMut
+                        | HostIntrinsic::CallbackScopedOnce
+                        | HostIntrinsic::Try
+                        | HostIntrinsic::Settled
+                        | HostIntrinsic::Task
+                        | HostIntrinsic::Spawn
+                        | HostIntrinsic::FuturePromise
+                        | HostIntrinsic::Init
+                        | HostIntrinsic::Once
+                        | HostIntrinsic::NoMemo
+                        | HostIntrinsic::Undefined
+                        | HostIntrinsic::Null
+                        | HostIntrinsic::IsUndefined
+                        | HostIntrinsic::IsNull
+                        | HostIntrinsic::Truthy
+                        | HostIntrinsic::StrictEq
+                        | HostIntrinsic::IsBoolean
+                        | HostIntrinsic::IsNumber
+                        | HostIntrinsic::IsBigInt
+                        | HostIntrinsic::IsString
+                        | HostIntrinsic::IsFunction
+                        | HostIntrinsic::IsObject
+                        | HostIntrinsic::IsError
+                        | HostIntrinsic::IsInteger
+                        | HostIntrinsic::BigIntRange
+                        | HostIntrinsic::Throw
+                        | HostIntrinsic::Abort
+                        | HostIntrinsic::Uint8ArrayFromBytes
+                        | HostIntrinsic::Uint8ArrayLength
+                        | HostIntrinsic::Uint8ArrayIntoBytes
+                        | HostIntrinsic::OpaqueToJs
+                        | HostIntrinsic::OpaqueFromJs
+                        | HostIntrinsic::Map(_)
+                )
+            }),
+        HostPayload::Extern(_) | HostPayload::Block(_) => false,
+    }
+}
+
+/// Scans one `ItemKind::Static` item for boundary `dyn Trait` exposure and `ConstTree::Dyn`
+/// concrete-to-`dyn` coercions.
+pub(super) fn scan_static_dyn_drop_facts(item: &LinkItem) -> DynDropFuncFacts {
+    let is_boundary = item.linkage.is_root() || item.linkage.is_exported();
+    let (Some(st), Some(interns)) = (
+        item.jir.body().and_then(Body::as_static),
+        item.jir.interns(),
+    ) else {
+        if is_boundary || !item.js.is_empty() {
+            return DynDropFuncFacts {
+                fail_closed_all: true,
+                ..DynDropFuncFacts::default()
+            };
+        }
+        return DynDropFuncFacts::default();
+    };
+    let mut disq = BTreeSet::new();
+    let mut disq_tys = BTreeSet::new();
+    let mut unsize_edges = BTreeSet::new();
+    let mut opaque_unsize_principals = BTreeSet::new();
+    let mut fail_closed_all = false;
+    if is_boundary
+        && !collect_dyn_principals_in_types(
+            &interns.types,
+            interns,
+            [st.ty],
+            &mut disq,
+            &mut disq_tys,
+        )
+    {
+        fail_closed_all = true;
+    }
+    scan_const_tree_dyn_facts(
+        &interns.types,
+        interns,
+        &st.init,
+        Some(st.ty),
+        &mut unsize_edges,
+        &mut opaque_unsize_principals,
+        &mut fail_closed_all,
+    );
+    DynDropFuncFacts {
+        fail_closed_all,
+        disqualified: disq.into_iter().collect(),
+        upcast_edges: Vec::new(),
+        disqualified_dyn_tys: disq_tys.into_iter().collect(),
+        unsize_edges: unsize_edges.into_iter().collect(),
+        dyn_ty_upcast_edges: Vec::new(),
+        opaque_unsize_principals: opaque_unsize_principals.into_iter().collect(),
+    }
+}
+
+/// Scans one lowered JIR function for `dyn Trait` forging/boundary hazards, concrete unsize edges,
+/// and `DynUpcast` edges.
+pub(super) fn scan_func_dyn_drop_facts(
+    item: &LinkItem,
+    func: &Func,
+    interns: &Interns,
+) -> DynDropFuncFacts {
+    let types = &interns.types;
+    let mut disq = BTreeSet::new();
+    let mut disq_tys = BTreeSet::new();
+    let mut upcast_edges = BTreeSet::new();
+    let mut unsize_edges = BTreeSet::new();
+    let mut dyn_ty_upcast_edges = BTreeSet::new();
+    let mut opaque_unsize_principals = BTreeSet::new();
+    let mut fail_closed_all = false;
+
+    if item.linkage.is_root() || item.linkage.is_exported() {
+        let sig_tys = func
+            .sig
+            .arguments
+            .iter()
+            .copied()
+            .chain(std::iter::once(func.sig.result));
+        if !collect_dyn_principals_in_types(types, interns, sig_tys, &mut disq, &mut disq_tys) {
+            fail_closed_all = true;
+        }
+    }
+
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Host { payload, args } => {
+                    if !host_payload_cannot_forge_dyn(interns, payload) {
+                        let tys = args
+                            .iter()
+                            .filter_map(|v| func.ty(*v))
+                            .chain(op.result.and_then(|r| func.ty(r)));
+                        if !collect_dyn_principals_in_types(
+                            types,
+                            interns,
+                            tys,
+                            &mut disq,
+                            &mut disq_tys,
+                        ) {
+                            fail_closed_all = true;
+                        }
+                    }
+                }
+                OpKind::Call {
+                    callee,
+                    args,
+                    semantic,
+                    ..
+                } => {
+                    if let CallSemantic::Host(payload) = semantic {
+                        if !host_payload_cannot_forge_dyn(interns, payload) {
+                            let tys = args
+                                .iter()
+                                .filter_map(|v| func.ty(*v))
+                                .chain(op.result.and_then(|r| func.ty(r)));
+                            if !collect_dyn_principals_in_types(
+                                types,
+                                interns,
+                                tys,
+                                &mut disq,
+                                &mut disq_tys,
+                            ) {
+                                fail_closed_all = true;
+                            }
+                        }
+                        continue;
+                    }
+                    if matches!(callee, RCallee::Foreign { .. } | RCallee::Runtime { .. }) {
+                        let tys = args
+                            .iter()
+                            .filter_map(|v| func.ty(*v))
+                            .chain(op.result.and_then(|r| func.ty(r)));
+                        if !collect_dyn_principals_in_types(
+                            types,
+                            interns,
+                            tys,
+                            &mut disq,
+                            &mut disq_tys,
+                        ) {
+                            fail_closed_all = true;
+                        }
+                    }
+                }
+                OpKind::Cast { kind, from, to, .. } => match kind {
+                    CastKind::PointerCoercion => {
+                        let mut acc = DynUnsizeAcc {
+                            unsize_edges: &mut unsize_edges,
+                            dyn_ty_upcast_edges: &mut dyn_ty_upcast_edges,
+                            upcast_edges: &mut upcast_edges,
+                            opaque_unsize_principals: &mut opaque_unsize_principals,
+                        };
+                        let matched = collect_dyn_unsize_edges(types, *from, *to, &mut acc, 0);
+                        if !matched && !same_dyn_pointee_pointer(types, *from, *to) {
+                            if let Some((_, def)) = direct_dyn_ty_and_principal(types, *to) {
+                                opaque_unsize_principals.insert(def);
+                            }
+                        }
+                    }
+                    CastKind::Transmute => {
+                        if !same_dyn_pointee_pointer(types, *from, *to)
+                            && !collect_dyn_principals_in_types(
+                                types,
+                                interns,
+                                [*from, *to],
+                                &mut disq,
+                                &mut disq_tys,
+                            )
+                        {
+                            fail_closed_all = true;
+                        }
+                    }
+                    CastKind::PointerWithExposedProvenance => {
+                        if !collect_dyn_principals_in_types(
+                            types,
+                            interns,
+                            [*from, *to],
+                            &mut disq,
+                            &mut disq_tys,
+                        ) {
+                            fail_closed_all = true;
+                        }
+                    }
+                    CastKind::PtrToPtr => {
+                        let from_p = direct_dyn_ty_and_principal(types, *from);
+                        let to_p = direct_dyn_ty_and_principal(types, *to);
+                        if (to_p.is_none() || from_p != to_p)
+                            && !collect_dyn_principals_in_types(
+                                types,
+                                interns,
+                                [*to],
+                                &mut disq,
+                                &mut disq_tys,
+                            )
+                        {
+                            fail_closed_all = true;
+                        }
+                    }
+                    CastKind::DynUpcast { .. } => match (
+                        direct_dyn_ty_and_principal(types, *from),
+                        direct_dyn_ty_and_principal(types, *to),
+                    ) {
+                        (Some((ft, fd)), Some((tt, td))) => {
+                            upcast_edges.insert((fd, td));
+                            dyn_ty_upcast_edges.insert(((ft, fd), (tt, td)));
+                        }
+                        _ => {
+                            if !collect_dyn_principals_in_types(
+                                types,
+                                interns,
+                                [*from, *to],
+                                &mut disq,
+                                &mut disq_tys,
+                            ) {
+                                fail_closed_all = true;
+                            }
+                        }
+                    },
+                    _ => {}
+                },
+                OpKind::Intrinsic {
+                    name,
+                    types: ity,
+                    args,
+                    ..
+                } => {
+                    if matches!(
+                        interns.str(*name),
+                        Some("transmute" | "transmute_unchecked" | "aggregate_raw_ptr")
+                    ) {
+                        let tys = args
+                            .iter()
+                            .filter_map(|v| func.ty(*v))
+                            .chain(op.result.and_then(|r| func.ty(r)))
+                            .chain(ity.iter().copied());
+                        if !collect_dyn_principals_in_types(
+                            types,
+                            interns,
+                            tys,
+                            &mut disq,
+                            &mut disq_tys,
+                        ) {
+                            fail_closed_all = true;
+                        }
+                    }
+                }
+                OpKind::Const(tree) => {
+                    scan_const_tree_dyn_facts(
+                        types,
+                        interns,
+                        tree,
+                        op.result.and_then(|r| func.ty(r)),
+                        &mut unsize_edges,
+                        &mut opaque_unsize_principals,
+                        &mut fail_closed_all,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    DynDropFuncFacts {
+        fail_closed_all,
+        disqualified: disq.into_iter().collect(),
+        upcast_edges: upcast_edges.into_iter().collect(),
+        disqualified_dyn_tys: disq_tys.into_iter().collect(),
+        unsize_edges: unsize_edges.into_iter().collect(),
+        dyn_ty_upcast_edges: dyn_ty_upcast_edges.into_iter().collect(),
+        opaque_unsize_principals: opaque_unsize_principals.into_iter().collect(),
+    }
+}
+
+/// Finalized heap-mode inputs for [`solve_noop_drop_dyn_principals`].
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "bundles independent finalized heap-mode predicates shared by monolithic and ThinLTO dyn-drop solving"
+)]
+pub(super) struct DynDropSolveEnv<'a> {
+    pub(super) has_fallback_fn: bool,
+    pub(super) native_string_enabled: bool,
+    pub(super) native_vec_enabled: bool,
+    pub(super) vec_internally_accessed: &'a TrackedSet<TypeId>,
+    pub(super) vec_from_raw_disqualified: &'a TrackedSet<TypeId>,
+    pub(super) unregistered_box_enabled: bool,
+    pub(super) native_rc_enabled: bool,
+    pub(super) rc_retyped: &'a TrackedSet<TypeId>,
+    pub(super) native_rc_plan: &'a super::native_rc::NativeRcPlan,
+    pub(super) fat_str: bool,
+}
+
+/// Solves the joint greatest fixpoint of:
+/// 1. bare `dyn Trait` principal `DefinitionId`s (`noop_drop_dyn_principals`), and
+/// 2. exact monomorphized `dyn Trait<Args> + Auto` `TypeId`s (`noop_drop_dyn_tys`)
+///    whose every reachable concrete implementor has zero observable drop side effects under `env`.
+///
+/// Fails closed on `has_fallback_fn`, any principal-less `dyn` hazard, any opaque vtable without a
+/// principal, any unresolved `TraitVPtr` supertrait target of a non-noop vtable, or any
+/// unaccounted droppable vtable for a trait principal.
+pub(super) fn solve_noop_drop_dyn_principals<N: Ord>(
+    env: &DynDropSolveEnv<'_>,
+    func_facts: &[&DynDropFuncFacts],
+    vtables: &[(N, &DynDropVtableFact<N>)],
+) -> (BTreeSet<DefinitionId>, BTreeSet<TypeId>) {
+    if env.has_fallback_fn || vtables.is_empty() {
+        return (BTreeSet::new(), BTreeSet::new());
+    }
+    let mut disqualified_defs: BTreeSet<DefinitionId> = BTreeSet::new();
+    let mut upcast_edges: Vec<(DefinitionId, DefinitionId)> = Vec::new();
+    let mut disqualified_dyn_tys: BTreeSet<TypeId> = BTreeSet::new();
+    let mut unsize_edges: Vec<(TypeId, DefinitionId, TypeId)> = Vec::new();
+    let mut dyn_ty_upcast_edges: Vec<((TypeId, DefinitionId), (TypeId, DefinitionId))> = Vec::new();
+    let mut opaque_unsize_principals: BTreeSet<DefinitionId> = BTreeSet::new();
+    for ff in func_facts {
+        if ff.fail_closed_all {
+            return (BTreeSet::new(), BTreeSet::new());
+        }
+        disqualified_defs.extend(ff.disqualified.iter().copied());
+        upcast_edges.extend(ff.upcast_edges.iter().copied());
+        disqualified_dyn_tys.extend(ff.disqualified_dyn_tys.iter().copied());
+        unsize_edges.extend(ff.unsize_edges.iter().copied());
+        dyn_ty_upcast_edges.extend(ff.dyn_ty_upcast_edges.iter().copied());
+        opaque_unsize_principals.extend(ff.opaque_unsize_principals.iter().copied());
+    }
+
+    let mut vtable_idx_by_name: BTreeMap<&N, usize> = BTreeMap::new();
+    let mut vtable_trait_by_name: BTreeMap<&N, Option<DefinitionId>> = BTreeMap::new();
+    let mut vtable_by_key: BTreeMap<(TypeId, DefinitionId), Vec<usize>> = BTreeMap::new();
+    let mut seen_principals: BTreeSet<DefinitionId> = BTreeSet::new();
+    for (idx, (name, vt)) in vtables.iter().enumerate() {
+        vtable_idx_by_name.insert(name, idx);
+        vtable_trait_by_name.insert(name, vt.trait_ref);
+        if let Some(def) = vt.trait_ref {
+            seen_principals.insert(def);
+            if let Some(conc) = vt.concrete {
+                vtable_by_key.entry((conc, def)).or_default().push(idx);
+            }
+        }
+        if vt.opaque {
+            match vt.trait_ref {
+                Some(def) => {
+                    disqualified_defs.insert(def);
+                    opaque_unsize_principals.insert(def);
+                }
+                None => return (BTreeSet::new(), BTreeSet::new()),
+            }
+        }
+    }
+
+    // Map each observed monomorphized `dyn_ty` to its principal and its concrete vtables, and mark
+    // every vtable accounted for by an observed `unsize_edge` (plus its transitive `TraitVPtr`
+    // supertrait vtables, which are only reachable via `CastKind::DynUpcast`).
+    let mut dyn_ty_principal: BTreeMap<TypeId, DefinitionId> = BTreeMap::new();
+    let mut dyn_ty_vtables: BTreeMap<TypeId, Vec<usize>> = BTreeMap::new();
+    let mut accounted_vtables = vec![false; vtables.len()];
+    let mut account_queue: Vec<usize> = Vec::new();
+    for &(dyn_ty, def, concrete) in &unsize_edges {
+        dyn_ty_principal.insert(dyn_ty, def);
+        match vtable_by_key.get(&(concrete, def)) {
+            Some(indices) if !indices.is_empty() => {
+                let entry = dyn_ty_vtables.entry(dyn_ty).or_default();
+                for &vi in indices {
+                    entry.push(vi);
+                    if !accounted_vtables[vi] {
+                        accounted_vtables[vi] = true;
+                        account_queue.push(vi);
+                    }
+                }
+            }
+            _ => {
+                // Concrete vtable missing from reachable vtables: fail closed for `dyn_ty`.
+                disqualified_dyn_tys.insert(dyn_ty);
+            }
+        }
+    }
+    for &((ft, fd), (tt, td)) in &dyn_ty_upcast_edges {
+        dyn_ty_principal.insert(ft, fd);
+        dyn_ty_principal.insert(tt, td);
+    }
+    while let Some(vi) = account_queue.pop() {
+        for super_name in &vtables[vi].1.super_vtables {
+            if let Some(&sup_idx) = vtable_idx_by_name.get(super_name) {
+                if !accounted_vtables[sup_idx] {
+                    accounted_vtables[sup_idx] = true;
+                    account_queue.push(sup_idx);
+                }
+            }
+        }
+    }
+
+    let mut cand_defs: BTreeSet<DefinitionId> = seen_principals
+        .into_iter()
+        .filter(|def| !disqualified_defs.contains(def))
+        .collect();
+    let mut cand_tys: BTreeSet<TypeId> = dyn_ty_principal
+        .iter()
+        .filter(|&(&dyn_ty, def)| {
+            !disqualified_dyn_tys.contains(&dyn_ty) && !opaque_unsize_principals.contains(def)
+        })
+        .map(|(&dyn_ty, _)| dyn_ty)
+        .collect();
+    if cand_defs.is_empty() && cand_tys.is_empty() {
+        return (BTreeSet::new(), BTreeSet::new());
+    }
+
+    let mut dyn_tys_by_principal: BTreeMap<DefinitionId, Vec<TypeId>> = BTreeMap::new();
+    for (&dyn_ty, &def) in &dyn_ty_principal {
+        dyn_tys_by_principal.entry(def).or_default().push(dyn_ty);
+    }
+
+    let vtable_needs_drop = |vt: &DynDropVtableFact<N>,
+                             c_defs: &BTreeSet<DefinitionId>,
+                             c_tys: &BTreeSet<TypeId>|
+     -> bool {
+        if vt.opaque || vt.drop_deps.always_needs_drop {
+            return true;
+        }
+        if vt.drop_deps.needs_native_string && !env.native_string_enabled {
+            return true;
+        }
+        if vt.drop_deps.needs_unregistered_box && !env.unregistered_box_enabled {
+            return true;
+        }
+        if vt.drop_deps.needs_non_fat_rc && env.fat_str {
+            return true;
+        }
+        for &vec_ty in &vt.drop_deps.req_native_vecs {
+            if !env.native_vec_enabled
+                || env.vec_internally_accessed.contains(&vec_ty)
+                || env.vec_from_raw_disqualified.contains(&vec_ty)
+            {
+                return true;
+            }
+        }
+        for &rc_ty in &vt.drop_deps.req_unobserved_native_rcs {
+            if !env.native_rc_enabled
+                || env.rc_retyped.contains(&rc_ty)
+                || env.native_rc_plan.is_count_observed(rc_ty)
+            {
+                return true;
+            }
+        }
+        if !vt.drop_deps.req_noop_dyn_tys.is_empty() {
+            for &(dep_ty, dep_def) in &vt.drop_deps.req_noop_dyn_tys {
+                if !c_tys.contains(&dep_ty) && !c_defs.contains(&dep_def) {
+                    return true;
+                }
+            }
+        } else {
+            for &dep_def in &vt.drop_deps.req_noop_dyn_principals {
+                if !c_defs.contains(&dep_def) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    loop {
+        let mut changed = false;
+        let mut vt_needs_drop = vec![false; vtables.len()];
+        for (vi, (_, vt)) in vtables.iter().enumerate() {
+            let needs = vtable_needs_drop(vt, &cand_defs, &cand_tys);
+            vt_needs_drop[vi] = needs;
+            if needs {
+                if let Some(def) = vt.trait_ref {
+                    if cand_defs.remove(&def) {
+                        changed = true;
+                    }
+                    if !accounted_vtables[vi] {
+                        if let Some(tys) = dyn_tys_by_principal.get(&def) {
+                            for &t in tys {
+                                if cand_tys.remove(&t) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                } else if !accounted_vtables[vi] {
+                    return (BTreeSet::new(), BTreeSet::new());
+                }
+                for super_name in &vt.super_vtables {
+                    match vtable_trait_by_name.get(super_name).copied().flatten() {
+                        Some(sup_def) => {
+                            if cand_defs.remove(&sup_def) {
+                                changed = true;
+                            }
+                        }
+                        None => return (BTreeSet::new(), BTreeSet::new()),
+                    }
+                }
+            }
+        }
+        for &(from_def, to_def) in &upcast_edges {
+            if !cand_defs.contains(&from_def) && cand_defs.remove(&to_def) {
+                changed = true;
+            }
+        }
+        if !cand_tys.is_empty() {
+            let mut drop_tys = Vec::new();
+            for &dyn_ty in &cand_tys {
+                if let Some(v_indices) = dyn_ty_vtables.get(&dyn_ty) {
+                    if v_indices.iter().any(|&vi| vt_needs_drop[vi]) {
+                        drop_tys.push(dyn_ty);
+                    }
+                }
+            }
+            for t in drop_tys {
+                if cand_tys.remove(&t) {
+                    changed = true;
+                }
+            }
+            for &((from_ty, _), (to_ty, _)) in &dyn_ty_upcast_edges {
+                if !cand_tys.contains(&from_ty) && cand_tys.remove(&to_ty) {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (cand_defs, cand_tys)
 }
 
 pub fn is_global_vec_drop_glue(item: Option<&LinkItem>) -> bool {
@@ -5015,13 +6575,17 @@ fn collect_const_smi_vecs<'a>(
     }
 }
 
-/// Identifies `Vec<i32, Global>` / `Vec<u32, Global>` types stored by value inside either:
+/// Identifies `Vec<i32, Global>` / `Vec<u32, Global>` (and transparent 32-bit integer newtype)
+/// types stored by value as dynamic sub-collections inside:
 /// 1. An `Rc<T>` / `Arc<T>` shared-ownership wrapper (directly or transitively by value), OR
 /// 2. A recursive user ADT (`struct`/`enum` whose field graph reaches its own `DefinitionId`
-///    through pointers/containers, e.g., persistent trees/lists/chunks).
+///    through pointers/containers, e.g., persistent trees/lists/chunks), OR
+/// 3. A map container value (`HashMap<K, V>` / `BTreeMap<K, V>` value type `args[1]`, e.g.,
+///    `HashMap<usize, Vec<usize>>` per-bucket index lists), OR
+/// 4. An outer `Vec<E>` element (`args[0]`, e.g., `Vec<Vec<usize>>` or `Vec<(Term, Vec<FieldId>)>`).
 ///
-/// Bulk top-level or flat non-recursive numeric `Vec<i32>` / `Vec<u32>` containers are excluded
-/// and stay on `Int32Array` / `Uint32Array`.
+/// Bulk top-level or bulk-filled (`vec![x; n]` / `resize`) numeric `Vec<i32>` / `Vec<u32>`
+/// containers are excluded or disqualified during scanning and stay on `Int32Array` / `Uint32Array`.
 pub(super) fn collect_adt_contained_smi_vecs(
     table: &TypeTable,
     interns: &Interns,
@@ -5050,6 +6614,42 @@ pub(super) fn collect_adt_contained_smi_vecs(
                 if let Some(&inner) = args.first() {
                     table.visit_types(
                         inner,
+                        mires_object::jir::types::TypeWalk::ByValue,
+                        &mut |cur| {
+                            if let Some(vec_ty) = smi_i32_u32_vec_ty(table, interns, cur) {
+                                out.insert(vec_ty);
+                            }
+                        },
+                    );
+                }
+            }
+            continue;
+        }
+        if matches!(
+            desc.boundary_kind(),
+            BoundaryKind::StdHashMap | BoundaryKind::HostHashMap | BoundaryKind::BTreeMap
+        ) || desc.candidate() == RepresentationCandidate::BTreeMap
+        {
+            if let TypeKind::Adt { args, .. } = &desc.kind {
+                if let Some(&val_ty) = args.get(1) {
+                    table.visit_types(
+                        val_ty,
+                        mires_object::jir::types::TypeWalk::ByValue,
+                        &mut |cur| {
+                            if let Some(vec_ty) = smi_i32_u32_vec_ty(table, interns, cur) {
+                                out.insert(vec_ty);
+                            }
+                        },
+                    );
+                }
+            }
+            continue;
+        }
+        if desc.candidate() == RepresentationCandidate::Vec {
+            if let TypeKind::Adt { args, .. } = &desc.kind {
+                if let Some(&elem_ty) = args.first() {
+                    table.visit_types(
+                        elem_ty,
                         mires_object::jir::types::TypeWalk::ByValue,
                         &mut |cur| {
                             if let Some(vec_ty) = smi_i32_u32_vec_ty(table, interns, cur) {
@@ -5284,8 +6884,14 @@ pub(super) fn scan_func_for_smi_arr_vecs_cached<'a>(
                                 {
                                     if native_vec_op_disqualifies_packed_or_smi(
                                         func, table, interns, op.result, *std_op, args, peeled_vec,
-                                    ) {
+                                    ) || *std_op == SO::NativeVecFromElemZeroed
+                                    {
                                         disqualified.insert(peeled_vec);
+                                    } else if matches!(
+                                        std_op,
+                                        SO::NativeVecPush | SO::NativeVecPushMut
+                                    ) {
+                                        cloned.insert(peeled_vec);
                                     }
                                 }
                             }
@@ -5296,6 +6902,36 @@ pub(super) fn scan_func_for_smi_arr_vecs_cached<'a>(
                                 if let Some(peeled_vec) = smi_i32_u32_vec_ty(table, interns, vec_ty)
                                 {
                                     cloned.insert(peeled_vec);
+                                }
+                            }
+                        } else if matches!(
+                            std_op,
+                            SO::VecInsert | SO::VecRemove | SO::VecSwapRemove
+                        ) {
+                            if let Some(arg_ty) = args.first().and_then(|&a| func.ty(a)) {
+                                if let Some(vec_ty) = value::pointee_of(table, arg_ty) {
+                                    if let Some(peeled_vec) =
+                                        smi_i32_u32_vec_ty(table, interns, vec_ty)
+                                    {
+                                        cloned.insert(peeled_vec);
+                                    }
+                                }
+                            }
+                        } else if *std_op == SO::VecFromElem {
+                            if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
+                                if let Some(peeled_vec) = smi_i32_u32_vec_ty(table, interns, res_ty)
+                                {
+                                    disqualified.insert(peeled_vec);
+                                }
+                            }
+                        } else if *std_op == SO::VecResize {
+                            if let Some(arg_ty) = args.first().and_then(|&a| func.ty(a)) {
+                                if let Some(vec_ty) = value::pointee_of(table, arg_ty) {
+                                    if let Some(peeled_vec) =
+                                        smi_i32_u32_vec_ty(table, interns, vec_ty)
+                                    {
+                                        disqualified.insert(peeled_vec);
+                                    }
                                 }
                             }
                         } else if *std_op == SO::VecCapacity {
@@ -7814,6 +9450,680 @@ mod packed_drop_loop_tests {
         assert!(
             cand_bad && disq_bad,
             "escaping as_ptr pointer must disqualify packed_arr_vec"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies HostHashMap/HostHashSet/StdHashMap/StdHashSet and committed rcfree Rc<dyn Trait> drop elision and fail-closed controls"
+    )]
+    fn host_hash_containers_and_rcfree_dyn_elide_drop_and_fail_closed() {
+        use mires_object::jir::types::{
+            DropKind, HeapAllocator, LayoutShape, StructBoundaryKind, StructCandidate,
+        };
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::new();
+        let nz1 = NonZeroU64::new(1).unwrap();
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let nz8 = NonZeroU64::new(8).unwrap();
+
+        let u32_ty = TypeId(1);
+        let drop_ty = TypeId(2);
+        let dyn_ty = TypeId(3);
+        let rc_dyn_ty = TypeId(4);
+        let holder_rc_dyn = TypeId(5);
+        let host_map_clean = TypeId(6);
+        let host_map_drop = TypeId(7);
+        let host_set_clean = TypeId(8);
+        let std_map_clean = TypeId(9);
+        let std_set_clean = TypeId(10);
+        let std_map_drop_hasher = TypeId(11);
+
+        let s_drop = interns.intern_str("CustomDrop");
+        let s_rc = interns.intern_str("Rc");
+        let s_holder = interns.intern_str("Holder");
+        let s_f = interns.intern_str("f");
+        let s_hm = interns.intern_str("HostMap");
+        let s_hs = interns.intern_str("HostSet");
+        let s_sm = interns.intern_str("StdMap");
+        let s_ss = interns.intern_str("StdSet");
+
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(u32_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: drop_ty,
+            name: Some(s_drop),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_drop,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Own),
+            js: JsFacts::plain(drop_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: dyn_ty,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(DefinitionId {
+                    crate_id: 1,
+                    local_hash: 3,
+                }),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts {
+                shape: LayoutShape::Unsized {
+                    prefix_size: 0,
+                    align: nz1,
+                },
+                drop: DropKind::None,
+            },
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(dyn_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: rc_dyn_ty,
+            name: Some(s_rc),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 4,
+                },
+                args: vec![dyn_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, nz8).with_drop(DropKind::Own),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(rc_dyn_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: holder_rc_dyn,
+            name: Some(s_holder),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 5,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_holder,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f),
+                        ty: rc_dyn_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz8).with_drop(DropKind::Structural),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(holder_rc_dyn)
+            },
+        });
+
+        for (id, hash, name_s, bk, args) in [
+            (
+                host_map_clean,
+                6u64,
+                s_hm,
+                StructBoundaryKind::HostHashMap,
+                vec![u32_ty, u32_ty],
+            ),
+            (
+                host_map_drop,
+                7u64,
+                s_hm,
+                StructBoundaryKind::HostHashMap,
+                vec![u32_ty, drop_ty],
+            ),
+            (
+                host_set_clean,
+                8u64,
+                s_hs,
+                StructBoundaryKind::HostHashSet,
+                vec![u32_ty],
+            ),
+            (
+                std_map_clean,
+                9u64,
+                s_sm,
+                StructBoundaryKind::StdHashMap,
+                vec![u32_ty, u32_ty, u32_ty],
+            ),
+            (
+                std_set_clean,
+                10u64,
+                s_ss,
+                StructBoundaryKind::StdHashSet,
+                vec![u32_ty, u32_ty],
+            ),
+            (
+                std_map_drop_hasher,
+                11u64,
+                s_sm,
+                StructBoundaryKind::StdHashMap,
+                vec![u32_ty, u32_ty, drop_ty],
+            ),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id,
+                name: Some(name_s),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 3,
+                        local_hash: hash,
+                    },
+                    args,
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: name_s,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            boundary_kind: bk,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(8, nz8).with_drop(DropKind::Own),
+                js: JsFacts {
+                    is_indirect: true,
+                    needs_clone: true,
+                    ..JsFacts::plain(id)
+                },
+            });
+        }
+
+        let unreg_heap = HeapPlan::test_unregistered();
+        let default_heap = HeapPlan::default();
+        let empty_rcfree = BTreeSet::new();
+        let with_rcfree_dyn = BTreeSet::from([rc_dyn_ty]);
+
+        assert!(!ty_effectively_needs_drop_for_heap(
+            &interns.types,
+            host_map_clean,
+            &default_heap,
+            &empty_rcfree,
+        ));
+        assert!(!ty_effectively_needs_drop_for_heap(
+            &interns.types,
+            host_set_clean,
+            &default_heap,
+            &empty_rcfree,
+        ));
+        assert!(
+            ty_effectively_needs_drop_for_heap(
+                &interns.types,
+                host_map_drop,
+                &unreg_heap,
+                &empty_rcfree,
+            ),
+            "HostHashMap<u32, CustomDrop> MUST fail closed and retain drop obligation"
+        );
+        assert!(!ty_effectively_needs_drop_for_heap(
+            &interns.types,
+            std_map_clean,
+            &unreg_heap,
+            &empty_rcfree,
+        ));
+        assert!(!ty_effectively_needs_drop_for_heap(
+            &interns.types,
+            std_set_clean,
+            &unreg_heap,
+            &empty_rcfree,
+        ));
+        assert!(
+            ty_effectively_needs_drop_for_heap(
+                &interns.types,
+                std_map_drop_hasher,
+                &unreg_heap,
+                &empty_rcfree,
+            ),
+            "StdHashMap<u32, u32, CustomDrop> MUST fail closed and retain drop obligation"
+        );
+        assert!(
+            ty_effectively_needs_drop_for_heap(
+                &interns.types,
+                std_map_clean,
+                &default_heap,
+                &empty_rcfree,
+            ),
+            "StdHashMap when unregistered_box_enabled = false MUST fail closed"
+        );
+        assert!(
+            !ty_effectively_needs_drop_for_heap(
+                &interns.types,
+                holder_rc_dyn,
+                &unreg_heap,
+                &with_rcfree_dyn,
+            ),
+            "struct holding committed rcfree Rc<dyn Trait> must need zero drop / FinalizationRegistry"
+        );
+        assert!(
+            ty_effectively_needs_drop_for_heap(
+                &interns.types,
+                holder_rc_dyn,
+                &unreg_heap,
+                &empty_rcfree,
+            ),
+            "struct holding uncommitted non-noop Rc<dyn Trait> MUST fail closed"
+        );
+    }
+
+    #[test]
+    fn host_payload_opaque_from_js_cannot_forge_dyn_while_raw_from_js_fails_closed() {
+        let mut interns = Interns::new();
+        let mk_marker = |section| HostPayload::Marker {
+            section,
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 1,
+            },
+            helpers: vec![],
+        };
+        let opaque_to = mk_marker(interns.intern_str("mires.host.opaquetojs"));
+        let opaque_from = mk_marker(interns.intern_str("mires.host.opaquefromjs"));
+        let raw_to = mk_marker(interns.intern_str("mires.host.rawtojs"));
+        let raw_from = mk_marker(interns.intern_str("mires.host.rawfromjs"));
+        let extern_payload = HostPayload::Extern(mires_object::jir::BytesId(0));
+        let block_payload = HostPayload::Block(mires_object::jir::BytesId(1));
+
+        assert!(
+            host_payload_cannot_forge_dyn(&interns, &opaque_to),
+            "OpaqueToJs transports a closed-world Rust value without forging a dyn vtable"
+        );
+        assert!(
+            host_payload_cannot_forge_dyn(&interns, &opaque_from),
+            "OpaqueFromJs recovers a closed-world Rust value without forging a dyn vtable"
+        );
+        assert!(
+            !host_payload_cannot_forge_dyn(&interns, &raw_to),
+            "SOUNDNESS: RawToJs MUST fail closed for dyn vtable forging"
+        );
+        assert!(
+            !host_payload_cannot_forge_dyn(&interns, &raw_from),
+            "SOUNDNESS: RawFromJs MUST fail closed for dyn vtable forging"
+        );
+        assert!(
+            !host_payload_cannot_forge_dyn(&interns, &extern_payload),
+            "SOUNDNESS: HostPayload::Extern MUST fail closed"
+        );
+        assert!(
+            !host_payload_cannot_forge_dyn(&interns, &block_payload),
+            "SOUNDNESS: HostPayload::Block MUST fail closed"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs synthetic map-value, nested-Vec, bulk-zeroed, and u8 Vec descriptors to test 32-bit SMI Array promotion and fail-closed TypedArray guards"
+    )]
+    fn map_value_and_nested_vec_32bit_ints_promote_while_bulk_and_u8_stay_typed_array() {
+        use crate::item::{ItemKind, Linkage};
+        use mires_jir_ssa::repr::FuncBuilder;
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, FnBody, ItemId, Signature,
+            StandardOperation as SO,
+        };
+        use mires_object::jir::types::{
+            FieldDescriptor, FieldKey, HeapAllocator, IntWidth, JsFacts, LayoutFacts, NominalAbi,
+            PinnedBoundary, StructBoundaryKind, StructCandidate, StructMeta, TypeDescriptor,
+        };
+        use std::sync::Arc;
+
+        let mut interns = Interns::new();
+        let nz4 = std::num::NonZeroU64::new(4).unwrap();
+        let nz1 = std::num::NonZeroU64::new(1).unwrap();
+        let s_vec = interns.intern_str("Vec");
+        let s_map = interns.intern_str("HashMap");
+        let s_line = interns.intern_str("BufferLine");
+        let s_data = interns.intern_str("data");
+        let s_op = interns.intern_str("vec_op");
+
+        let t_unit = TypeId(1);
+        let t_usize = TypeId(2);
+        let t_u32 = TypeId(3);
+        let t_u8 = TypeId(4);
+        let t_vec_usize = TypeId(5);
+        let t_mut_vec_usize = TypeId(6);
+        let t_vec_u32 = TypeId(7);
+        let t_mut_vec_u32 = TypeId(8);
+        let t_vec_u8 = TypeId(9);
+        let t_mut_vec_u8 = TypeId(10);
+        let t_map_lanes = TypeId(11);
+        let t_line = TypeId(12);
+        let t_vec_lines = TypeId(13);
+        let t_map_bytes = TypeId(14);
+
+        let vec_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 1,
+        };
+        let map_def = DefinitionId {
+            crate_id: 3,
+            local_hash: 2,
+        };
+        let line_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 3,
+        };
+
+        interns.types.insert(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, nz1),
+            js: JsFacts::plain(t_unit),
+        });
+        for (id, width, size, align) in [
+            (t_usize, IntWidth::W32, 4, nz4),
+            (t_u32, IntWidth::W32, 4, nz4),
+            (t_u8, IntWidth::W8, 1, nz1),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width,
+                },
+                layout: LayoutFacts::sized(size, align),
+                js: JsFacts::plain(id),
+            });
+        }
+        for (vid, mid, elem) in [
+            (t_vec_usize, t_mut_vec_usize, t_usize),
+            (t_vec_u32, t_mut_vec_u32, t_u32),
+            (t_vec_u8, t_mut_vec_u8, t_u8),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: vid,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: vec_def,
+                    args: vec![elem],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_vec,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Vec(HeapAllocator::Global),
+                            boundary_kind: StructBoundaryKind::Vec(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(12, nz4),
+                js: JsFacts {
+                    is_indirect: true,
+                    ..JsFacts::plain(vid)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: mid,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: vid,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts::plain(mid),
+            });
+        }
+        // `HashMap<usize, Vec<usize>>` and `HashMap<usize, Vec<u8>>`.
+        for (mid, val_ty) in [(t_map_lanes, t_vec_usize), (t_map_bytes, t_vec_u8)] {
+            interns.types.insert(TypeDescriptor {
+                id: mid,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: map_def,
+                    args: vec![t_usize, val_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_map,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            boundary_kind: StructBoundaryKind::StdHashMap,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(24, nz4),
+                js: JsFacts {
+                    is_indirect: true,
+                    ..JsFacts::plain(mid)
+                },
+            });
+        }
+        // `Vec<BufferLine { data: Vec<u32> }>`.
+        let mut line_fields = IndexVec::new();
+        line_fields.push(FieldDescriptor {
+            key: FieldKey::Name(s_data),
+            ty: t_vec_u32,
+            offset: 0,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_line,
+            name: None,
+            kind: TypeKind::Adt {
+                def: line_def,
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_line,
+                    fields: line_fields,
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_line)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_vec_lines,
+            name: None,
+            kind: TypeKind::Adt {
+                def: vec_def,
+                args: vec![t_line],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        boundary_kind: StructBoundaryKind::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_vec_lines)
+            },
+        });
+
+        let mut adt_contained = BTreeSet::new();
+        collect_adt_contained_smi_vecs(&interns.types, &interns, &mut adt_contained);
+        assert!(
+            adt_contained.contains(&t_vec_usize),
+            "HashMap<usize, Vec<usize>> value Vec must be collected for SMI evaluation"
+        );
+        assert!(
+            adt_contained.contains(&t_vec_u32),
+            "Vec<BufferLine {{ data: Vec<u32> }}> nested Vec must be collected for SMI evaluation"
+        );
+        assert!(
+            !adt_contained.contains(&t_vec_u8),
+            "Vec<u8> must NEVER enter smi_arr_adt_contained (stays Uint8Array)"
+        );
+
+        let fn_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 99,
+            },
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(
+            fn_item,
+            Signature {
+                arguments: vec![t_mut_vec_usize, t_usize, t_mut_vec_u32, t_u32],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 4,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let r_lanes = b.param(t_mut_vec_usize, OriginId(0));
+        let p_idx = b.param(t_usize, OriginId(0));
+        let r_line = b.param(t_mut_vec_u32, OriginId(0));
+        let p_u32 = b.param(t_u32, OriginId(0));
+        let e = FuncBuilder::ENTRY;
+        let mk_callee = |h: u64| RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: h,
+                },
+                instantiation: 0,
+            },
+            link_name: s_op,
+        };
+        // Dynamic lane bucket: insert + push (NO bulk resize/from_elem).
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: mk_callee(10),
+                args: vec![r_lanes, p_idx, p_idx],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(SO::VecInsert),
+            },
+            OriginId(0),
+        );
+        // Bulk buffer line: vec![0; n] (`NativeVecFromElemZeroed`) + resize + push -> MUST stay Uint32Array!
+        let _bulk = b.op(
+            e,
+            OpKind::Call {
+                callee: mk_callee(11),
+                args: vec![p_idx],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(SO::NativeVecFromElemZeroed),
+            },
+            t_vec_u32,
+            OriginId(0),
+        );
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: mk_callee(12),
+                args: vec![r_line, p_u32],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(SO::NativeVecPush),
+            },
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(None));
+        let func = b.finish();
+        let link_item = LinkItem {
+            name: JsName::new("test_fn".to_owned()),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: String::new(),
+            crate_name: "test".to_owned(),
+            synthesized: None,
+            map: crate::item::ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: crate::item::LinkJir::from_decoded(
+                crate::jir::summary::ItemSummary::synthetic_available(
+                    JsName::from("test_fn"),
+                    Some(fn_item),
+                ),
+                Body::Function(FnBody {
+                    item: fn_item,
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                    semantic: BodySemantic::Ordinary,
+                    signature: func.sig.clone(),
+                }),
+                crate::jir::origin::OriginTable::empty(mires_object::jir::interns::StrId(0)),
+                Arc::new(interns.clone()),
+            ),
+        };
+        let mut promoted = BTreeSet::new();
+        let mut disq = BTreeSet::new();
+        let mut cache = EmbeddedSmiVecCache::default();
+        scan_func_for_smi_arr_vecs_cached(
+            &link_item,
+            &func,
+            &interns.types,
+            &interns,
+            &mut promoted,
+            &mut disq,
+            &mut cache,
+        );
+        assert!(
+            adt_contained.contains(&t_vec_usize)
+                && promoted.contains(&t_vec_usize)
+                && !disq.contains(&t_vec_usize),
+            "HashMap<usize, Vec<usize>> with VecInsert must promote to SMI array"
+        );
+        assert!(
+            disq.contains(&t_vec_u32),
+            "FAIL-CLOSED: bulk-initialized Vec<u32> (NativeVecFromElemZeroed) must stay Uint32Array"
         );
     }
 }

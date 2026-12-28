@@ -14,6 +14,63 @@ use super::meta::allocator_matches_global;
 use super::str_fmt::is_shared_str_ref;
 use super::AssocCall;
 
+/// Diagnostic-item hooks emitted by `patches/0028-native-rc.patch` for `Rc<T, Global>`,
+/// `Arc<T, Global>`, `rc::Weak<T, Global>`, and `sync::Weak<T, Global>`.
+pub(super) fn native_rc_diagnostic_op(name: &str) -> Option<StandardOperation> {
+    Some(match name {
+        "mires_rc_new" | "mires_arc_new" => StandardOperation::NativeRcNew,
+        "mires_rc_clone" | "mires_arc_clone" => StandardOperation::NativeRcClone,
+        "mires_rc_deref" | "mires_arc_deref" => StandardOperation::NativeRcDeref,
+        "mires_rc_drop" | "mires_arc_drop" => StandardOperation::NativeRcDrop,
+        "mires_rc_strong_count" | "mires_arc_strong_count" => {
+            StandardOperation::NativeRcStrongCount
+        }
+        "mires_rc_weak_count" | "mires_arc_weak_count" => StandardOperation::NativeRcWeakCount,
+        "mires_rc_downgrade" | "mires_arc_downgrade" => StandardOperation::NativeRcDowngrade,
+        "mires_rc_get_mut_unchecked" | "mires_arc_get_mut_unchecked" => {
+            StandardOperation::NativeRcGetMutUnchecked
+        }
+        "mires_rc_is_unique" | "mires_arc_is_unique" => StandardOperation::NativeRcIsUnique,
+        "mires_rc_detach_weak" | "mires_arc_detach_weak" => StandardOperation::NativeRcDetachWeak,
+        "mires_rc_try_take" | "mires_arc_try_take" => StandardOperation::NativeRcTryTake,
+        "mires_rc_from_vec" | "mires_arc_from_vec" => StandardOperation::NativeRcFromVec,
+        "mires_rc_from_slice_copy" | "mires_arc_from_slice_copy" => {
+            StandardOperation::NativeRcFromSliceCopy
+        }
+        "mires_rc_from_str" | "mires_arc_from_str" => StandardOperation::NativeRcFromStr,
+        "mires_rc_from_string" | "mires_arc_from_string" => StandardOperation::NativeRcFromString,
+        "mires_rc_as_ptr" | "mires_arc_as_ptr" => StandardOperation::NativeRcAsPtr,
+        "mires_rc_into_raw" | "mires_arc_into_raw" => StandardOperation::NativeRcIntoRaw,
+        "mires_rc_from_raw" | "mires_arc_from_raw" => StandardOperation::NativeRcFromRaw,
+        "mires_rc_inc_strong" | "mires_arc_inc_strong" => StandardOperation::NativeRcIncStrong,
+        "mires_rc_dec_strong" | "mires_arc_dec_strong" => StandardOperation::NativeRcDecStrong,
+        "mires_rc_new_cyclic_alloc" | "mires_arc_new_cyclic_alloc" => {
+            StandardOperation::NativeRcNewCyclicAlloc
+        }
+        "mires_rc_new_cyclic_init" | "mires_arc_new_cyclic_init" => {
+            StandardOperation::NativeRcNewCyclicInit
+        }
+        "mires_rc_downcast_unchecked" | "mires_arc_downcast_unchecked" => {
+            StandardOperation::NativeRcDowncastUnchecked
+        }
+        "mires_weak_new" | "mires_arc_weak_new" => StandardOperation::NativeWeakNew,
+        "mires_weak_clone" | "mires_arc_weak_clone" => StandardOperation::NativeWeakClone,
+        "mires_weak_drop" | "mires_arc_weak_drop" => StandardOperation::NativeWeakDrop,
+        "mires_weak_upgrade" | "mires_arc_weak_upgrade" => StandardOperation::NativeWeakUpgrade,
+        "mires_weak_strong_count" | "mires_arc_weak_strong_count" => {
+            StandardOperation::NativeWeakStrongCount
+        }
+        "mires_weak_weak_count" | "mires_arc_weak_weak_count" => {
+            StandardOperation::NativeWeakWeakCount
+        }
+        "mires_weak_ptr_eq" | "mires_arc_weak_ptr_eq" => StandardOperation::NativeWeakPtrEq,
+        "mires_weak_as_ptr" | "mires_arc_weak_as_ptr" => StandardOperation::NativeWeakAsPtr,
+        "mires_weak_into_raw" | "mires_arc_weak_into_raw" => StandardOperation::NativeWeakIntoRaw,
+        "mires_weak_from_raw" | "mires_arc_weak_from_raw" => StandardOperation::NativeWeakFromRaw,
+        _ => return None,
+    })
+}
+
 pub(super) fn rc_global_payload<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
     let ty::Adt(_, args) = ty.kind() else {
         return None;

@@ -387,12 +387,17 @@ enum HoistKey {
     PodDag(String),
     BstrBytesConst(String),
     BstrConstSlot(String),
+    EmptySlice(u32),
 }
 
 impl HoistKey {
     fn qualifies(&self, expr: &Expr, usage: ConstUsage) -> bool {
         match self {
-            Self::U8Lut(_) | Self::Loc(_) | Self::PureFactory(_) | Self::PodDag(_) => true,
+            Self::U8Lut(_)
+            | Self::Loc(_)
+            | Self::PureFactory(_)
+            | Self::PodDag(_)
+            | Self::EmptySlice(_) => true,
             Self::Bstr(_) | Self::BstrBytesConst(_) | Self::BstrConstSlot(_) => {
                 usage.in_loop || usage.count >= 2
             }
@@ -410,7 +415,10 @@ impl HoistKey {
         bstr_strings
             && !matches!(
                 self,
-                Self::PodDag(_) | Self::BstrBytesConst(_) | Self::BstrConstSlot(_)
+                Self::PodDag(_)
+                    | Self::BstrBytesConst(_)
+                    | Self::BstrConstSlot(_)
+                    | Self::EmptySlice(_)
             )
     }
 }
@@ -526,6 +534,82 @@ fn bstr_bytes_const_lit(expr: &Expr) -> Option<&str> {
     }
 }
 
+/// Matches a 2-arg constant empty dangling slice constructor `__rt.slice_from_parts(align, 0)` or
+/// `__rt.sfp(align, 0)` where `align` is a finite positive integer alignment in `1..4096` and
+/// `len === 0`. Returns `Some(align)`.
+fn empty_dangling_slice_call_align(callee: &Expr, args: &[ArgOrElem]) -> Option<u32> {
+    let Expr::Member(obj, member) = callee else {
+        return None;
+    };
+    if !matches!(obj.as_ref(), Expr::Ident(id) if id == "__rt")
+        || !matches!(
+            ShimHelper::from_name(member),
+            Some(ShimHelper::SliceFromParts | ShimHelper::Sfp)
+        )
+    {
+        return None;
+    }
+    match args {
+        [ArgOrElem::Value(Expr::Num(align)), ArgOrElem::Value(Expr::Num(len))]
+            if align.is_finite()
+                && align.fract() == 0.0
+                && !align.is_sign_negative()
+                && *align >= 1.0
+                && *align < 4096.0
+                && *len == 0.0
+                && !len.is_sign_negative() =>
+        {
+            Some(*align as u32)
+        }
+        _ => None,
+    }
+}
+
+fn empty_dangling_slice_align(expr: &Expr) -> Option<u32> {
+    match expr {
+        Expr::Call(callee, args) => empty_dangling_slice_call_align(callee, args),
+        _ => None,
+    }
+}
+
+fn canonical_empty_slice_init(align: u32) -> Expr {
+    jsast::rt_call(
+        ShimHelper::SliceFromParts.js_name(),
+        vec![jsast::num(align as f64), jsast::num(0.0)],
+    )
+}
+
+/// Collects local identifiers whose object properties or elements are assigned in place inside
+/// `stmts` (`x.$b = ...`, `x.$o = ...`, `x.$l = ...`, `x[k] = ...`, or compound assignments).
+/// Fail-closed guard: never hoist a constant empty slice bound directly to a local whose fields
+/// are mutated in place.
+fn collect_prop_mutated_locals(stmts: &[Stmt]) -> BTreeSet<String> {
+    struct Scan {
+        out: BTreeSet<String>,
+    }
+    impl Visit for Scan {
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) => match lhs {
+                    AssignTarget::Member { object, .. } | AssignTarget::Index(object, _) => {
+                        if let Expr::Ident(id) = object.as_ref() {
+                            self.out.insert(id.clone());
+                        }
+                    }
+                    AssignTarget::Ident(_) => {}
+                },
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut scan = Scan {
+        out: BTreeSet::new(),
+    };
+    scan.visit_stmts(stmts);
+    scan.out
+}
+
 fn bstr_const_slot_lit(expr: &Expr) -> Option<&str> {
     let Expr::Object(entries) = expr else {
         return None;
@@ -621,6 +705,8 @@ struct HoistPolicy {
 struct CollectorItemState<'a> {
     current_decl: Option<&'a Stmt>,
     allow_u8_lut_cache: Option<bool>,
+    mutated_slice_locals_cache: Option<BTreeSet<String>>,
+    in_fn_body: bool,
     unreachable: bool,
     u8_lut: bool,
     keys: BTreeSet<HoistKey>,
@@ -638,9 +724,25 @@ impl<'a> HoistCollector<'a> {
     fn reset_item(&mut self, decl: &'a Stmt) {
         self.item.current_decl = Some(decl);
         self.item.allow_u8_lut_cache = None;
+        self.item.mutated_slice_locals_cache = None;
+        self.item.in_fn_body = false;
         self.item.unreachable = false;
         self.item.u8_lut = false;
         self.item.keys.clear();
+    }
+
+    fn is_mutated_slice_local(&mut self, ident: &str) -> bool {
+        if self.item.mutated_slice_locals_cache.is_none() {
+            let set = match self.item.current_decl {
+                Some(Stmt::FunctionDecl { body, .. }) => collect_prop_mutated_locals(body),
+                _ => BTreeSet::new(),
+            };
+            self.item.mutated_slice_locals_cache = Some(set);
+        }
+        self.item
+            .mutated_slice_locals_cache
+            .as_ref()
+            .is_some_and(|s| s.contains(ident))
     }
 
     fn take_item_hit(&mut self, idx: usize) -> Option<Pass2ItemHit> {
@@ -687,6 +789,28 @@ impl<'a> HoistCollector<'a> {
 impl Visit for HoistCollector<'_> {
     fn visit_stmt(&mut self, stmt: &Stmt) {
         match stmt {
+            Stmt::FunctionDecl { body, .. } => {
+                let prev = self.item.in_fn_body;
+                self.item.in_fn_body = true;
+                self.visit_stmts(body);
+                self.item.in_fn_body = prev;
+            }
+            Stmt::Let(name, Some(rhs)) | Stmt::Const(name, rhs)
+                if self.item.in_fn_body
+                    && empty_dangling_slice_align(rhs).is_some()
+                    && self.is_mutated_slice_local(name) => {}
+            Stmt::Lets(decls) if self.item.in_fn_body => {
+                for (name, init) in decls {
+                    if let Some(rhs) = init {
+                        if empty_dangling_slice_align(rhs).is_some()
+                            && self.is_mutated_slice_local(name)
+                        {
+                            continue;
+                        }
+                        self.visit_expr(rhs);
+                    }
+                }
+            }
             Stmt::Throw(e) => {
                 if is_unreachable_abort_expr(e) {
                     self.unreachable_throws += 1;
@@ -714,6 +838,22 @@ impl Visit for HoistCollector<'_> {
 
     fn visit_expr(&mut self, expr: &Expr) {
         match expr {
+            Expr::Assign(AssignTarget::Ident(name), rhs)
+                if self.item.in_fn_body
+                    && empty_dangling_slice_align(rhs).is_some()
+                    && self.is_mutated_slice_local(name) =>
+            {
+                return;
+            }
+            Expr::Assign(AssignTarget::Member { object, .. }, rhs)
+            | Expr::Assign(AssignTarget::Index(object, _), rhs)
+            | Expr::CompoundAssign(_, AssignTarget::Member { object, .. }, rhs)
+            | Expr::CompoundAssign(_, AssignTarget::Index(object, _), rhs)
+                if self.item.in_fn_body && empty_dangling_slice_align(object).is_some() =>
+            {
+                self.visit_expr(rhs);
+                return;
+            }
             Expr::Object(_) if is_location_object(expr) => {
                 self.record(HoistKey::Loc(expr.to_string()), expr);
                 return;
@@ -748,6 +888,15 @@ impl Visit for HoistCollector<'_> {
                     self.record(HoistKey::BstrBytesConst(lit.to_owned()), expr);
                     return;
                 }
+                if self.item.in_fn_body {
+                    if let Some(align) = empty_dangling_slice_align(expr) {
+                        self.record(
+                            HoistKey::EmptySlice(align),
+                            &canonical_empty_slice_init(align),
+                        );
+                        return;
+                    }
+                }
                 if let Some((helper, args)) = ast_util::rt_call(expr) {
                     if let Some(dag_idx) = pod_dag_arg_index(helper) {
                         if let Some(ArgOrElem::Value(dag_expr)) = args.get(dag_idx) {
@@ -781,6 +930,8 @@ impl Visit for HoistCollector<'_> {
 struct HoistRewriter<'a> {
     policy: HoistPolicy,
     allow_u8_lut: bool,
+    in_fn_body: bool,
+    mutated_slice_locals: Option<BTreeSet<String>>,
     current_item: &'a str,
     shadowed: BTreeSet<String>,
     const_map: &'a BTreeMap<HoistKey, JsName>,
@@ -798,21 +949,68 @@ impl HoistRewriter<'_> {
             hoisted.as_str() != self.current_item && !self.shadowed.contains(hoisted.as_str())
         })
     }
+
+    fn is_mutated_slice_local(&self, ident: &str) -> bool {
+        self.mutated_slice_locals
+            .as_ref()
+            .is_some_and(|s| s.contains(ident))
+    }
 }
 
 impl jsast::VisitMut for HoistRewriter<'_> {
     fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
-        if let Stmt::Throw(e) = stmt {
-            if let Some(ur_name) = self.unreachable_fn {
-                if is_unreachable_abort_expr(e) {
-                    *e = Expr::Call(
-                        Box::new(Expr::Ident(ur_name.as_str().to_owned())),
-                        Vec::new(),
-                    );
-                    self.changed = true;
-                    return;
+        match stmt {
+            Stmt::FunctionDecl { body, .. } => {
+                let prev_in_fn = self.in_fn_body;
+                let prev_mut = self.mutated_slice_locals.take();
+                self.in_fn_body = true;
+                if self
+                    .const_map
+                    .keys()
+                    .any(|k| matches!(k, HoistKey::EmptySlice(_)))
+                {
+                    self.mutated_slice_locals = Some(collect_prop_mutated_locals(body));
+                }
+                for s in body.iter_mut() {
+                    self.visit_stmt_mut(s);
+                }
+                self.mutated_slice_locals = prev_mut;
+                self.in_fn_body = prev_in_fn;
+                return;
+            }
+            Stmt::Let(name, Some(rhs)) | Stmt::Const(name, rhs)
+                if self.in_fn_body
+                    && empty_dangling_slice_align(rhs).is_some()
+                    && self.is_mutated_slice_local(name) =>
+            {
+                return;
+            }
+            Stmt::Lets(decls) if self.in_fn_body => {
+                for (name, init) in decls.iter_mut() {
+                    if let Some(rhs) = init {
+                        if empty_dangling_slice_align(rhs).is_some()
+                            && self.is_mutated_slice_local(name)
+                        {
+                            continue;
+                        }
+                        self.visit_expr_mut(rhs);
+                    }
+                }
+                return;
+            }
+            Stmt::Throw(e) => {
+                if let Some(ur_name) = self.unreachable_fn {
+                    if is_unreachable_abort_expr(e) {
+                        *e = Expr::Call(
+                            Box::new(Expr::Ident(ur_name.as_str().to_owned())),
+                            Vec::new(),
+                        );
+                        self.changed = true;
+                        return;
+                    }
                 }
             }
+            _ => {}
         }
         jsast::walk_stmt_mut(self, stmt);
     }
@@ -822,6 +1020,22 @@ impl jsast::VisitMut for HoistRewriter<'_> {
             return;
         }
         match expr {
+            Expr::Assign(AssignTarget::Ident(name), rhs)
+                if self.in_fn_body
+                    && empty_dangling_slice_align(rhs).is_some()
+                    && self.is_mutated_slice_local(name) =>
+            {
+                return;
+            }
+            Expr::Assign(AssignTarget::Member { object, .. }, rhs)
+            | Expr::Assign(AssignTarget::Index(object, _), rhs)
+            | Expr::CompoundAssign(_, AssignTarget::Member { object, .. }, rhs)
+            | Expr::CompoundAssign(_, AssignTarget::Index(object, _), rhs)
+                if self.in_fn_body && empty_dangling_slice_align(object).is_some() =>
+            {
+                self.visit_expr_mut(rhs);
+                return;
+            }
             Expr::Object(_) => {
                 if is_location_object(expr) {
                     let key = HoistKey::Loc(expr.to_string());
@@ -879,6 +1093,16 @@ impl jsast::VisitMut for HoistRewriter<'_> {
                         self.changed = true;
                     }
                     return;
+                }
+                if self.in_fn_body {
+                    if let Some(align) = empty_dangling_slice_call_align(callee, args) {
+                        let key = HoistKey::EmptySlice(align);
+                        if let Some(hoisted) = self.resolve(&key) {
+                            *expr = Expr::Ident(hoisted.as_str().to_owned());
+                            self.changed = true;
+                        }
+                        return;
+                    }
                 }
                 let dag_idx = match callee.as_ref() {
                     Expr::Member(obj, member) if matches!(obj.as_ref(), Expr::Ident(id) if id == "__rt") => {
@@ -1567,6 +1791,9 @@ fn seed_dedup_key_for_row<R: HoistRow>(
             entry.name().clone(),
         ));
     }
+    if let Some(align) = empty_dangling_slice_align(init_expr) {
+        return Some((HoistKey::EmptySlice(align), entry.name().clone()));
+    }
     if matches!(init_expr, Expr::Array(_) | Expr::Object(_) | Expr::New(..))
         && !is_location_object(init_expr)
     {
@@ -2126,6 +2353,8 @@ fn rewrite_pass2_items<R: HoistRow>(
                         bstr_strings: cfg.bstr_strings,
                     },
                     allow_u8_lut,
+                    in_fn_body: false,
+                    mutated_slice_locals: None,
                     current_item: item_name.as_str(),
                     shadowed,
                     const_map: cfg.const_map,
@@ -2595,7 +2824,9 @@ impl Visit for HoistPreScanner {
                 self.facts.bound_idents.extend(params.iter().cloned());
             }
             Expr::Call(callee, args) => {
-                if bstr_bytes_const_call_lit(callee, args).is_some() {
+                if bstr_bytes_const_call_lit(callee, args).is_some()
+                    || empty_dangling_slice_call_align(callee, args).is_some()
+                {
                     self.retain = true;
                     return;
                 }
@@ -2919,6 +3150,9 @@ fn run_inner<R: HoistRow>(
             let new_name = fresh_item_name("$hc", &mut counter, table, defined);
             defined.insert(new_name.clone());
             live.insert(new_name.clone());
+            if matches!(key, HoistKey::EmptySlice(_)) {
+                used_rt_helper = true;
+            }
             pending_const_synth.push(PendingSynthConst {
                 name: new_name.clone(),
                 decl: jsast::const_(new_name.as_str(), init_expr),

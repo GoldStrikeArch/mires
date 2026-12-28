@@ -48,6 +48,7 @@ pub(super) fn mk_desc(id: u128, kind: TypeKind, size: u64) -> TypeDescriptor {
                 Some(i) => mires_object::jir::types::JsShape::Int(i),
                 None => mires_object::jir::types::JsShape::Plain,
             },
+            is_freeze: false,
         },
     }
 }
@@ -83,6 +84,7 @@ pub(super) fn mk_desc_flex(id: u128, kind: TypeKind, size: u64) -> TypeDescripto
                 Some(i) => mires_object::jir::types::JsShape::Int(i),
                 None => mires_object::jir::types::JsShape::Plain,
             },
+            is_freeze: false,
         },
     }
 }

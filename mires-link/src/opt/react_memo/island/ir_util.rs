@@ -669,7 +669,7 @@ pub(super) fn is_vec_push_call(
             && is_mut_ref_to_vec(types, func.values[args[0]].ty)))
 }
 
-pub(super) fn is_object_is_call(op: &Op, interns: &Interns) -> bool {
+pub(in super::super) fn is_object_is_call(op: &Op, interns: &Interns) -> bool {
     let Some(desc) = decode_extern_desc(op, interns) else {
         return false;
     };

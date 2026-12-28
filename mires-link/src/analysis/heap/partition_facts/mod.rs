@@ -36,7 +36,9 @@ use scan::StrPoolBuilder;
 use wire::{encode_float_width, encode_int_width};
 
 use super::addr_free::AddrFreeUnsizeDep;
-use super::boxes::{BoxScanAcc, BoxedSet, FieldSlotKey};
+use super::boxes::{BoxScanAcc, BoxedSet, FieldSlotKey, SlotArgKey};
+use super::containers::{DynDropFuncFacts, DynDropVtableFact};
+use super::native_rc::{NativeRcAuditAcc, RcFamilyEntry};
 use super::unboxed_box::UnboxedBoxMeta;
 use super::{HeapAnalysis, NonAdtBoxKey, NonAdtElemKey, TrackedSet, ZstKey};
 
@@ -93,6 +95,52 @@ impl Hash for HashZstKey {
     }
 }
 
+fn hash_slot_arg_key<H: Hasher>(arg: SlotArgKey, state: &mut H) {
+    match arg {
+        SlotArgKey::None => state.write_u8(0),
+        SlotArgKey::Int(w, signed) => {
+            state.write_u8(if signed { 2 } else { 1 });
+            state.write_u32(encode_int_width(w));
+        }
+        SlotArgKey::Float(w) => {
+            state.write_u8(3);
+            state.write_u32(encode_float_width(w));
+        }
+        SlotArgKey::Bool => state.write_u8(4),
+        SlotArgKey::Char => state.write_u8(5),
+        SlotArgKey::Str => state.write_u8(6),
+        SlotArgKey::Slice => state.write_u8(7),
+        SlotArgKey::Dyn(principal) => {
+            state.write_u8(8);
+            principal.hash(state);
+        }
+        SlotArgKey::Adt(d, inner) => {
+            state.write_u8(9);
+            d.hash(state);
+            inner.hash(state);
+        }
+        SlotArgKey::Ptr => state.write_u8(10),
+        SlotArgKey::Fn => state.write_u8(11),
+        SlotArgKey::Tuple(n) => {
+            state.write_u8(12);
+            state.write_usize(n);
+        }
+        SlotArgKey::Array(len) => {
+            state.write_u8(13);
+            state.write_u64(len);
+        }
+        SlotArgKey::Closure(d) => {
+            state.write_u8(14);
+            d.hash(state);
+        }
+        SlotArgKey::Foreign(d) => {
+            state.write_u8(15);
+            d.hash(state);
+        }
+        SlotArgKey::Opaque => state.write_u8(16),
+    }
+}
+
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct HashFieldSlotKey(FieldSlotKey);
 
@@ -110,14 +158,48 @@ impl Hash for HashFieldSlotKey {
             }
             FieldSlotKey::Bool => state.write_u8(3),
             FieldSlotKey::Char => state.write_u8(4),
-            FieldSlotKey::Adt(d) => {
+            FieldSlotKey::Adt(d, arg) => {
                 state.write_u8(5);
                 d.hash(state);
+                hash_slot_arg_key(arg, state);
             }
             FieldSlotKey::PtrStr => state.write_u8(6),
             FieldSlotKey::PtrSlice => state.write_u8(7),
             FieldSlotKey::PtrDyn => state.write_u8(8),
-            FieldSlotKey::PtrOther => state.write_u8(9),
+            FieldSlotKey::PtrAdt(d, arg) => {
+                state.write_u8(9);
+                d.hash(state);
+                hash_slot_arg_key(arg, state);
+            }
+            FieldSlotKey::PtrInt(w, signed) => {
+                state.write_u8(if signed { 15 } else { 14 });
+                state.write_u32(encode_int_width(w));
+            }
+            FieldSlotKey::PtrFloat(w) => {
+                state.write_u8(16);
+                state.write_u32(encode_float_width(w));
+            }
+            FieldSlotKey::PtrBool => state.write_u8(17),
+            FieldSlotKey::PtrChar => state.write_u8(18),
+            FieldSlotKey::PtrFn => state.write_u8(19),
+            FieldSlotKey::PtrTuple(n) => {
+                state.write_u8(20);
+                state.write_usize(n);
+            }
+            FieldSlotKey::PtrArray(len) => {
+                state.write_u8(21);
+                state.write_u64(len);
+            }
+            FieldSlotKey::PtrPtr => state.write_u8(22),
+            FieldSlotKey::PtrClosure(d) => {
+                state.write_u8(23);
+                d.hash(state);
+            }
+            FieldSlotKey::PtrForeign(d) => {
+                state.write_u8(24);
+                d.hash(state);
+            }
+            FieldSlotKey::PtrOpaque => state.write_u8(25),
             FieldSlotKey::FnPtr => state.write_u8(10),
             FieldSlotKey::Tuple(n) => {
                 state.write_u8(11);
@@ -142,7 +224,7 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 16;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 24;
 
 // Bitflags packed into `ItemHeapFact::flags`.
 const FLAG_IS_ROOT: u64 = 1 << 0;
@@ -179,7 +261,8 @@ const FLAG_BV_CATCH_UNWIND_CHECKS: u64 = 1 << 30;
 const FLAG_WEAK_GETRANDOM_FALLBACK: u64 = 1 << 31;
 const FLAG_FB_SATURATE_UNBOXED_BOX: u64 = 1 << 32;
 const FLAG_HAS_REACT_MEMO_ANCHOR: u64 = 1 << 33;
-const ALL_VALID_FLAGS: u64 = (1u64 << 34) - 1;
+const FLAG_FB_SATURATE_NATIVE_RC: u64 = 1 << 34;
+const ALL_VALID_FLAGS: u64 = (1u64 << 35) - 1;
 
 const DROP_SKIP_NSTR: u8 = 1 << 0;
 const DROP_SKIP_NVEC: u8 = 1 << 1;
@@ -309,7 +392,13 @@ struct CompactBoxScanAcc {
     tail_adts: CompactBoxedSet,
     dyn_unsized: CompactBoxedSet,
     dyn_unsized_zsts: CompactTrackedZsts,
-    any_dyn_unref: bool,
+    dyn_unsized_by_principal: Vec<(DefinitionId, CompactBoxedSet)>,
+    dyn_unsized_zsts_by_principal: Vec<(DefinitionId, CompactTrackedZsts)>,
+    dyn_unref_principals: Vec<DefinitionId>,
+    dyn_upcast_edges: Vec<(DefinitionId, DefinitionId)>,
+    any_opaque_dyn_unref: bool,
+    has_identity_only_raw_ptrs: bool,
+    identity_map_key_ptrs: CompactBoxedSet,
     zst_erased_refs: Vec<(ZstKey, CompactBoxedSet)>,
     zst_ptr_edges: Vec<(ZstKey, ZstKey)>,
     observed_zst_ptrs: Vec<ZstKey>,
@@ -322,21 +411,47 @@ struct CompactBoxScanAcc {
     ref_to_raw_slot_ptrs: Vec<FieldSlotKey>,
     needs_weakmap_box: Vec<DefinitionId>,
     raw_field_projected: CompactBoxedSet,
+    adt_inline_embeds_known: Vec<(DefinitionId, Vec<DefinitionId>)>,
+    adt_inline_embeds_opaque: Vec<DefinitionId>,
 }
 
 impl CompactBoxScanAcc {
-    fn from_box_acc(acc: &BoxScanAcc) -> Self {
-        let dyn_unsized_zsts = match &acc.dyn_unsized_zsts {
+    fn from_tracked_zsts(zsts: &TrackedSet<ZstKey>) -> CompactTrackedZsts {
+        match zsts {
             TrackedSet::All => CompactTrackedZsts::All,
             TrackedSet::Exact(s) => CompactTrackedZsts::Specific(s.iter().copied().collect()),
-        };
+        }
+    }
+
+    fn to_tracked_zsts(zsts: &CompactTrackedZsts) -> TrackedSet<ZstKey> {
+        match zsts {
+            CompactTrackedZsts::All => TrackedSet::All,
+            CompactTrackedZsts::Specific(v) => TrackedSet::Exact(v.iter().copied().collect()),
+        }
+    }
+
+    fn from_box_acc(acc: &BoxScanAcc) -> Self {
         Self {
             boxed: CompactBoxedSet::from_boxed_set(&acc.boxed),
             copy_one_boxed: CompactBoxedSet::from_boxed_set(&acc.copy_one_boxed),
             tail_adts: CompactBoxedSet::from_boxed_set(&acc.tail_adts),
             dyn_unsized: CompactBoxedSet::from_boxed_set(&acc.dyn_unsized),
-            dyn_unsized_zsts,
-            any_dyn_unref: acc.any_dyn_unref,
+            dyn_unsized_zsts: Self::from_tracked_zsts(&acc.dyn_unsized_zsts),
+            dyn_unsized_by_principal: acc
+                .dyn_unsized_by_principal
+                .iter()
+                .map(|(&p, v)| (p, CompactBoxedSet::from_boxed_set(v)))
+                .collect(),
+            dyn_unsized_zsts_by_principal: acc
+                .dyn_unsized_zsts_by_principal
+                .iter()
+                .map(|(&p, z)| (p, Self::from_tracked_zsts(z)))
+                .collect(),
+            dyn_unref_principals: acc.dyn_unref_principals.iter().copied().collect(),
+            dyn_upcast_edges: acc.dyn_upcast_edges.iter().copied().collect(),
+            any_opaque_dyn_unref: acc.any_opaque_dyn_unref,
+            has_identity_only_raw_ptrs: acc.has_identity_only_raw_ptrs,
+            identity_map_key_ptrs: CompactBoxedSet::from_boxed_set(&acc.identity_map_key_ptrs),
             zst_erased_refs: acc
                 .zst_erased_refs
                 .iter()
@@ -361,21 +476,38 @@ impl CompactBoxScanAcc {
             ref_to_raw_slot_ptrs: acc.ref_to_raw_slot_ptrs.iter().copied().collect(),
             needs_weakmap_box: acc.needs_weakmap_box.iter().copied().collect(),
             raw_field_projected: CompactBoxedSet::from_boxed_set(&acc.raw_field_projected),
+            adt_inline_embeds_known: acc
+                .adt_inline_embeds
+                .known
+                .iter()
+                .map(|(&d, s)| (d, s.iter().copied().collect()))
+                .collect(),
+            adt_inline_embeds_opaque: acc.adt_inline_embeds.opaque.iter().copied().collect(),
         }
     }
 
     fn to_box_acc(&self) -> BoxScanAcc {
-        let dyn_unsized_zsts = match &self.dyn_unsized_zsts {
-            CompactTrackedZsts::All => TrackedSet::All,
-            CompactTrackedZsts::Specific(v) => TrackedSet::Exact(v.iter().copied().collect()),
-        };
         BoxScanAcc {
             boxed: self.boxed.to_boxed_set(),
             copy_one_boxed: self.copy_one_boxed.to_boxed_set(),
             tail_adts: self.tail_adts.to_boxed_set(),
             dyn_unsized: self.dyn_unsized.to_boxed_set(),
-            dyn_unsized_zsts,
-            any_dyn_unref: self.any_dyn_unref,
+            dyn_unsized_zsts: Self::to_tracked_zsts(&self.dyn_unsized_zsts),
+            dyn_unsized_by_principal: self
+                .dyn_unsized_by_principal
+                .iter()
+                .map(|(p, v)| (*p, v.to_boxed_set()))
+                .collect(),
+            dyn_unsized_zsts_by_principal: self
+                .dyn_unsized_zsts_by_principal
+                .iter()
+                .map(|(p, z)| (*p, Self::to_tracked_zsts(z)))
+                .collect(),
+            dyn_unref_principals: self.dyn_unref_principals.iter().copied().collect(),
+            dyn_upcast_edges: self.dyn_upcast_edges.iter().copied().collect(),
+            any_opaque_dyn_unref: self.any_opaque_dyn_unref,
+            has_identity_only_raw_ptrs: self.has_identity_only_raw_ptrs,
+            identity_map_key_ptrs: self.identity_map_key_ptrs.to_boxed_set(),
             zst_erased_refs: self
                 .zst_erased_refs
                 .iter()
@@ -400,6 +532,14 @@ impl CompactBoxScanAcc {
             ref_to_raw_slot_ptrs: self.ref_to_raw_slot_ptrs.iter().copied().collect(),
             needs_weakmap_box: self.needs_weakmap_box.iter().copied().collect(),
             raw_field_projected: self.raw_field_projected.to_boxed_set(),
+            adt_inline_embeds: super::boxes::AdtInlineEmbeds {
+                known: self
+                    .adt_inline_embeds_known
+                    .iter()
+                    .map(|(d, s)| (*d, s.iter().copied().collect()))
+                    .collect(),
+                opaque: self.adt_inline_embeds_opaque.iter().copied().collect(),
+            },
         }
     }
 }
@@ -593,6 +733,101 @@ impl ItemHeapFact {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum PartRcHookTarget {
+    Handle(TypeId),
+    Pointee {
+        pointee_ty: TypeId,
+        peeled_pointee_ty: TypeId,
+        elig_non_fat: bool,
+        elig_fat: bool,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PartRcHookItem {
+    target: PartRcHookTarget,
+    drop_tys: Vec<TypeId>,
+    is_dyn_pointee: bool,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct PartRcCallEdge {
+    callee: u32,
+    target: PartRcHookTarget,
+    drop_tys: Vec<TypeId>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four independent TrackedSet::All / saturation booleans mirroring NativeRcAuditAcc"
+)]
+struct PartNativeRcAudit {
+    all: bool,
+    handles: Vec<TypeId>,
+    inners: Vec<TypeId>,
+    equiv_edges: Vec<(TypeId, TypeId)>,
+    from_vec_deps: Vec<(Option<TypeId>, TypeId)>,
+    from_string_deps: Vec<TypeId>,
+    raw_map_all: bool,
+    raw_map_handles: Vec<TypeId>,
+    raw_map_pointees: Vec<TypeId>,
+    raw_ptr_cast_edges: Vec<(TypeId, TypeId)>,
+    raw_int_to_ptr_pointees: Vec<TypeId>,
+    count_obs_all: bool,
+    count_obs_handles: Vec<TypeId>,
+    count_obs_pointees: Vec<TypeId>,
+    intrusive_disq_all: bool,
+    intrusive_disq_handles: Vec<TypeId>,
+    intrusive_disq_pointees: Vec<TypeId>,
+    intrusive_raw_ptr_pointees: Vec<TypeId>,
+    whole_struct_mutated_pointees: Vec<TypeId>,
+    non_zst_raw_ptr_cast_pointees: Vec<TypeId>,
+}
+
+impl PartNativeRcAudit {
+    fn from_acc(acc: NativeRcAuditAcc) -> Option<Self> {
+        if acc.is_empty() {
+            return None;
+        }
+        let (all, handles) = match acc.disqualified_handles {
+            TrackedSet::All => (true, Vec::new()),
+            TrackedSet::Exact(s) => (false, s.into_iter().collect()),
+        };
+        let (raw_map_all, raw_map_handles) = match acc.raw_map_handles {
+            TrackedSet::All => (true, Vec::new()),
+            TrackedSet::Exact(s) => (false, s.into_iter().collect()),
+        };
+        let (count_obs_all, count_obs_handles) = match acc.count_observed_handles {
+            TrackedSet::All => (true, Vec::new()),
+            TrackedSet::Exact(s) => (false, s.into_iter().collect()),
+        };
+        Some(Self {
+            all,
+            handles,
+            inners: acc.disqualified_inners.into_iter().collect(),
+            equiv_edges: acc.equiv_edges.into_iter().collect(),
+            from_vec_deps: acc.from_vec_deps.into_iter().collect(),
+            from_string_deps: acc.from_string_deps.into_iter().collect(),
+            raw_map_all,
+            raw_map_handles,
+            raw_map_pointees: acc.raw_map_pointees.into_iter().collect(),
+            raw_ptr_cast_edges: acc.raw_ptr_cast_edges.into_iter().collect(),
+            raw_int_to_ptr_pointees: acc.raw_int_to_ptr_pointees.into_iter().collect(),
+            count_obs_all,
+            count_obs_handles,
+            count_obs_pointees: acc.count_observed_pointees.into_iter().collect(),
+            intrusive_disq_all: acc.intrusive_disq_all,
+            intrusive_disq_handles: acc.intrusive_disq_handles.into_iter().collect(),
+            intrusive_disq_pointees: acc.intrusive_disq_pointees.into_iter().collect(),
+            intrusive_raw_ptr_pointees: acc.intrusive_raw_ptr_pointees.into_iter().collect(),
+            whole_struct_mutated_pointees: acc.whole_struct_mutated_pointees.into_iter().collect(),
+            non_zst_raw_ptr_cast_pointees: acc.non_zst_raw_ptr_cast_pointees.into_iter().collect(),
+        })
+    }
+}
+
 /// Compact, deterministic, postcard-serializable per-partition facts for whole-program
 /// [`ByteViewPlan`] and [`HeapAnalysis`] solving.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -639,6 +874,34 @@ pub struct PartitionHeapFacts {
     unboxed_box_disqualified: BTreeMap<u32, Vec<TypeId>>,
     /// Per-item `Vec<T, Global>` types disqualified from bare JS `Array` erasure.
     bare_arr_disqualified: BTreeMap<u32, Vec<TypeId>>,
+    /// `BodySemantic::DropGlue { ty }` items in this partition (`(ty_or_peeled, str_idx)`) so
+    /// skipping active `NativeRcDrop` / `NativeRcDecStrong` hooks forwards pointee drop glues.
+    drop_glues: Vec<(TypeId, u32)>,
+    /// Deduplicated per-`TypeTable` global `Rc`/`Arc`/`Weak` family catalogs in this partition.
+    rc_tables: Vec<Vec<RcFamilyEntry>>,
+    /// Maps `local_item_idx` -> index into `self.rc_tables` for items whose `TypeTable` contains
+    /// at least one global `Rc`/`Arc`/`Weak` handle.
+    item_rc_table: BTreeMap<u32, u32>,
+    /// Per-item `NativeRc*`/`NativeWeak*` hook classification and forwarded drop-glue types.
+    item_rc_hooks: BTreeMap<u32, PartRcHookItem>,
+    /// Per-item JIR call edges invoking `NativeRc*`/`NativeWeak*` hooks.
+    item_rc_call_edges: BTreeMap<u32, Vec<PartRcCallEdge>>,
+    /// Per-item `NativeRc` layout-escape disqualifications, coercion equivalence edges, and
+    /// deferred `NativeRcFromVec` / `NativeRcFromString` dependencies.
+    native_rc_audit: BTreeMap<u32, PartNativeRcAudit>,
+    /// Trait-object principal `DefinitionId`s referenced anywhere in this partition's `TypeTable`s
+    /// (for narrow Stage 2 cache hashing of `HeapPlanExt::noop_drop_dyn_principals`).
+    pub referenced_dyn_principals: Vec<DefinitionId>,
+    /// Monomorphized `TypeKind::Dynamic` `TypeId`s referenced anywhere in this partition's
+    /// `TypeTable`s (for narrow Stage 2 cache hashing of `HeapPlanExt::noop_drop_dyn_tys`).
+    pub referenced_dyn_tys: Vec<TypeId>,
+    /// Per-item closed-world `dyn Trait` drop-freeness hazard facts for JIR functions and statics.
+    dyn_drop_funcs: BTreeMap<u32, DynDropFuncFacts>,
+    /// Per-item closed-world `dyn Trait` vtable drop dependencies and supertrait vtable names
+    /// (indexed into `self.str_pool`).
+    dyn_drop_vtables: BTreeMap<u32, DynDropVtableFact<u32>>,
+    /// Per-item identity-free array parameter summaries keyed by item index in `self.items`.
+    id_free_array_params: BTreeMap<u32, Vec<PartFieldRefParamSummary>>,
 }
 
 /// Result of whole-program [`ByteViewPlan`] and [`HeapAnalysis`] solving from merged

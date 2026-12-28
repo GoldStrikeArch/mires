@@ -253,15 +253,15 @@ const _bstr_utf8_to_latin1 =
     ? (s) => Buffer.from(s, "utf8").toString("latin1")
     : null;
 
-// _bstr_is_ascii(s): fast non-RegExp ASCII predicate. Short strings (`< 16`
-// code units) and `Buffer`-free environments use a 4x-unrolled `charCodeAt`
-// bitwise-OR loop that V8 TurboFan inlines directly into callers without
-// RegExp or Node C++ FFI stub overhead; medium/longer strings (`>= 16`) use
+// _bstr_is_ascii(s): fast non-RegExp ASCII predicate. Short/medium strings
+// (`< 128` code units) and `Buffer`-free environments use a 4x-unrolled
+// `charCodeAt` bitwise-OR loop that V8 TurboFan inlines directly into callers
+// without RegExp or Node C++ FFI stub overhead; longer strings (`>= 128`) use
 // `Buffer.byteLength(s) === s.length` when `Buffer` is available (exact for all
 // UTF-16 including lone surrogates).
 globalThis.__rt._bstr_is_ascii = (s) => {
   const n = s.length;
-  if (n >= 16 && _bstr_is_ascii_buf !== null) return _bstr_is_ascii_buf(s);
+  if (n >= 128 && _bstr_is_ascii_buf !== null) return _bstr_is_ascii_buf(s);
   let i = 0;
   for (; i + 3 < n; i += 4) {
     if (
@@ -289,14 +289,14 @@ const _bstr_is_ascii_buf =
 //   with zero allocation.
 // - Short ASCII strings containing convertible letters finish the ASCII check and
 //   delegate to native `s.toLowerCase()` / `s.toUpperCase()`.
-// - Medium/long strings (`>= 16`) use `Buffer.byteLength` SIMD ASCII check when
+// - Long strings (`>= 128`) use `Buffer.byteLength` SIMD ASCII check when
 //   available (faster than a JS `charCodeAt` loop + `toLowerCase()`).
 // - Any non-ASCII byte (`> 127`) bails out immediately to `bstr_out` -> Unicode
 //   case fold -> `bstr_in`.
 globalThis.__rt.bstr_to_lowercase = (s) => {
   const n = s.length;
   if (n === 0) return "";
-  if (n >= 16 && _bstr_is_ascii_buf !== null) {
+  if (n >= 128 && _bstr_is_ascii_buf !== null) {
     return _bstr_is_ascii_buf(s)
       ? s.toLowerCase()
       : globalThis.__rt.bstr_in(globalThis.__rt.bstr_out(s).toLowerCase());
@@ -355,7 +355,7 @@ globalThis.__rt.bstr_to_lowercase = (s) => {
 globalThis.__rt.bstr_to_uppercase = (s) => {
   const n = s.length;
   if (n === 0) return "";
-  if (n >= 16 && _bstr_is_ascii_buf !== null) {
+  if (n >= 128 && _bstr_is_ascii_buf !== null) {
     return _bstr_is_ascii_buf(s)
       ? s.toUpperCase()
       : globalThis.__rt.bstr_in(globalThis.__rt.bstr_out(s).toUpperCase());
@@ -414,7 +414,7 @@ globalThis.__rt.bstr_to_uppercase = (s) => {
 globalThis.__rt._bstr_is_ascii_range = (s, off, len) => {
   if (len === 0) return true;
   if (off === 0 && len === s.length) return globalThis.__rt._bstr_is_ascii(s);
-  if (len > 32 && _bstr_is_ascii_buf !== null) {
+  if (len >= 128 && _bstr_is_ascii_buf !== null) {
     return _bstr_is_ascii_buf(s.slice(off, off + len));
   }
   let i = off;
@@ -530,14 +530,20 @@ globalThis.__rt.bytes_is_ascii = (s) => {
 // always well-formed UTF-8 (Rust's invariant), so ASCII text comes back as is;
 // non-ASCII strings <= 48 bytes decode in pure JS (zero Uint8Array /
 // TextDecoder C++ call), 49..=1024 reuse a shared scratch Uint8Array, and larger
-// strings allocate a fresh Uint8Array.
+// strings allocate a fresh Uint8Array. Small/medium strings (1..=256 bytes) hit
+// a 256-slot direct-mapped cache without retaining large buffers.
 globalThis.__rt.bstr_out = (s) => {
-  if (s === _bout_k0) return _bout_v0;
   const n = s.length;
+  if (n === 0) return "";
+  let h = 0;
+  if (n <= 256) {
+    h = (n ^ (s.charCodeAt(0) * 31) ^ (s.charCodeAt(n >> 1) * 17) ^ (s.charCodeAt(n - 1) * 7)) & 255;
+    if (_bout_k[h] === s) return _bout_v[h];
+  }
   if (globalThis.__rt._bstr_is_ascii(s)) {
     if (n <= 256) {
-      _bout_k0 = s;
-      _bout_v0 = s;
+      _bout_k[h] = s;
+      _bout_v[h] = s;
     }
     return s;
   }
@@ -581,8 +587,8 @@ globalThis.__rt.bstr_out = (s) => {
     out = globalThis.__rt._decoder.decode(bytes);
   }
   if (n <= 256) {
-    _bout_k0 = s;
-    _bout_v0 = out;
+    _bout_k[h] = s;
+    _bout_v[h] = out;
   }
   return out;
 };
@@ -591,8 +597,8 @@ const _bstr_latin1_to_utf8 =
     ? (s) => Buffer.from(s, "latin1").toString("utf8")
     : null;
 let _bstr_out_buf;
-let _bout_k0 = "";
-let _bout_v0 = "";
+const _bout_k = new Array(256).fill("");
+const _bout_v = new Array(256).fill("");
 
 // bstr_char(point): the byte string of one Rust `char`, its UTF-8 bytes.
 globalThis.__rt.bstr_char = (c) => {
@@ -2326,6 +2332,7 @@ globalThis.__rt.bstr_pop_non_ascii = (s) => {
 };
 
 globalThis.__rt.hstr_is_well_formed = (s) => {
+  if (_hstr_has_iwf) return s.isWellFormed();
   const n = s.length;
   for (let i = 0; i < n; i++) {
     const u = s.charCodeAt(i);
@@ -2342,8 +2349,10 @@ globalThis.__rt.hstr_is_well_formed = (s) => {
   }
   return true;
 };
+const _hstr_has_iwf = typeof "".isWellFormed === "function";
 
 globalThis.__rt.hstr_to_well_formed = (s) => {
+  if (_hstr_has_twf_u) return s.toWellFormed();
   const n = s.length;
   let out = "";
   let last = 0;
@@ -2363,6 +2372,7 @@ globalThis.__rt.hstr_to_well_formed = (s) => {
   }
   return last === 0 ? s : out + s.slice(last);
 };
+const _hstr_has_twf_u = typeof "".toWellFormed === "function";
 
 globalThis.__rt.ustr_reverse = (s, start, end) => {
   if (end - start <= 1) return s;

@@ -621,10 +621,24 @@ pub enum LocalVecRoot {
 pub enum ArenaIndexSource {
     Field(u32),
     VecField(u32),
-    Param { idx_param: usize },
-    CallReturn { callee: ItemId },
-    ReturnVecElem { callee: ItemId },
-    BlockParam { param: ValueId },
+    Param {
+        idx_param: usize,
+    },
+    CallReturn {
+        callee: ItemId,
+    },
+    ReturnVecElem {
+        callee: ItemId,
+    },
+    BlockParam {
+        param: ValueId,
+    },
+    /// Whole-program closed-world non-empty slice / `Box<[T]>` / `Rc<[T]>` / `Vec<T>` ADT field
+    /// `(elem_def, variant, field)` proving `index == 0 < field.len()`.
+    NonEmptySliceField {
+        variant: u32,
+        field: u32,
+    },
 }
 
 /// Three-state policy for strict zero-witness-failure enforcement.

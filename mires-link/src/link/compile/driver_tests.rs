@@ -1925,9 +1925,9 @@ mod phase_state_tests {
             name: None,
             kind: TypeKind::Array {
                 element: U32,
-                length: 4,
+                length: 8,
             },
-            layout: LayoutFacts::sized(16, std::num::NonZeroU64::MIN),
+            layout: LayoutFacts::sized(32, std::num::NonZeroU64::MIN),
             js: JsFacts {
                 is_indirect: true,
                 needs_clone: true,
@@ -2004,28 +2004,18 @@ mod phase_state_tests {
             },
         };
 
-        // 1. `STATIC_ARR$h4: [u32; 4] = [100, 200, 300, 400]` (lowered in pre-wave).
+        // 1. `STATIC_ARR$h4: [u32; 8] = [100, ..., 800]` (lowered in pre-wave).
         let static_body = Body::Static(StaticBody {
             item: static_id,
             ty: ARR4_U32,
-            init: ConstTree::Aggregate(vec![
-                ConstTree::Scalar {
-                    bits: 100,
-                    width: IntWidth::W32,
-                },
-                ConstTree::Scalar {
-                    bits: 200,
-                    width: IntWidth::W32,
-                },
-                ConstTree::Scalar {
-                    bits: 300,
-                    width: IntWidth::W32,
-                },
-                ConstTree::Scalar {
-                    bits: 400,
-                    width: IntWidth::W32,
-                },
-            ]),
+            init: ConstTree::Aggregate(
+                (1u128..=8)
+                    .map(|i| ConstTree::Scalar {
+                        bits: i * 100,
+                        width: IntWidth::W32,
+                    })
+                    .collect(),
+            ),
             mutable: false,
         });
 
@@ -2137,28 +2127,18 @@ mod phase_state_tests {
             },
         });
 
-        // 3. `hoist_a$h2` & `hoist_b$h3`: loop indexing shared constant array `[10, 20, 30, 40]`
-        //    plus reading `STATIC_ARR$h4[0]`, triggering `hoist_consts::run_sparse`.
+        // 3. `hoist_a$h2` & `hoist_b$h3`: loop indexing shared constant array `[10..80]` (length 8 >
+        //    `array_sroa`'s 4-element cutoff) plus reading `STATIC_ARR$h4[0]`, triggering `hoist_consts::run_sparse`.
         let shared_arr_const = || Operand {
             ty: ARR4_U32,
-            kind: OperandKind::Constant(Constant::Memory(ConstTree::Aggregate(vec![
-                ConstTree::Scalar {
-                    bits: 10,
-                    width: IntWidth::W32,
-                },
-                ConstTree::Scalar {
-                    bits: 20,
-                    width: IntWidth::W32,
-                },
-                ConstTree::Scalar {
-                    bits: 30,
-                    width: IntWidth::W32,
-                },
-                ConstTree::Scalar {
-                    bits: 40,
-                    width: IntWidth::W32,
-                },
-            ]))),
+            kind: OperandKind::Constant(Constant::Memory(ConstTree::Aggregate(
+                (1u128..=8)
+                    .map(|i| ConstTree::Scalar {
+                        bits: i * 10,
+                        width: IntWidth::W32,
+                    })
+                    .collect(),
+            ))),
         };
         let static_ref_op = || Operand {
             ty: REF_ARR4_U32,
@@ -2234,7 +2214,7 @@ mod phase_state_tests {
                                             Projection::Deref,
                                             Projection::ConstantIndex {
                                                 offset: 0,
-                                                min_length: 4,
+                                                min_length: 8,
                                                 from_end: false,
                                             },
                                         ],
@@ -2271,7 +2251,7 @@ mod phase_state_tests {
                                 Rvalue::Binary {
                                     op: BinaryOp::BitAnd,
                                     left: copy(3, USIZE),
-                                    right: usize_c(3),
+                                    right: usize_c(7),
                                 },
                             ),
                             assign(

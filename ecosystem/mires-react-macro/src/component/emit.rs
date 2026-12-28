@@ -802,7 +802,7 @@ fn emit_props_marker_impl(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
         #(#cfg_attrs)*
         impl #fn_ident {
             #[doc(hidden)]
-            #[inline]
+            #[inline(always)]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
             pub fn __mires_props_builder #decl_gen() -> #init_builder_ty #where_clause {
                 #builder_ident {

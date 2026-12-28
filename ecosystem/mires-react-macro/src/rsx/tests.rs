@@ -548,12 +548,59 @@ fn style_spread_and_inline_if_for_expand_cleanly() {
         "{spread_html}"
     );
     assert!(
-        spread_html.contains(r#"prop_set (& __mires_props , "className""#),
-        "{spread_html}"
+        spread_html
+            .contains(r#"obj1 ("className" , :: mires_react :: __private :: prop_val ("base"))"#),
+        "leading static-key attr before spread must lower into obj1 literal:\n{spread_html}"
     );
     assert!(
         spread_html.contains(r#"prop_set (& __mires_props , "disabled""#),
         "{spread_html}"
+    );
+
+    let multi_lead_spread =
+        expand_ok(r#"<div id={id} class="card" role="option" {...extra} data-active="true" />"#);
+    assert!(
+        multi_lead_spread.contains(r#"obj3 ("id" ,"#)
+            && multi_lead_spread.contains(r#""className""#)
+            && multi_lead_spread.contains(r#""role""#),
+        "multiple unique leading static attrs before spread must batch into obj3:\n{multi_lead_spread}"
+    );
+    let obj3_pos = multi_lead_spread.find("obj3 (").unwrap();
+    let assign_pos = multi_lead_spread.find("props_assign (").unwrap();
+    let active_pos = multi_lead_spread.find(r#""data-active""#).unwrap();
+    assert!(
+        obj3_pos < assign_pos && assign_pos < active_pos,
+        "spread precedence order must be preserved (leading obj3 < spread < trailing attr):\n{multi_lead_spread}"
+    );
+
+    let dup_before_spread = expand_ok(r#"<div id="a" id="b" {...extra} />"#);
+    assert!(
+        dup_before_spread.contains(r#"obj1 ("id" ,"#)
+            && dup_before_spread.contains(r#"prop_set (& __mires_props , "id""#),
+        "duplicate key before spread must stop batching and apply override via prop_set:\n{dup_before_spread}"
+    );
+
+    let single_spread = expand_ok(r#"<div {...rest} />"#);
+    assert!(
+        single_spread.contains("single_spread_probe (& __mires_spread_in)")
+            && single_spread.contains(". into_single_spread (__mires_spread_in)")
+            && !single_spread.contains("props_assign (")
+            && !single_spread.contains("obj0 ()"),
+        "sole spread HTML element must avoid obj0() + props_assign:\n{single_spread}"
+    );
+
+    let single_spread_with_child = expand_ok(r#"<div {...rest}>"hi"</div>"#);
+    assert!(
+        single_spread_with_child.contains("props_assign (& __mires_props , rest)")
+            && !single_spread_with_child.contains("single_spread_probe"),
+        "spread element with children must still clone via props_assign:\n{single_spread_with_child}"
+    );
+
+    let spread_with_extra_attr = expand_ok(r#"<div {...rest} id="x" />"#);
+    assert!(
+        spread_with_extra_attr.contains("props_assign (& __mires_props , rest)")
+            && !spread_with_extra_attr.contains("single_spread_probe"),
+        "spread element with extra attributes must still clone via props_assign:\n{spread_with_extra_attr}"
     );
 
     let spread_comp = expand_ok(r#"<MuiButton variant="contained" {...extra}>"Go"</MuiButton>"#);
@@ -1085,11 +1132,12 @@ fn rsx_spread_uses_standard_jsx_last_one_wins_event_order() {
         "{spread_then_event}"
     );
 
-    // Order B: `on_click={btn_handler} {...rest}` assigns `onClick` first, then spread overwrites it.
+    // Order B: `on_click={btn_handler} {...rest}` batches `onClick` into `obj1` first, then spread
+    // overwrites it.
     let event_then_spread = expand_ok(r#"<button on_click={btn_handler} {...rest}>"Go"</button>"#);
     let set_pos = event_then_spread
-        .find(r#"prop_set (& __mires_props , "onClick""#)
-        .expect("event emits prop_set");
+        .find(r#"obj1 ("onClick""#)
+        .expect("leading event batches into obj1");
     let assign_pos = event_then_spread
         .find("props_assign (& __mires_props , rest)")
         .expect("spread emits props_assign");

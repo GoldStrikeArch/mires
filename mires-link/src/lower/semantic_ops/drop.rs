@@ -30,7 +30,7 @@ pub(super) fn element_drop_is_trivially_nonthrowing(
 /// Like [`element_drop_is_trivially_nonthrowing`], additionally treating `Rc`/`Arc` types in
 /// `committed_rcfree` (never `RefCell`/`Mutex`/`RwLock` or arbitrary `#[repr(transparent)]`
 /// user newtypes with their own `impl Drop`) as trivially nonthrowing no-op drops.
-pub(super) fn element_drop_is_trivially_nonthrowing_with_rcfree(
+pub(crate) fn element_drop_is_trivially_nonthrowing_with_rcfree(
     table: &TypeTable,
     interns: &Interns,
     raw_ty: TypeId,

@@ -284,6 +284,20 @@ impl PassGroupMask {
     }
 }
 
+/// Policy controlling link-time identical-body function merging (`link_dedup`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinkDedupMode {
+    /// Disabled (`js-opt=off` or `OptimizerPass::LinkDedup` omitted from `optimizer_passes`).
+    Off,
+    /// Shape-safe deduplication (`Profile::ReleaseSpeed`): merges identical bodies only when
+    /// they share exact Rust parameter/return shapes, are cold (diverging, non-loop drop glue,
+    /// or cold-only callers), or contain no parameter/allocation/IC-sensitive operations,
+    /// keeping hot distinct-HiddenClass property/element accesses monomorphic for V8 ICs.
+    ShapeSafe,
+    /// Full body-text deduplication (`Profile::ReleaseSize` and unprofiled `js-opt=on`).
+    Full,
+}
+
 /// Unified typed pass configuration for one link, combining [`Opts`] flags with process-level
 /// `MIRES_JIR_PASSES` and `MIRES_DISABLE_PASSES` masks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -459,11 +473,25 @@ impl PassConfig {
         self.applies_opt(OptimizerPass::NativeRepresentations)
     }
 
+    /// Policy for link-time duplicate function merging (`link_dedup`).
+    #[inline]
+    #[must_use]
+    pub const fn link_dedup_mode(self) -> LinkDedupMode {
+        if !self.applies_opt(OptimizerPass::LinkDedup) {
+            LinkDedupMode::Off
+        } else if self.release_speed {
+            LinkDedupMode::ShapeSafe
+        } else {
+            LinkDedupMode::Full
+        }
+    }
+
     /// Whether link-time duplicate function merging (`link_dedup`) is enabled.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub const fn link_dedup(self) -> bool {
-        self.applies_opt(OptimizerPass::LinkDedup)
+        !matches!(self.link_dedup_mode(), LinkDedupMode::Off)
     }
 
     /// Whether flat direct-call ABI planning (`plan::abi_flat`) is enabled.
@@ -565,7 +593,33 @@ mod tests {
         assert!(cfg.soa_vec());
         assert!(cfg.pod_flat());
         assert!(cfg.sroa_ast());
-        assert!(!cfg.link_dedup());
+        assert!(cfg.link_dedup());
+        assert_eq!(cfg.link_dedup_mode(), LinkDedupMode::ShapeSafe);
+
+        let size = Opts::for_profile(Profile::ReleaseSize);
+        let size_cfg = PassConfig::from_parts(&size, JirPassMask::ALL, PassGroupMask::EMPTY);
+        assert!(size_cfg.link_dedup());
+        assert_eq!(size_cfg.link_dedup_mode(), LinkDedupMode::Full);
+
+        let fast = Opts::for_profile(Profile::ReleaseFast);
+        let fast_cfg = PassConfig::from_parts(&fast, JirPassMask::ALL, PassGroupMask::EMPTY);
+        assert!(!fast_cfg.link_dedup());
+        assert_eq!(fast_cfg.link_dedup_mode(), LinkDedupMode::Off);
+
+        let unprofiled = Opts::default().with_optimized();
+        let unprofiled_cfg =
+            PassConfig::from_parts(&unprofiled, JirPassMask::ALL, PassGroupMask::EMPTY);
+        assert_eq!(unprofiled_cfg.link_dedup_mode(), LinkDedupMode::Full);
+
+        let mut no_dedup_raw = speed.to_raw();
+        no_dedup_raw.optimizer_passes = no_dedup_raw
+            .optimizer_passes
+            .without(OptimizerPass::LinkDedup);
+        let no_dedup = no_dedup_raw.validate().unwrap();
+        let no_dedup_cfg =
+            PassConfig::from_parts(&no_dedup, JirPassMask::ALL, PassGroupMask::EMPTY);
+        assert!(!no_dedup_cfg.link_dedup());
+        assert_eq!(no_dedup_cfg.link_dedup_mode(), LinkDedupMode::Off);
 
         let disabled = PassGroupMask::parse("ABI-FLAT, soa_vec loop_opt");
         let jir_no_inline = JirPassMask::parse("constprop,pea,dce,range");

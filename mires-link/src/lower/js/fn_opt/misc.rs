@@ -442,8 +442,10 @@ pub(super) fn collect_borrowed_top_locals<'a>(
 }
 
 /// Zero-clone variant of [`eliminate_dead_local_writes`] for post-SROA bodies where leading
-/// declarations are already in `body`.
+/// declarations are already in `body`. Also unboxes non-escaping leading formal-parameter cells
+/// (`a = [a]` -> `a`) so functions without leading `let x = []` declarations still unbox them.
 pub(super) fn eliminate_dead_local_writes_in_body(params: &[String], body: &mut Vec<Stmt>) {
+    unbox_single_slot_param_cells(body, params);
     loop {
         let (unread, shadowed_ctors, has_droppable) = {
             let mut counts: HashMap<&str, (u32, u32)> = HashMap::with_capacity(params.len() + 8);
@@ -1427,11 +1429,20 @@ const UNBOX_DISQ: u8 = 1 << 2;
 
 /// Single-pass conservative scanner for single-slot array unboxing: tracks borrowed candidate
 /// names in one flat `HashMap<&str, u8>` with zero `String` clones during scanning.
-fn scan_unbox_eligible(stmts: &[Stmt], mut states: HashMap<&str, u8>) -> HashSet<String> {
+fn scan_unbox_eligible(stmts: &[Stmt], states: HashMap<&str, u8>) -> HashSet<String> {
+    scan_unbox_eligible_inner(stmts, states, false)
+}
+
+fn scan_unbox_eligible_inner(
+    stmts: &[Stmt],
+    mut states: HashMap<&str, u8>,
+    reject_arguments: bool,
+) -> HashSet<String> {
     struct UnboxScan<'a> {
         states: HashMap<&'a str, u8>,
         in_closure: bool,
-        has_raw: bool,
+        reject_arguments: bool,
+        aborted: bool,
     }
     impl UnboxScan<'_> {
         #[inline]
@@ -1493,6 +1504,9 @@ fn scan_unbox_eligible(stmts: &[Stmt], mut states: HashMap<&str, u8>) -> HashSet
 
         fn visit_assign_target(&mut self, target: &AssignTarget) {
             if let AssignTarget::Ident(name) = target {
+                if self.reject_arguments && name == "arguments" {
+                    self.aborted = true;
+                }
                 self.mark_disq(name);
                 return;
             }
@@ -1501,7 +1515,7 @@ fn scan_unbox_eligible(stmts: &[Stmt], mut states: HashMap<&str, u8>) -> HashSet
 
         fn visit_expr(&mut self, expr: &Expr) {
             if matches!(expr, Expr::Raw(_)) {
-                self.has_raw = true;
+                self.aborted = true;
                 return;
             }
             if !self.in_closure {
@@ -1526,7 +1540,12 @@ fn scan_unbox_eligible(stmts: &[Stmt], mut states: HashMap<&str, u8>) -> HashSet
                 }
             }
             match expr {
-                Expr::Ident(name) => self.mark_disq(name),
+                Expr::Ident(name) => {
+                    if self.reject_arguments && name == "arguments" {
+                        self.aborted = true;
+                    }
+                    self.mark_disq(name);
+                }
                 Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
                     let consumed_lhs = !self.in_closure
                         && matches!(
@@ -1557,10 +1576,11 @@ fn scan_unbox_eligible(stmts: &[Stmt], mut states: HashMap<&str, u8>) -> HashSet
     let mut scan = UnboxScan {
         states,
         in_closure: false,
-        has_raw: false,
+        reject_arguments,
+        aborted: false,
     };
     scan.visit_stmts(stmts);
-    if scan.has_raw {
+    if scan.aborted {
         return HashSet::new();
     }
     states = scan.states;
@@ -1656,45 +1676,155 @@ pub(super) fn unbox_single_slot_array_locals(
     }
 }
 
-/// Post-SROA counterpart of [`unbox_single_slot_array_locals`] operating on leading `Let`/`Lets`.
-pub(super) fn unbox_single_slot_array_locals_in_body(body: &mut [Stmt], params: &[String]) {
+fn match_param_self_cell_assign(stmt: &Stmt) -> Option<&str> {
+    let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs)) = stmt else {
+        return None;
+    };
+    let Expr::Array(items) = rhs.as_ref() else {
+        return None;
+    };
+    match items.as_slice() {
+        [ArgOrElem::Value(Expr::Ident(rhs_id))] if rhs_id == lhs => Some(lhs.as_str()),
+        _ => None,
+    }
+}
+
+/// Unboxes non-escaping leading formal-parameter single-slot array cells (`param = [param];`)
+/// into plain scalar parameter uses (`param[0]` -> `param`) when `param` is a unique formal
+/// parameter with no prior reads/writes, never reassigned, never captured in a closure, never
+/// called as a method receiver (`param[0]()`), and never used as a bare identifier.
+fn unbox_single_slot_param_cells(body: &mut Vec<Stmt>, params: &[String]) {
+    if params.is_empty() || body.is_empty() {
+        return;
+    }
     let decl_end = body
         .iter()
         .take_while(|s| matches!(s, Stmt::Let(..) | Stmt::Lets(_) | Stmt::Const(..)))
         .count();
-    if decl_end == 0 {
-        return;
-    }
-    let has_any = body[..decl_end].iter().any(|stmt| match stmt {
-        Stmt::Let(_, Some(expr)) => is_single_slot_array_init(expr),
-        Stmt::Lets(ds) => ds
-            .iter()
-            .any(|(_, init)| init.as_ref().is_some_and(is_single_slot_array_init)),
-        _ => false,
-    });
-    if !has_any {
-        return;
-    }
-    let unbox = {
-        let mut decl_counts: HashMap<&str, usize> = HashMap::new();
-        let mut states: HashMap<&str, u8> = HashMap::new();
+
+    let (prefix_end, param_assigns, unbox) = {
+        let mut prefix_end = decl_end;
+        let mut seen_prefix: HashSet<&str> = HashSet::new();
+        let mut param_assigns: Vec<(usize, String)> = Vec::new();
+        while prefix_end < body.len() {
+            let stmt = &body[prefix_end];
+            if matches!(stmt, Stmt::Loc(_) | Stmt::Comment(_)) {
+                prefix_end += 1;
+                continue;
+            }
+            let Some(p) = match_param_self_cell_assign(stmt) else {
+                break;
+            };
+            if !seen_prefix.insert(p) {
+                break;
+            }
+            param_assigns.push((prefix_end, p.to_owned()));
+            prefix_end += 1;
+        }
+        if param_assigns.is_empty() {
+            return;
+        }
+
+        let mut param_counts: HashMap<&str, usize> = HashMap::with_capacity(params.len());
+        for p in params {
+            *param_counts.entry(p.as_str()).or_default() += 1;
+        }
+        let mut declared: HashSet<&str> = HashSet::new();
         for stmt in &body[..decl_end] {
             match stmt {
-                Stmt::Let(n, init) => {
-                    *decl_counts.entry(n.as_str()).or_default() += 1;
-                    if let Some(expr) = init {
-                        if is_single_slot_array_init(expr) {
-                            let flags = if matches!(expr, Expr::Array(xs) if xs.is_empty()) {
-                                UNBOX_EMPTY
-                            } else {
-                                0
-                            };
-                            states.insert(n.as_str(), flags);
+                Stmt::Let(n, _) | Stmt::Const(n, _) => {
+                    declared.insert(n.as_str());
+                }
+                Stmt::Lets(ds) => {
+                    for (n, _) in ds {
+                        declared.insert(n.as_str());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut states: HashMap<&str, u8> = HashMap::new();
+        for (_, p) in &param_assigns {
+            if p != "arguments"
+                && p != "this"
+                && param_counts.get(p.as_str()).copied() == Some(1)
+                && !declared.contains(p.as_str())
+            {
+                states.insert(p.as_str(), UNBOX_EMPTY);
+            }
+        }
+        if states.is_empty() {
+            return;
+        }
+
+        let mut decl_has_arguments = false;
+        for stmt in &body[..decl_end] {
+            match stmt {
+                Stmt::Let(_, Some(expr)) | Stmt::Const(_, expr) => {
+                    visit_expr_idents(expr, &mut |id| {
+                        if id == "arguments" {
+                            decl_has_arguments = true;
+                        }
+                        states.remove(id);
+                    });
+                }
+                Stmt::Lets(ds) => {
+                    for (_, init) in ds {
+                        if let Some(expr) = init {
+                            visit_expr_idents(expr, &mut |id| {
+                                if id == "arguments" {
+                                    decl_has_arguments = true;
+                                }
+                                states.remove(id);
+                            });
                         }
                     }
                 }
-                Stmt::Lets(ds) => {
-                    for (n, init) in ds {
+                _ => {}
+            }
+            if decl_has_arguments || states.is_empty() {
+                return;
+            }
+        }
+
+        let unbox = scan_unbox_eligible_inner(&body[prefix_end..], states, true);
+        (prefix_end, param_assigns, unbox)
+    };
+    if unbox.is_empty() {
+        return;
+    }
+
+    rewrite_unboxed_single_slot_cells(&mut body[prefix_end..], &unbox);
+    for (idx, p) in param_assigns.into_iter().rev() {
+        if unbox.contains(&p) {
+            body.remove(idx);
+        }
+    }
+}
+
+/// Post-SROA counterpart of [`unbox_single_slot_array_locals`] operating on leading `Let`/`Lets`
+/// and leading formal-parameter single-slot cells (`param = [param]`).
+pub(super) fn unbox_single_slot_array_locals_in_body(body: &mut Vec<Stmt>, params: &[String]) {
+    let decl_end = body
+        .iter()
+        .take_while(|s| matches!(s, Stmt::Let(..) | Stmt::Lets(_) | Stmt::Const(..)))
+        .count();
+    let has_any = decl_end > 0
+        && body[..decl_end].iter().any(|stmt| match stmt {
+            Stmt::Let(_, Some(expr)) => is_single_slot_array_init(expr),
+            Stmt::Lets(ds) => ds
+                .iter()
+                .any(|(_, init)| init.as_ref().is_some_and(is_single_slot_array_init)),
+            _ => false,
+        });
+    if has_any {
+        let unbox = {
+            let mut decl_counts: HashMap<&str, usize> = HashMap::new();
+            let mut states: HashMap<&str, u8> = HashMap::new();
+            for stmt in &body[..decl_end] {
+                match stmt {
+                    Stmt::Let(n, init) => {
                         *decl_counts.entry(n.as_str()).or_default() += 1;
                         if let Some(expr) = init {
                             if is_single_slot_array_init(expr) {
@@ -1707,60 +1837,79 @@ pub(super) fn unbox_single_slot_array_locals_in_body(body: &mut [Stmt], params: 
                             }
                         }
                     }
+                    Stmt::Lets(ds) => {
+                        for (n, init) in ds {
+                            *decl_counts.entry(n.as_str()).or_default() += 1;
+                            if let Some(expr) = init {
+                                if is_single_slot_array_init(expr) {
+                                    let flags = if matches!(expr, Expr::Array(xs) if xs.is_empty())
+                                    {
+                                        UNBOX_EMPTY
+                                    } else {
+                                        0
+                                    };
+                                    states.insert(n.as_str(), flags);
+                                }
+                            }
+                        }
+                    }
+                    Stmt::Const(n, _) => {
+                        *decl_counts.entry(n.as_str()).or_default() += 1;
+                    }
+                    _ => {}
                 }
-                Stmt::Const(n, _) => {
-                    *decl_counts.entry(n.as_str()).or_default() += 1;
-                }
-                _ => {}
             }
-        }
-        states.retain(|&n, _| {
-            !params.iter().any(|p| p == n) && decl_counts.get(n).copied() == Some(1)
-        });
-        if states.is_empty() {
-            return;
-        }
-        for stmt in &body[..decl_end] {
-            match stmt {
-                Stmt::Let(_, Some(expr)) | Stmt::Const(_, expr) => {
-                    visit_expr_idents(expr, &mut |id| {
-                        states.remove(id);
-                    });
-                }
-                Stmt::Lets(ds) => {
-                    for (_, init) in ds {
-                        if let Some(expr) = init {
+            states.retain(|&n, _| {
+                !params.iter().any(|p| p == n) && decl_counts.get(n).copied() == Some(1)
+            });
+            if !states.is_empty() {
+                for stmt in &body[..decl_end] {
+                    match stmt {
+                        Stmt::Let(_, Some(expr)) | Stmt::Const(_, expr) => {
                             visit_expr_idents(expr, &mut |id| {
                                 states.remove(id);
                             });
                         }
+                        Stmt::Lets(ds) => {
+                            for (_, init) in ds {
+                                if let Some(expr) = init {
+                                    visit_expr_idents(expr, &mut |id| {
+                                        states.remove(id);
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if states.is_empty() {
+                        break;
                     }
                 }
-                _ => {}
             }
             if states.is_empty() {
-                return;
+                HashSet::new()
+            } else {
+                scan_unbox_eligible(&body[decl_end..], states)
             }
-        }
-        scan_unbox_eligible(&body[decl_end..], states)
-    };
-    if unbox.is_empty() {
-        return;
-    }
-    rewrite_unboxed_single_slot_cells(&mut body[decl_end..], &unbox);
-    for stmt in &mut body[..decl_end] {
-        match stmt {
-            Stmt::Let(n, init) if unbox.contains(n) => unwrap_single_slot_decl_init(init),
-            Stmt::Lets(ds) => {
-                for (n, init) in ds {
-                    if unbox.contains(n) {
-                        unwrap_single_slot_decl_init(init);
+        };
+        if !unbox.is_empty() {
+            rewrite_unboxed_single_slot_cells(&mut body[decl_end..], &unbox);
+            for stmt in &mut body[..decl_end] {
+                match stmt {
+                    Stmt::Let(n, init) if unbox.contains(n) => unwrap_single_slot_decl_init(init),
+                    Stmt::Lets(ds) => {
+                        for (n, init) in ds {
+                            if unbox.contains(n) {
+                                unwrap_single_slot_decl_init(init);
+                            }
+                        }
                     }
+                    _ => {}
                 }
             }
-            _ => {}
         }
     }
+    unbox_single_slot_param_cells(body, params);
 }
 
 #[cfg(test)]
@@ -1991,6 +2140,251 @@ mod tests {
         assert!(
             sibling_js.contains("__rt.box"),
             "subsequent sibling read of overwritten local MUST NOT collapse:\n{sibling_js}"
+        );
+    }
+
+    #[test]
+    fn unboxes_non_escaping_formal_param_cells_and_fails_closed() {
+        let mk_param_cell =
+            |p: &str| jsast::assign_stmt(AssignTarget::ident(p), jsast::array(vec![jsast::id(p)]));
+
+        // 1. Positive (`construct_new_children` shape): `a = [a];` with `Stmt::Loc`, labeled block
+        //    `a: { ... break a; }` sharing the parameter name, `a[0]` reads + `a[0] = ...` write,
+        //    and an escaping sibling local `F = []` passed as `{ $b: F, $o: 0 }`.
+        let orig_body = vec![
+            jsast::lets(vec![
+                ("out".to_owned(), None),
+                ("F".to_owned(), Some(jsast::array(Vec::new()))),
+            ]),
+            jsast::loc("children.rs", 1, 1),
+            mk_param_cell("a"),
+            jsast::assign_stmt(
+                AssignTarget::index(jsast::id("F"), jsast::num(0.0)),
+                jsast::member(jsast::index(jsast::id("a"), jsast::num(0.0)), "depth"),
+            ),
+            Stmt::Labeled(
+                "a".to_owned(),
+                Box::new(Stmt::Block(vec![
+                    Stmt::If(
+                        jsast::id("flag"),
+                        vec![
+                            jsast::assign_stmt(
+                                AssignTarget::index(jsast::id("a"), jsast::num(0.0)),
+                                jsast::id("b"),
+                            ),
+                            Stmt::Break(Some("a".to_owned())),
+                        ],
+                        None,
+                    ),
+                    jsast::expr_stmt(jsast::call(
+                        jsast::id("sink"),
+                        vec![ptr::slot(jsast::id("F"), jsast::num(0.0))],
+                    )),
+                ])),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("out"),
+                jsast::member(jsast::index(jsast::id("a"), jsast::num(0.0)), "depth"),
+            ),
+            Stmt::Return(Some(jsast::id("out"))),
+        ];
+        let mut opt_body = orig_body.clone();
+        let params = vec!["a".to_owned(), "b".to_owned(), "flag".to_owned()];
+        unbox_single_slot_array_locals_in_body(&mut opt_body, &params);
+        let opt_fn = Stmt::FunctionDecl {
+            name: "param_unbox".to_owned(),
+            params: params.clone(),
+            body: opt_body,
+        };
+        let opt_js = jsast::stmt_to_string(&opt_fn);
+        assert!(
+            !opt_js.contains("a = [a]")
+                && !opt_js.contains("a[0]")
+                && opt_js.contains("a.depth")
+                && opt_js.contains("a = b;")
+                && opt_js.contains("F = []"),
+            "non-escaping formal param cell must unbox while escaping local F stays boxed:\n{opt_js}"
+        );
+
+        // 2. Positive: two leading param cells (`a = [a]; b = [b];`) with zero `let` decls —
+        //    non-escaping `a` unboxes while escaping `b` (`{ $b: b, $o: 0 }`) stays boxed.
+        let mut multi_body = vec![
+            mk_param_cell("a"),
+            mk_param_cell("b"),
+            jsast::expr_stmt(jsast::call(
+                jsast::id("sink"),
+                vec![ptr::slot(jsast::id("b"), jsast::num(0.0))],
+            )),
+            Stmt::Return(Some(jsast::binary(
+                mires_jsast::jsast::BinOp::Add,
+                jsast::index(jsast::id("a"), jsast::num(0.0)),
+                jsast::index(jsast::id("b"), jsast::num(0.0)),
+            ))),
+        ];
+        unbox_single_slot_array_locals_in_body(&mut multi_body, &["a".to_owned(), "b".to_owned()]);
+        let multi_js = jsast::stmt_to_string(&Stmt::Block(multi_body));
+        assert!(
+            !multi_js.contains("a = [a]")
+                && !multi_js.contains("a[0]")
+                && multi_js.contains("b = [b]")
+                && multi_js.contains("b[0]"),
+            "non-escaping `a` must unbox while escaping `b` stays boxed:\n{multi_js}"
+        );
+
+        // 3. Positive via `eliminate_dead_local_writes_in_body` (no leading `let x = []`).
+        let mut dead_entry_body = vec![
+            jsast::lets(vec![("r".to_owned(), None)]),
+            mk_param_cell("a"),
+            jsast::assign_stmt(
+                AssignTarget::ident("r"),
+                jsast::index(jsast::id("a"), jsast::num(0.0)),
+            ),
+            Stmt::Return(Some(jsast::id("r"))),
+        ];
+        eliminate_dead_local_writes_in_body(&["a".to_owned()], &mut dead_entry_body);
+        let dead_entry_js = jsast::stmt_to_string(&Stmt::Block(dead_entry_body));
+        assert!(
+            !dead_entry_js.contains("a = [a]")
+                && !dead_entry_js.contains("a[0]")
+                && dead_entry_js.contains("r = a;"),
+            "eliminate_dead_local_writes_in_body must also unbox param cell without array lets:\n{dead_entry_js}"
+        );
+
+        // 4. Negative 1: escaping `{ $b: a, $o: 0 }` MUST NOT unbox.
+        let mut neg_slot = vec![
+            mk_param_cell("a"),
+            jsast::expr_stmt(jsast::call(
+                jsast::id("sink"),
+                vec![ptr::slot(jsast::id("a"), jsast::num(0.0))],
+            )),
+            Stmt::Return(Some(jsast::index(jsast::id("a"), jsast::num(0.0)))),
+        ];
+        unbox_single_slot_array_locals_in_body(&mut neg_slot, &["a".to_owned()]);
+        assert!(
+            jsast::stmt_to_string(&Stmt::Block(neg_slot)).contains("a = [a]"),
+            "param cell escaping via {{ $b: a, $o: 0 }} MUST NOT unbox"
+        );
+
+        // 5. Negative 2: closure capture `() => a[0]` MUST NOT unbox.
+        let mut neg_closure = vec![
+            mk_param_cell("a"),
+            Stmt::Return(Some(Expr::Arrow(
+                Vec::new(),
+                mires_jsast::jsast::ArrowBody::Expr(Box::new(jsast::index(
+                    jsast::id("a"),
+                    jsast::num(0.0),
+                ))),
+            ))),
+        ];
+        unbox_single_slot_array_locals_in_body(&mut neg_closure, &["a".to_owned()]);
+        assert!(
+            jsast::stmt_to_string(&Stmt::Block(neg_closure)).contains("a = [a]"),
+            "param cell captured in closure MUST NOT unbox"
+        );
+
+        // 6. Negative 3: conditional reassignment `if (c) a = other;` MUST NOT unbox.
+        let mut neg_reassign = vec![
+            mk_param_cell("a"),
+            Stmt::If(
+                jsast::id("c"),
+                vec![jsast::assign_stmt(
+                    AssignTarget::ident("a"),
+                    jsast::id("other"),
+                )],
+                None,
+            ),
+            Stmt::Return(Some(jsast::index(jsast::id("a"), jsast::num(0.0)))),
+        ];
+        unbox_single_slot_array_locals_in_body(
+            &mut neg_reassign,
+            &["a".to_owned(), "c".to_owned(), "other".to_owned()],
+        );
+        assert!(
+            jsast::stmt_to_string(&Stmt::Block(neg_reassign)).contains("a = [a]"),
+            "param cell conditionally reassigned MUST NOT unbox"
+        );
+
+        // 7. Negative 4: prior read in leading decl `let x = a; a = [a];` MUST NOT unbox.
+        let mut neg_prior_read = vec![
+            jsast::let_("x", jsast::id("a")),
+            mk_param_cell("a"),
+            Stmt::Return(Some(jsast::array(vec![
+                jsast::id("x"),
+                jsast::index(jsast::id("a"), jsast::num(0.0)),
+            ]))),
+        ];
+        unbox_single_slot_array_locals_in_body(&mut neg_prior_read, &["a".to_owned()]);
+        assert!(
+            jsast::stmt_to_string(&Stmt::Block(neg_prior_read)).contains("a = [a]"),
+            "param read in leading decl before `a = [a]` MUST NOT unbox"
+        );
+
+        // 8. Negative 5: method call `a[0]()` (`this === a` semantics) MUST NOT unbox.
+        let mut neg_method = vec![
+            mk_param_cell("a"),
+            Stmt::Return(Some(jsast::call(
+                jsast::index(jsast::id("a"), jsast::num(0.0)),
+                Vec::new(),
+            ))),
+        ];
+        unbox_single_slot_array_locals_in_body(&mut neg_method, &["a".to_owned()]);
+        assert!(
+            jsast::stmt_to_string(&Stmt::Block(neg_method)).contains("a = [a]"),
+            "direct call `a[0]()` passing `a` as `this` MUST NOT unbox"
+        );
+
+        // 9. Negative 6: `arguments` mention MUST fail closed.
+        let mut neg_arguments = vec![
+            mk_param_cell("a"),
+            Stmt::Return(Some(jsast::array(vec![
+                jsast::index(jsast::id("a"), jsast::num(0.0)),
+                jsast::index(jsast::id("arguments"), jsast::num(0.0)),
+            ]))),
+        ];
+        unbox_single_slot_array_locals_in_body(&mut neg_arguments, &["a".to_owned()]);
+        assert!(
+            jsast::stmt_to_string(&Stmt::Block(neg_arguments)).contains("a = [a]"),
+            "function mentioning `arguments` MUST fail closed"
+        );
+
+        // 10. Node.js parity on `param_unbox`.
+        let orig_fn = Stmt::FunctionDecl {
+            name: "orig_param_unbox".to_owned(),
+            params,
+            body: orig_body,
+        };
+        let orig_js = jsast::stmt_to_string(&orig_fn);
+        let script = format!(
+            r#"
+const log = [];
+function sink(slot) {{ log.push(slot.$b[slot.$o]); }}
+{orig_js}
+{opt_js}
+for (const [a, b, flag] of [
+  [{{ depth: 3 }}, {{ depth: 9 }}, false],
+  [{{ depth: 3 }}, {{ depth: 9 }}, true],
+]) {{
+  log.length = 0;
+  const r1 = orig_param_unbox(a, b, flag);
+  const l1 = log.slice();
+  log.length = 0;
+  const r2 = param_unbox(a, b, flag);
+  const l2 = log.slice();
+  if (r1 !== r2 || JSON.stringify(l1) !== JSON.stringify(l2)) {{
+    throw new Error(`param_unbox mismatch: ${{r1}}/${{l1}} vs ${{r2}}/${{l2}}`);
+  }}
+}}
+"#
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run");
+        assert!(
+            out.status.success(),
+            "Node param_unbox parity failed:\n{}\n--- JS ---\n{opt_js}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }

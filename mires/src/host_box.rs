@@ -181,16 +181,11 @@ impl<T> HostBox<T> {
     ///
     /// Panics (or throws a JS `Error` on the `mires` target) if the box is currently mutably
     /// borrowed, or if its value has already been taken or dropped.
+    #[inline(always)]
     pub fn with_ref<R>(&self, f: impl FnOnce(&T) -> R) -> R {
         #[cfg(mires)]
         {
-            let mut slot = Some(f);
-            host_box_ref(self.clone(), |val: &T| {
-                let f = slot
-                    .take()
-                    .expect("mires HostBox::with_ref closure already consumed");
-                f(val)
-            })
+            host_box_ref(self.clone(), move |val: &T| f(val))
         }
         #[cfg(not(mires))]
         {
@@ -211,16 +206,11 @@ impl<T> HostBox<T> {
     ///
     /// Panics (or throws a JS `Error` on the `mires` target) if the box is already borrowed
     /// (immutably or mutably), or if its value has already been taken or dropped.
+    #[inline(always)]
     pub fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         #[cfg(mires)]
         {
-            let mut slot = Some(f);
-            host_box_mut(self.clone(), |val: &mut T| {
-                let f = slot
-                    .take()
-                    .expect("mires HostBox::with_mut closure already consumed");
-                f(val)
-            })
+            host_box_mut(self.clone(), move |val: &mut T| f(val))
         }
         #[cfg(not(mires))]
         {
@@ -574,26 +564,37 @@ fn dummy_mut<'a, T: 'a>(_witness: &'a mut ()) -> &'a mut T {
 #[allow(unsafe_code, reason = "host box marker link_section lowered by mires")]
 #[unsafe(link_section = "mires.host.boxref")]
 #[inline(never)]
-fn host_box_ref<T, R, F>(cell: HostBox<T>, mut f: F) -> R
+fn host_box_ref<T, R, F>(cell: HostBox<T>, f: F) -> R
 where
-    F: FnMut(&T) -> R,
+    F: FnOnce(&T) -> R,
 {
-    let _ = cell;
-    let witness = ();
-    f(dummy_ref(&witness))
+    // Keeping a live `drop(f)` branch behind the `#[inline(never)]` marker `host_box_alive`
+    // forces rustc's monomorphizer to emit `drop_in_place::<F>` even under `panic = abort`
+    // (needed when `box_ref` rejects a dead/mutably-borrowed box before invoking `f`).
+    if host_box_alive(cell) {
+        let witness = ();
+        f(dummy_ref(&witness))
+    } else {
+        drop(f);
+        unreachable!("mires HostBox markers are only meaningful to mires")
+    }
 }
 
 #[cfg(mires)]
 #[allow(unsafe_code, reason = "host box marker link_section lowered by mires")]
 #[unsafe(link_section = "mires.host.boxmut")]
 #[inline(never)]
-fn host_box_mut<T, R, F>(cell: HostBox<T>, mut f: F) -> R
+fn host_box_mut<T, R, F>(cell: HostBox<T>, f: F) -> R
 where
-    F: FnMut(&mut T) -> R,
+    F: FnOnce(&mut T) -> R,
 {
-    let _ = cell;
-    let mut witness = ();
-    f(dummy_mut(&mut witness))
+    if host_box_alive(cell) {
+        let mut witness = ();
+        f(dummy_mut(&mut witness))
+    } else {
+        drop(f);
+        unreachable!("mires HostBox markers are only meaningful to mires")
+    }
 }
 
 #[cfg(mires)]

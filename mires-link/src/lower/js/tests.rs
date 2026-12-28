@@ -82,6 +82,7 @@ fn descriptor(id: TypeId, kind: TypeKind, size: u64) -> TypeDescriptor {
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     }
 }
@@ -5668,15 +5669,15 @@ fn i64_pair_to_f32_uses_sticky_helpers_without_double_rounding() {
         "(hi >>> 0) * 4294967296 + (lo >>> 0)"
     );
     let preamble = super::i64_pair::helper_preamble_js();
-    assert!(preamble.contains("function $__mires_u64_f32(lo, hi)"));
-    assert!(preamble.contains("function $__mires_i64_f32(lo, hi)"));
+    assert!(preamble.contains("function $__mires_u64_f32(a,b)"));
+    assert!(preamble.contains("function $__mires_i64_f32(a,b)"));
 }
 
 #[test]
 fn i64_pair_fast_ops_mul_rotate_and_div_u32_fast_path() {
     let preamble = super::i64_pair::helper_preamble_js();
     assert!(
-        preamble.contains("if (!signed && (ah | bh) === 0 && bl !== 0)"),
+        preamble.contains("if(!e&&(b|d)===0&&c!==0)"),
         "expected u32 fast path in HELPER_DIV:\n{preamble}"
     );
 
@@ -14227,6 +14228,7 @@ fn bytes_expr_to_i64_pair_peels_seq_array_and_elides_known_u8_masks() {
             peeled: slice_u8,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -14245,6 +14247,7 @@ fn bytes_expr_to_i64_pair_peels_seq_array_and_elides_known_u8_masks() {
             peeled: ref_slice_u8,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice),
+            is_freeze: false,
         },
     });
 
@@ -14630,6 +14633,7 @@ fn same_width_ptr_to_ptr_scalar_ptr_bool_sign_and_fnptr_transmutes_execute_in_no
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     };
     let mk_arr = |id: TypeId, elem: TypeId, len: u64, elem_sz: u64| {

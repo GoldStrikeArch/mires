@@ -19,11 +19,16 @@ use super::super::cfg::Cfg;
 use super::super::copy_elide::FreshOwnedTypeCache;
 use super::super::dce::{DceRunOutcome, DceScope};
 use super::cost::{
-    callee_is_heavy_multi_loop, callee_is_multi_loop, is_cold_fallback_site,
-    is_compact_inline_always_non_loop_helper, is_speed_hot_loop_callee, speed_recursive_caller_cap,
-    BudgetTicket, CostModel, SiteCostInput, SiteFlags, SpeedExemptFacts, SpeedExemptQuery,
-    SPEED_NON_LOOP_GROWTH_CAP, SPEED_NON_LOOP_INLINE_ALWAYS_DELTA, SPEED_NON_LOOP_TINY_DELTA,
-    SPEED_V8_CLIFF_MIN_DELTA, SPEED_V8_HOT_HELPER_CLIFF, SPEED_V8_SMALL_CALLER_BYTES,
+    callee_is_heavy_multi_loop_for_site, callee_is_multi_loop, callee_loop_shape,
+    is_blocked_conditional_multi_loop_for_site, is_cold_fallback_site,
+    is_compact_inline_always_non_loop_helper, is_speed_const_arg_single_loop_leaf,
+    is_speed_early_exit_single_loop_leaf, is_speed_fast_exit_closure_helper,
+    is_speed_hot_loop_callee, is_speed_in_loop_tiny_ref_leaf, is_speed_loop_consumed_agg_ctor,
+    is_speed_small_in_loop_leaf, is_speed_sole_multi_loop_iter_callee,
+    speed_fast_exit_closure_recursive_cap, speed_recursive_caller_cap, BudgetTicket, CostModel,
+    SiteCostInput, SiteFlags, SpeedExemptFacts, SpeedExemptQuery, SPEED_NON_LOOP_GROWTH_CAP,
+    SPEED_NON_LOOP_INLINE_ALWAYS_DELTA, SPEED_NON_LOOP_TINY_DELTA, SPEED_V8_CLIFF_MIN_DELTA,
+    SPEED_V8_HOT_HELPER_CLIFF, SPEED_V8_SMALL_CALLER_BYTES,
 };
 use super::driver::{
     AcceptedUpdate, CallSiteAbi, CallerIr, CallerState, CallerWorkResult, ImportBackend,
@@ -32,14 +37,16 @@ use super::driver::{
 use super::eligibility::{
     bind_caller_location_param, bounded_iterator_step, callee_always_diverges,
     callee_copies_bytes_from_arg, callee_has_call_free_fast_path, callee_has_copy,
-    callee_has_flat_multi_return, callee_has_loop, callee_is_closure, callee_is_inline_leaf,
+    callee_has_flat_multi_return, callee_has_loop, callee_has_mut_struct_param,
+    callee_has_ref_or_slot_param, callee_is_closure, callee_is_inline_leaf,
     callee_is_tiny_for_recursive_caller, callee_is_tiny_sole_mutual_helper,
-    callee_may_unlock_payload_merge, callee_takes_closure_param, callee_total_ops,
-    clean_candidate_scoped, cold_diverging_blocks, count_item_refs, is_compact_acyclic_leaf,
-    is_optional_assert, is_small_flat_struct_mutator, rewrite_forwarded_track_caller,
-    site_has_str_derived_byte_arg, strip_unused_last_param, trivial_pure_leaf,
-    try_import_assert_panic_dep, unused_caller_location, virtualizable, Criterion,
-    SENTINEL_ASSERT_ORIGIN,
+    callee_may_unlock_payload_merge, callee_returns_pea_aggregate, callee_takes_closure_param,
+    callee_total_ops, clean_candidate_scoped, cold_diverging_blocks, count_item_refs,
+    is_compact_acyclic_leaf, is_optional_assert, is_small_flat_struct_mutator,
+    rewrite_forwarded_track_caller, site_has_const_or_foldable_arg, site_has_small_const_int_arg,
+    site_has_str_derived_byte_arg, site_result_consumed_in_loop, strip_unused_last_param,
+    trivial_pure_leaf, try_import_assert_panic_dep, unused_caller_location, virtualizable,
+    Criterion, SENTINEL_ASSERT_ORIGIN,
 };
 use super::remap::{InternsDelta, MetaRef, PreparedCalleeTemplate, WorkMeta};
 use super::sites::{is_conditional_loop_block, SiteCollector};
@@ -57,13 +64,19 @@ use super::{
     is_repr_unlocking_sole_leaf, is_speed_tiny_exempt, InlineConfig, InlineDecline, InlineStats,
     Measurement, SameCalleeBatchCx, Site, SiteCapQuery, SiteState, SpeedBatchOutcome,
     MIN_SITE_CHARGE, SHARED_CALLEE_FOOTPRINT, SIZE_CALLER_CAP, SPEED_CALLER_CAP,
-    SPEED_COMPACT_LEAF_FOOTPRINT, SPEED_FAST_PATH_ACCESSOR_FOOTPRINT, SPEED_FLAT_MUTATOR_FOOTPRINT,
-    SPEED_HOT_LOOP_CALLER_CAP, SPEED_HOT_LOOP_CLOSURE_CALLER_CAP, SPEED_HOT_LOOP_CLOSURE_FOOTPRINT,
+    SPEED_COMPACT_LEAF_FOOTPRINT, SPEED_CONST_BOUND_MAX_VAL,
+    SPEED_CONST_BOUND_SINGLE_LOOP_CALLER_CAP, SPEED_CONST_BOUND_SINGLE_LOOP_MAX_BYTES,
+    SPEED_FAST_PATH_ACCESSOR_FOOTPRINT, SPEED_FLAT_MUTATOR_FOOTPRINT, SPEED_HOT_LOOP_CALLER_CAP,
+    SPEED_HOT_LOOP_CLOSURE_CALLER_CAP, SPEED_HOT_LOOP_CLOSURE_FOOTPRINT,
     SPEED_INLINE_ALWAYS_FOOTPRINT, SPEED_INLINE_HINT_FOOTPRINT,
-    SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT, SPEED_LOOP_CALLEE_FOOTPRINT, SPEED_RECURSIVE_CALLEE_CAP,
-    SPEED_RECURSIVE_CALLER_CAP, SPEED_RECURSIVE_HINT_CALLEE_CAP, SPEED_RECURSIVE_LOOP_CALLER_CAP,
+    SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT, SPEED_LOOP_AGG_CTOR_MAX_BYTES,
+    SPEED_LOOP_AGG_CTOR_MAX_CALLERS, SPEED_LOOP_CALLEE_FOOTPRINT, SPEED_RECURSIVE_CALLEE_CAP,
+    SPEED_RECURSIVE_CALLER_CAP, SPEED_RECURSIVE_COMPACT_LOOP_LEAF_FOOTPRINT,
+    SPEED_RECURSIVE_HINT_CALLEE_CAP, SPEED_RECURSIVE_LOOP_CALLER_CAP,
     SPEED_REPR_SOLE_CALLEE_FOOTPRINT, SPEED_REPR_SOLE_CALLER_CAP, SPEED_SHARED_CALLEE_FOOTPRINT,
-    SPEED_SMALL_SOLE_CALLER_CAP, SPEED_SOLE_WRAPPER_CALLER_CAP, SPEED_STR_BYTE_COPY_FOOTPRINT,
+    SPEED_SINGLE_LOOP_CLOSURE_CALLER_CAP, SPEED_SINGLE_LOOP_CLOSURE_HELPER_FOOTPRINT,
+    SPEED_SMALL_SOLE_CALLER_CAP, SPEED_SOLE_CLOSURE_HELPER_FOOTPRINT, SPEED_SOLE_ITER_CALLER_CAP,
+    SPEED_SOLE_WRAPPER_CALLER_CAP, SPEED_STR_BYTE_COPY_FOOTPRINT, SPEED_TINY_REF_LEAF_CALLER_CAP,
     SPEED_TRACK_CALLER_SHARED_FOOTPRINT, TRACK_CALLER_SHARED_FOOTPRINT,
 };
 
@@ -793,6 +806,106 @@ where
             })
     }
 
+    fn callee_has_mut_struct_param_func(
+        &self,
+        lookup: SiteLookup<'_, '_>,
+        callee: &JsName,
+        callee_func: &Func,
+    ) -> bool {
+        self.cost.is_speed()
+            && lookup.metadata(callee).is_some_and(|meta| {
+                callee_has_mut_struct_param(
+                    callee_func,
+                    self.backend
+                        .callee_view(meta, lookup.delta(callee))
+                        .base_types(),
+                )
+            })
+    }
+
+    /// Whether `callee` is non-recursive and referenced by at most `max_callers` distinct callers
+    /// in the direct callgraph (or is `sole_referrer`).
+    fn callee_is_low_fanout(&self, callee: &JsName, is_sole: bool, max_callers: u8) -> bool {
+        if is_sole {
+            return true;
+        }
+        if self.recursive.contains(callee) {
+            return false;
+        }
+        let mut count = 0u8;
+        for callees in self.config.graph.callees.values() {
+            if callees.contains(callee) {
+                count += 1;
+                if count > max_callers {
+                    return false;
+                }
+            }
+        }
+        (1..=max_callers).contains(&count)
+    }
+
+    /// Whether `callee` is non-recursive and referenced by at most `2` distinct callers in the
+    /// direct callgraph (or is `sole_referrer`).
+    fn callee_is_tiny_fanout(&self, callee: &JsName, is_sole: bool) -> bool {
+        self.callee_is_low_fanout(callee, is_sole, 2)
+    }
+
+    /// Whether `site` invokes a compact, acyclic, low-fanout (`<= 4` callers) aggregate
+    /// constructor whose returned PEA-eligible aggregate is consumed inside a loop of `caller`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal predicate threading caller CFG, site, callee metadata, and fanout fact"
+    )]
+    fn site_is_loop_consumed_agg_ctor(
+        &self,
+        caller: &Func,
+        site: &Site,
+        looping: &IndexVec<RBlockId, bool>,
+        callee: &JsName,
+        callee_func: &Func,
+        callee_bytes: u64,
+        is_sole: bool,
+        lookup: SiteLookup<'_, '_>,
+    ) -> bool {
+        self.cost.is_speed()
+            && !self.recursive.contains(callee)
+            && callee_bytes <= SPEED_LOOP_AGG_CTOR_MAX_BYTES
+            && !callee_has_loop(callee_func)
+            && !callee_always_diverges(callee_func)
+            && self.callee_is_low_fanout(callee, is_sole, SPEED_LOOP_AGG_CTOR_MAX_CALLERS)
+            && lookup.metadata(callee).is_some_and(|meta| {
+                callee_returns_pea_aggregate(
+                    callee_func,
+                    self.backend
+                        .callee_view(meta, lookup.delta(callee))
+                        .base_types(),
+                )
+            })
+            && site_result_consumed_in_loop(caller, site, looping)
+    }
+
+    fn site_is_const_arg_single_loop_leaf(
+        &self,
+        caller: &Func,
+        caller_meta: &WorkMeta<'_>,
+        site: &Site,
+        callee_func: &Func,
+        callee_bytes: u64,
+        caller_bytes: u64,
+    ) -> bool {
+        self.cost.is_speed()
+            && callee_bytes <= SPEED_CONST_BOUND_SINGLE_LOOP_MAX_BYTES
+            && caller_bytes <= SPEED_CONST_BOUND_SINGLE_LOOP_CALLER_CAP
+            && callee_is_inline_leaf(callee_func)
+            && callee_loop_shape(callee_func) == (1, 1)
+            && site_has_small_const_int_arg(
+                caller,
+                &self.backend.caller_interns(caller_meta).types,
+                site,
+                SPEED_CONST_BOUND_MAX_VAL,
+            )
+    }
+
     #[inline]
     fn commit_ticket(&mut self, state: &mut CallerState<'_, '_>, ticket: BudgetTicket) {
         self.cost.commit_tracked(
@@ -836,24 +949,51 @@ where
         sites: &[Site],
         site_states: &[SiteState],
         lookup: SiteLookup<'_, '_>,
-    ) -> (Vec<usize>, usize, usize) {
+    ) -> (Vec<usize>, usize, usize, usize) {
         // Back to front within each block, so an earlier splice never moves a later site in
         // the same block (splicing only splits `site.block` and appends new blocks). Under
         // speed-first mode, prioritize:
-        //   Tier 0: hot loop blocks (repr-sole-bearing loop blocks first),
-        //   Tier 1: cold blocks carrying `repr_sole_exempt` sites (so block-0 sole-caller
+        //   Tier 0: cold blocks carrying `LOOP_CONSUMED_AGG_CTOR` sites (so iterator constructors
+        //           such as `overlaps` inline and fold dead `frontiter`/`backiter` branches BEFORE
+        //           in-loop consumers like `filter::fold` are checked against caller caps!),
+        //   Tier 1: hot loop blocks (repr-sole-bearing loop blocks first),
+        //   Tier 2: cold blocks carrying `repr_sole_exempt` sites (so block-0 sole-caller
         //           aggregate helpers like `[u64; 16]` are never starved by regular cold sites),
-        //   Tier 2: remaining cold blocks.
+        //   Tier 3: remaining cold blocks.
         // Every tier key is strictly per-block so within any block sites stay in descending `op`
         // order.
+        let mut block_has_agg_ctor: Vec<bool> = Vec::new();
         let mut block_has_repr_sole: Vec<bool> = Vec::new();
         if self.cost.is_speed() {
+            block_has_agg_ctor.resize(state.looping.len(), false);
             block_has_repr_sole.resize(state.looping.len(), false);
             for (idx, site) in sites.iter().enumerate() {
-                if site_states[idx].is_pending()
-                    && self.site_is_repr_sole_exempt(state, site, lookup)
-                {
+                if !site_states[idx].is_pending() {
+                    continue;
+                }
+                if self.site_is_repr_sole_exempt(state, site, lookup) {
                     block_has_repr_sole[site.block.0 as usize] = true;
+                }
+                if !state.is_looping(site.block) {
+                    if let Some(callee_func) = lookup.func(&site.callee) {
+                        if !Self::site_is_cold_diverging(state, site, callee_func) {
+                            let callee_bytes =
+                                self.size_of(lookup, &site.callee).unwrap_or(u64::MAX);
+                            let is_sole = (self.config.sole_referrer)(&site.callee, state.caller);
+                            if self.site_is_loop_consumed_agg_ctor(
+                                state.current(),
+                                site,
+                                &state.looping,
+                                &site.callee,
+                                callee_func,
+                                callee_bytes,
+                                is_sole,
+                                lookup,
+                            ) {
+                                block_has_agg_ctor[site.block.0 as usize] = true;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -862,13 +1002,16 @@ where
             site_order.sort_by_key(|&idx| {
                 let s = &sites[idx];
                 let in_loop = state.is_looping(s.block);
+                let has_agg_ctor = block_has_agg_ctor[s.block.0 as usize];
                 let has_repr = block_has_repr_sole[s.block.0 as usize];
-                let tier = if in_loop {
+                let tier = if !in_loop && has_agg_ctor {
                     0u8
-                } else if has_repr {
+                } else if in_loop {
                     1u8
-                } else {
+                } else if has_repr {
                     2u8
+                } else {
+                    3u8
                 };
                 (
                     tier,
@@ -878,11 +1021,23 @@ where
                 )
             });
         }
-        let first_cold = if self.cost.is_speed() {
+        let first_loop = if self.cost.is_speed() {
             site_order
                 .iter()
-                .position(|&idx| !state.is_looping(sites[idx].block))
+                .position(|&idx| {
+                    let b = sites[idx].block;
+                    state.is_looping(b) || !block_has_agg_ctor[b.0 as usize]
+                })
                 .unwrap_or(site_order.len())
+        } else {
+            0
+        };
+        let first_cold = if self.cost.is_speed() {
+            first_loop
+                + site_order[first_loop..]
+                    .iter()
+                    .position(|&idx| !state.is_looping(sites[idx].block))
+                    .unwrap_or(site_order.len() - first_loop)
         } else {
             0
         };
@@ -895,7 +1050,7 @@ where
         } else {
             0
         };
-        (site_order, first_cold, cold_regular_start)
+        (site_order, first_loop, first_cold, cold_regular_start)
     }
 
     fn measure_baseline_entry_bytes(
@@ -981,7 +1136,12 @@ where
                 }
             })
             .collect();
-        if !any_qualifies {
+        if !any_qualifies
+            && !func_has_host_try_call(
+                func.as_func(),
+                self.backend.caller_interns(&current_metadata),
+            )
+        {
             return CallerWorkResult {
                 accepted: None,
                 entry_bytes: 0,
@@ -1034,7 +1194,7 @@ where
             max_rejected_budget_delta: 0,
             has_uncleaned_non_trivial_splice: false,
         };
-        let (site_order, first_cold, cold_regular_start) =
+        let (site_order, first_loop, first_cold, cold_regular_start) =
             self.order_sites_for_caller(&state, sites, &site_states, lookup);
         let mut batch_failed_callees: BTreeSet<JsName> = BTreeSet::new();
         let mut sole_full_batch_tried: BTreeSet<JsName> = BTreeSet::new();
@@ -1052,22 +1212,29 @@ where
             if !self.cost.is_speed() && site_order.len() >= 2 {
                 self.try_size_trivial_batch(&mut cx, &site_order);
             }
+            // Under ReleaseSpeed, inline loop-consumed aggregate constructors first so constant
+            // fields (e.g. `frontiter: null, backiter: null`) fold dead branches and dead calls
+            // away before in-loop consumers are evaluated against caller size caps.
+            if self.cost.is_speed() && first_loop > 0 {
+                self.process_ordered_sites_range(
+                    &mut cx,
+                    &site_order[..first_loop],
+                    &mut batch_failed_callees,
+                    &mut sole_full_batch_tried,
+                );
+            }
             // Under ReleaseSpeed, batch cap- and budget-exempt tiny leaf sites inside loops first,
             // then pack remaining `speed_budget_free` hot-loop leaf sites into headroom-bounded
             // chunks so giant parser loops inline in 1-2 probes instead of N serial probes.
-            if self.cost.is_speed() && first_cold >= 2 {
-                let mut hot_deferred =
-                    self.try_speed_exempt_batch(&mut cx, &site_order[..first_cold]);
-                self.try_speed_hot_loop_leaf_batches(
-                    &mut cx,
-                    &site_order[..first_cold],
-                    &mut hot_deferred,
-                );
+            let loop_slice = &site_order[first_loop..first_cold];
+            if self.cost.is_speed() && loop_slice.len() >= 2 {
+                let mut hot_deferred = self.try_speed_exempt_batch(&mut cx, loop_slice);
+                self.try_speed_hot_loop_leaf_batches(&mut cx, loop_slice, &mut hot_deferred);
             }
             // Process remaining hot loop sites with exact per-site / same-callee precision.
             self.process_ordered_sites_range(
                 &mut cx,
-                &site_order[..first_cold],
+                loop_slice,
                 &mut batch_failed_callees,
                 &mut sole_full_batch_tried,
             );
@@ -1117,6 +1284,7 @@ where
             &sole_full_batch_tried,
             lookup,
         );
+        self.try_inline_host_try_extern_closures(&mut state, &mut probe.dce, lookup);
 
         let entry_bytes = state.entry_bytes;
         let peak_budget_checked_delta = state.peak_budget_checked_delta;
@@ -1316,6 +1484,9 @@ where
                 )
             }) {
                 Ok(batch) => {
+                    if let Some(ticket) = batch.ticket {
+                        self.commit_ticket(state, ticket);
+                    }
                     self.stats.cross_object_applied += batch.cross_object;
                     let current_blocks = batch.candidate.blocks.len();
                     state.record_accepted(AcceptedUpdate {
@@ -2194,6 +2365,10 @@ where
         self.apply_speed_capped_bisect(cx, &slice[mid..], bisect);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "evaluates trial splice, DCE cleanup, and speed slice cost thresholds in one transactional scope"
+    )]
     fn splice_speed_slice(
         &mut self,
         cx: &BatchRunCx<'_, '_, '_, 'm>,
@@ -2242,9 +2417,34 @@ where
             }
             let provider = cx.lookup.metadata(&site.callee)?;
             let callee_bytes = self.size_of(cx.lookup, &site.callee).unwrap_or(u64::MAX);
+            let is_sole = (self.config.sole_referrer)(&site.callee, cx.state.caller);
+            let conditional_in_loop =
+                site_conditional_in_loop(cx.state.current(), site.block, in_loop, callee_func);
+            let site_iter_flags = SiteFlags::default()
+                .with_if(SiteFlags::IS_SOLE, is_sole)
+                .with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive)
+                .with_if(SiteFlags::IN_LOOP, in_loop)
+                .with_if(SiteFlags::CONDITIONAL_IN_LOOP, conditional_in_loop)
+                .with_if(
+                    SiteFlags::CALLEE_MUT_STRUCT_PARAM,
+                    self.callee_has_mut_struct_param_func(cx.lookup, &site.callee, callee_func),
+                )
+                .with_if(
+                    SiteFlags::CALLEE_IS_CLOSURE,
+                    self.callee_is_closure_func(cx.lookup, &site.callee, callee_func),
+                )
+                .with_if(
+                    SiteFlags::TINY_FANOUT,
+                    self.callee_is_tiny_fanout(&site.callee, is_sole),
+                );
             if self.cost.is_speed()
                 && in_loop
-                && callee_is_heavy_multi_loop(callee_func, callee_bytes)
+                && callee_is_heavy_multi_loop_for_site(
+                    site_iter_flags,
+                    callee_func,
+                    callee_bytes,
+                    current_bytes,
+                )
             {
                 return None;
             }
@@ -2280,7 +2480,6 @@ where
                 all_non_loop_inline_always &= callee_bytes <= SPEED_NON_LOOP_TINY_DELTA as u64
                     || is_compact_inline_always_non_loop_helper(callee_func, callee_bytes);
             }
-            let is_sole = (self.config.sole_referrer)(&site.callee, cx.state.caller);
             if is_sole {
                 sole_callees
                     .entry(site.callee.clone())
@@ -2301,21 +2500,28 @@ where
             let loop_acyclic_helper = in_loop
                 && !callee_has_loop(callee_func)
                 && callee_bytes <= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT;
-            all_sole &=
-                is_sole && (callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT || loop_acyclic_helper);
+            let sole_multi_loop_iter = is_speed_sole_multi_loop_iter_callee(
+                site_iter_flags,
+                callee_func,
+                callee_bytes,
+                current_bytes,
+            );
+            all_sole &= is_sole
+                && (callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT
+                    || loop_acyclic_helper
+                    || sole_multi_loop_iter);
             let callee_is_leaf = callee_is_inline_leaf(callee_func);
             any_non_leaf |= !callee_is_leaf;
             let callee_has_multi_ret =
                 self.callee_has_multi_ret(cx.lookup, &site.callee, callee_func);
-            let conditional_in_loop =
-                site_conditional_in_loop(cx.state.current(), site.block, in_loop, callee_func);
             let speed_hot_loop = in_loop
-                && is_speed_hot_loop_callee(
-                    callee_func,
-                    callee_bytes,
-                    callee_has_multi_ret,
-                    conditional_in_loop,
-                );
+                && (sole_multi_loop_iter
+                    || is_speed_hot_loop_callee(
+                        callee_func,
+                        callee_bytes,
+                        callee_has_multi_ret,
+                        conditional_in_loop,
+                    ));
             let hot_loop_closure_helper = loop_acyclic_helper
                 && self.callee_takes_closure_func(cx.lookup, &site.callee, callee_func);
             let speed_tiny_leaf = speed_tiny_exempt
@@ -2551,6 +2757,7 @@ where
         let non_loop_growth_capped = v8_cliff_capped
             || (non_loop_count > 0
                 && !caller_recursive
+                && !all_exempt
                 && !all_flat_mutator
                 && !sole_wrapper_collapse
                 && delta > tiny_batch_delta
@@ -2679,13 +2886,14 @@ where
             },
         );
         let caller_recursive = self.recursive.contains(state.caller);
+        let eval_flags = info
+            .flags
+            .with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive);
         let speed_facts = self.cost.speed_exempt_facts(&SpeedExemptQuery {
             callee_func: info.callee_func,
             callee_bytes: info.callee_bytes,
             caller_bytes: state.bytes(),
-            flags: info
-                .flags
-                .with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive),
+            flags: eval_flags,
         });
         let blocked_by_budget = self.cost.speed_budget_exceeded()
             && !speed_facts.has(SpeedExemptFacts::SPEED_BUDGET_FREE)
@@ -2696,11 +2904,45 @@ where
             && state.bytes() <= SPEED_SMALL_SOLE_CALLER_CAP;
         let compact_inline_always =
             is_compact_inline_always_non_loop_helper(info.callee_func, info.callee_bytes);
+        let sole_multi_loop_iter = self.cost.is_speed()
+            && is_speed_sole_multi_loop_iter_callee(
+                eval_flags,
+                info.callee_func,
+                info.callee_bytes,
+                state.bytes(),
+            );
+        let loop_consumed_agg_ctor = self.cost.is_speed()
+            && is_speed_loop_consumed_agg_ctor(
+                eval_flags,
+                info.callee_func,
+                info.callee_bytes,
+                state.bytes(),
+            );
+        let const_arg_single_loop_leaf = self.cost.is_speed()
+            && is_speed_const_arg_single_loop_leaf(
+                eval_flags,
+                info.callee_func,
+                info.callee_bytes,
+                state.bytes(),
+            );
+        let fast_exit_sole_closure = self.cost.is_speed()
+            && info.flags.has(SiteFlags::IS_SOLE)
+            && is_speed_fast_exit_closure_helper(
+                eval_flags,
+                info.callee_func,
+                info.callee_bytes,
+                state.bytes(),
+            );
         let blocked_by_non_loop_cap = self.cost.is_speed()
             && !first_in_loop
             && !caller_recursive
+            && !speed_facts.has(SpeedExemptFacts::SPEED_TINY_EXEMPT)
             && !flat_mutator
             && !compact_inline_always
+            && !sole_multi_loop_iter
+            && !loop_consumed_agg_ctor
+            && !const_arg_single_loop_leaf
+            && !fast_exit_sole_closure
             && state.bytes() > SPEED_NON_LOOP_GROWTH_CAP
             && info.callee_bytes != u64::MAX
             && info.callee_bytes > 384
@@ -2727,9 +2969,19 @@ where
             || blocked_by_non_loop_cap
             || (self.cost.is_speed()
                 && ((first_in_loop
-                    && callee_is_heavy_multi_loop(info.callee_func, info.callee_bytes))
-                    || (all_conditional_in_loop
-                        && info.callee_bytes > SPEED_LOOP_CALLEE_FOOTPRINT)))
+                    && callee_is_heavy_multi_loop_for_site(
+                        info.flags
+                            .with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive),
+                        info.callee_func,
+                        info.callee_bytes,
+                        state.bytes(),
+                    ))
+                    || (is_blocked_conditional_multi_loop_for_site(
+                        eval_flags.with_if(SiteFlags::CONDITIONAL_IN_LOOP, all_conditional_in_loop),
+                        info.callee_func,
+                        info.callee_bytes,
+                        state.bytes(),
+                    ) && info.callee_bytes > SPEED_LOOP_CALLEE_FOOTPRINT)))
             || state.probe_budget_exhausted();
         if preblocked && blocked_by_budget {
             let rej_delta = (self.cost.growth - state.start_growth) + MIN_SITE_CHARGE;
@@ -2873,13 +3125,48 @@ where
             let callee_is_leaf = callee_is_inline_leaf(info.callee_func);
             let speed_tiny_exempt =
                 is_speed_tiny_exempt(info.callee_func, info.callee_bytes, trivial_leaf);
+            let caller_recursive = self.recursive.contains(state.caller);
+            let batch_flags = info
+                .flags
+                .with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive);
+            let sole_multi_loop_iter = is_speed_sole_multi_loop_iter_callee(
+                batch_flags,
+                info.callee_func,
+                info.callee_bytes,
+                current_bytes,
+            );
+            let loop_consumed_agg_ctor = is_speed_loop_consumed_agg_ctor(
+                batch_flags,
+                info.callee_func,
+                info.callee_bytes,
+                current_bytes,
+            );
+            let early_exit_single_loop_leaf = is_speed_early_exit_single_loop_leaf(
+                batch_flags,
+                info.callee_func,
+                info.callee_bytes,
+                current_bytes,
+            );
+            let const_arg_single_loop_leaf = is_speed_const_arg_single_loop_leaf(
+                batch_flags,
+                info.callee_func,
+                info.callee_bytes,
+                current_bytes,
+            );
+            let fast_exit_closure_helper = is_speed_fast_exit_closure_helper(
+                batch_flags,
+                info.callee_func,
+                info.callee_bytes,
+                current_bytes,
+            );
             let speed_hot_loop = first_in_loop
-                && is_speed_hot_loop_callee(
-                    info.callee_func,
-                    info.callee_bytes,
-                    info.flags.has(SiteFlags::CALLEE_HAS_MULTI_RET),
-                    info.flags.has(SiteFlags::CONDITIONAL_IN_LOOP),
-                );
+                && (sole_multi_loop_iter
+                    || is_speed_hot_loop_callee(
+                        info.callee_func,
+                        info.callee_bytes,
+                        info.flags.has(SiteFlags::CALLEE_HAS_MULTI_RET),
+                        info.flags.has(SiteFlags::CONDITIONAL_IN_LOOP),
+                    ));
             let speed_tiny_leaf = speed_tiny_exempt
                 || (callee_is_leaf
                     && (info.callee_bytes <= 180
@@ -2894,18 +3181,45 @@ where
                 && info.callee_bytes <= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT;
             let hot_loop_closure_helper =
                 loop_acyclic_helper && info.flags.has(SiteFlags::CALLEE_TAKES_CLOSURE);
-            let speed_budget_free =
-                speed_hot_loop || speed_tiny_leaf || flat_mutator_exempt || hot_loop_closure_helper;
+            let speed_budget_free = speed_hot_loop
+                || speed_tiny_leaf
+                || flat_mutator_exempt
+                || hot_loop_closure_helper
+                || sole_multi_loop_iter
+                || loop_consumed_agg_ctor
+                || early_exit_single_loop_leaf
+                || const_arg_single_loop_leaf
+                || fast_exit_closure_helper;
             let shrink_cap = if net <= 0 && (is_sole || after <= current_bytes) {
                 CostModel::shrink_caller_limit(state.limit, current_bytes, is_sole)
             } else {
                 0
             };
+            let tiny_ref_loop_leaf = is_speed_in_loop_tiny_ref_leaf(
+                batch_flags,
+                info.callee_func,
+                info.callee_bytes,
+                current_bytes,
+            );
             let size_limit = if speed_tiny_exempt || flat_mutator_exempt {
                 state
                     .limit
                     .max(SPEED_HOT_LOOP_CALLER_CAP)
                     .max(max_growth_bound)
+            } else if sole_multi_loop_iter {
+                state.limit.max(SPEED_SOLE_ITER_CALLER_CAP)
+            } else if loop_consumed_agg_ctor {
+                state.limit.max(SPEED_CALLER_CAP).max(shrink_cap)
+            } else if const_arg_single_loop_leaf {
+                state
+                    .limit
+                    .max(SPEED_CONST_BOUND_SINGLE_LOOP_CALLER_CAP)
+                    .max(shrink_cap)
+            } else if tiny_ref_loop_leaf {
+                state
+                    .limit
+                    .max(SPEED_TINY_REF_LEAF_CALLER_CAP)
+                    .max(shrink_cap)
             } else if speed_budget_free {
                 state.limit.max(SPEED_HOT_LOOP_CALLER_CAP).max(shrink_cap)
             } else if net <= 0 && (is_sole || after <= current_bytes) {
@@ -2917,18 +3231,24 @@ where
             } else {
                 state.limit
             };
-            let caller_recursive = self.recursive.contains(state.caller);
-            let tiny_for_rec =
-                speed_tiny_exempt || callee_is_tiny_for_recursive_caller(info.callee_func);
-            let max_rec_callee = if info.callee_func.sig.abi.inline.wants_inline()
+            let tiny_for_rec = speed_tiny_exempt
+                || is_speed_small_in_loop_leaf(batch_flags, info.callee_func, info.callee_bytes)
+                || callee_is_tiny_for_recursive_caller(info.callee_func);
+            let max_rec_callee = if fast_exit_closure_helper && is_sole {
+                SPEED_SOLE_CLOSURE_HELPER_FOOTPRINT
+            } else if info.callee_func.sig.abi.inline.wants_inline()
                 || (is_sole && info.flags.has(SiteFlags::CALLEE_IS_CLOSURE))
+                || fast_exit_closure_helper
             {
                 SPEED_RECURSIVE_HINT_CALLEE_CAP
             } else {
                 SPEED_RECURSIVE_CALLEE_CAP
             };
-            let rec_caller_cap =
-                speed_recursive_caller_cap(first_in_loop, info.callee_func, info.callee_bytes);
+            let rec_caller_cap = if fast_exit_closure_helper {
+                speed_fast_exit_closure_recursive_cap(is_sole)
+            } else {
+                speed_recursive_caller_cap(first_in_loop, info.callee_func, info.callee_bytes)
+            };
             let recursive_growth_capped = caller_recursive
                 && !tiny_for_rec
                 && delta > 0
@@ -2958,8 +3278,13 @@ where
             let non_loop_growth_capped = v8_cliff_capped
                 || (!first_in_loop
                     && !caller_recursive
+                    && !speed_tiny_exempt
                     && !flat_mutator_exempt
                     && !sole_wrapper_collapse
+                    && !sole_multi_loop_iter
+                    && !loop_consumed_agg_ctor
+                    && !const_arg_single_loop_leaf
+                    && !(fast_exit_closure_helper && is_sole)
                     && delta > tiny_batch_delta
                     && after > SPEED_NON_LOOP_GROWTH_CAP);
             let charge = net.max(0);
@@ -3004,6 +3329,100 @@ where
         (delta, net, batch_ticket)
     }
 
+    fn build_same_callee_batch_info<'s>(
+        &mut self,
+        state: &CallerState<'_, 'm>,
+        sites: &'s [Site],
+        batch_indices: &[usize],
+        batch_flags: (bool, bool),
+        lookup: SiteLookup<'s, 'm>,
+    ) -> Option<SameCalleeBatchInfo<'s, 'm>> {
+        let (is_sole, first_in_loop) = batch_flags;
+        let callee = &sites[batch_indices[0]].callee;
+        let callee_func = lookup.func(callee)?;
+        let provider = lookup.metadata(callee)?;
+        let callee_bytes = self.size_of(lookup, callee).unwrap_or(u64::MAX);
+        let trivial_leaf = trivial_pure_leaf(callee_func);
+        let all_cold_diverging = callee_always_diverges(callee_func)
+            || batch_indices
+                .iter()
+                .any(|&idx| state.is_cold_diverging(sites[idx].block));
+        let all_track_caller = batch_indices.iter().all(|&idx| sites[idx].has_track_caller);
+        let callee_has_multi_ret = self.callee_has_multi_ret(lookup, callee, callee_func);
+        let flat_mutator = self.callee_is_flat_mutator(lookup, callee, callee_func);
+        let callee_is_closure = self.callee_is_closure_func(lookup, callee, callee_func);
+        let callee_takes_closure = self.callee_takes_closure_func(lookup, callee, callee_func);
+        let callee_has_ref_param = self.callee_has_ref_param(lookup, callee, callee_func);
+        let callee_has_mut_struct =
+            self.callee_has_mut_struct_param_func(lookup, callee, callee_func);
+        let tiny_fanout = self.callee_is_tiny_fanout(callee, is_sole);
+        let all_loop_consumed_agg_ctor = !first_in_loop
+            && batch_indices.iter().all(|&idx| {
+                self.site_is_loop_consumed_agg_ctor(
+                    state.current(),
+                    &sites[idx],
+                    &state.looping,
+                    callee,
+                    callee_func,
+                    callee_bytes,
+                    is_sole,
+                    lookup,
+                )
+            });
+        let all_small_const_int_arg = !first_in_loop
+            && !all_cold_diverging
+            && batch_indices.iter().all(|&idx| {
+                self.site_is_const_arg_single_loop_leaf(
+                    state.current(),
+                    state.metadata(),
+                    &sites[idx],
+                    callee_func,
+                    callee_bytes,
+                    state.bytes(),
+                )
+            });
+        let all_conditional_in_loop = first_in_loop
+            && callee_is_multi_loop(callee_func)
+            && batch_indices
+                .iter()
+                .any(|&idx| is_conditional_loop_block(state.current(), sites[idx].block));
+        let any_cold_fallback = !first_in_loop
+            && state.bytes() <= SPEED_V8_SMALL_CALLER_BYTES
+            && (is_sole || callee_is_multi_loop(callee_func))
+            && batch_indices
+                .iter()
+                .any(|&idx| is_cold_fallback_site(state.current(), sites[idx].block));
+        let flags = SiteFlags::default()
+            .with_if(SiteFlags::IS_SOLE, is_sole)
+            .with_if(SiteFlags::IN_LOOP, first_in_loop)
+            .with_if(SiteFlags::TRIVIAL_LEAF, trivial_leaf)
+            .with_if(SiteFlags::COLD_DIVERGING, all_cold_diverging)
+            .with_if(SiteFlags::HAS_TRACK_CALLER, all_track_caller)
+            .with_if(SiteFlags::CALLEE_HAS_MULTI_RET, callee_has_multi_ret)
+            .with_if(SiteFlags::CONDITIONAL_IN_LOOP, all_conditional_in_loop)
+            .with_if(SiteFlags::CALLEE_HAS_REF_PARAM, callee_has_ref_param)
+            .with_if(SiteFlags::FLAT_MUTATOR, flat_mutator)
+            .with_if(SiteFlags::CALLEE_IS_CLOSURE, callee_is_closure)
+            .with_if(SiteFlags::CALLEE_TAKES_CLOSURE, callee_takes_closure)
+            .with_if(SiteFlags::COLD_FALLBACK_SITE, any_cold_fallback)
+            .with_if(SiteFlags::CALLEE_MUT_STRUCT_PARAM, callee_has_mut_struct)
+            .with_if(SiteFlags::TINY_FANOUT, tiny_fanout)
+            .with_if(
+                SiteFlags::LOOP_CONSUMED_AGG_CTOR,
+                all_loop_consumed_agg_ctor,
+            )
+            .with_if(SiteFlags::SMALL_CONST_INT_ARG, all_small_const_int_arg);
+        Some(SameCalleeBatchInfo {
+            sites,
+            lookup,
+            callee,
+            callee_func,
+            provider,
+            callee_bytes,
+            flags,
+        })
+    }
+
     /// Attempts atomic same-callee batch splicing when `remaining_order[0]` is part of a multi-site
     /// group calling the same non-recursive, non-host-boundary callee with no same-block ordering
     /// hazard. Returns `true` when `remaining_order[0]` was fully handled (committed or fast-declined).
@@ -3027,57 +3446,22 @@ where
             sole_full_batch_tried,
             ..
         } = batch_cx;
+        let Some(info) = self.build_same_callee_batch_info(
+            state,
+            sites,
+            &batch_indices,
+            (is_sole, first_in_loop),
+            lookup,
+        ) else {
+            return false;
+        };
         let first_idx = remaining_order[0];
         let first = &sites[first_idx];
-        let callee = &first.callee;
-        let Some(callee_func) = lookup.func(callee) else {
-            return false;
-        };
-        let Some(provider) = lookup.metadata(callee) else {
-            return false;
-        };
-        let callee_bytes = self.size_of(lookup, callee).unwrap_or(u64::MAX);
-        let trivial_leaf = trivial_pure_leaf(callee_func);
-        let all_cold_diverging = callee_always_diverges(callee_func)
-            || batch_indices
-                .iter()
-                .any(|&idx| state.is_cold_diverging(sites[idx].block));
-        let all_track_caller = batch_indices.iter().all(|&idx| sites[idx].has_track_caller);
-        let callee_has_multi_ret = self.callee_has_multi_ret(lookup, callee, callee_func);
-        let flat_mutator = self.callee_is_flat_mutator(lookup, callee, callee_func);
-        let callee_is_closure = self.callee_is_closure_func(lookup, callee, callee_func);
-        let callee_takes_closure = self.callee_takes_closure_func(lookup, callee, callee_func);
-        let all_conditional_in_loop = first_in_loop
-            && callee_is_multi_loop(callee_func)
-            && batch_indices
-                .iter()
-                .any(|&idx| is_conditional_loop_block(state.current(), sites[idx].block));
-        let any_cold_fallback = !first_in_loop
-            && state.bytes() <= SPEED_V8_SMALL_CALLER_BYTES
-            && (is_sole || callee_is_multi_loop(callee_func))
-            && batch_indices
-                .iter()
-                .any(|&idx| is_cold_fallback_site(state.current(), sites[idx].block));
-        let info = SameCalleeBatchInfo {
-            sites,
-            lookup,
-            callee,
-            callee_func,
-            provider,
-            callee_bytes,
-            flags: SiteFlags::default()
-                .with_if(SiteFlags::IS_SOLE, is_sole)
-                .with_if(SiteFlags::IN_LOOP, first_in_loop)
-                .with_if(SiteFlags::TRIVIAL_LEAF, trivial_leaf)
-                .with_if(SiteFlags::COLD_DIVERGING, all_cold_diverging)
-                .with_if(SiteFlags::HAS_TRACK_CALLER, all_track_caller)
-                .with_if(SiteFlags::CALLEE_HAS_MULTI_RET, callee_has_multi_ret)
-                .with_if(SiteFlags::CONDITIONAL_IN_LOOP, all_conditional_in_loop)
-                .with_if(SiteFlags::FLAT_MUTATOR, flat_mutator)
-                .with_if(SiteFlags::CALLEE_IS_CLOSURE, callee_is_closure)
-                .with_if(SiteFlags::CALLEE_TAKES_CLOSURE, callee_takes_closure)
-                .with_if(SiteFlags::COLD_FALLBACK_SITE, any_cold_fallback),
-        };
+        let callee = info.callee;
+        let callee_func = info.callee_func;
+        let provider = info.provider;
+        let callee_bytes = info.callee_bytes;
+        let trivial_leaf = info.flags.has(SiteFlags::TRIVIAL_LEAF);
         // Fast pre-splice cap and probe-budget check matching `evaluate_site`: reject the
         // entire same-callee batch in O(1) without cloning/lowering oversized callers.
         if self.same_callee_batch_preblocked(state, probe, &batch_indices, &info) {
@@ -3168,10 +3552,21 @@ where
         // If this batch already evaluated ALL remaining references to a sole-caller callee and
         // violated `try_inline_sole_caller_batch`'s acceptance rule, skip re-probing it at the
         // end of `process_caller`.
+        let compact_loop_batch = self.cost.is_speed()
+            && first_in_loop
+            && !self.recursive.contains(callee)
+            && callee_bytes <= SPEED_RECURSIVE_COMPACT_LOOP_LEAF_FOOTPRINT
+            && callee_is_inline_leaf(callee_func)
+            && callee_loop_shape(callee_func).0 <= 1
+            && after <= SPEED_RECURSIVE_LOOP_CALLER_CAP
+            && after
+                <= current_bytes.saturating_add(
+                    (batch_indices.len() as u64).saturating_mul(callee_bytes.saturating_add(96)),
+                );
         if is_sole
-            && (net > 0
+            && ((!compact_loop_batch
+                && (net > 0 || after > current_bytes.saturating_add(callee_bytes)))
                 || after > CostModel::shrink_caller_limit(state.limit, current_bytes, true)
-                || after > current_bytes.saturating_add(callee_bytes)
                 || (self.cost.is_speed()
                     && !first_in_loop
                     && !self.recursive.contains(state.caller)
@@ -3281,6 +3676,23 @@ where
         ) == 1
     }
 
+    fn callee_has_ref_param(
+        &self,
+        lookup: SiteLookup<'_, '_>,
+        callee: &JsName,
+        callee_func: &Func,
+    ) -> bool {
+        self.cost.is_speed()
+            && lookup.metadata(callee).is_some_and(|meta| {
+                callee_has_ref_or_slot_param(
+                    callee_func,
+                    self.backend
+                        .callee_view(meta, lookup.delta(callee))
+                        .base_types(),
+                )
+            })
+    }
+
     fn callee_has_multi_ret(
         &self,
         lookup: SiteLookup<'_, '_>,
@@ -3311,18 +3723,57 @@ where
         let is_sole = f.has(SiteFlags::IS_SOLE);
         let trivial_leaf = f.has(SiteFlags::TRIVIAL_LEAF);
         let caller_recursive = self.recursive.contains(state.caller);
+        let eval_flags = f.with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive);
         let facts = self.cost.speed_exempt_facts(&SpeedExemptQuery {
             callee_func: q.callee_func,
             callee_bytes: q.callee_bytes,
             caller_bytes: current_bytes,
-            flags: f.with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive),
+            flags: eval_flags,
         });
         let tiny_for_rec = facts.has(SpeedExemptFacts::SPEED_TINY_EXEMPT)
+            || is_speed_small_in_loop_leaf(eval_flags, q.callee_func, q.callee_bytes)
             || callee_is_tiny_for_recursive_caller(q.callee_func)
             || (is_sole && callee_is_tiny_sole_mutual_helper(q.callee_func));
+        let sole_multi_loop_iter = speed
+            && is_speed_sole_multi_loop_iter_callee(
+                eval_flags,
+                q.callee_func,
+                q.callee_bytes,
+                current_bytes,
+            );
+        let fast_exit_closure_helper = speed
+            && is_speed_fast_exit_closure_helper(
+                eval_flags,
+                q.callee_func,
+                q.callee_bytes,
+                current_bytes,
+            );
+        let loop_consumed_agg_ctor = speed
+            && is_speed_loop_consumed_agg_ctor(
+                eval_flags,
+                q.callee_func,
+                q.callee_bytes,
+                current_bytes,
+            );
+        let const_arg_single_loop_leaf = speed
+            && is_speed_const_arg_single_loop_leaf(
+                eval_flags,
+                q.callee_func,
+                q.callee_bytes,
+                current_bytes,
+            );
         let cold_branch_multi_loop = f.has(SiteFlags::IN_LOOP)
-            && (callee_is_heavy_multi_loop(q.callee_func, q.callee_bytes)
-                || (f.has(SiteFlags::CONDITIONAL_IN_LOOP) && callee_is_multi_loop(q.callee_func)));
+            && (callee_is_heavy_multi_loop_for_site(
+                eval_flags,
+                q.callee_func,
+                q.callee_bytes,
+                current_bytes,
+            ) || is_blocked_conditional_multi_loop_for_site(
+                eval_flags,
+                q.callee_func,
+                q.callee_bytes,
+                current_bytes,
+            ));
         let flat_mutator_exempt = speed
             && f.has(SiteFlags::FLAT_MUTATOR)
             && q.callee_bytes <= SPEED_FLAT_MUTATOR_FOOTPRINT
@@ -3334,11 +3785,11 @@ where
             && f.has(SiteFlags::CALLEE_IS_CLOSURE)
             && q.callee_bytes <= SPEED_HOT_LOOP_CLOSURE_FOOTPRINT;
         if speed && caller_recursive && !tiny_for_rec {
-            return Some(speed_recursive_caller_cap(
-                f.has(SiteFlags::IN_LOOP),
-                q.callee_func,
-                q.callee_bytes,
-            ));
+            return Some(if fast_exit_closure_helper {
+                speed_fast_exit_closure_recursive_cap(is_sole)
+            } else {
+                speed_recursive_caller_cap(f.has(SiteFlags::IN_LOOP), q.callee_func, q.callee_bytes)
+            });
         }
         let small_sole_exempt = speed
             && is_sole
@@ -3353,11 +3804,55 @@ where
             return None;
         }
         Some(if speed {
-            if hot_loop_closure {
-                return Some(state.limit.max(SPEED_HOT_LOOP_CLOSURE_CALLER_CAP));
+            if sole_multi_loop_iter {
+                return Some(state.limit.max(SPEED_SOLE_ITER_CALLER_CAP));
             }
             let can_shrink_past_speed_cap = current_bytes <= SIZE_CALLER_CAP
                 && (is_sole || trivial_leaf || q.callee_bytes <= SPEED_SHARED_CALLEE_FOOTPRINT);
+            if loop_consumed_agg_ctor {
+                let ctor_limit = state.limit.max(SPEED_CALLER_CAP);
+                return Some(if can_shrink_past_speed_cap {
+                    ctor_limit.max(CostModel::shrink_caller_limit(
+                        state.limit,
+                        current_bytes,
+                        is_sole,
+                    ))
+                } else {
+                    ctor_limit
+                });
+            }
+            if const_arg_single_loop_leaf {
+                let const_limit = state.limit.max(SPEED_CONST_BOUND_SINGLE_LOOP_CALLER_CAP);
+                return Some(if can_shrink_past_speed_cap {
+                    const_limit.max(CostModel::shrink_caller_limit(
+                        state.limit,
+                        current_bytes,
+                        is_sole,
+                    ))
+                } else {
+                    const_limit
+                });
+            }
+            if is_speed_in_loop_tiny_ref_leaf(
+                f.with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive),
+                q.callee_func,
+                q.callee_bytes,
+                current_bytes,
+            ) {
+                let ref_limit = state.limit.max(SPEED_TINY_REF_LEAF_CALLER_CAP);
+                return Some(if can_shrink_past_speed_cap {
+                    ref_limit.max(CostModel::shrink_caller_limit(
+                        state.limit,
+                        current_bytes,
+                        is_sole,
+                    ))
+                } else {
+                    ref_limit
+                });
+            }
+            if hot_loop_closure {
+                return Some(state.limit.max(SPEED_HOT_LOOP_CLOSURE_CALLER_CAP));
+            }
             if facts.has(SpeedExemptFacts::SPEED_BUDGET_FREE) {
                 let hot_limit = state.limit.max(SPEED_HOT_LOOP_CALLER_CAP);
                 if can_shrink_past_speed_cap {
@@ -3394,25 +3889,46 @@ where
     ) -> bool {
         let speed = self.cost.is_speed();
         let current_bytes = state.bytes();
+        let caller_recursive = self.recursive.contains(state.caller);
+        let eval_flags = q
+            .flags
+            .with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive);
         if speed
             && (q.flags.has(SiteFlags::COLD_DIVERGING)
                 || (q.flags.has(SiteFlags::IN_LOOP)
-                    && callee_is_heavy_multi_loop(q.callee_func, q.callee_bytes)))
+                    && callee_is_heavy_multi_loop_for_site(
+                        eval_flags,
+                        q.callee_func,
+                        q.callee_bytes,
+                        current_bytes,
+                    )))
         {
             return true;
         }
-        if speed && self.recursive.contains(state.caller) {
-            let tiny_for_rec = is_speed_tiny_exempt(
-                q.callee_func,
-                q.callee_bytes,
-                q.flags.has(SiteFlags::TRIVIAL_LEAF),
-            ) || callee_is_tiny_for_recursive_caller(q.callee_func)
-                || (q.flags.has(SiteFlags::IS_SOLE)
-                    && callee_is_tiny_sole_mutual_helper(q.callee_func));
+        if speed && caller_recursive {
+            let tiny_for_rec =
+                is_speed_tiny_exempt(
+                    q.callee_func,
+                    q.callee_bytes,
+                    q.flags.has(SiteFlags::TRIVIAL_LEAF),
+                ) || is_speed_small_in_loop_leaf(eval_flags, q.callee_func, q.callee_bytes)
+                    || callee_is_tiny_for_recursive_caller(q.callee_func)
+                    || (q.flags.has(SiteFlags::IS_SOLE)
+                        && callee_is_tiny_sole_mutual_helper(q.callee_func));
             if !tiny_for_rec {
-                let max_rec_callee = if q.callee_func.sig.abi.inline.wants_inline()
+                let fast_exit_closure_helper = is_speed_fast_exit_closure_helper(
+                    eval_flags,
+                    q.callee_func,
+                    q.callee_bytes,
+                    current_bytes,
+                );
+                let max_rec_callee = if fast_exit_closure_helper && q.flags.has(SiteFlags::IS_SOLE)
+                {
+                    SPEED_SOLE_CLOSURE_HELPER_FOOTPRINT
+                } else if q.callee_func.sig.abi.inline.wants_inline()
                     || (q.flags.has(SiteFlags::IS_SOLE)
                         && q.flags.has(SiteFlags::CALLEE_IS_CLOSURE))
+                    || fast_exit_closure_helper
                 {
                     SPEED_RECURSIVE_HINT_CALLEE_CAP
                 } else {
@@ -3465,6 +3981,32 @@ where
         let callee_is_closure = self.callee_is_closure_func(lookup, &site.callee, callee_func);
         let callee_takes_closure =
             self.callee_takes_closure_func(lookup, &site.callee, callee_func);
+        let callee_has_ref_param = self.callee_has_ref_param(lookup, &site.callee, callee_func);
+        let callee_has_mut_struct =
+            self.callee_has_mut_struct_param_func(lookup, &site.callee, callee_func);
+        let tiny_fanout = self.callee_is_tiny_fanout(&site.callee, is_sole);
+        let loop_consumed_agg_ctor = !in_loop
+            && !cold_diverging
+            && self.site_is_loop_consumed_agg_ctor(
+                state.current(),
+                site,
+                &state.looping,
+                &site.callee,
+                callee_func,
+                callee_bytes,
+                is_sole,
+                lookup,
+            );
+        let small_const_int_arg = !in_loop
+            && !cold_diverging
+            && self.site_is_const_arg_single_loop_leaf(
+                state.current(),
+                state.metadata(),
+                site,
+                callee_func,
+                callee_bytes,
+                state.bytes(),
+            );
         let cold_fallback = self.cost.is_speed()
             && !in_loop
             && state.bytes() <= SPEED_V8_SMALL_CALLER_BYTES
@@ -3482,7 +4024,12 @@ where
             .with_if(SiteFlags::FLAT_MUTATOR, flat_mutator)
             .with_if(SiteFlags::CALLEE_IS_CLOSURE, callee_is_closure)
             .with_if(SiteFlags::CALLEE_TAKES_CLOSURE, callee_takes_closure)
-            .with_if(SiteFlags::COLD_FALLBACK_SITE, cold_fallback);
+            .with_if(SiteFlags::COLD_FALLBACK_SITE, cold_fallback)
+            .with_if(SiteFlags::CALLEE_HAS_REF_PARAM, callee_has_ref_param)
+            .with_if(SiteFlags::CALLEE_MUT_STRUCT_PARAM, callee_has_mut_struct)
+            .with_if(SiteFlags::TINY_FANOUT, tiny_fanout)
+            .with_if(SiteFlags::LOOP_CONSUMED_AGG_CTOR, loop_consumed_agg_ctor)
+            .with_if(SiteFlags::SMALL_CONST_INT_ARG, small_const_int_arg);
         let cap_query = SiteCapQuery {
             callee_func,
             callee_bytes,
@@ -3557,17 +4104,52 @@ where
                 .types
                 .is_indirect(callee_func.sig.result);
         if cannot_fold_substantially {
+            let eval_flags = base_flags.with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive);
             let flat_mutator_exempt = flat_mutator
                 && callee_bytes <= SPEED_FLAT_MUTATOR_FOOTPRINT
                 && state.bytes() <= SPEED_SMALL_SOLE_CALLER_CAP;
             let compact_inline_always =
                 is_compact_inline_always_non_loop_helper(callee_func, callee_bytes);
+            let sole_multi_loop_iter = self.cost.is_speed()
+                && is_speed_sole_multi_loop_iter_callee(
+                    eval_flags,
+                    callee_func,
+                    callee_bytes,
+                    state.bytes(),
+                );
+            let agg_ctor_exempt = self.cost.is_speed()
+                && is_speed_loop_consumed_agg_ctor(
+                    eval_flags,
+                    callee_func,
+                    callee_bytes,
+                    state.bytes(),
+                );
+            let const_arg_loop_exempt = self.cost.is_speed()
+                && is_speed_const_arg_single_loop_leaf(
+                    eval_flags,
+                    callee_func,
+                    callee_bytes,
+                    state.bytes(),
+                );
+            let fast_exit_sole_closure = self.cost.is_speed()
+                && is_sole
+                && is_speed_fast_exit_closure_helper(
+                    eval_flags,
+                    callee_func,
+                    callee_bytes,
+                    state.bytes(),
+                );
             let non_loop_blocked = self.cost.is_speed()
                 && !in_loop
                 && !caller_recursive
+                && !speed_facts.has(SpeedExemptFacts::SPEED_TINY_EXEMPT)
                 && !repr_sole_exempt
                 && !flat_mutator_exempt
                 && !compact_inline_always
+                && !sole_multi_loop_iter
+                && !agg_ctor_exempt
+                && !const_arg_loop_exempt
+                && !fast_exit_sole_closure
                 && state.bytes() > SPEED_NON_LOOP_GROWTH_CAP
                 && callee_bytes > 384;
             let limit_blocked =
@@ -3824,6 +4406,32 @@ where
             0
         };
         let current_bytes = state.bytes();
+        if !self.cost.is_speed() {
+            let footprint_limit = if site.has_track_caller {
+                super::TRACK_CALLER_SHARED_FOOTPRINT
+            } else {
+                SHARED_CALLEE_FOOTPRINT
+            };
+            let const_fast_path_growth = criterion == Criterion::SmallCallee
+                && !screened.flags.has(SiteFlags::IS_SOLE)
+                && !screened.flags.has(SiteFlags::TRIVIAL_LEAF)
+                && screened.callee_bytes > footprint_limit
+                && after > current_bytes;
+            let mega_caller_growth =
+                matches!(self.config.profile, Some(crate::opts::Profile::ReleaseSize))
+                    && after > SPEED_CALLER_CAP
+                    && after > current_bytes;
+            if const_fast_path_growth || mega_caller_growth {
+                if let Some((scope, outcome)) = clean_info {
+                    probe
+                        .dce
+                        .observe_probe(scope, outcome, false, spliced_facts);
+                }
+                self.stats.declined_budget += 1;
+                self.stats.decline(InlineDecline::CostRejected);
+                return false;
+            }
+        }
         let ticket = match self.cost.evaluate_site(&SiteCostInput {
             caller: state.caller,
             site,
@@ -3916,6 +4524,10 @@ where
 
     /// Atomically splices all `remaining` sites of sole-caller `callee` into a cloned trial copy
     /// of `state`, returning [`InlinedBatch`] only if verification, cleanup, and cost all pass.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "splices sole-caller sites, runs trial cleanup, and evaluates all speed/size batch gates atomically"
+    )]
     pub(super) fn try_inline_sole_caller_batch(
         &mut self,
         state: &mut CallerState<'_, 'm>,
@@ -3930,15 +4542,38 @@ where
             lookup,
         } = req;
         let callee_bytes = self.size_of(lookup, callee).unwrap_or(u64::MAX);
+        let any_in_loop_pre = remaining.iter().any(|site| state.is_looping(site.block));
+        let any_cond_in_loop_pre = remaining.iter().any(|site| {
+            state.is_looping(site.block) && is_conditional_loop_block(state.current(), site.block)
+        });
+        let sole_batch_flags = SiteFlags::default()
+            .with_if(SiteFlags::IS_SOLE, true)
+            .with_if(
+                SiteFlags::CALLER_RECURSIVE,
+                self.recursive.contains(state.caller),
+            )
+            .with_if(SiteFlags::IN_LOOP, any_in_loop_pre)
+            .with_if(SiteFlags::CONDITIONAL_IN_LOOP, any_cond_in_loop_pre)
+            .with_if(
+                SiteFlags::CALLEE_MUT_STRUCT_PARAM,
+                self.callee_has_mut_struct_param_func(lookup, callee, callee_func),
+            )
+            .with_if(SiteFlags::TINY_FANOUT, true);
         if self.cost.is_speed()
-            && ((callee_is_heavy_multi_loop(callee_func, callee_bytes)
-                && remaining.iter().any(|site| state.is_looping(site.block)))
+            && ((any_in_loop_pre
+                && callee_is_heavy_multi_loop_for_site(
+                    sole_batch_flags,
+                    callee_func,
+                    callee_bytes,
+                    state.bytes(),
+                ))
                 || (callee_bytes > SPEED_LOOP_CALLEE_FOOTPRINT
-                    && callee_is_multi_loop(callee_func)
-                    && remaining.iter().any(|site| {
-                        state.is_looping(site.block)
-                            && is_conditional_loop_block(state.current(), site.block)
-                    })))
+                    && is_blocked_conditional_multi_loop_for_site(
+                        sole_batch_flags,
+                        callee_func,
+                        callee_bytes,
+                        state.bytes(),
+                    )))
         {
             return Err(InlineDecline::CostRejected);
         }
@@ -4058,6 +4693,13 @@ where
             .measure_with_pool(state.caller, &candidate, &trial_meta)
             .ok_or(InlineDecline::CostUnavailable)?;
         let delta = after as i64 - current_bytes as i64;
+        if !self.cost.is_speed()
+            && matches!(self.config.profile, Some(crate::opts::Profile::ReleaseSize))
+            && after > SPEED_CALLER_CAP
+            && delta > 0
+        {
+            return Err(InlineDecline::CostRejected);
+        }
         let removed = if !refs.contains(callee) {
             callee_bytes
         } else {
@@ -4097,12 +4739,79 @@ where
             && remaining
                 .iter()
                 .any(|site| is_cold_fallback_site(state.current(), site.block));
+        let all_loop_consumed_agg_ctor = !any_in_loop
+            && remaining.iter().all(|site| {
+                self.site_is_loop_consumed_agg_ctor(
+                    state.current(),
+                    site,
+                    &state.looping,
+                    callee,
+                    callee_func,
+                    callee_bytes,
+                    true,
+                    lookup,
+                )
+            });
+        let all_small_const_int_arg = !any_in_loop
+            && remaining.iter().all(|site| {
+                self.site_is_const_arg_single_loop_leaf(
+                    state.current(),
+                    state.metadata(),
+                    site,
+                    callee_func,
+                    callee_bytes,
+                    current_bytes,
+                )
+            });
+        let sole_eval_flags = SiteFlags::default()
+            .with_if(SiteFlags::IS_SOLE, true)
+            .with_if(SiteFlags::IN_LOOP, any_in_loop)
+            .with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive)
+            .with_if(SiteFlags::COLD_FALLBACK_SITE, any_cold_fallback)
+            .with_if(
+                SiteFlags::CALLEE_TAKES_CLOSURE,
+                self.callee_takes_closure_func(lookup, callee, callee_func),
+            )
+            .with_if(
+                SiteFlags::CALLEE_MUT_STRUCT_PARAM,
+                self.callee_has_mut_struct_param_func(lookup, callee, callee_func),
+            )
+            .with_if(SiteFlags::TINY_FANOUT, true)
+            .with_if(
+                SiteFlags::LOOP_CONSUMED_AGG_CTOR,
+                all_loop_consumed_agg_ctor,
+            )
+            .with_if(SiteFlags::SMALL_CONST_INT_ARG, all_small_const_int_arg);
+        let sole_multi_loop_iter = self.cost.is_speed()
+            && is_speed_sole_multi_loop_iter_callee(
+                sole_eval_flags,
+                callee_func,
+                callee_bytes,
+                current_bytes,
+            );
+        let loop_consumed_agg_ctor = self.cost.is_speed()
+            && is_speed_loop_consumed_agg_ctor(
+                sole_eval_flags,
+                callee_func,
+                callee_bytes,
+                current_bytes,
+            );
+        let const_arg_single_loop_leaf = self.cost.is_speed()
+            && is_speed_const_arg_single_loop_leaf(
+                sole_eval_flags,
+                callee_func,
+                callee_bytes,
+                current_bytes,
+            );
+        let fast_exit_closure_helper = self.cost.is_speed()
+            && is_speed_fast_exit_closure_helper(
+                sole_eval_flags,
+                callee_func,
+                callee_bytes,
+                current_bytes,
+            );
         let v8_cliff_capped = self.cost.v8_hot_helper_cliff_capped(
-            SiteFlags::default()
-                .with_if(SiteFlags::IS_SOLE, true)
-                .with_if(SiteFlags::IN_LOOP, any_in_loop)
-                .with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive)
-                .with_if(SiteFlags::COLD_FALLBACK_SITE, any_cold_fallback),
+            sole_eval_flags,
             callee_func,
             speed_tiny_exempt || flat_mutator_exempt,
             current_bytes,
@@ -4111,34 +4820,61 @@ where
         let non_loop_growth_capped = v8_cliff_capped
             || (self.cost.is_speed()
                 && !caller_recursive
+                && !speed_tiny_exempt
                 && !flat_mutator_exempt
                 && !compact_inline_always
                 && !sole_wrapper_collapse
+                && !sole_multi_loop_iter
+                && !loop_consumed_agg_ctor
+                && !const_arg_single_loop_leaf
+                && !fast_exit_closure_helper
                 && !any_in_loop
                 && delta > SPEED_NON_LOOP_TINY_DELTA
                 && after > SPEED_NON_LOOP_GROWTH_CAP);
         let tiny_for_rec = speed_tiny_exempt || callee_is_tiny_for_recursive_caller(callee_func);
-        let max_rec_callee = if callee_func.sig.abi.inline.wants_inline()
+        let max_rec_callee = if fast_exit_closure_helper {
+            SPEED_SOLE_CLOSURE_HELPER_FOOTPRINT
+        } else if callee_func.sig.abi.inline.wants_inline()
             || self.callee_is_closure_func(lookup, callee, callee_func)
         {
             SPEED_RECURSIVE_HINT_CALLEE_CAP
         } else {
             SPEED_RECURSIVE_CALLEE_CAP
         };
-        let rec_caller_cap = speed_recursive_caller_cap(any_in_loop, callee_func, callee_bytes);
+        let rec_caller_cap = if fast_exit_closure_helper {
+            speed_fast_exit_closure_recursive_cap(true)
+        } else {
+            speed_recursive_caller_cap(any_in_loop, callee_func, callee_bytes)
+        };
         let recursive_growth_capped = self.cost.is_speed()
             && caller_recursive
             && !tiny_for_rec
             && delta > 0
             && (after > rec_caller_cap || (!any_in_loop && callee_bytes > max_rec_callee));
+        let compact_loop_batch = self.cost.is_speed()
+            && any_in_loop
+            && !self.recursive.contains(callee)
+            && callee_bytes <= SPEED_RECURSIVE_COMPACT_LOOP_LEAF_FOOTPRINT
+            && callee_is_inline_leaf(callee_func)
+            && callee_loop_shape(callee_func).0 <= 1
+            && after <= SPEED_RECURSIVE_LOOP_CALLER_CAP
+            && after
+                <= current_bytes.saturating_add(
+                    (remaining.len() as u64).saturating_mul(callee_bytes.saturating_add(96)),
+                );
         if non_loop_growth_capped
             || recursive_growth_capped
-            || net > 0
             || after > size_limit
-            || after > current_bytes.saturating_add(callee_bytes)
+            || (!compact_loop_batch
+                && (net > 0 || after > current_bytes.saturating_add(callee_bytes)))
         {
             return Err(InlineDecline::CostRejected);
         }
+        let ticket = if compact_loop_batch && net > 0 {
+            self.cost.try_batch_ticket(net, false, true)
+        } else {
+            None
+        };
         let cross_object = (remaining.len() as u32)
             * u32::from(Self::is_cross_object(
                 caller_universe,
@@ -4154,6 +4890,7 @@ where
             sites_applied: remaining.len() as u32,
             cross_object,
             used_pool_interns: batch_used_pool,
+            ticket,
         })
     }
 
@@ -4272,6 +5009,135 @@ where
         Ok((callee_func, sentinel_assert_origin, cross_universe))
     }
 
+    /// Inlines small, drop-free, single-block closures passed to `HostIntrinsic::Try`
+    /// (`mires::try_host`) whose body extracts fields/derefs from the closure environment and
+    /// performs exactly one `ReturnKind::Plain` `#[js_extern]` call (returning either that extern
+    /// call's value directly, or `JsValue::undefined()` / `()` after a `JsOp::Set` /
+    /// `JsOp::IndexSet`).
+    ///
+    /// Replacing the `HostIntrinsic::Try(env)` call with the pure environment-extraction ops
+    /// followed by the rewritten `#[js_extern]` op carrying the original `Result<Ok, JsValue>`
+    /// return value lets `clean_candidate_scoped` fold the closure aggregate and local borrow
+    /// cells away completely, while `lower/js/host.rs::js_extern_value` emits the structured
+    /// `try { ... } catch ($te) { ... }` around the extern operation.
+    fn try_inline_host_try_extern_closures(
+        &mut self,
+        state: &mut CallerState<'_, 'm>,
+        probe_dce: &mut ProbeDceState,
+        lookup: SiteLookup<'_, 'm>,
+    ) {
+        const MAX_SITES_PER_CALLER: usize = 16;
+        state.switch_to_accepted();
+        for _ in 0..MAX_SITES_PER_CALLER {
+            let candidate_site = {
+                let caller_interns = self.backend.caller_interns(state.metadata());
+                find_inlinable_host_try_extern_site(
+                    state.caller,
+                    state.current(),
+                    caller_interns,
+                    self.config.items,
+                    lookup,
+                )
+            };
+            let Some(site) = candidate_site else {
+                break;
+            };
+            let Some(cl_func) = lookup.func(&site.closure_name) else {
+                break;
+            };
+            let Some(provider) = lookup.metadata(&site.closure_name) else {
+                break;
+            };
+            let mut imported = state.metadata().clone();
+            let Ok((imported_cl, cross_universe)) = self.backend.import_in_place(
+                &mut imported,
+                provider,
+                lookup.universe_key(&site.closure_name),
+                lookup.delta(&site.closure_name),
+                cl_func,
+                site.origin,
+            ) else {
+                break;
+            };
+            let mut spliced = state.current().clone();
+            if !splice_host_try_extern_closure(&mut spliced, &site, &imported_cl) {
+                break;
+            }
+            let merged_policy =
+                union_carrier_policy(state.carrier_policy(), cl_func.carrier_policy());
+            let caller_interns = self.backend.caller_interns(&imported);
+            let Ok(mut cleaned) = clean_candidate_scoped(
+                spliced,
+                caller_interns,
+                merged_policy,
+                None,
+                DceScope::default(),
+                probe_dce.fresh_cache_for(&caller_interns.types),
+                self.dce_workspace,
+            ) else {
+                break;
+            };
+            // Pass 1 folds `Field(closure_env, i)` and sweeps the dead closure `Aggregate`, which
+            // frees captured `&T` `BorrowView(Cell)` roots that were previously seen as escaping
+            // into the closure aggregate. Re-cleaning once promotes `Deref(BorrowView(Cell))` to
+            // `CellLoad`, unboxes cells, and forwards `CellLoad` straight to the stored SSA values.
+            if cleaned.dce.changed && !cleaned.verified.as_func().cells.is_empty() {
+                if let Ok(second) = clean_candidate_scoped(
+                    cleaned.verified.as_func().clone(),
+                    caller_interns,
+                    merged_policy,
+                    None,
+                    DceScope::default(),
+                    probe_dce.fresh_cache_for(&caller_interns.types),
+                    self.dce_workspace,
+                ) {
+                    cleaned = second;
+                }
+            }
+            state.probes = state.probes.saturating_add(1);
+            let Some((after, refs)) =
+                self.measure_with_pool(state.caller, &cleaned.verified, &imported)
+            else {
+                break;
+            };
+            let current_bytes = state.bytes();
+            let removed = if (self.config.sole_referrer)(&site.closure_name, state.caller)
+                && !refs.contains(&site.closure_name)
+            {
+                self.size_of(lookup, &site.closure_name).unwrap_or_default()
+            } else {
+                0
+            };
+            let net_delta = after as i64 - current_bytes as i64 - removed as i64;
+            if net_delta > 0 {
+                let raw_delta = after as i64 - current_bytes as i64;
+                if after > state.limit
+                    || self.cost.growth + raw_delta.max(MIN_SITE_CHARGE) > self.cost.budget as i64
+                {
+                    break;
+                }
+                self.cost.growth += raw_delta;
+            } else {
+                self.cost.growth += net_delta;
+            }
+            let caller_uk = state.metadata().universe_key();
+            let used_pool = cross_universe || self.committed_universes.contains(&caller_uk);
+            let current_blocks = cleaned.verified.blocks.len();
+            state.record_accepted(AcceptedUpdate {
+                current: None,
+                current_blocks,
+                func: cleaned.verified,
+                metadata: imported,
+                bytes: after,
+                refs,
+                sites_applied: 1,
+                used_pool_interns: used_pool,
+                inlined_non_leaf: false,
+                trivial_leaf_only: false,
+            });
+        }
+    }
+
     /// The criterion one located site meets, if any (the checks that need the graph and interns
     /// were made when the site was collected). The loop shape is checked first: it is the one that
     /// may grow, so a site meeting it and a size criterion keeps the wider allowance.
@@ -4292,38 +5158,151 @@ where
         }
         let callee_bytes = self.size_of(lookup, callee).unwrap_or(u64::MAX);
         if speed {
+            let caller_bytes = self.size_of(lookup, caller).unwrap_or(u64::MAX);
+            let is_sole = (self.config.sole_referrer)(callee, caller);
+            let caller_recursive = self.recursive.contains(caller);
+            let in_loop = looping.get(site.block).copied().unwrap_or(false);
+            let tiny_fanout = self.callee_is_tiny_fanout(callee, is_sole);
             // Check loop sites BEFORE `#[inline]` hints so hot-loop helpers (e.g. `Ord::min`,
             // `Vec::len`, `Vec::index`, `Range::into_iter`, `compare$closure_1`) receive the wider
             // `LoopVirtualizable` budget and slack instead of being shadowed by `InlineHint`.
-            if looping.get(site.block).copied().unwrap_or(false)
-                && !lookup
-                    .func(callee)
-                    .is_some_and(|cf| callee_is_heavy_multi_loop(cf, callee_bytes))
+            if in_loop
+                && lookup.func(callee).is_none_or(|cf| {
+                    let cond_in_loop = site_conditional_in_loop(func, site.block, true, cf);
+                    let site_flags = SiteFlags::default()
+                        .with_if(SiteFlags::IS_SOLE, is_sole)
+                        .with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive)
+                        .with_if(SiteFlags::IN_LOOP, true)
+                        .with_if(SiteFlags::CONDITIONAL_IN_LOOP, cond_in_loop)
+                        .with_if(
+                            SiteFlags::CALLEE_IS_CLOSURE,
+                            self.callee_is_closure_func(lookup, callee, cf),
+                        )
+                        .with_if(
+                            SiteFlags::CALLEE_MUT_STRUCT_PARAM,
+                            self.callee_has_mut_struct_param_func(lookup, callee, cf),
+                        )
+                        .with_if(SiteFlags::TINY_FANOUT, tiny_fanout);
+                    !callee_is_heavy_multi_loop_for_site(site_flags, cf, callee_bytes, caller_bytes)
+                })
                 && (callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT
                     || lookup.func(callee).is_some_and(|cf| {
+                        let cond_in_loop = site_conditional_in_loop(func, site.block, true, cf);
+                        let site_flags = SiteFlags::default()
+                            .with_if(SiteFlags::IS_SOLE, is_sole)
+                            .with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive)
+                            .with_if(SiteFlags::IN_LOOP, true)
+                            .with_if(SiteFlags::CONDITIONAL_IN_LOOP, cond_in_loop)
+                            .with_if(
+                                SiteFlags::CALLEE_IS_CLOSURE,
+                                self.callee_is_closure_func(lookup, callee, cf),
+                            )
+                            .with_if(
+                                SiteFlags::CALLEE_MUT_STRUCT_PARAM,
+                                self.callee_has_mut_struct_param_func(lookup, callee, cf),
+                            )
+                            .with_if(SiteFlags::TINY_FANOUT, tiny_fanout);
                         (!callee_has_loop(cf)
                             && callee_bytes <= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT
-                            && ((self.config.sole_referrer)(callee, caller)
-                                || self.recursive.contains(caller)
+                            && (is_sole
+                                || caller_recursive
                                 || self.callee_takes_closure_func(lookup, callee, cf)))
+                            || is_speed_sole_multi_loop_iter_callee(
+                                site_flags,
+                                cf,
+                                callee_bytes,
+                                caller_bytes,
+                            )
                             || is_speed_hot_loop_callee(
                                 cf,
                                 callee_bytes,
                                 self.callee_has_multi_ret(lookup, callee, cf),
-                                site_conditional_in_loop(func, site.block, true, cf),
+                                cond_in_loop,
                             )
                             || (callee_bytes <= SPEED_HOT_LOOP_CLOSURE_FOOTPRINT
-                                && !site_conditional_in_loop(func, site.block, true, cf)
+                                && !cond_in_loop
                                 && self.callee_is_closure_func(lookup, callee, cf))
                     }))
             {
                 return Some(Criterion::LoopVirtualizable);
             }
             if let Some(callee_func) = lookup.func(callee) {
+                let loop_consumed_agg_ctor = !in_loop
+                    && self.site_is_loop_consumed_agg_ctor(
+                        func,
+                        site,
+                        looping,
+                        callee,
+                        callee_func,
+                        callee_bytes,
+                        is_sole,
+                        lookup,
+                    );
+                let small_const_int_arg = !in_loop
+                    && self.site_is_const_arg_single_loop_leaf(
+                        func,
+                        metadata,
+                        site,
+                        callee_func,
+                        callee_bytes,
+                        caller_bytes,
+                    );
+                let helper_flags = SiteFlags::default()
+                    .with_if(SiteFlags::IS_SOLE, is_sole)
+                    .with_if(SiteFlags::CALLER_RECURSIVE, caller_recursive)
+                    .with_if(SiteFlags::IN_LOOP, in_loop)
+                    .with_if(
+                        SiteFlags::CALLEE_TAKES_CLOSURE,
+                        self.callee_takes_closure_func(lookup, callee, callee_func),
+                    )
+                    .with_if(
+                        SiteFlags::CALLEE_MUT_STRUCT_PARAM,
+                        self.callee_has_mut_struct_param_func(lookup, callee, callee_func),
+                    )
+                    .with_if(SiteFlags::TINY_FANOUT, tiny_fanout)
+                    .with_if(SiteFlags::LOOP_CONSUMED_AGG_CTOR, loop_consumed_agg_ctor)
+                    .with_if(SiteFlags::SMALL_CONST_INT_ARG, small_const_int_arg);
                 if (callee_func.sig.abi.inline.is_always()
                     && callee_bytes <= SPEED_INLINE_ALWAYS_FOOTPRINT)
                     || (callee_func.sig.abi.inline.is_hint()
                         && callee_bytes <= SPEED_INLINE_HINT_FOOTPRINT)
+                    || (!caller_recursive
+                        && callee_func.sig.abi.inline.wants_inline()
+                        && callee_bytes <= SPEED_SINGLE_LOOP_CLOSURE_HELPER_FOOTPRINT
+                        && caller_bytes <= SPEED_SINGLE_LOOP_CLOSURE_CALLER_CAP
+                        && callee_loop_shape(callee_func).0 == 1
+                        && (self.callee_takes_closure_func(lookup, callee, callee_func)
+                            || callee_is_inline_leaf(callee_func)))
+                    || is_speed_fast_exit_closure_helper(
+                        helper_flags,
+                        callee_func,
+                        callee_bytes,
+                        caller_bytes,
+                    )
+                    || is_speed_sole_multi_loop_iter_callee(
+                        helper_flags,
+                        callee_func,
+                        callee_bytes,
+                        caller_bytes,
+                    )
+                    || is_speed_loop_consumed_agg_ctor(
+                        helper_flags,
+                        callee_func,
+                        callee_bytes,
+                        caller_bytes,
+                    )
+                    || is_speed_early_exit_single_loop_leaf(
+                        helper_flags,
+                        callee_func,
+                        callee_bytes,
+                        caller_bytes,
+                    )
+                    || is_speed_const_arg_single_loop_leaf(
+                        helper_flags,
+                        callee_func,
+                        callee_bytes,
+                        caller_bytes,
+                    )
                 {
                     return Some(Criterion::InlineHint);
                 }
@@ -4370,6 +5349,13 @@ where
         if callee_bytes <= footprint_limit
             || lookup.func(callee).is_some_and(|f| {
                 trivial_pure_leaf(f)
+                    || (!speed
+                        && matches!(self.config.profile, Some(crate::opts::Profile::ReleaseSize))
+                        && f.sig.abi.inline.wants_inline()
+                        && callee_bytes <= SPEED_FAST_PATH_ACCESSOR_FOOTPRINT
+                        && !callee_has_loop(f)
+                        && callee_has_call_free_fast_path(f)
+                        && site_has_const_or_foldable_arg(func, site))
                     || (speed
                         && (is_speed_tiny_exempt(f, callee_bytes, false)
                             || (callee_bytes <= SPEED_FLAT_MUTATOR_FOOTPRINT
@@ -4421,6 +5407,965 @@ where
         }
         None
     }
+}
+
+#[derive(Clone, Copy)]
+enum HostTryOpLoc {
+    Plain(usize),
+    Invoke,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum HostTryClosureParamMode {
+    /// Closure body takes its environment by value (`FnOnce`).
+    ByValue,
+    /// Closure body takes `&Closure` (`Fn`), as required by `mires::try_host<F: Fn() -> JsValue>`.
+    ByRef,
+}
+
+#[derive(Clone, Copy)]
+struct LinearClosureOpRef {
+    block: RBlockId,
+    /// `Some(idx)` for `block.plain_ops[idx]`, or `None` for the block's `RTerm::Invoke` op.
+    op_idx: Option<usize>,
+}
+
+struct HostTryExternSite {
+    block: RBlockId,
+    loc: HostTryOpLoc,
+    closure_val: ValueId,
+    closure_name: JsName,
+    origin: OriginId,
+    param_mode: HostTryClosureParamMode,
+    /// Ordered blocks walked along the straight-line path from entry to the extern call (used to
+    /// propagate `Goto` block-parameter bindings during splicing).
+    linear_blocks: Vec<RBlockId>,
+    /// Pre-extern pure ops in execution order.
+    pre_ops: Vec<LinearClosureOpRef>,
+    /// The single qualifying `HostPayload::Extern` call op.
+    ext_op: LinearClosureOpRef,
+}
+
+fn is_host_try_op(op: &Op, interns: &Interns) -> bool {
+    let OpKind::Call {
+        args,
+        semantic:
+            crate::jir::semantic::CallSemantic::Host(crate::jir::semantic::HostPayload::Marker {
+                section,
+                ..
+            }),
+        ..
+    } = &op.kind
+    else {
+        return false;
+    };
+    args.len() == 1
+        && interns
+            .str(*section)
+            .and_then(mires_marker_abi::host::HostIntrinsic::from_section)
+            == Some(mires_marker_abi::host::HostIntrinsic::Try)
+}
+
+fn func_has_host_try_call(func: &Func, interns: &Interns) -> bool {
+    func.blocks
+        .iter()
+        .any(|block| block.all_ops().any(|op| is_host_try_op(op, interns)))
+}
+
+fn func_has_live_cell_ops(func: &Func) -> bool {
+    use crate::jir::repr::Root;
+    func.blocks.iter().any(|block| {
+        block.all_ops().any(|op| {
+            matches!(
+                op.kind,
+                OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView {
+                        root: Root::Cell(_),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(_),
+                        ..
+                    }
+                    | OpKind::Drop {
+                        root: Root::Cell(_),
+                        ..
+                    }
+            )
+        })
+    })
+}
+
+fn closure_param_is_unused(func: &Func, param: ValueId) -> bool {
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            let mut used = false;
+            op.kind.for_each_use(|v| {
+                if v == param {
+                    used = true;
+                }
+            });
+            if used {
+                return false;
+            }
+        }
+        let mut term_used = false;
+        match &block.term {
+            RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) | RTerm::Switch { scrut: v, .. }
+                if *v == param =>
+            {
+                term_used = true;
+            }
+            _ => {}
+        }
+        block.term.for_each_target(|t| {
+            if t.args.contains(&param) {
+                term_used = true;
+            }
+        });
+        if term_used {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` iff `unwind_bb` is a drop-free unwind landing pad that merely resumes or aborts
+/// unwinding (`Throw(None)` / `Unreachable`), so replacing the closure's `Invoke` with a direct
+/// extern call inside the caller's `try { ... } catch ($te) { ... }` preserves all drops and
+/// exception behavior.
+fn unwind_block_is_drop_free_resume(func: &Func, start: RBlockId) -> bool {
+    use crate::jir::semantic::{CastKind, DropGlue};
+    let mut cur = start;
+    let mut visited = BTreeSet::new();
+    for _ in 0..4 {
+        if !visited.insert(cur) {
+            return false;
+        }
+        let Some(block) = func.blocks.get(cur) else {
+            return false;
+        };
+        for op in &block.plain_ops {
+            match &op.kind {
+                OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Const(_)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    ..
+                }
+                | OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                } => {}
+                _ => return false,
+            }
+        }
+        match &block.term {
+            RTerm::Throw(None) | RTerm::Unreachable => return true,
+            RTerm::Goto(target) => cur = target.block,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Returns `true` when `op` is either `HostIntrinsic::Undefined` directly or a 0-arg direct call
+/// to a single-block helper whose body returns `HostIntrinsic::Undefined` (e.g.
+/// `JsValue::undefined()` before inline propagation).
+fn is_host_undefined_call(
+    op: &Op,
+    cl_interns: &Interns,
+    items: &crate::lower::js::host::ItemIndex,
+    lookup: SiteLookup<'_, '_>,
+) -> bool {
+    use crate::jir::semantic::{CallSemantic, HostPayload};
+    use mires_marker_abi::host::HostIntrinsic;
+
+    let OpKind::Call {
+        callee,
+        args,
+        semantic,
+        ..
+    } = &op.kind
+    else {
+        return false;
+    };
+    if !args.is_empty() {
+        return false;
+    }
+    if let CallSemantic::Host(HostPayload::Marker { section, .. }) = semantic {
+        return cl_interns
+            .str(*section)
+            .and_then(HostIntrinsic::from_section)
+            == Some(HostIntrinsic::Undefined);
+    }
+    if let (CallSemantic::Ordinary, mires_jir_ssa::repr::RCallee::Direct { item, .. }) =
+        (semantic, callee)
+    {
+        let Some(entry) = items.get(item) else {
+            return false;
+        };
+        let helper_name = JsName::new(entry.name.clone());
+        let (Some(hf), Some(hm)) = (lookup.func(&helper_name), lookup.metadata(&helper_name))
+        else {
+            return false;
+        };
+        if hf.blocks.len() != 1 || !hf.params().is_empty() || hf.has_invoke() {
+            return false;
+        }
+        let hb = &hf.blocks[RBlockId(0)];
+        let RTerm::Return(Some(ret_v)) = hb.term else {
+            return false;
+        };
+        return hb.plain_ops.len() <= 4
+            && hb.plain_ops.iter().all(|hop| match &hop.kind {
+                OpKind::Copy(_) | OpKind::Move(_) => true,
+                OpKind::Call {
+                    semantic: CallSemantic::Host(HostPayload::Marker { section, .. }),
+                    args,
+                    ..
+                } => {
+                    args.is_empty()
+                        && hm
+                            .interns
+                            .str(*section)
+                            .and_then(HostIntrinsic::from_section)
+                            == Some(HostIntrinsic::Undefined)
+                }
+                _ => false,
+            })
+            && hb.plain_ops.iter().any(|hop| hop.result == Some(ret_v));
+    }
+    false
+}
+
+struct LinearClosurePlan {
+    linear_blocks: Vec<RBlockId>,
+    pre_ops: Vec<LinearClosureOpRef>,
+    ext_op: LinearClosureOpRef,
+    ext_desc: crate::descriptor::Descriptor,
+    post_ops: Vec<LinearClosureOpRef>,
+    ret_v: ValueId,
+}
+
+fn op_at_ref(func: &Func, r: LinearClosureOpRef) -> Option<&Op> {
+    let blk = func.blocks.get(r.block)?;
+    match r.op_idx {
+        Some(idx) => blk.plain_ops.get(idx),
+        None => match &blk.term {
+            RTerm::Invoke { op, .. } => Some(op.as_op()),
+            _ => None,
+        },
+    }
+}
+
+/// Validates that `cl_func` executes a straight-line path (following `Goto` edges and at most one
+/// `Invoke` with a drop-free unwind landing pad) consisting solely of pure pre-ops, one qualifying
+/// `ReturnKind::Plain` `#[js_extern]` call, and pure post-ops ending in `Return(Some(ret_v))`.
+fn collect_linear_host_try_closure_plan(
+    cl_func: &Func,
+    cl_interns: &Interns,
+    items: &crate::lower::js::host::ItemIndex,
+    lookup: SiteLookup<'_, '_>,
+) -> Option<LinearClosurePlan> {
+    use crate::descriptor::{Descriptor, JsOp, ReturnKind, Root as DescRoot};
+    use crate::jir::repr::Proj;
+    use crate::jir::semantic::{CallSemantic, CastKind, DropGlue, HostPayload};
+
+    let mut cur = RBlockId(0);
+    let mut visited = BTreeSet::new();
+    let mut linear_blocks = Vec::new();
+    let mut pre_ops = Vec::new();
+    let mut ext_op: Option<LinearClosureOpRef> = None;
+    let mut ext_desc: Option<Descriptor> = None;
+    let mut post_ops = Vec::new();
+    let mut total_ops = 0usize;
+
+    let try_decode_extern = |op: &Op| -> Option<Descriptor> {
+        let OpKind::Call {
+            semantic: CallSemantic::Host(HostPayload::Extern(ext_bytes)),
+            track_caller,
+            ..
+        } = &op.kind
+        else {
+            return None;
+        };
+        if track_caller.is_tracked() {
+            return None;
+        }
+        let text = std::str::from_utf8(cl_interns.bytes(*ext_bytes)?).ok()?;
+        let desc = Descriptor::decode(text).ok()?;
+        if desc.return_kind() != ReturnKind::Plain
+            || desc.root() == DescRoot::Module
+            || (matches!(desc.op, JsOp::Get { .. }) && desc.name == "length")
+            || (matches!(desc.op, JsOp::Method { .. }) && desc.name == "charCodeAt")
+        {
+            return None;
+        }
+        Some(desc)
+    };
+
+    let check_pre_op = |op: &Op| -> bool {
+        match &op.kind {
+            OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Field { .. }
+            | OpKind::Deref(_)
+            | OpKind::Const(_)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                ..
+            }
+            | OpKind::Drop {
+                glue: DropGlue::None,
+                ..
+            } => true,
+            OpKind::BorrowView {
+                mutable: false,
+                path,
+                ..
+            } => path
+                .iter()
+                .all(|p| matches!(p, Proj::Deref | Proj::Field { .. } | Proj::Downcast { .. })),
+            _ => false,
+        }
+    };
+
+    let check_post_op = |op: &Op| -> bool {
+        matches!(
+            &op.kind,
+            OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    ..
+                }
+                | OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                }
+                | OpKind::Const(ConstTree::Unit)
+        ) || is_host_undefined_call(op, cl_interns, items, lookup)
+    };
+
+    for _ in 0..6 {
+        if !visited.insert(cur) {
+            return None;
+        }
+        let blk = cl_func.blocks.get(cur)?;
+        linear_blocks.push(cur);
+        for (oi, op) in blk.plain_ops.iter().enumerate() {
+            total_ops += 1;
+            if total_ops > 28 {
+                return None;
+            }
+            let oref = LinearClosureOpRef {
+                block: cur,
+                op_idx: Some(oi),
+            };
+            if ext_op.is_none() {
+                if let Some(desc) = try_decode_extern(op) {
+                    ext_op = Some(oref);
+                    ext_desc = Some(desc);
+                } else if check_pre_op(op) {
+                    pre_ops.push(oref);
+                } else {
+                    return None;
+                }
+            } else if check_post_op(op) {
+                post_ops.push(oref);
+            } else {
+                return None;
+            }
+        }
+        match &blk.term {
+            RTerm::Goto(target) => {
+                cur = target.block;
+            }
+            RTerm::Invoke { op, normal, unwind } => {
+                if ext_op.is_some() {
+                    return None;
+                }
+                let desc = try_decode_extern(op.as_op())?;
+                if !unwind_block_is_drop_free_resume(cl_func, unwind.block) {
+                    return None;
+                }
+                ext_op = Some(LinearClosureOpRef {
+                    block: cur,
+                    op_idx: None,
+                });
+                ext_desc = Some(desc);
+                cur = normal.block;
+            }
+            RTerm::Return(Some(ret_v)) => {
+                return Some(LinearClosurePlan {
+                    linear_blocks,
+                    pre_ops,
+                    ext_op: ext_op?,
+                    ext_desc: ext_desc?,
+                    post_ops,
+                    ret_v: *ret_v,
+                });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn find_inlinable_host_try_extern_site(
+    caller: &JsName,
+    func: &Func,
+    interns: &Interns,
+    items: &crate::lower::js::host::ItemIndex,
+    lookup: SiteLookup<'_, '_>,
+) -> Option<HostTryExternSite> {
+    use crate::descriptor::JsOp;
+    use crate::jir::semantic::{CastKind, ItemId};
+    use mires_object::jir::types::{PinnedBoundary, TypeKind};
+
+    let types = &interns.types;
+    let check_op = |block: RBlockId, loc: HostTryOpLoc, op: &Op| -> Option<HostTryExternSite> {
+        if !is_host_try_op(op, interns) {
+            return None;
+        }
+        let OpKind::Call { args, .. } = &op.kind else {
+            return None;
+        };
+        let closure_val = *args.first()?;
+        let result_v = op.result?;
+        let result_ty = func.ty(result_v)?;
+        let peeled_res = types.peeled(result_ty);
+        types.get(peeled_res)?.result_ok_variant()?;
+        let TypeKind::Adt { args: res_args, .. } = &types.get(peeled_res)?.kind else {
+            return None;
+        };
+        if res_args.len() != 2 {
+            return None;
+        }
+        let (ok_ty, err_ty) = (res_args[0], res_args[1]);
+        if !types
+            .get(err_ty)
+            .is_some_and(|d| matches!(d.boundary(), PinnedBoundary::Host))
+        {
+            return None;
+        }
+
+        let closure_ty = func.ty(closure_val)?;
+        if types.get(closure_ty).is_none_or(|d| d.layout.needs_drop()) {
+            return None;
+        }
+        let peeled_cl = types.peeled(closure_ty);
+        let TypeKind::Closure { def, .. } = &types.get(peeled_cl)?.kind else {
+            return None;
+        };
+        let item_id = ItemId {
+            definition: *def,
+            instantiation: peeled_cl.0,
+        };
+        let closure_name = JsName::new(items.get(&item_id)?.name.clone());
+        if closure_name == *caller {
+            return None;
+        }
+        let cl_func = lookup.func(&closure_name)?;
+        let cl_meta = lookup.metadata(&closure_name)?;
+        let cl_interns = cl_meta.interns;
+        let cl_types = &cl_interns.types;
+
+        if cl_func.sig.abi.caller_location || func_has_live_cell_ops(cl_func) {
+            return None;
+        }
+        let cl_params = cl_func.params();
+        match cl_params.len() {
+            1 => {}
+            2 => {
+                let p1 = cl_params[1];
+                let p1_ty = cl_func.ty(p1)?;
+                if !cl_types.is_zst(p1_ty) || !closure_param_is_unused(cl_func, p1) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        let cl_p0_ty = cl_func.ty(cl_params[0])?;
+        let param_mode = if cl_types.peeled(cl_p0_ty) == peeled_cl {
+            HostTryClosureParamMode::ByValue
+        } else if matches!(
+            cl_types.get(cl_types.peeled(cl_p0_ty)).map(|d| &d.kind),
+            Some(TypeKind::Reference {
+                pointee,
+                mutable: false,
+            }) if cl_types.peeled(*pointee) == peeled_cl
+        ) {
+            HostTryClosureParamMode::ByRef
+        } else {
+            return None;
+        };
+
+        let plan = collect_linear_host_try_closure_plan(cl_func, cl_interns, items, lookup)?;
+        let ext_op = op_at_ref(cl_func, plan.ext_op)?;
+        let is_void_setter = matches!(plan.ext_desc.op, JsOp::Set { .. } | JsOp::IndexSet { .. });
+
+        // Trace `ret_v` backward through `Goto` block-param args and copy/move/subtype forwarders.
+        let mut param_arg_map: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+        for &bb in &plan.linear_blocks {
+            match &cl_func.blocks[bb].term {
+                RTerm::Goto(t) | RTerm::Invoke { normal: t, .. } => {
+                    for (&param, &arg) in cl_func.blocks[t.block].params.iter().zip(&t.args) {
+                        param_arg_map.insert(param, arg);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let find_post_def = |v: ValueId| -> Option<&Op> {
+            plan.post_ops
+                .iter()
+                .filter_map(|&r| op_at_ref(cl_func, r))
+                .find(|o| o.result == Some(v))
+        };
+        let mut cur = plan.ret_v;
+        for _ in 0..12 {
+            if let Some(&arg) = param_arg_map.get(&cur) {
+                if arg != cur {
+                    cur = arg;
+                    continue;
+                }
+            }
+            let Some(def_op) = find_post_def(cur) else {
+                break;
+            };
+            match def_op.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    ..
+                } if src != cur => cur = src,
+                _ => break,
+            }
+        }
+
+        if is_void_setter {
+            let ext_is_void = ext_op
+                .result
+                .is_none_or(|r| cl_func.ty(r).is_some_and(|t| cl_types.is_zst(t)));
+            let ok_is_void_or_jsval = types.is_zst(ok_ty)
+                || types
+                    .get(ok_ty)
+                    .is_some_and(|d| matches!(d.boundary(), PinnedBoundary::Host));
+            let ret_is_undef_or_unit = find_post_def(cur).is_some_and(|def_op| {
+                matches!(def_op.kind, OpKind::Const(ConstTree::Unit))
+                    || is_host_undefined_call(def_op, cl_interns, items, lookup)
+            });
+            if !ext_is_void || !ok_is_void_or_jsval || !ret_is_undef_or_unit {
+                return None;
+            }
+        } else {
+            let ext_res = ext_op.result?;
+            if cur != ext_res {
+                return None;
+            }
+            let ext_res_ty = cl_func.ty(ext_res)?;
+            if cl_types.peeled(ext_res_ty) != types.peeled(ok_ty) {
+                return None;
+            }
+        }
+
+        Some(HostTryExternSite {
+            block,
+            loc,
+            closure_val,
+            closure_name,
+            origin: op.origin,
+            param_mode,
+            linear_blocks: plan.linear_blocks,
+            pre_ops: plan.pre_ops,
+            ext_op: plan.ext_op,
+        })
+    };
+
+    for (bi, block) in func.blocks.iter_enumerated() {
+        for (oi, op) in block.plain_ops.iter().enumerate() {
+            if let Some(site) = check_op(bi, HostTryOpLoc::Plain(oi), op) {
+                return Some(site);
+            }
+        }
+        if let RTerm::Invoke { op, .. } = &block.term {
+            if let Some(site) = check_op(bi, HostTryOpLoc::Invoke, op.as_op()) {
+                return Some(site);
+            }
+        }
+    }
+    None
+}
+
+fn host_try_borrow_only_deref_used(
+    imported_cl: &Func,
+    site: &HostTryExternSite,
+    cl_ext_op: &Op,
+    block_param_src: &BTreeMap<ValueId, ValueId>,
+    cand: ValueId,
+) -> bool {
+    let mut saw_deref = false;
+    let check_op = |op: &Op| -> Option<bool> {
+        let mut uses = false;
+        op.kind.for_each_use(|v| {
+            if v == cand {
+                uses = true;
+            }
+        });
+        if !uses {
+            return Some(false);
+        }
+        if matches!(op.kind, OpKind::Deref(p) if p == cand) {
+            Some(true)
+        } else {
+            None
+        }
+    };
+    for &oref in &site.pre_ops {
+        let Some(op) = op_at_ref(imported_cl, oref) else {
+            return false;
+        };
+        match check_op(op) {
+            Some(is_d) => saw_deref |= is_d,
+            None => return false,
+        }
+    }
+    if !matches!(check_op(cl_ext_op), Some(false)) {
+        return false;
+    }
+    if block_param_src.values().any(|&a| a == cand) {
+        return false;
+    }
+    saw_deref
+}
+
+enum ByRefRewrite {
+    Handled,
+    NotMatched,
+    Fail,
+}
+
+struct HostTryByRefState<'a> {
+    func: &'a mut Func,
+    site: &'a HostTryExternSite,
+    imported_cl: &'a Func,
+    cl_ext_op: &'a Op,
+    block_param_src: &'a BTreeMap<ValueId, ValueId>,
+    orig_origin: crate::jir::OriginId,
+    vmap: &'a mut CalleeMap<ValueId>,
+    env_ref_aliases: &'a mut BTreeSet<ValueId>,
+    virtual_ref_of: &'a mut BTreeMap<ValueId, ValueId>,
+    pre_ops: &'a mut Vec<Op>,
+}
+
+fn try_rewrite_host_try_by_ref_op(state: &mut HostTryByRefState<'_>, op: &Op) -> ByRefRewrite {
+    use crate::jir::repr::{Carrier, Proj, Root, ValueDef};
+    use crate::jir::semantic::CastKind;
+
+    match &op.kind {
+        OpKind::Copy(src)
+        | OpKind::Move(src)
+        | OpKind::Cast {
+            kind: CastKind::Subtype,
+            v: src,
+            ..
+        } if state.env_ref_aliases.contains(src) => {
+            if let Some(old_r) = op.result {
+                state.env_ref_aliases.insert(old_r);
+            }
+            ByRefRewrite::Handled
+        }
+        OpKind::BorrowView {
+            root: Root::Value(src),
+            path,
+            mutable: false,
+        } if state.env_ref_aliases.contains(src) && path.as_slice() == [Proj::Deref] => {
+            if let Some(old_r) = op.result {
+                state.env_ref_aliases.insert(old_r);
+            }
+            ByRefRewrite::Handled
+        }
+        OpKind::Deref(src) if state.env_ref_aliases.contains(src) => {
+            if let Some(old_r) = op.result {
+                let new_r = state.func.values.push(state.imported_cl.values[old_r]);
+                state.vmap.insert(Callee(old_r), new_r);
+                state.pre_ops.push(Op {
+                    result: Some(new_r),
+                    kind: OpKind::Copy(state.site.closure_val),
+                    origin: state.orig_origin,
+                });
+            }
+            ByRefRewrite::Handled
+        }
+        OpKind::BorrowView {
+            root: Root::Value(src),
+            path,
+            mutable: false,
+        } if state.env_ref_aliases.contains(src) => {
+            let [Proj::Deref, Proj::Field { field, ty }, rest @ ..] = path.as_slice() else {
+                return ByRefRewrite::Fail;
+            };
+            let Some(old_r) = op.result else {
+                return ByRefRewrite::Handled;
+            };
+            let f_val = state.func.values.push(ValueDef {
+                ty: *ty,
+                carrier: Carrier::Baseline,
+                origin: state.orig_origin,
+            });
+            state.pre_ops.push(Op {
+                result: Some(f_val),
+                kind: OpKind::Field {
+                    base: state.site.closure_val,
+                    variant: None,
+                    field: *field,
+                },
+                origin: state.orig_origin,
+            });
+            if rest.is_empty()
+                && host_try_borrow_only_deref_used(
+                    state.imported_cl,
+                    state.site,
+                    state.cl_ext_op,
+                    state.block_param_src,
+                    old_r,
+                )
+            {
+                state.virtual_ref_of.insert(old_r, f_val);
+            } else {
+                let new_r = state.func.values.push(state.imported_cl.values[old_r]);
+                state.vmap.insert(Callee(old_r), new_r);
+                state.pre_ops.push(Op {
+                    result: Some(new_r),
+                    kind: OpKind::BorrowView {
+                        root: Root::Value(f_val),
+                        path: rest.to_vec(),
+                        mutable: false,
+                    },
+                    origin: state.orig_origin,
+                });
+            }
+            ByRefRewrite::Handled
+        }
+        OpKind::Deref(src) if state.virtual_ref_of.contains_key(src) => {
+            let f_val = state.virtual_ref_of[src];
+            if let Some(old_r) = op.result {
+                let new_r = state.func.values.push(state.imported_cl.values[old_r]);
+                state.vmap.insert(Callee(old_r), new_r);
+                state.pre_ops.push(Op {
+                    result: Some(new_r),
+                    kind: OpKind::Copy(f_val),
+                    origin: state.orig_origin,
+                });
+            }
+            ByRefRewrite::Handled
+        }
+        OpKind::Drop {
+            root: Root::Value(src),
+            ..
+        } if state.env_ref_aliases.contains(src) || state.virtual_ref_of.contains_key(src) => {
+            ByRefRewrite::Handled
+        }
+        _ => ByRefRewrite::NotMatched,
+    }
+}
+
+fn splice_host_try_extern_closure(
+    func: &mut Func,
+    site: &HostTryExternSite,
+    imported_cl: &Func,
+) -> bool {
+    let Some(&cl_param) = imported_cl.params().first() else {
+        return false;
+    };
+    let Some(cl_ext_op) = op_at_ref(imported_cl, site.ext_op) else {
+        return false;
+    };
+    let (orig_result, orig_origin) = match site.loc {
+        HostTryOpLoc::Plain(oi) => {
+            let Some(op) = func.blocks[site.block].plain_ops.get(oi) else {
+                return false;
+            };
+            (op.result, op.origin)
+        }
+        HostTryOpLoc::Invoke => {
+            let RTerm::Invoke { op, .. } = &func.blocks[site.block].term else {
+                return false;
+            };
+            (op.as_op().result, op.as_op().origin)
+        }
+    };
+
+    // Map linear `Goto` block parameters inside `imported_cl` to their incoming block args.
+    let mut block_param_src: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    for &bb in &site.linear_blocks {
+        if bb == site.ext_op.block {
+            break;
+        }
+        if let RTerm::Goto(target) = &imported_cl.blocks[bb].term {
+            for (&param, &arg) in imported_cl.blocks[target.block]
+                .params
+                .iter()
+                .zip(&target.args)
+            {
+                block_param_src.insert(param, arg);
+            }
+        }
+    }
+
+    let mut vmap = CalleeMap::<ValueId>::empty(imported_cl.values.len());
+    let mut env_ref_aliases: BTreeSet<ValueId> = BTreeSet::new();
+    let mut virtual_ref_of: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    match site.param_mode {
+        HostTryClosureParamMode::ByValue => {
+            vmap.insert(Callee(cl_param), site.closure_val);
+        }
+        HostTryClosureParamMode::ByRef => {
+            env_ref_aliases.insert(cl_param);
+        }
+    }
+
+    let mut pre_ops = Vec::with_capacity(site.pre_ops.len());
+    let mut cur_bb_idx = 0usize;
+    for &oref in &site.pre_ops {
+        while cur_bb_idx < site.linear_blocks.len() && site.linear_blocks[cur_bb_idx] != oref.block
+        {
+            let prev_bb = site.linear_blocks[cur_bb_idx];
+            if let RTerm::Goto(target) = &imported_cl.blocks[prev_bb].term {
+                for (&param, &arg) in imported_cl.blocks[target.block]
+                    .params
+                    .iter()
+                    .zip(&target.args)
+                {
+                    if env_ref_aliases.contains(&arg) {
+                        env_ref_aliases.insert(param);
+                    } else if let Some(&fval) = virtual_ref_of.get(&arg) {
+                        virtual_ref_of.insert(param, fval);
+                    } else if let Some(mapped) = vmap.get(Callee(arg)) {
+                        vmap.insert(Callee(param), mapped);
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            cur_bb_idx += 1;
+        }
+        let Some(op) = op_at_ref(imported_cl, oref) else {
+            return false;
+        };
+
+        if site.param_mode == HostTryClosureParamMode::ByRef {
+            let mut st = HostTryByRefState {
+                func,
+                site,
+                imported_cl,
+                cl_ext_op,
+                block_param_src: &block_param_src,
+                orig_origin,
+                vmap: &mut vmap,
+                env_ref_aliases: &mut env_ref_aliases,
+                virtual_ref_of: &mut virtual_ref_of,
+                pre_ops: &mut pre_ops,
+            };
+            match try_rewrite_host_try_by_ref_op(&mut st, op) {
+                ByRefRewrite::Handled => continue,
+                ByRefRewrite::Fail => return false,
+                ByRefRewrite::NotMatched => {}
+            }
+        }
+
+        let mut kind = op.kind.clone();
+        if remap_op_kind_values(&mut kind, &vmap).is_err() {
+            return false;
+        }
+        let result = op.result.map(|old_r| {
+            let new_r = func.values.push(imported_cl.values[old_r]);
+            vmap.insert(Callee(old_r), new_r);
+            new_r
+        });
+        pre_ops.push(Op {
+            result,
+            kind,
+            origin: orig_origin,
+        });
+    }
+
+    // Flush any remaining `Goto` transitions between the last pre-op block and `ext_op.block`.
+    while cur_bb_idx < site.linear_blocks.len()
+        && site.linear_blocks[cur_bb_idx] != site.ext_op.block
+    {
+        let prev_bb = site.linear_blocks[cur_bb_idx];
+        if let RTerm::Goto(target) = &imported_cl.blocks[prev_bb].term {
+            for (&param, &arg) in imported_cl.blocks[target.block]
+                .params
+                .iter()
+                .zip(&target.args)
+            {
+                let Some(mapped) = vmap.get(Callee(arg)) else {
+                    return false;
+                };
+                vmap.insert(Callee(param), mapped);
+            }
+        }
+        cur_bb_idx += 1;
+    }
+
+    let mut ext_kind = cl_ext_op.kind.clone();
+    if remap_op_kind_values(&mut ext_kind, &vmap).is_err() {
+        return false;
+    }
+    let OpKind::Call {
+        callee,
+        args,
+        semantic,
+        ..
+    } = ext_kind
+    else {
+        return false;
+    };
+    let track_caller = crate::jir::origin::CallerLocation::NotTracked;
+
+    match site.loc {
+        HostTryOpLoc::Plain(oi) => {
+            let ext_op = Op {
+                result: orig_result,
+                kind: OpKind::Call {
+                    callee,
+                    args,
+                    track_caller,
+                    semantic,
+                },
+                origin: orig_origin,
+            };
+            func.blocks[site.block]
+                .plain_ops
+                .splice(oi..=oi, pre_ops.into_iter().chain(std::iter::once(ext_op)));
+        }
+        HostTryOpLoc::Invoke => {
+            let invoke_op = mires_jir_ssa::repr::InvokeOp::call_like(
+                orig_result,
+                orig_origin,
+                mires_jir_ssa::repr::CallLikeThrowingOpKind::Call {
+                    callee,
+                    args,
+                    track_caller,
+                    semantic,
+                },
+            );
+            func.blocks[site.block].plain_ops.extend(pre_ops);
+            if let RTerm::Invoke { op, .. } = &mut func.blocks[site.block].term {
+                **op = invoke_op;
+            }
+        }
+    }
+    true
 }
 
 /// Chooses a bisection split point near `slice.len() / 2`, preferring a block boundary when `slice`
@@ -5183,6 +7128,2690 @@ mod tests {
             speed_probes.load(Ordering::Relaxed),
             1,
             "6 tiny leaves batch into 1 probe and 420 B cold callee rejects in O(1) without probing"
+        );
+    }
+
+    #[test]
+    fn filtered_partition_preinlines_tiny_leaf_into_imported_callee() {
+        use crate::opt::inline::run_with_shared_interns_filtered;
+
+        // Filtered partition mode (`eligible_callers = Some({own_caller})`):
+        // `own_caller` (16,957 B, loop) -> `imported_contains` (757 B, #[inline]) ->
+        // `imported_le` (72 B, tiny leaf).
+        // `expand_eligible_for_imported_preinline` must fold `imported_le` into
+        // `imported_contains` FIRST (shrinking it 757 B -> 110 B) so `own_caller` inlines
+        // `imported_contains` in the same bottom-up pass!
+        let mut interns = test_interns();
+        let verify = |f: Func, interns: &Interns| {
+            f.into_verified::<PreAbi>(&interns.types)
+                .expect("valid test func")
+        };
+        let s_le = interns.intern_str("imported_le");
+        let s_contains = interns.intern_str("imported_contains");
+        let n_le = JsName::new("imported_le".to_owned());
+        let n_contains = JsName::new("imported_contains".to_owned());
+        let n_caller = JsName::new("own_caller".to_owned());
+
+        let fn_le = {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::Hint,
+                },
+                arguments: vec![I32],
+                result: I32,
+            };
+            let mut b = FuncBuilder::new(item(501), sig);
+            let p = b.param(I32, O);
+            let c = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                I32,
+                O,
+            );
+            let sum = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: p,
+                    r: c,
+                    ty: I32,
+                },
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sum)));
+            b.finish()
+        };
+        let fn_contains = {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::Hint,
+                },
+                arguments: vec![I32],
+                result: I32,
+            };
+            let mut b = FuncBuilder::new(item(502), sig);
+            let p = b.param(I32, O);
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(501),
+                        link_name: s_le,
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            b.finish()
+        };
+        let fn_caller = {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![I32],
+                result: I32,
+            };
+            let mut b = FuncBuilder::new(item(503), sig);
+            let p = b.param(I32, O);
+            let hdr = b.block();
+            let body = b.block();
+            let exit = b.block();
+            b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(hdr)));
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: p,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let _r = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(502),
+                        link_name: s_contains,
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::bare(hdr)));
+            b.terminate(exit, RTerm::Return(Some(p)));
+            b.finish()
+        };
+
+        let mut funcs = BTreeMap::from([
+            (n_le.clone(), Ok(verify(fn_le, &interns))),
+            (n_contains.clone(), Ok(verify(fn_contains, &interns))),
+            (n_caller.clone(), Ok(verify(fn_caller, &interns))),
+        ]);
+        let sizes = BTreeMap::from([
+            (n_le.clone(), 72),
+            (n_contains.clone(), 757),
+            (n_caller.clone(), 16_957), // past SPEED_CALLER_CAP, only <= 160 B tiny leaf inlines
+        ]);
+        let interns_map: BTreeMap<JsName, &Interns> =
+            funcs.keys().map(|n| (n.clone(), &interns)).collect();
+        let graph = callgraph::build(&funcs, &interns_map);
+        let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+            .keys()
+            .map(|n| {
+                (
+                    n.clone(),
+                    Metadata {
+                        universe: &interns,
+                        interns: std::borrow::Cow::Borrowed(&interns),
+                        origins: None,
+                        header: None,
+                        summary: None,
+                    },
+                )
+            })
+            .collect();
+        let (stats, _) = run_with_shared_interns_filtered(
+            &mut funcs,
+            &mut metadata,
+            InlineConfig {
+                graph: &graph,
+                items: &ItemIndex::new(),
+                measure: &|name, func, _| {
+                    let calls = count_calls(func);
+                    if name == &n_contains {
+                        // Shrunk from 757 B -> 110 B once `imported_le` is inlined!
+                        let bytes = if calls == 0 { 110 } else { 757 };
+                        let refs = if calls == 0 {
+                            BTreeSet::new()
+                        } else {
+                            BTreeSet::from([n_le.clone()])
+                        };
+                        Some((bytes, refs))
+                    } else if name == &n_caller {
+                        let bytes = if calls == 0 { 17_020 } else { 16_957 };
+                        let refs = if calls == 0 {
+                            BTreeSet::new()
+                        } else {
+                            BTreeSet::from([n_contains.clone()])
+                        };
+                        Some((bytes, refs))
+                    } else {
+                        Some((sizes[name], BTreeSet::new()))
+                    }
+                },
+                sole_referrer: &|_, _| false,
+                zombie_free: &|_| true,
+                program_bytes: 100_000,
+                sizes: &sizes,
+                allow_std_post_repr: true,
+                profile: Some(crate::opts::Profile::ReleaseSpeed),
+                call_retargets: None,
+                fat_str: false,
+            },
+            Some(BTreeSet::from([n_caller.clone()])),
+        );
+        assert_eq!(
+            count_calls(funcs[&n_contains].as_ref().unwrap()),
+            0,
+            "imported_contains must pre-inline imported_le bottom-up"
+        );
+        assert_eq!(
+            count_calls(funcs[&n_caller].as_ref().unwrap()),
+            0,
+            "own_caller must inline shrunk imported_contains (110 B <= 120 B) in the same pass"
+        );
+        assert!(stats.applied >= 2);
+    }
+
+    #[test]
+    fn compact_single_loop_leaf_batches_into_recursive_speed_caller() {
+        // Recursive caller (`5,259 B`, > `SPEED_RECURSIVE_CALLER_CAP = 4,096 B`) with 4 calls
+        // (2 in loop, 2 outside loop) to a compact single-loop sole-caller leaf (`379 B`,
+        // 4-site batch grows `5,259 -> 6,111 B`, `net = +473 > 0`, `<= 8,192 B`):
+        // `try_inline_sole_caller_batch` accepts all 4 sites via `compact_loop_batch`!
+        {
+            let mut interns = test_interns();
+            let verify = |f: Func, interns: &Interns| {
+                f.into_verified::<PreAbi>(&interns.types)
+                    .expect("valid test func")
+            };
+            let s_find = interns.intern_str("compact_loop_find");
+            let s_self = interns.intern_str("rec_diff_elem");
+            let n_find = JsName::new("compact_loop_find".to_owned());
+            let n_caller = JsName::new("rec_diff_elem".to_owned());
+
+            // Single-loop leaf callee (1 natural loop, 0 calls).
+            let fn_find = {
+                let sig = Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::Hint,
+                    },
+                    arguments: vec![I32],
+                    result: I32,
+                };
+                let mut b = FuncBuilder::new(item(510), sig);
+                let p = b.param(I32, O);
+                let hdr = b.block();
+                let body = b.block();
+                let exit = b.block();
+                b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(hdr)));
+                b.terminate(
+                    hdr,
+                    RTerm::Switch {
+                        scrut: p,
+                        scrut_ty: I32,
+                        cases: vec![SwitchCase::bare(0, exit)],
+                        default: BlockTarget::bare(body),
+                    },
+                );
+                b.terminate(body, RTerm::Goto(BlockTarget::bare(hdr)));
+                b.terminate(exit, RTerm::Return(Some(p)));
+                b.finish()
+            };
+
+            // Self-recursive caller with 2 in-loop calls + 2 non-loop calls to `compact_loop_find`.
+            let fn_caller = {
+                let sig = Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                    arguments: vec![I32],
+                    result: I32,
+                };
+                let mut b = FuncBuilder::new(item(511), sig);
+                let p = b.param(I32, O);
+                let hdr = b.block();
+                let body = b.block();
+                let after_loop = b.block();
+                b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(hdr)));
+                b.terminate(
+                    hdr,
+                    RTerm::Switch {
+                        scrut: p,
+                        scrut_ty: I32,
+                        cases: vec![SwitchCase::bare(0, after_loop)],
+                        default: BlockTarget::bare(body),
+                    },
+                );
+                let call_find = |b: &mut FuncBuilder, bb: RBlockId, arg: ValueId| {
+                    b.op(
+                        bb,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item(510),
+                                link_name: s_find,
+                            },
+                            args: vec![arg],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        I32,
+                        O,
+                    )
+                };
+                let _c1 = call_find(&mut b, body, p);
+                let _c2 = call_find(&mut b, body, p);
+                b.terminate(body, RTerm::Goto(BlockTarget::bare(hdr)));
+                let c3 = call_find(&mut b, after_loop, p);
+                let c4 = call_find(&mut b, after_loop, c3);
+                // Direct self-recursion marks `rec_diff_elem` as recursive.
+                let rec = b.op(
+                    after_loop,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: item(511),
+                            link_name: s_self,
+                        },
+                        args: vec![c4],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    I32,
+                    O,
+                );
+                b.terminate(after_loop, RTerm::Return(Some(rec)));
+                b.finish()
+            };
+
+            let mut funcs = BTreeMap::from([
+                (n_find.clone(), Ok(verify(fn_find, &interns))),
+                (n_caller.clone(), Ok(verify(fn_caller, &interns))),
+            ]);
+            let sizes = BTreeMap::from([(n_find.clone(), 379), (n_caller.clone(), 5_259)]);
+            let interns_map: BTreeMap<JsName, &Interns> =
+                funcs.keys().map(|n| (n.clone(), &interns)).collect();
+            let graph = callgraph::build(&funcs, &interns_map);
+            let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+                .keys()
+                .map(|n| {
+                    (
+                        n.clone(),
+                        Metadata {
+                            universe: &interns,
+                            interns: std::borrow::Cow::Borrowed(&interns),
+                            origins: None,
+                            header: None,
+                            summary: None,
+                        },
+                    )
+                })
+                .collect();
+            let _stats = run_with_config(
+                &mut funcs,
+                &mut metadata,
+                InlineConfig {
+                    graph: &graph,
+                    items: &ItemIndex::new(),
+                    measure: &|name, func, _| {
+                        if name != &n_caller {
+                            return Some((sizes[name], BTreeSet::new()));
+                        }
+                        let mut rem_find = 0u64;
+                        for op in func.blocks.iter().flat_map(|b| b.all_ops()) {
+                            if let OpKind::Call {
+                                callee: RCallee::Direct { link_name, .. },
+                                ..
+                            } = &op.kind
+                            {
+                                if *link_name == s_find {
+                                    rem_find += 1;
+                                }
+                            }
+                        }
+                        let inlined = 4u64.saturating_sub(rem_find);
+                        // Exact Wave 2A diff_element profile numbers:
+                        // 0 inlined = 5,259 B; 2 inlined = 5,685 B; 4 inlined = 6,111 B.
+                        let bytes = 5_259 + inlined * 213;
+                        let mut refs = BTreeSet::from([n_caller.clone()]);
+                        if rem_find > 0 {
+                            refs.insert(n_find.clone());
+                        }
+                        Some((bytes, refs))
+                    },
+                    sole_referrer: &|callee, caller| callee == &n_find && caller == &n_caller,
+                    zombie_free: &|_| true,
+                    program_bytes: 100_000,
+                    sizes: &sizes,
+                    allow_std_post_repr: true,
+                    profile: Some(crate::opts::Profile::ReleaseSpeed),
+                    call_retargets: None,
+                    fat_str: false,
+                },
+            );
+            // Both hot loop calls MUST be inlined (leaving at most the 2 cold non-loop calls or 0
+            // if batched together, never 4 uninlined calls).
+            let mut rem_find = 0usize;
+            for op in funcs[&n_caller]
+                .as_ref()
+                .unwrap()
+                .blocks
+                .iter()
+                .flat_map(|b| b.all_ops())
+            {
+                if let OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    ..
+                } = &op.kind
+                {
+                    if *link_name == s_find {
+                        rem_find += 1;
+                    }
+                }
+            }
+            assert!(
+                rem_find <= 2,
+                "both hot loop sites of compact_loop_find must inline into recursive caller (remaining={rem_find})"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end SSA fixtures exercising aggregate constructor, by-value iter try_fold, and entry-early-exit single-loop leaf inlining"
+    )]
+    fn loop_consumed_agg_ctor_by_value_try_fold_and_early_exit_leaf_inline_end_to_end() {
+        use crate::jir::repr::Root;
+        use crate::jir::types::{AdtKind, FieldDescriptor, FieldKey, NominalAbi, PinnedBoundary};
+
+        const ITER_STRUCT: TypeId = TypeId(3);
+        const CLOSURE_TY: TypeId = TypeId(4);
+        const REF_MUT_ITER: TypeId = TypeId(5);
+
+        let mut interns = test_interns();
+        let f_a = interns.intern_str("iter");
+        let f_b = interns.intern_str("front");
+        let s_name = interns.intern_str("FlatMapLike");
+        interns.intern_type(TypeDescriptor {
+            id: ITER_STRUCT,
+            name: Some(s_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 201,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_name,
+                    fields: mires_object::index_vec::IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_a),
+                            ty: I32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_b),
+                            ty: I32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: Default::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(ITER_STRUCT)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: CLOSURE_TY,
+            name: None,
+            kind: TypeKind::Closure {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 202,
+                },
+                upvars: vec![I32],
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(CLOSURE_TY)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: REF_MUT_ITER,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: ITER_STRUCT,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(REF_MUT_ITER),
+        });
+
+        let verify = |f: Func, interns: &Interns| {
+            f.into_verified::<PreAbi>(&interns.types)
+                .expect("valid test func")
+        };
+
+        // --- Case 1: Loop-consumed aggregate constructor (`overlaps`, 437 B, 2 callers, no #[inline])
+        //     inlines into `blocker_of` (5_200 B > SPEED_NON_LOOP_GROWTH_CAP) when result flows
+        //     through a Cell into a loop, and fails closed in a non-looping 5_200 B caller.
+        let s_overlaps = interns.intern_str("overlaps_ctor");
+        let n_overlaps = JsName::new("overlaps_ctor".to_owned());
+        let n_blocker = JsName::new("blocker_of".to_owned());
+        let n_nonloop = JsName::new("nonloop_user".to_owned());
+
+        let fn_overlaps = {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![I32],
+                result: ITER_STRUCT,
+            };
+            let mut b = FuncBuilder::new(item(701), sig);
+            let p = b.param(I32, O);
+            let c1 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                I32,
+                O,
+            );
+            let p1 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: p,
+                    r: c1,
+                    ty: I32,
+                },
+                I32,
+                O,
+            );
+            let agg = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Aggregate {
+                    ty: ITER_STRUCT,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![p, p1],
+                },
+                ITER_STRUCT,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(agg)));
+            b.finish()
+        };
+        assert!(callee_returns_pea_aggregate(&fn_overlaps, &interns.types));
+
+        let fn_blocker = {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![I32, BOOL],
+                result: I32,
+            };
+            let mut b = FuncBuilder::new(item(702), sig);
+            let p_x = b.param(I32, O);
+            let p_cond = b.param(BOOL, O);
+            let cell = b.cell(ITER_STRUCT, false, O);
+            b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), O);
+            let iter_val = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(701),
+                        link_name: s_overlaps,
+                    },
+                    args: vec![p_x],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                ITER_STRUCT,
+                O,
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::CellStore { cell, v: iter_val },
+                O,
+            );
+            let hdr = b.block();
+            let exit = b.block();
+            b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(hdr)));
+            let loaded = b.op(hdr, OpKind::CellLoad(cell), ITER_STRUCT, O);
+            let fld = b.op(
+                hdr,
+                OpKind::Field {
+                    base: loaded,
+                    variant: None,
+                    field: 0,
+                },
+                I32,
+                O,
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: p_cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, hdr)],
+                    default: BlockTarget::new(exit, vec![fld]),
+                },
+            );
+            let exit_val = b.block_param(exit, I32, O);
+            b.terminate(exit, RTerm::Return(Some(exit_val)));
+            b.finish()
+        };
+
+        let fn_nonloop = {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![I32],
+                result: I32,
+            };
+            let mut b = FuncBuilder::new(item(703), sig);
+            let p_x = b.param(I32, O);
+            let iter_val = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(701),
+                        link_name: s_overlaps,
+                    },
+                    args: vec![p_x],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                ITER_STRUCT,
+                O,
+            );
+            let fld = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Field {
+                    base: iter_val,
+                    variant: None,
+                    field: 0,
+                },
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(fld)));
+            b.finish()
+        };
+
+        // --- Case 2: By-value indirect-struct + closure `iter_try_fold` (2 loops, 1_500 B,
+        //     tiny-fanout 2 callers) qualifies under `callee_has_mut_struct_param` and inlines.
+        let s_try_fold = interns.intern_str("iter_try_fold");
+        let n_try_fold = JsName::new("iter_try_fold".to_owned());
+        let n_from_iter = JsName::new("from_iter".to_owned());
+        let fn_try_fold = {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::Hint,
+                },
+                arguments: vec![ITER_STRUCT, I32, CLOSURE_TY],
+                result: I32,
+            };
+            let mut b = FuncBuilder::new(item(710), sig);
+            let p_iter = b.param(ITER_STRUCT, O);
+            let p_acc = b.param(I32, O);
+            let _p_cl = b.param(CLOSURE_TY, O);
+            let h1 = b.block();
+            let b1 = b.block();
+            let h2 = b.block();
+            let b2 = b.block();
+            let ret = b.block();
+            let f0 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Field {
+                    base: p_iter,
+                    variant: None,
+                    field: 0,
+                },
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(h1)));
+            b.terminate(
+                h1,
+                RTerm::Switch {
+                    scrut: f0,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase::bare(0, h2)],
+                    default: BlockTarget::bare(b1),
+                },
+            );
+            b.terminate(b1, RTerm::Goto(BlockTarget::bare(h1)));
+            b.terminate(
+                h2,
+                RTerm::Switch {
+                    scrut: p_acc,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase::bare(0, ret)],
+                    default: BlockTarget::bare(b2),
+                },
+            );
+            b.terminate(b2, RTerm::Goto(BlockTarget::bare(h2)));
+            b.terminate(ret, RTerm::Return(Some(p_acc)));
+            b.finish()
+        };
+        assert!(callee_has_mut_struct_param(&fn_try_fold, &interns.types));
+
+        let fn_from_iter = {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![ITER_STRUCT, I32, CLOSURE_TY],
+                result: I32,
+            };
+            let mut b = FuncBuilder::new(item(711), sig);
+            let p0 = b.param(ITER_STRUCT, O);
+            let p1 = b.param(I32, O);
+            let p2 = b.param(CLOSURE_TY, O);
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(710),
+                        link_name: s_try_fold,
+                    },
+                    args: vec![p0, p1, p2],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            b.finish()
+        };
+
+        // --- Case 3: Compact entry-early-exit single-loop leaf (`utf16_offset`, 420 B,
+        //     InlineHint::None, 3 callers) inlines twice into `digest_span` (300 B) and fails
+        //     closed in oversized `big_span_user` (2_500 B > 2_048 B).
+        let s_utf16 = interns.intern_str("utf16_offset");
+        let n_utf16 = JsName::new("utf16_offset".to_owned());
+        let n_digest = JsName::new("digest_span".to_owned());
+        let n_big_span = JsName::new("big_span_user".to_owned());
+        let fn_utf16 = {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![I32, I32],
+                result: I32,
+            };
+            let mut b = FuncBuilder::new(item(720), sig);
+            let wide_len = b.param(I32, O);
+            let byte_off = b.param(I32, O);
+            let fast = b.block();
+            let hdr = b.block();
+            let body = b.block();
+            let slow = b.block();
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: wide_len,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase::bare(0, fast)],
+                    default: BlockTarget::bare(hdr),
+                },
+            );
+            b.terminate(fast, RTerm::Return(Some(byte_off)));
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: wide_len,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase::bare(1, slow)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::bare(hdr)));
+            b.terminate(slow, RTerm::Return(Some(byte_off)));
+            b.finish()
+        };
+
+        let mk_span_caller = |id: u64| {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![I32, I32],
+                result: I32,
+            };
+            let mut b = FuncBuilder::new(item(id), sig);
+            let p0 = b.param(I32, O);
+            let p1 = b.param(I32, O);
+            let r1 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(720),
+                        link_name: s_utf16,
+                    },
+                    args: vec![p0, p1],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+            );
+            let r2 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(720),
+                        link_name: s_utf16,
+                    },
+                    args: vec![p0, r1],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r2)));
+            b.finish()
+        };
+        let fn_digest = mk_span_caller(721);
+        let fn_big_span = mk_span_caller(722);
+
+        // Ensure `Root::Cell` borrow-based loop consumption is also exercised.
+        let _ = Root::Value(ValueId(0));
+
+        let mut funcs = BTreeMap::from([
+            (n_overlaps.clone(), Ok(verify(fn_overlaps, &interns))),
+            (n_blocker.clone(), Ok(verify(fn_blocker, &interns))),
+            (n_nonloop.clone(), Ok(verify(fn_nonloop, &interns))),
+            (n_try_fold.clone(), Ok(verify(fn_try_fold, &interns))),
+            (n_from_iter.clone(), Ok(verify(fn_from_iter, &interns))),
+            (n_utf16.clone(), Ok(verify(fn_utf16, &interns))),
+            (n_digest.clone(), Ok(verify(fn_digest, &interns))),
+            (n_big_span.clone(), Ok(verify(fn_big_span, &interns))),
+        ]);
+        let sizes = BTreeMap::from([
+            (n_overlaps, 437),
+            (n_blocker.clone(), 5_200),
+            (n_nonloop.clone(), 5_200),
+            (n_try_fold.clone(), 1_500),
+            (n_from_iter.clone(), 2_000),
+            (n_utf16, 420),
+            (n_digest.clone(), 300),
+            (n_big_span.clone(), 2_500),
+        ]);
+        let interns_map: BTreeMap<JsName, &Interns> =
+            funcs.keys().map(|n| (n.clone(), &interns)).collect();
+        let graph = callgraph::build(&funcs, &interns_map);
+        let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+            .keys()
+            .map(|n| {
+                (
+                    n.clone(),
+                    Metadata {
+                        universe: &interns,
+                        interns: std::borrow::Cow::Borrowed(&interns),
+                        origins: None,
+                        header: None,
+                        summary: None,
+                    },
+                )
+            })
+            .collect();
+
+        let _stats = run_with_config(
+            &mut funcs,
+            &mut metadata,
+            InlineConfig {
+                graph: &graph,
+                items: &ItemIndex::new(),
+                measure: &|name, func, _| {
+                    let calls = count_calls(func) as u64;
+                    let base = sizes[name];
+                    let bytes = if name == &n_blocker || name == &n_nonloop {
+                        base + (1u64.saturating_sub(calls)) * 437
+                    } else if name == &n_from_iter {
+                        base + (1u64.saturating_sub(calls)) * 1_500
+                    } else if name == &n_digest || name == &n_big_span {
+                        base + (2u64.saturating_sub(calls)) * 420
+                    } else {
+                        base
+                    };
+                    Some((bytes, BTreeSet::new()))
+                },
+                sole_referrer: &|callee, caller| callee == &n_try_fold && caller == &n_from_iter,
+                zombie_free: &|_| true,
+                program_bytes: 100_000,
+                sizes: &sizes,
+                allow_std_post_repr: true,
+                profile: Some(crate::opts::Profile::ReleaseSpeed),
+                call_retargets: None,
+                fat_str: false,
+            },
+        );
+
+        assert_eq!(
+            count_calls(funcs[&n_blocker].as_ref().unwrap()),
+            0,
+            "loop-consumed aggregate constructor `overlaps_ctor` must inline into `blocker_of` past SPEED_NON_LOOP_GROWTH_CAP"
+        );
+        assert_eq!(
+            count_calls(funcs[&n_nonloop].as_ref().unwrap()),
+            1,
+            "non-looping caller above SPEED_NON_LOOP_GROWTH_CAP must NOT inline `overlaps_ctor`"
+        );
+        assert_eq!(
+            count_calls(funcs[&n_from_iter].as_ref().unwrap()),
+            0,
+            "by-value indirect-struct + closure `iter_try_fold` must inline into `from_iter`"
+        );
+        assert_eq!(
+            count_calls(funcs[&n_digest].as_ref().unwrap()),
+            0,
+            "compact entry-early-exit single-loop leaf `utf16_offset` must inline twice into `digest_span`"
+        );
+        assert_eq!(
+            count_calls(funcs[&n_big_span].as_ref().unwrap()),
+            2,
+            "oversized caller (> 2_048 B) must fail closed on non-loop `utf16_offset`"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests HostIntrinsic::Try single-block extern closure inlining (IndexSet + Method) and fail-closed negatives"
+    )]
+    fn inlines_single_block_host_try_extern_closure_and_fails_closed() {
+        use crate::descriptor::{
+            BindingRoot, Descriptor, IndexedRoot, JsOp, MemberRoot, ModuleSpecifier, ReturnKind,
+        };
+        use crate::jir::repr::{Proj, Root};
+        use crate::jir::semantic::HostPayload;
+        use crate::lower::js::host::{ItemEntry, ItemIndex};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::types::{
+            AdtKind, DropKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth,
+            JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, StructMeta, TypeDescriptor,
+            TypeKind, VariantDescriptor, VariantIdx, WireEnumRepr,
+        };
+        use std::num::NonZeroU64;
+
+        let nz1 = NonZeroU64::new(1).unwrap();
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let mut interns = Interns::new();
+        let s_try = interns.intern_str("mires.host.try");
+        let s_undef = interns.intern_str("mires.host.undefined");
+        let s_try_link = interns.intern_str("mires$host_try");
+        let s_undef_link = interns.intern_str("mires$host_undefined");
+        let s_assign_link = interns.intern_str("assign_property");
+        let s_method_link = interns.intern_str("call_foo");
+        let s_mod_link = interns.intern_str("mod_foo");
+        let s_jsval = interns.intern_str("JsValue");
+        let s_res = interns.intern_str("Result");
+        let s_ok = interns.intern_str("Ok");
+        let s_err = interns.intern_str("Err");
+
+        let encode_body = |d: Descriptor| -> Vec<u8> {
+            let s = d.encode();
+            s.strip_prefix("mires.ext.")
+                .unwrap_or(&s)
+                .as_bytes()
+                .to_vec()
+        };
+        let b_index_set = interns.intern_bytes(&encode_body(Descriptor {
+            op: JsOp::IndexSet {
+                root: IndexedRoot::Argument,
+            },
+            name: String::new(),
+            slots: BTreeMap::new(),
+        }));
+        let b_method = interns.intern_bytes(&encode_body(Descriptor {
+            op: JsOp::Method {
+                root: MemberRoot::Argument,
+                return_kind: ReturnKind::Plain,
+                variadic: false,
+            },
+            name: "foo".to_owned(),
+            slots: BTreeMap::new(),
+        }));
+        let b_mod_call = interns.intern_bytes(&encode_body(Descriptor {
+            op: JsOp::Call {
+                root: BindingRoot::Module(ModuleSpecifier::new("ext").unwrap()),
+                return_kind: ReturnKind::Plain,
+                variadic: false,
+            },
+            name: "bar".to_owned(),
+            slots: BTreeMap::new(),
+        }));
+
+        let def_of = |h: u64| DefinitionId {
+            crate_id: 9,
+            local_hash: h,
+        };
+        let t_unit = TypeId(10);
+        let t_u32 = TypeId(11);
+        let t_jsval = TypeId(12);
+        let t_ref_jsval = TypeId(13);
+        let t_res = TypeId(14);
+        let t_cl_set = TypeId(15);
+        let t_cl_meth = TypeId(16);
+        let t_cl_drop = TypeId(17);
+        let t_cl_mod = TypeId(18);
+        let t_cl_bin = TypeId(19);
+        let t_cl_fn_ref = TypeId(20);
+        let t_ref_cl_fn = TypeId(21);
+        let t_ref_ref_jsval = TypeId(22);
+        let t_cl_bad_unwind = TypeId(23);
+        let t_ref_cl_bad_unwind = TypeId(24);
+
+        interns.types.insert(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, nz1),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_u32),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_jsval,
+            name: Some(s_jsval),
+            kind: TypeKind::Adt {
+                def: def_of(1),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: s_jsval,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_jsval),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_jsval,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_jsval,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_ref_jsval),
+        });
+        let mut js_res = JsFacts::plain(t_res);
+        js_res.is_indirect = true;
+        js_res.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        interns.types.insert(TypeDescriptor {
+            id: t_res,
+            name: Some(s_res),
+            kind: TypeKind::Adt {
+                def: def_of(2),
+                args: vec![t_jsval, t_jsval],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_ok,
+                            logical_discr: 0,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: t_jsval,
+                                offset: 0,
+                            }]),
+                        },
+                        VariantDescriptor {
+                            name: s_err,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: t_jsval,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: Some(VariantIdx(0)),
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: js_res,
+        });
+        for (tid, h, needs_drop) in [
+            (t_cl_set, 10u64, false),
+            (t_cl_meth, 11, false),
+            (t_cl_drop, 12, true),
+            (t_cl_mod, 13, false),
+            (t_cl_bin, 14, false),
+            (t_cl_fn_ref, 15, false),
+            (t_cl_bad_unwind, 16, false),
+        ] {
+            let mut js = JsFacts::plain(tid);
+            js.is_indirect = true;
+            js.shape = JsShape::PositionalFields(IndexVec::from(vec![
+                FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: t_ref_jsval,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Index(1),
+                    ty: t_jsval,
+                    offset: 4,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Index(2),
+                    ty: t_ref_jsval,
+                    offset: 8,
+                },
+            ]));
+            let layout = if needs_drop {
+                LayoutFacts::sized(12, nz4).with_drop(DropKind::Structural)
+            } else {
+                LayoutFacts::sized(12, nz4)
+            };
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::Closure {
+                    def: def_of(h),
+                    upvars: vec![t_ref_jsval, t_jsval, t_ref_jsval],
+                    fn_pointer_shim: None,
+                },
+                layout,
+                js,
+            });
+        }
+        for (tid, pt) in [
+            (t_ref_cl_fn, t_cl_fn_ref),
+            (t_ref_cl_bad_unwind, t_cl_bad_unwind),
+            (t_ref_ref_jsval, t_ref_jsval),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: pt,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts::plain(tid),
+            });
+        }
+
+        let cl_specs = [
+            (
+                "cl_set",
+                t_cl_set,
+                10u64,
+                0u8,
+                "caller_set",
+                200u64,
+                "wrap_set",
+                300u64,
+            ),
+            (
+                "cl_meth",
+                t_cl_meth,
+                11,
+                1,
+                "caller_meth",
+                201,
+                "wrap_meth",
+                301,
+            ),
+            (
+                "cl_drop",
+                t_cl_drop,
+                12,
+                2,
+                "caller_drop",
+                202,
+                "wrap_drop",
+                302,
+            ),
+            (
+                "cl_mod",
+                t_cl_mod,
+                13,
+                3,
+                "caller_mod",
+                203,
+                "wrap_mod",
+                303,
+            ),
+            (
+                "cl_bin",
+                t_cl_bin,
+                14,
+                4,
+                "caller_bin",
+                204,
+                "wrap_bin",
+                304,
+            ),
+        ];
+        let wrap_links: Vec<_> = cl_specs
+            .iter()
+            .map(|spec| interns.intern_str(spec.6))
+            .collect();
+        let s_wrap_fn = interns.intern_str("wrap_fn_ref");
+        let s_wrap_bad_uw = interns.intern_str("wrap_bad_uw");
+        let s_real_drop = interns.intern_str("real_drop_glue");
+
+        let verify = |f: Func, interns: &Interns| {
+            f.into_verified::<PreAbi>(&interns.types)
+                .expect("valid test func")
+        };
+        let mk_closure = |cl_ty: TypeId, def_h: u64, mode: u8| -> VerifiedFunc<PreAbi> {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_of(def_h),
+                    instantiation: cl_ty.0,
+                },
+                Signature {
+                    arguments: vec![cl_ty],
+                    result: t_jsval,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let env = b.param(cl_ty, OriginId(0));
+            let f0 = b.op(
+                e,
+                OpKind::Field {
+                    base: env,
+                    variant: None,
+                    field: 0,
+                },
+                t_ref_jsval,
+                OriginId(0),
+            );
+            let n0 = b.op(e, OpKind::Deref(f0), t_jsval, OriginId(0));
+            let f1 = b.op(
+                e,
+                OpKind::Field {
+                    base: env,
+                    variant: None,
+                    field: 1,
+                },
+                t_jsval,
+                OriginId(0),
+            );
+            let f2 = b.op(
+                e,
+                OpKind::Field {
+                    base: env,
+                    variant: None,
+                    field: 2,
+                },
+                t_ref_jsval,
+                OriginId(0),
+            );
+            let v2 = b.op(e, OpKind::Deref(f2), t_jsval, OriginId(0));
+            if mode == 4 {
+                // Non-pure binary pre-op: must fail closed.
+                let c1 = b.op(
+                    e,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: IntWidth::W32,
+                    }),
+                    t_u32,
+                    OriginId(0),
+                );
+                let _sum = b.op(
+                    e,
+                    OpKind::Binary {
+                        op: BinaryOp::Add,
+                        l: c1,
+                        r: c1,
+                        ty: t_u32,
+                    },
+                    t_u32,
+                    OriginId(0),
+                );
+            }
+            let ret = match mode {
+                0 | 2 | 4 => {
+                    let _u = b.op(
+                        e,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: def_of(90),
+                                    instantiation: 0,
+                                },
+                                link_name: s_assign_link,
+                            },
+                            args: vec![n0, f1, v2],
+                            track_caller: CallerLocation::NotTracked,
+                            semantic: CallSemantic::Host(HostPayload::Extern(b_index_set)),
+                        },
+                        t_unit,
+                        OriginId(0),
+                    );
+                    b.op(
+                        e,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: def_of(91),
+                                    instantiation: 0,
+                                },
+                                link_name: s_undef_link,
+                            },
+                            args: Vec::new(),
+                            track_caller: CallerLocation::NotTracked,
+                            semantic: CallSemantic::Host(HostPayload::Marker {
+                                section: s_undef,
+                                def: def_of(91),
+                                helpers: Vec::new(),
+                            }),
+                        },
+                        t_jsval,
+                        OriginId(0),
+                    )
+                }
+                1 => b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: def_of(92),
+                                instantiation: 0,
+                            },
+                            link_name: s_method_link,
+                        },
+                        args: vec![n0, f1],
+                        track_caller: CallerLocation::NotTracked,
+                        semantic: CallSemantic::Host(HostPayload::Extern(b_method)),
+                    },
+                    t_jsval,
+                    OriginId(0),
+                ),
+                _ => b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: def_of(93),
+                                instantiation: 0,
+                            },
+                            link_name: s_mod_link,
+                        },
+                        args: vec![n0],
+                        track_caller: CallerLocation::NotTracked,
+                        semantic: CallSemantic::Host(HostPayload::Extern(b_mod_call)),
+                    },
+                    t_jsval,
+                    OriginId(0),
+                ),
+            };
+            b.terminate(e, RTerm::Return(Some(ret)));
+            verify(b.finish(), &interns)
+        };
+
+        let mk_try_host_wrapper = |wrap_h: u64, cl_ty: TypeId| -> VerifiedFunc<PreAbi> {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_of(wrap_h),
+                    instantiation: cl_ty.0,
+                },
+                Signature {
+                    arguments: vec![cl_ty],
+                    result: t_res,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::Always,
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let env = b.param(cl_ty, OriginId(0));
+            let try_res = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def_of(99),
+                            instantiation: 0,
+                        },
+                        link_name: s_try_link,
+                    },
+                    args: vec![env],
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section: s_try,
+                        def: def_of(99),
+                        helpers: Vec::new(),
+                    }),
+                },
+                t_res,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(try_res)));
+            verify(b.finish(), &interns)
+        };
+
+        let mk_caller = |caller_h: u64,
+                         cl_ty: TypeId,
+                         wrap_h: u64,
+                         wrap_link: mires_object::jir::interns::StrId|
+         -> VerifiedFunc<PreAbi> {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_of(caller_h),
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_jsval, t_jsval, t_jsval],
+                    result: t_u32,
+                    abi: AbiSignature {
+                        parameters: 3,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let a = b.param(t_jsval, OriginId(0));
+            let k = b.param(t_jsval, OriginId(0));
+            let v = b.param(t_jsval, OriginId(0));
+            let c_a = b.cell(t_jsval, true, OriginId(0));
+            let c_v = b.cell(t_jsval, true, OriginId(0));
+            b.effect(e, OpKind::CellAlloc(c_a), OriginId(0));
+            b.effect(e, OpKind::CellStore { cell: c_a, v: a }, OriginId(0));
+            b.effect(e, OpKind::CellAlloc(c_v), OriginId(0));
+            b.effect(e, OpKind::CellStore { cell: c_v, v }, OriginId(0));
+            let r_a = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(c_a),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                t_ref_jsval,
+                OriginId(0),
+            );
+            let r_v = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(c_v),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                t_ref_jsval,
+                OriginId(0),
+            );
+            let env = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: cl_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![r_a, k, r_v],
+                },
+                cl_ty,
+                OriginId(0),
+            );
+            let try_res = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def_of(wrap_h),
+                            instantiation: cl_ty.0,
+                        },
+                        link_name: wrap_link,
+                    },
+                    args: vec![env],
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_res,
+                OriginId(0),
+            );
+            let disc = b.op(e, OpKind::Discriminant(try_res), t_u32, OriginId(0));
+            b.terminate(e, RTerm::Return(Some(disc)));
+            verify(b.finish(), &interns)
+        };
+
+        let mut items = ItemIndex::new();
+        let mut funcs: BTreeMap<
+            JsName,
+            Result<VerifiedFunc<PreAbi>, crate::jir::decline::Decline>,
+        > = BTreeMap::new();
+        let mut sizes: BTreeMap<JsName, u64> = BTreeMap::new();
+
+        for (&(cl_name_s, cl_ty, def_h, mode, caller_s, caller_h, wrap_s, wrap_h), &wrap_link) in
+            cl_specs.iter().zip(&wrap_links)
+        {
+            let cl_name = JsName::new(cl_name_s.to_owned());
+            let caller_name = JsName::new(caller_s.to_owned());
+            let wrap_name = JsName::new(wrap_s.to_owned());
+            items.insert(
+                ItemId {
+                    definition: def_of(def_h),
+                    instantiation: cl_ty.0,
+                },
+                ItemEntry {
+                    name: cl_name_s.to_owned(),
+                    params: Some(1),
+                    result: Some(t_jsval),
+                    arguments: vec![cl_ty],
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: false,
+                    is_zst_closure_receiver: false,
+                    standard: None,
+                },
+            );
+            funcs.insert(cl_name.clone(), Ok(mk_closure(cl_ty, def_h, mode)));
+            funcs.insert(wrap_name.clone(), Ok(mk_try_host_wrapper(wrap_h, cl_ty)));
+            funcs.insert(
+                caller_name.clone(),
+                Ok(mk_caller(caller_h, cl_ty, wrap_h, wrap_link)),
+            );
+            sizes.insert(cl_name, 120);
+            sizes.insert(wrap_name, 40);
+            sizes.insert(caller_name, 200);
+        }
+
+        // Positive 3: Realistic `mires::try_host` `&Closure` (`Fn`) closure with dead cells
+        // (`!cl_func.cells.is_empty()`), `BorrowView(Value(env_ref), [Deref, Field(i)])`, and
+        // `RTerm::Invoke` extern call + drop-free unwind landing pad inlines & eliminates all
+        // closure env / cell allocations; whereas an unwind pad with a real drop fails closed.
+        for (
+            cl_s,
+            cl_ty,
+            ref_cl_ty,
+            def_h,
+            caller_s,
+            caller_h,
+            wrap_s,
+            wrap_h,
+            wrap_link,
+            real_uw_drop,
+        ) in [
+            (
+                "cl_fn_ref",
+                t_cl_fn_ref,
+                t_ref_cl_fn,
+                15u64,
+                "caller_fn_ref",
+                205u64,
+                "wrap_fn_ref",
+                305u64,
+                s_wrap_fn,
+                false,
+            ),
+            (
+                "cl_bad_uw",
+                t_cl_bad_unwind,
+                t_ref_cl_bad_unwind,
+                16u64,
+                "caller_bad_uw",
+                206u64,
+                "wrap_bad_uw",
+                306u64,
+                s_wrap_bad_uw,
+                true,
+            ),
+        ] {
+            let cl_fn = {
+                let mut b = FuncBuilder::new(
+                    ItemId {
+                        definition: def_of(def_h),
+                        instantiation: cl_ty.0,
+                    },
+                    Signature {
+                        arguments: vec![ref_cl_ty, t_unit],
+                        result: t_jsval,
+                        abi: AbiSignature {
+                            parameters: 2,
+                            spread: None,
+                            caller_location: false,
+                            inline: InlineHint::None,
+                        },
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let bb_ok = b.block();
+                let bb_uw = b.block();
+                // Add an unused dead cell (`!cl_func.cells.is_empty()`) like post-`unbox_cells` MIR.
+                let _dead_cell = b.cell(t_jsval, false, OriginId(0));
+                let env_ref = b.param(ref_cl_ty, OriginId(0));
+                let _unused_unit = b.param(t_unit, OriginId(0));
+                let b0 = b.op(
+                    e,
+                    OpKind::BorrowView {
+                        root: Root::Value(env_ref),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 0,
+                                ty: t_ref_jsval,
+                            },
+                        ],
+                        mutable: false,
+                    },
+                    t_ref_ref_jsval,
+                    OriginId(0),
+                );
+                let r0 = b.op(e, OpKind::Deref(b0), t_ref_jsval, OriginId(0));
+                let n0 = b.op(e, OpKind::Deref(r0), t_jsval, OriginId(0));
+                let b1 = b.op(
+                    e,
+                    OpKind::BorrowView {
+                        root: Root::Value(env_ref),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 1,
+                                ty: t_jsval,
+                            },
+                        ],
+                        mutable: false,
+                    },
+                    t_ref_jsval,
+                    OriginId(0),
+                );
+                let f1 = b.op(e, OpKind::Deref(b1), t_jsval, OriginId(0));
+                let b2 = b.op(
+                    e,
+                    OpKind::BorrowView {
+                        root: Root::Value(env_ref),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 2,
+                                ty: t_ref_jsval,
+                            },
+                        ],
+                        mutable: false,
+                    },
+                    t_ref_ref_jsval,
+                    OriginId(0),
+                );
+                let r2 = b.op(e, OpKind::Deref(b2), t_ref_jsval, OriginId(0));
+                let v2 = b.op(e, OpKind::Deref(r2), t_jsval, OriginId(0));
+                let inv_res = b.value(t_unit, OriginId(0));
+                b.terminate(
+                    e,
+                    RTerm::Invoke {
+                        op: Box::new(mires_jir_ssa::repr::InvokeOp::call_like(
+                            Some(inv_res),
+                            OriginId(0),
+                            mires_jir_ssa::repr::CallLikeThrowingOpKind::Call {
+                                callee: RCallee::Direct {
+                                    item: ItemId {
+                                        definition: def_of(90),
+                                        instantiation: 0,
+                                    },
+                                    link_name: s_assign_link,
+                                },
+                                args: vec![n0, f1, v2],
+                                track_caller: CallerLocation::NotTracked,
+                                semantic: CallSemantic::Host(HostPayload::Extern(b_index_set)),
+                            },
+                        )),
+                        normal: BlockTarget::new(bb_ok, Vec::new()),
+                        unwind: BlockTarget::new(bb_uw, Vec::new()),
+                    },
+                );
+                let undef = b.op(
+                    bb_ok,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: def_of(91),
+                                instantiation: 0,
+                            },
+                            link_name: s_undef_link,
+                        },
+                        args: Vec::new(),
+                        track_caller: CallerLocation::NotTracked,
+                        semantic: CallSemantic::Host(HostPayload::Marker {
+                            section: s_undef,
+                            def: def_of(91),
+                            helpers: Vec::new(),
+                        }),
+                    },
+                    t_jsval,
+                    OriginId(0),
+                );
+                b.terminate(bb_ok, RTerm::Return(Some(undef)));
+                if real_uw_drop {
+                    b.effect(
+                        bb_uw,
+                        OpKind::Drop {
+                            root: Root::Value(env_ref),
+                            path: vec![Proj::Deref],
+                            glue: mires_object::jir::semantic::DropGlue::Direct(
+                                mires_object::jir::semantic::DirectItemRef {
+                                    item: ItemId {
+                                        definition: def_of(98),
+                                        instantiation: 0,
+                                    },
+                                    link_name: s_real_drop,
+                                },
+                            ),
+                        },
+                        OriginId(0),
+                    );
+                }
+                b.terminate(bb_uw, RTerm::Throw(None));
+                verify(b.finish(), &interns)
+            };
+            let cl_name = JsName::new(cl_s.to_owned());
+            let caller_name = JsName::new(caller_s.to_owned());
+            let wrap_name = JsName::new(wrap_s.to_owned());
+            items.insert(
+                ItemId {
+                    definition: def_of(def_h),
+                    instantiation: cl_ty.0,
+                },
+                ItemEntry {
+                    name: cl_s.to_owned(),
+                    params: Some(2),
+                    result: Some(t_jsval),
+                    arguments: vec![ref_cl_ty, t_unit],
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: false,
+                    is_zst_closure_receiver: false,
+                    standard: None,
+                },
+            );
+            funcs.insert(cl_name.clone(), Ok(cl_fn));
+            funcs.insert(wrap_name.clone(), Ok(mk_try_host_wrapper(wrap_h, cl_ty)));
+            funcs.insert(
+                caller_name.clone(),
+                Ok(mk_caller(caller_h, cl_ty, wrap_h, wrap_link)),
+            );
+            sizes.insert(cl_name, 140);
+            sizes.insert(wrap_name, 40);
+            sizes.insert(caller_name, 200);
+        }
+
+        let interns_map: BTreeMap<JsName, &Interns> =
+            funcs.keys().map(|n| (n.clone(), &interns)).collect();
+        let graph = callgraph::build(&funcs, &interns_map);
+        let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+            .keys()
+            .map(|n| {
+                (
+                    n.clone(),
+                    Metadata {
+                        universe: &interns,
+                        interns: std::borrow::Cow::Borrowed(&interns),
+                        origins: None,
+                        header: None,
+                        summary: None,
+                    },
+                )
+            })
+            .collect();
+        let _ = run_with_config(
+            &mut funcs,
+            &mut metadata,
+            InlineConfig {
+                graph: &graph,
+                items: &items,
+                measure: &|_, func, _| {
+                    let ops: u64 = func.blocks.iter().map(|b| b.plain_ops.len() as u64).sum();
+                    Some((ops * 20, BTreeSet::new()))
+                },
+                sole_referrer: &|_, _| true,
+                zombie_free: &|_| true,
+                program_bytes: 100_000,
+                sizes: &sizes,
+                allow_std_post_repr: true,
+                profile: Some(crate::opts::Profile::ReleaseSpeed),
+                call_retargets: None,
+                fat_str: false,
+            },
+        );
+
+        let has_extern_res = |name: &str| {
+            let f = funcs[&JsName::new(name.to_owned())].as_ref().unwrap();
+            f.blocks.iter().any(|b| {
+                b.plain_ops.iter().any(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::Call {
+                            semantic: CallSemantic::Host(HostPayload::Extern(_)),
+                            ..
+                        }
+                    ) && op.result.and_then(|r| f.ty(r)) == Some(t_res)
+                })
+            })
+        };
+        let has_agg_or_cell = |name: &str| {
+            let f = funcs[&JsName::new(name.to_owned())].as_ref().unwrap();
+            f.blocks.iter().any(|b| {
+                b.plain_ops.iter().any(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::Aggregate { .. }
+                            | OpKind::CellAlloc(_)
+                            | OpKind::CellStore { .. }
+                            | OpKind::CellLoad(_)
+                            | OpKind::BorrowView { .. }
+                    )
+                })
+            })
+        };
+
+        // Positive 1 & 2: IndexSet + Method closures inline directly into callers and eliminate
+        // the closure Aggregate and ref cells!
+        assert!(
+            has_extern_res("caller_set"),
+            "IndexSet try_host closure must inline into caller_set: {:?}",
+            funcs[&JsName::new("caller_set".to_owned())]
+        );
+        assert!(
+            !has_agg_or_cell("caller_set"),
+            "IndexSet try_host inline must eliminate closure env & cells: {:?}",
+            funcs[&JsName::new("caller_set".to_owned())]
+        );
+        assert!(
+            has_extern_res("caller_meth") && !has_agg_or_cell("caller_meth"),
+            "Method try_host closure must inline into caller_meth and eliminate closure env & cells: {:?}",
+            funcs[&JsName::new("caller_meth".to_owned())]
+        );
+
+        // Negatives (fail-closed): drop-bearing closure, Root::Module extern, non-pure Binary pre-op.
+        assert!(
+            !has_extern_res("caller_drop"),
+            "drop-bearing try_host closure must fail closed"
+        );
+        assert!(
+            !has_extern_res("caller_mod"),
+            "Root::Module extern inside try_host closure must fail closed"
+        );
+        assert!(
+            !has_extern_res("caller_bin"),
+            "non-pure Binary pre-op inside try_host closure must fail closed"
+        );
+        assert!(
+            has_extern_res("caller_fn_ref") && !has_agg_or_cell("caller_fn_ref"),
+            "&Closure Fn try_host closure with dead cells + Invoke + drop-free unwind must inline and eliminate all cells/env: {:?}",
+            funcs[&JsName::new("caller_fn_ref".to_owned())]
+        );
+        assert!(
+            !has_extern_res("caller_bad_uw"),
+            "Invoke try_host closure with real drop in unwind landing pad must fail closed"
+        );
+        let _ = Proj::Deref;
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end ReleaseSize fixture covers const-arg fast-path, no-op invoke, independent host wrappers, and pre-repr fail-closed checks"
+    )]
+    fn release_size_const_arg_fast_path_noop_invoke_and_host_wrapper_rules() {
+        use crate::decline::Decline;
+        use crate::jir::interns::StrId;
+        use crate::jir::semantic::{DropGlue, HostPayload};
+        use crate::opt::inline::InlineConfig;
+
+        let mut interns = test_interns();
+        let t_u32 = I32;
+        let t_unit = TypeId(3);
+        interns.intern_type(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_unit),
+        });
+
+        let def_of = |h: u64| DefinitionId {
+            crate_id: 9,
+            local_hash: h,
+        };
+        let item_of = |h: u64| ItemId {
+            definition: def_of(h),
+            instantiation: 0,
+        };
+        let sig_of = |args: Vec<TypeId>, result: TypeId, inline: InlineHint| Signature {
+            abi: AbiSignature {
+                parameters: args.len() as u16,
+                spread: None,
+                caller_location: false,
+                inline,
+            },
+            arguments: args,
+            result,
+        };
+
+        let s_atomic_load = interns.intern_str("atomic_load_like");
+        let s_grow_fast = interns.intern_str("growing_fast_path");
+        let s_panic = interns.intern_str("panic_cold");
+        let s_noop_inv = interns.intern_str("noop_invoke_helper");
+        let s_real_inv = interns.intern_str("real_cleanup_invoke_helper");
+        let s_inner = interns.intern_str("inner_may_panic");
+        let s_drop_real = interns.intern_str("real_drop_glue");
+        let s_host_ext = interns.intern_str("host_extern_wrap");
+        let s_host_mod = interns.intern_str("host_module_wrap");
+        let s_host_boxref = interns.intern_str("host_boxref_wrap");
+        let s_boxref_sec = interns.intern_str("mires.host.boxref");
+        let b_ext_global = interns.intern_bytes(b"3.c-.-.0,13.Object.assign");
+        let b_ext_module = interns.intern_bytes(b"3.cv.-.5,13.reactcreateElement");
+
+        // 1. `atomic_load_like(x, order)`: switch(order) { 1 => panic, 3 => panic, _ => return x }
+        //    Unfolded size = 646 B (> 96 B SHARED_CALLEE_FOOTPRINT, <= 768 B); folds to 1 op when
+        //    `order` is a constant (`0` / `2`), shrinking the caller (`net < 0`).
+        let mk_switch_fast = |h: u64, extra_fast_ops: usize| {
+            let mut b = FuncBuilder::new(
+                item_of(h),
+                sig_of(vec![t_u32, t_u32], t_u32, InlineHint::Hint),
+            );
+            let e = FuncBuilder::ENTRY;
+            let bb_p1 = b.block();
+            let bb_p3 = b.block();
+            let bb_fast = b.block();
+            let x = b.param(t_u32, OriginId(0));
+            let order = b.param(t_u32, OriginId(0));
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: order,
+                    scrut_ty: t_u32,
+                    cases: vec![SwitchCase::bare(1, bb_p1), SwitchCase::bare(3, bb_p3)],
+                    default: BlockTarget::bare(bb_fast),
+                },
+            );
+            for bb_p in [bb_p1, bb_p3] {
+                let _ = b.op(
+                    bb_p,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: item_of(900),
+                            link_name: s_panic,
+                        },
+                        args: vec![],
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::NotTracked,
+                    },
+                    t_unit,
+                    OriginId(0),
+                );
+                b.terminate(bb_p, RTerm::Unreachable);
+            }
+            let mut acc = x;
+            for i in 0..extra_fast_ops {
+                let c = b.op(
+                    bb_fast,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: (i + 1) as u128,
+                        width: IntWidth::W32,
+                    }),
+                    t_u32,
+                    OriginId(0),
+                );
+                acc = b.op(
+                    bb_fast,
+                    OpKind::Binary {
+                        op: BinaryOp::Add,
+                        l: acc,
+                        r: c,
+                        ty: t_u32,
+                    },
+                    t_u32,
+                    OriginId(0),
+                );
+            }
+            b.terminate(bb_fast, RTerm::Return(Some(acc)));
+            b.finish()
+        };
+
+        let atomic_load_fn = mk_switch_fast(10, 0);
+        let growing_fast_fn = mk_switch_fast(11, 8);
+
+        // 2. No-op Invoke callee (`DropGlue::None` + `Throw(None)`) vs real-drop Invoke callee.
+        let mk_invoke_callee = |h: u64, real_drop: bool| {
+            let mut b = FuncBuilder::new(item_of(h), sig_of(vec![t_u32], t_u32, InlineHint::None));
+            let e = FuncBuilder::ENTRY;
+            let bb_ok = b.block();
+            let bb_uw = b.block();
+            let x = b.param(t_u32, OriginId(0));
+            let cell = b.cell(t_u32, false, OriginId(0));
+            b.effect(e, OpKind::CellAlloc(cell), OriginId(0));
+            let r = b.invoke_op(
+                e,
+                mires_jir_ssa::repr::CallLikeThrowingOpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(901),
+                        link_name: s_inner,
+                    },
+                    args: vec![x],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::NotTracked,
+                },
+                t_u32,
+                OriginId(0),
+                BlockTarget::bare(bb_ok),
+                BlockTarget::bare(bb_uw),
+            );
+            b.terminate(bb_ok, RTerm::Return(Some(r)));
+            let glue = if real_drop {
+                DropGlue::Direct(mires_object::jir::semantic::DirectItemRef {
+                    item: item_of(902),
+                    link_name: s_drop_real,
+                })
+            } else {
+                DropGlue::None
+            };
+            b.effect(
+                bb_uw,
+                OpKind::Drop {
+                    root: mires_jir_ssa::repr::Root::Cell(cell),
+                    path: Vec::new(),
+                    glue,
+                },
+                OriginId(0),
+            );
+            b.terminate(bb_uw, RTerm::Throw(None));
+            b.finish()
+        };
+        let noop_inv_fn = mk_invoke_callee(12, false);
+        let real_inv_fn = mk_invoke_callee(13, true);
+
+        // 3. Independent host wrappers: non-module Extern, module Extern, and `mires.host.boxref`.
+        let mk_host_fn = |h: u64, payload: HostPayload| {
+            let mut b = FuncBuilder::new(item_of(h), sig_of(vec![t_u32], t_u32, InlineHint::None));
+            let x = b.param(t_u32, OriginId(0));
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Runtime {
+                        member: s_host_ext,
+                        sysroot: true,
+                    },
+                    args: vec![x],
+                    semantic: CallSemantic::Host(payload),
+                    track_caller: CallerLocation::NotTracked,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            b.finish()
+        };
+        let host_ext_fn = mk_host_fn(14, HostPayload::Extern(b_ext_global));
+        let host_mod_fn = mk_host_fn(15, HostPayload::Extern(b_ext_module));
+        let host_boxref_fn = mk_host_fn(
+            16,
+            HostPayload::Marker {
+                section: s_boxref_sec,
+                def: def_of(16),
+                helpers: Vec::new(),
+            },
+        );
+
+        let mk_const_caller =
+            |h: u64, callee_h: u64, callee_s: StrId, const_order: Option<u128>| {
+                let mut b = FuncBuilder::new(
+                    item_of(h),
+                    sig_of(vec![t_u32, t_u32], t_u32, InlineHint::None),
+                );
+                let e = FuncBuilder::ENTRY;
+                let x = b.param(t_u32, OriginId(0));
+                let dyn_ord = b.param(t_u32, OriginId(0));
+                let ord = if let Some(bits) = const_order {
+                    b.op(
+                        e,
+                        OpKind::Const(ConstTree::Scalar {
+                            bits,
+                            width: IntWidth::W32,
+                        }),
+                        t_u32,
+                        OriginId(0),
+                    )
+                } else {
+                    dyn_ord
+                };
+                let r = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: item_of(callee_h),
+                            link_name: callee_s,
+                        },
+                        args: vec![x, ord],
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::NotTracked,
+                    },
+                    t_u32,
+                    OriginId(0),
+                );
+                b.terminate(e, RTerm::Return(Some(r)));
+                b.finish()
+            };
+        let mk_unary_caller = |h: u64, callee_h: u64, callee_s: StrId| {
+            let mut b = FuncBuilder::new(item_of(h), sig_of(vec![t_u32], t_u32, InlineHint::None));
+            let e = FuncBuilder::ENTRY;
+            let x = b.param(t_u32, OriginId(0));
+            let r = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(callee_h),
+                        link_name: callee_s,
+                    },
+                    args: vec![x],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::NotTracked,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(r)));
+            b.finish()
+        };
+
+        let run_case = |allow_std_post_repr: bool| {
+            let raw_funcs: Vec<(&str, Func)> = vec![
+                ("atomic_load_like", atomic_load_fn.clone()),
+                ("growing_fast_path", growing_fast_fn.clone()),
+                ("noop_invoke_helper", noop_inv_fn.clone()),
+                ("real_cleanup_invoke_helper", real_inv_fn.clone()),
+                ("host_extern_wrap", host_ext_fn.clone()),
+                ("host_module_wrap", host_mod_fn.clone()),
+                ("host_boxref_wrap", host_boxref_fn.clone()),
+                // Callers (shared: `sole_referrer` returns false for all callees).
+                (
+                    "caller_atomic_const",
+                    mk_const_caller(100, 10, s_atomic_load, Some(2)),
+                ),
+                (
+                    "caller_atomic_dyn",
+                    mk_const_caller(101, 10, s_atomic_load, None),
+                ),
+                (
+                    "caller_growing_const",
+                    mk_const_caller(102, 11, s_grow_fast, Some(2)),
+                ),
+                ("caller_noop_inv", mk_unary_caller(103, 12, s_noop_inv)),
+                ("caller_real_inv", mk_unary_caller(104, 13, s_real_inv)),
+                ("caller_host_ext", mk_unary_caller(105, 14, s_host_ext)),
+                ("caller_host_mod", mk_unary_caller(106, 15, s_host_mod)),
+                (
+                    "caller_host_boxref",
+                    mk_unary_caller(107, 16, s_host_boxref),
+                ),
+            ];
+            let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = raw_funcs
+                .into_iter()
+                .map(|(n, f)| {
+                    (
+                        JsName::new(n.to_owned()),
+                        Ok(f.into_verified::<PreAbi>(&interns.types)
+                            .expect("valid test func")),
+                    )
+                })
+                .collect();
+            let interns_map: BTreeMap<JsName, &Interns> =
+                funcs.keys().map(|k| (k.clone(), &interns)).collect();
+            let graph = callgraph::build(&funcs, &interns_map);
+            let sizes: BTreeMap<JsName, u64> = BTreeMap::from([
+                (JsName::new("atomic_load_like".to_owned()), 646),
+                (JsName::new("growing_fast_path".to_owned()), 646),
+                (JsName::new("noop_invoke_helper".to_owned()), 64),
+                (JsName::new("real_cleanup_invoke_helper".to_owned()), 64),
+                (JsName::new("host_extern_wrap".to_owned()), 64),
+                (JsName::new("host_module_wrap".to_owned()), 64),
+                (JsName::new("host_boxref_wrap".to_owned()), 64),
+                (JsName::new("caller_atomic_const".to_owned()), 200),
+                (JsName::new("caller_atomic_dyn".to_owned()), 200),
+                (JsName::new("caller_growing_const".to_owned()), 200),
+                (JsName::new("caller_noop_inv".to_owned()), 200),
+                (JsName::new("caller_real_inv".to_owned()), 200),
+                (JsName::new("caller_host_ext".to_owned()), 200),
+                (JsName::new("caller_host_mod".to_owned()), 200),
+                (JsName::new("caller_host_boxref".to_owned()), 200),
+            ]);
+            let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+                .keys()
+                .map(|k| {
+                    (
+                        k.clone(),
+                        Metadata {
+                            universe: &interns,
+                            interns: std::borrow::Cow::Borrowed(&interns),
+                            origins: None,
+                            header: None,
+                            summary: None,
+                        },
+                    )
+                })
+                .collect();
+            let items = ItemIndex::new();
+            let _ = run_with_config(
+                &mut funcs,
+                &mut metadata,
+                InlineConfig {
+                    graph: &graph,
+                    items: &items,
+                    measure: &|_, func, _| {
+                        // Charge 120 B per Direct call and 20 B per other plain/invoke op so
+                        // folding a 1-op fast path shrinks (`net < 0`), while folding an 8-op
+                        // fast path grows (`net > 0`).
+                        let mut bytes = 40u64;
+                        for blk in &func.blocks {
+                            for op in blk.all_ops() {
+                                bytes += match &op.kind {
+                                    OpKind::Call {
+                                        callee: RCallee::Direct { .. },
+                                        ..
+                                    } => 120,
+                                    _ => 20,
+                                };
+                            }
+                        }
+                        Some((bytes, BTreeSet::new()))
+                    },
+                    sole_referrer: &|_, _| false,
+                    zombie_free: &|_| true,
+                    program_bytes: 100_000,
+                    sizes: &sizes,
+                    allow_std_post_repr,
+                    profile: Some(crate::opts::Profile::ReleaseSize),
+                    call_retargets: None,
+                    fat_str: false,
+                },
+            );
+            funcs
+        };
+
+        let calls_target = |funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+                            caller: &str,
+                            target: StrId| {
+            let f = funcs[&JsName::new(caller.to_owned())].as_ref().unwrap();
+            f.blocks.iter().any(|b| {
+                b.all_ops().any(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::Call {
+                            callee: RCallee::Direct { link_name, .. },
+                            ..
+                        } if link_name == target
+                    )
+                })
+            })
+        };
+
+        // Post-repr ReleaseSize (`SizeFirst`, `allow_std_post_repr = true`):
+        let post = run_case(true);
+        // 1. Positive: `atomic_load_like(x, 2)` folds switch & shrinks -> inlines in ReleaseSize!
+        assert!(
+            !calls_target(&post, "caller_atomic_const", s_atomic_load),
+            "const-arg fast-path switch callee that shrinks must inline in post-repr ReleaseSize"
+        );
+        // 2. Fail-closed negative: dynamic-arg call to 646 B callee does not qualify in SizeFirst.
+        assert!(
+            calls_target(&post, "caller_atomic_dyn", s_atomic_load),
+            "dynamic-arg 646 B fast-path callee must not inline in ReleaseSize"
+        );
+        // 3. Fail-closed negative: growing (`net > 0`) const-arg fast-path callee stays rejected!
+        assert!(
+            calls_target(&post, "caller_growing_const", s_grow_fast),
+            "growing (net > 0) const-arg fast-path callee must still be rejected in ReleaseSize"
+        );
+        // 4. Positive + negative for no-op Invoke vs real-drop Invoke:
+        assert!(
+            !calls_target(&post, "caller_noop_inv", s_noop_inv),
+            "no-op Invoke callee must inline in post-repr ReleaseSize"
+        );
+        assert!(
+            calls_target(&post, "caller_real_inv", s_real_inv),
+            "real-drop Invoke callee must fail closed in ReleaseSize"
+        );
+        // 5. Positive + negative for independent host wrappers in post-repr ReleaseSize:
+        assert!(
+            !calls_target(&post, "caller_host_ext", s_host_ext),
+            "non-module HostPayload::Extern wrapper must inline in post-repr ReleaseSize"
+        );
+        assert!(
+            !calls_target(&post, "caller_host_boxref", s_host_boxref),
+            "empty-helper mires.host.boxref wrapper must inline in post-repr ReleaseSize"
+        );
+        assert!(
+            calls_target(&post, "caller_host_mod", s_host_mod),
+            "Root::Module HostPayload::Extern wrapper must fail closed in ReleaseSize"
+        );
+
+        // Pre-repr (`allow_std_post_repr = false`): pure const-arg fast-path switches (e.g.
+        // `atomic_load(ptr, 0/2)`) inline in `ReleaseSize` before `react_memo` splits entry
+        // blocks, while dynamic/growing fast paths, no-op invokes, and host wrappers stay intact
+        // so `HostBox`/`rc_cell` see raw boundaries before planning!
+        let pre = run_case(false);
+        assert!(
+            !calls_target(&pre, "caller_atomic_const", s_atomic_load),
+            "pre-repr ReleaseSize must fold shrinking const-arg fast-path switches before react_memo"
+        );
+        assert!(
+            calls_target(&pre, "caller_atomic_dyn", s_atomic_load),
+            "pre-repr ReleaseSize must reject dynamic-arg 646 B fast-path callees"
+        );
+        assert!(
+            calls_target(&pre, "caller_growing_const", s_grow_fast),
+            "pre-repr ReleaseSize must reject growing (net > 0) const-arg fast-path callees"
+        );
+        assert!(
+            calls_target(&pre, "caller_noop_inv", s_noop_inv),
+            "pre-repr Phase O must keep no-op Invoke handling unchanged"
+        );
+        assert!(
+            calls_target(&pre, "caller_host_ext", s_host_ext),
+            "pre-repr Phase O must keep HostPayload::Extern wrapper intact"
+        );
+        assert!(
+            calls_target(&pre, "caller_host_boxref", s_host_boxref),
+            "pre-repr Phase O must keep mires.host.boxref intact for HostBox planning"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end ReleaseSize fixture verifies unhinted const-arg fast-path, strict net <= 0, and mega-caller growth guards"
+    )]
+    fn release_size_guards_unhinted_const_fast_path_and_mega_caller_growth() {
+        use crate::decline::Decline;
+        use crate::jir::interns::StrId;
+        use crate::opt::inline::InlineConfig;
+
+        let mut interns = test_interns();
+        let t_u32 = I32;
+        let t_unit = TypeId(3);
+        interns.intern_type(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_unit),
+        });
+
+        let item_of = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 10,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let sig_of = |args: Vec<TypeId>, result: TypeId, inline: InlineHint| Signature {
+            abi: AbiSignature {
+                parameters: args.len() as u16,
+                spread: None,
+                caller_location: false,
+                inline,
+            },
+            arguments: args,
+            result,
+        };
+
+        let s_panic = interns.intern_str("panic_cold_g");
+        let s_unhinted = interns.intern_str("unhinted_const_fast");
+        let s_slight_grow = interns.intern_str("slight_grow_const_fast");
+        let s_mega_grow = interns.intern_str("sole_mega_grow");
+        let s_mega_shrink = interns.intern_str("sole_mega_shrink");
+
+        let mk_switch = |h: u64, hint: InlineHint, fast_ops: usize| {
+            let mut b = FuncBuilder::new(item_of(h), sig_of(vec![t_u32, t_u32], t_u32, hint));
+            let e = FuncBuilder::ENTRY;
+            let bb_p = b.block();
+            let bb_fast = b.block();
+            let x = b.param(t_u32, OriginId(0));
+            let ord = b.param(t_u32, OriginId(0));
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: ord,
+                    scrut_ty: t_u32,
+                    cases: vec![SwitchCase::bare(1, bb_p)],
+                    default: BlockTarget::bare(bb_fast),
+                },
+            );
+            let _ = b.op(
+                bb_p,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(999),
+                        link_name: s_panic,
+                    },
+                    args: Vec::new(),
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::NotTracked,
+                },
+                t_unit,
+                OriginId(0),
+            );
+            b.terminate(bb_p, RTerm::Unreachable);
+            let mut acc = x;
+            for i in 0..fast_ops {
+                let c = b.op(
+                    bb_fast,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: (i + 1) as u128,
+                        width: IntWidth::W32,
+                    }),
+                    t_u32,
+                    OriginId(0),
+                );
+                acc = b.op(
+                    bb_fast,
+                    OpKind::Binary {
+                        op: BinaryOp::Add,
+                        l: acc,
+                        r: c,
+                        ty: t_u32,
+                    },
+                    t_u32,
+                    OriginId(0),
+                );
+            }
+            b.terminate(bb_fast, RTerm::Return(Some(acc)));
+            b.finish()
+        };
+
+        let mk_leaf = |h: u64, ops: usize| {
+            let mut b = FuncBuilder::new(item_of(h), sig_of(vec![t_u32], t_u32, InlineHint::None));
+            let mut acc = b.param(t_u32, OriginId(0));
+            for i in 0..ops {
+                let c = b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: (i + 1) as u128,
+                        width: IntWidth::W32,
+                    }),
+                    t_u32,
+                    OriginId(0),
+                );
+                acc = b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Binary {
+                        op: BinaryOp::Add,
+                        l: acc,
+                        r: c,
+                        ty: t_u32,
+                    },
+                    t_u32,
+                    OriginId(0),
+                );
+            }
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(acc)));
+            b.finish()
+        };
+
+        let mk_const_caller = |h: u64, callee_h: u64, callee_s: StrId| {
+            let mut b = FuncBuilder::new(item_of(h), sig_of(vec![t_u32], t_u32, InlineHint::None));
+            let x = b.param(t_u32, OriginId(0));
+            let ord = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(callee_h),
+                        link_name: callee_s,
+                    },
+                    args: vec![x, ord],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::NotTracked,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            b.finish()
+        };
+
+        let mk_unary_caller = |h: u64, callee_h: u64, callee_s: StrId| {
+            let mut b = FuncBuilder::new(item_of(h), sig_of(vec![t_u32], t_u32, InlineHint::None));
+            let x = b.param(t_u32, OriginId(0));
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(callee_h),
+                        link_name: callee_s,
+                    },
+                    args: vec![x],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::NotTracked,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            b.finish()
+        };
+
+        let raw_funcs = vec![
+            // Unhinted (`InlineHint::None`) shrinking switch -> must NOT inline in ReleaseSize.
+            ("unhinted_const_fast", mk_switch(1, InlineHint::None, 0)),
+            // Hinted (`InlineHint::Hint`) switch that grows slightly (`+60 B`, << `budget=384`)
+            // -> must be rejected by strict non-growing guard!
+            ("slight_grow_const_fast", mk_switch(2, InlineHint::Hint, 5)),
+            // Sole-caller callees for mega-caller (> SPEED_CALLER_CAP = 16_384 B) checks.
+            ("sole_mega_grow", mk_leaf(3, 5)),
+            ("sole_mega_shrink", mk_leaf(4, 0)),
+            ("caller_unhinted", mk_const_caller(10, 1, s_unhinted)),
+            ("caller_slight_grow", mk_const_caller(11, 2, s_slight_grow)),
+            ("mega_caller_grow", mk_unary_caller(12, 3, s_mega_grow)),
+            ("mega_caller_shrink", mk_unary_caller(13, 4, s_mega_shrink)),
+        ];
+        let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = raw_funcs
+            .into_iter()
+            .map(|(n, f)| {
+                (
+                    JsName::new(n.to_owned()),
+                    Ok(f.into_verified::<PreAbi>(&interns.types)
+                        .expect("valid test func")),
+                )
+            })
+            .collect();
+        let interns_map: BTreeMap<JsName, &Interns> =
+            funcs.keys().map(|k| (k.clone(), &interns)).collect();
+        let graph = callgraph::build(&funcs, &interns_map);
+        let sizes: BTreeMap<JsName, u64> = BTreeMap::from([
+            (JsName::new("unhinted_const_fast".to_owned()), 646),
+            (JsName::new("slight_grow_const_fast".to_owned()), 646),
+            (JsName::new("sole_mega_grow".to_owned()), 800),
+            (JsName::new("sole_mega_shrink".to_owned()), 400),
+            (JsName::new("caller_unhinted".to_owned()), 180),
+            (JsName::new("caller_slight_grow".to_owned()), 180),
+            (JsName::new("mega_caller_grow".to_owned()), 17_200),
+            (JsName::new("mega_caller_shrink".to_owned()), 17_200),
+        ]);
+        let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+            .keys()
+            .map(|k| {
+                (
+                    k.clone(),
+                    Metadata {
+                        universe: &interns,
+                        interns: std::borrow::Cow::Borrowed(&interns),
+                        origins: None,
+                        header: None,
+                        summary: None,
+                    },
+                )
+            })
+            .collect();
+        let items = ItemIndex::new();
+        let _ = run_with_config(
+            &mut funcs,
+            &mut metadata,
+            InlineConfig {
+                graph: &graph,
+                items: &items,
+                measure: &|name, func, _| {
+                    let base = if name.as_str().starts_with("mega_caller_") {
+                        17_080u64
+                    } else {
+                        40u64
+                    };
+                    let mut bytes = base;
+                    for blk in &func.blocks {
+                        for op in blk.all_ops() {
+                            bytes += match &op.kind {
+                                OpKind::Call {
+                                    callee: RCallee::Direct { .. },
+                                    ..
+                                } => 120,
+                                _ => 20,
+                            };
+                        }
+                    }
+                    Some((bytes, BTreeSet::new()))
+                },
+                sole_referrer: &|callee, _| {
+                    matches!(callee.as_str(), "sole_mega_grow" | "sole_mega_shrink")
+                },
+                zombie_free: &|_| true,
+                program_bytes: 100_000,
+                sizes: &sizes,
+                allow_std_post_repr: true,
+                profile: Some(crate::opts::Profile::ReleaseSize),
+                call_retargets: None,
+                fat_str: false,
+            },
+        );
+
+        let calls_target = |caller: &str, target: StrId| {
+            let f = funcs[&JsName::new(caller.to_owned())].as_ref().unwrap();
+            f.blocks.iter().any(|b| {
+                b.all_ops().any(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::Call {
+                            callee: RCallee::Direct { link_name, .. },
+                            ..
+                        } if link_name == target
+                    )
+                })
+            })
+        };
+        assert!(
+            calls_target("caller_unhinted", s_unhinted),
+            "unhinted (InlineHint::None) 646 B const-arg fast-path callee must stay outline in ReleaseSize"
+        );
+        assert!(
+            calls_target("caller_slight_grow", s_slight_grow),
+            "slightly growing (+60 B) const-arg fast-path callee must be rejected by strict net <= 0 guard"
+        );
+        assert!(
+            calls_target("mega_caller_grow", s_mega_grow),
+            "growing SoleCaller pushing caller past SPEED_CALLER_CAP (16 KB) must fail closed in ReleaseSize"
+        );
+        assert!(
+            !calls_target("mega_caller_shrink", s_mega_shrink),
+            "shrinking SoleCaller above SPEED_CALLER_CAP must still inline in ReleaseSize"
         );
     }
 }

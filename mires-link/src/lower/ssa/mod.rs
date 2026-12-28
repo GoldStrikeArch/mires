@@ -58,9 +58,10 @@ use crate::jir::repr::{
     VerifiedFunc,
 };
 use crate::jir::semantic::{
-    AggregateKind, AssertMessage, BlockId, BlockTable, Body, BorrowKind, Call, Callee, CastKind,
-    ConstTree, Constant, FnBody, LocalId, LocalRole, LocalTable, Operand, OperandKind, Place,
-    Projection, Rvalue, StatementKind, TerminateReason, Terminator, TypeId, Unwind,
+    AggregateKind, AssertMessage, BasicBlock, BinaryOp, BlockId, BlockTable, Body, BorrowKind,
+    Call, Callee, CastKind, ConstTree, Constant, FnBody, LocalId, LocalRole, LocalTable, Operand,
+    OperandKind, Place, Projection, Rvalue, StatementKind, TerminateReason, Terminator, TypeId,
+    UnaryOp, Unwind,
 };
 use crate::jir::types::{
     AdtKind, EnumRepr, FieldIdx, IntWidth, SpecializedEnumRepr, TypeKind, TypeTable, VariantIdx,
@@ -88,8 +89,10 @@ const NONE_IDX: u32 = u32::MAX;
 
 /// Builds the JIR-R function of `body`. When `fold_runtime_checks` is true (controlled by
 /// `opts.applies(OptimizerPass::AstDce)`), a `SwitchInt` on a compile-time `RuntimeCheck`
-/// constant (`ub_checks`) takes its decided edge and leaves the unreachable `precondition_check`
-/// arm out of the graph.
+/// constant (`ub_checks`) takes its decided edge and a basic block executing a compile-time-false
+/// `Assume` (such as rustc's `UnreachablePropagation` lowering of `ub_checks()` inside
+/// `hint::unreachable_unchecked` or `NonZero::new_unchecked`) folds to `RTerm::Unreachable`,
+/// leaving dead `precondition_check` calls out of the graph.
 pub fn build_with(
     body: &Body,
     origins: Option<&OriginTable>,
@@ -1019,8 +1022,11 @@ struct Builder<'a> {
     kinds: Vec<LocalKind>,
     /// Whether `Move` ops are emitted this pass.
     moves: bool,
-    /// Whether `RuntimeCheck` switches take their decided edge (see [`build_with`]).
+    /// Whether `RuntimeCheck` switches and false `Assume` blocks fold at build time (see
+    /// [`build_with`]).
     fold: bool,
+    /// Per-source-block compile-time folding decision (`Unreachable` or decided `Switch` target).
+    block_folds: IndexVec<BlockId, BlockConstFold>,
     /// The locals whose read found no definition: demoted to cells for the next pass.
     undefined: Vec<LocalId>,
     undefined_seen: Vec<bool>,
@@ -1078,14 +1084,22 @@ impl<'a> Builder<'a> {
         } = flags;
         let locals = &fn_body.locals;
         let blocks = &fn_body.blocks;
+        let block_folds: IndexVec<BlockId, BlockConstFold> = if fold {
+            blocks.iter().map(fold_block_runtime_checks).collect()
+        } else {
+            IndexVec::from_elem(BlockConstFold::None, blocks.len())
+        };
         let mut successors: IndexVec<SsaBlockId, Vec<SsaBlockId>> = blocks
-            .iter()
-            .map(|block| block_successors(&block.terminator, fold))
+            .iter_enumerated()
+            .map(|(src_id, block)| block_successors(&block.terminator, block_folds[src_id]))
             .collect();
         let mut normal_blocks: IndexVec<BlockId, Option<SsaBlockId>> =
             IndexVec::from_elem(None, blocks.len());
         let mut normal_sources: Vec<BlockId> = Vec::new();
         for (src_id, block) in blocks.iter_enumerated() {
+            if block_folds[src_id] == BlockConstFold::Unreachable {
+                continue;
+            }
             if let Some(unwind) = cleanup_target(&block.terminator) {
                 let normal = SsaBlockId::new(successors.len());
                 normal_blocks[src_id] = Some(normal);
@@ -1153,6 +1167,7 @@ impl<'a> Builder<'a> {
             kinds,
             moves,
             fold,
+            block_folds,
             undefined: Vec::new(),
             undefined_seen: vec![false; locals.len()],
             current_def: vec![LocalDefs::Empty; locals.len()],
@@ -1605,6 +1620,15 @@ impl<'a> Builder<'a> {
         let Some(src_block) = block.as_source(self.blocks.len()) else {
             return self.fill_normal(block);
         };
+        let fold = self.block_folds[src_block];
+        if fold == BlockConstFold::Unreachable {
+            // Entering a block containing an unconditional compile-time-false `Assume` is
+            // immediate UB; no JIR-S `StatementKind` can branch, unwind, loop, or perform I/O,
+            // so the entire block and its outgoing edges collapse to `Unreachable`.
+            self.origin = self.terminator_origin(src_block);
+            self.terms[block] = Some(TermShape::Unreachable);
+            return Ok(());
+        }
         let data = &self.blocks[src_block];
         for (index, statement) in data.statements.iter().enumerate() {
             self.origin = self.statement_origin(src_block, index);
@@ -1619,7 +1643,13 @@ impl<'a> Builder<'a> {
             }
         }
         self.origin = self.terminator_origin(src_block);
-        let shape = self.terminator(&data.terminator)?;
+        let shape = match fold {
+            BlockConstFold::SwitchTarget(target) => {
+                TermShape::Goto(SsaBlockId::from_source(target))
+            }
+            BlockConstFold::None => self.terminator(&data.terminator)?,
+            BlockConstFold::Unreachable => unreachable!("handled before statement lowering"),
+        };
         self.terms[block] = Some(shape);
         Ok(())
     }
@@ -2792,11 +2822,6 @@ impl<'a> Builder<'a> {
             Terminator::FalseEdge { real, .. } | Terminator::FalseUnwind { real, .. } => {
                 TermShape::Goto(SsaBlockId::from_source(*real))
             }
-            Terminator::Switch { .. } if self.fold && folded_switch(terminator).is_some() => {
-                TermShape::Goto(SsaBlockId::from_source(
-                    folded_switch(terminator).expect("checked"),
-                ))
-            }
             Terminator::Switch {
                 discriminant,
                 targets,
@@ -2983,7 +3008,7 @@ impl<'a> Builder<'a> {
                     && self.normal_blocks[src_block].is_none()
                     && matches!(
                         self.interns.str(*name),
-                        Some("is_val_statically_known" | "contract_checks")
+                        Some("is_val_statically_known" | "ub_checks" | "contract_checks")
                     )
         );
         if folded_false {
@@ -3339,30 +3364,162 @@ fn single_field(projection: &[Projection]) -> (Option<u32>, Option<u32>) {
     }
 }
 
-/// The one target of a `Switch` on a `RuntimeCheck` constant (`ub_checks`), which is decided
-/// at compile time: the case matching the constant, else `otherwise`. The other arm — the
-/// `precondition_check` call — is dead code and never enters the graph when runtime-check
-/// folding is enabled.
-fn folded_switch(terminator: &Terminator) -> Option<BlockId> {
-    let Terminator::Switch {
-        discriminant:
-            Operand {
-                kind: OperandKind::RuntimeCheck(value),
-                ..
-            },
+/// Compile-time decision obtained by folding `RuntimeCheck` operands (`ub_checks`) and
+/// compile-time-false `Assume` statements within a single MIR basic block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BlockConstFold {
+    None,
+    /// The block unconditionally executes `assume(false)` — for example rustc's
+    /// `UnreachablePropagation` lowering of `ub_checks()` inside `hint::unreachable_unchecked`
+    /// or `NonZero::new_unchecked` when `-Cdebug-assertions=off`. Entering the block is
+    /// immediate UB, so its body and outgoing edges (normal and cleanup) are dead code.
+    Unreachable,
+    /// A `Switch` whose discriminant evaluates to a compile-time `RuntimeCheck(value)` takes its
+    /// decided edge, leaving the dead `precondition_check` arm out of the SSA graph.
+    SwitchTarget(BlockId),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KnownBlockBool {
+    RuntimeCheck(bool),
+    ConstScalarFalse,
+}
+
+fn eval_known_block_bool(
+    operand: &Operand,
+    known: &[(LocalId, KnownBlockBool)],
+) -> Option<KnownBlockBool> {
+    match &operand.kind {
+        OperandKind::RuntimeCheck(value) => Some(KnownBlockBool::RuntimeCheck(*value)),
+        OperandKind::Constant(Constant::Scalar { bits: 0, .. }) => {
+            Some(KnownBlockBool::ConstScalarFalse)
+        }
+        OperandKind::Copy(place) | OperandKind::Move(place) if place.projection.is_empty() => known
+            .iter()
+            .find_map(|&(local, val)| (local == place.local).then_some(val)),
+        OperandKind::Copy(_) | OperandKind::Move(_) | OperandKind::Constant(_) => None,
+    }
+}
+
+fn eval_rvalue_known_bool(
+    value: &Rvalue,
+    known: &[(LocalId, KnownBlockBool)],
+) -> Option<KnownBlockBool> {
+    match value {
+        Rvalue::Use(op) => eval_known_block_bool(op, known),
+        Rvalue::Unary {
+            op: UnaryOp::Not,
+            value: op,
+        } => match eval_known_block_bool(op, known) {
+            Some(KnownBlockBool::RuntimeCheck(v)) => Some(KnownBlockBool::RuntimeCheck(!v)),
+            _ => None,
+        },
+        Rvalue::Binary {
+            op: BinaryOp::BitAnd,
+            left,
+            right,
+        } if matches!(
+            eval_known_block_bool(left, known),
+            Some(KnownBlockBool::RuntimeCheck(false))
+        ) || matches!(
+            eval_known_block_bool(right, known),
+            Some(KnownBlockBool::RuntimeCheck(false))
+        ) =>
+        {
+            Some(KnownBlockBool::RuntimeCheck(false))
+        }
+        Rvalue::Binary {
+            op: BinaryOp::BitOr,
+            left,
+            right,
+        } if matches!(
+            eval_known_block_bool(left, known),
+            Some(KnownBlockBool::RuntimeCheck(true))
+        ) || matches!(
+            eval_known_block_bool(right, known),
+            Some(KnownBlockBool::RuntimeCheck(true))
+        ) =>
+        {
+            Some(KnownBlockBool::RuntimeCheck(true))
+        }
+        _ => None,
+    }
+}
+
+fn set_known_block_bool(
+    known: &mut Vec<(LocalId, KnownBlockBool)>,
+    local: LocalId,
+    val: Option<KnownBlockBool>,
+) {
+    if let Some(val) = val {
+        if let Some((_, slot)) = known.iter_mut().find(|(l, _)| *l == local) {
+            *slot = val;
+        } else {
+            known.push((local, val));
+        }
+    } else {
+        known.retain(|(l, _)| *l != local);
+    }
+}
+
+fn fold_block_runtime_checks(block: &BasicBlock) -> BlockConstFold {
+    let mut known: Vec<(LocalId, KnownBlockBool)> = Vec::new();
+    for stmt in &block.statements {
+        match &stmt.kind {
+            StatementKind::Assume(op) => {
+                if matches!(
+                    eval_known_block_bool(op, &known),
+                    Some(KnownBlockBool::RuntimeCheck(false) | KnownBlockBool::ConstScalarFalse)
+                ) {
+                    return BlockConstFold::Unreachable;
+                }
+            }
+            StatementKind::Assign { destination, value } => {
+                if destination.projection.contains(&Projection::Deref) {
+                    // A write through a pointer could alias any previously address-taken local.
+                    known.clear();
+                } else if !destination.projection.is_empty() {
+                    set_known_block_bool(&mut known, destination.local, None);
+                } else {
+                    let evaluated = eval_rvalue_known_bool(value, &known);
+                    set_known_block_bool(&mut known, destination.local, evaluated);
+                }
+            }
+            StatementKind::SetDiscriminant { place, .. } => {
+                if place.projection.contains(&Projection::Deref) {
+                    known.clear();
+                } else {
+                    set_known_block_bool(&mut known, place.local, None);
+                }
+            }
+            StatementKind::StorageLive(local) | StatementKind::StorageDead(local) => {
+                set_known_block_bool(&mut known, *local, None);
+            }
+            StatementKind::CopyNonOverlapping { .. } => {
+                known.clear();
+            }
+            StatementKind::Nop => {}
+        }
+    }
+    if let Terminator::Switch {
+        discriminant,
         targets,
         otherwise,
-    } = terminator
-    else {
-        return None;
-    };
-    let wanted = u128::from(*value);
-    Some(
-        targets
-            .iter()
-            .find(|(case, _)| *case == wanted)
-            .map_or(*otherwise, |(_, target)| *target),
-    )
+    } = &block.terminator
+    {
+        if let Some(KnownBlockBool::RuntimeCheck(value)) =
+            eval_known_block_bool(discriminant, &known)
+        {
+            let wanted = u128::from(value);
+            return BlockConstFold::SwitchTarget(
+                targets
+                    .iter()
+                    .find(|(case, _)| *case == wanted)
+                    .map_or(*otherwise, |(_, target)| *target),
+            );
+        }
+    }
+    BlockConstFold::None
 }
 
 /// Calls, observable drops, and non-elided assertions retain their cleanup edge so local `Drop`
@@ -3388,11 +3545,11 @@ fn cleanup_target(terminator: &Terminator) -> Option<BlockId> {
     }
 }
 
-fn block_successors(terminator: &Terminator, fold: bool) -> Vec<SsaBlockId> {
-    if fold {
-        if let Some(target) = folded_switch(terminator) {
-            return vec![SsaBlockId::from_source(target)];
-        }
+fn block_successors(terminator: &Terminator, fold: BlockConstFold) -> Vec<SsaBlockId> {
+    match fold {
+        BlockConstFold::Unreachable => return Vec::new(),
+        BlockConstFold::SwitchTarget(target) => return vec![SsaBlockId::from_source(target)],
+        BlockConstFold::None => {}
     }
     match terminator {
         Terminator::Goto(target) => vec![SsaBlockId::from_source(*target)],

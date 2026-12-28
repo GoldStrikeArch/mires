@@ -8,8 +8,8 @@ use mires_jsast::artifact::{Artifact, ArtifactKind};
 
 use crate::diag::Sink;
 use crate::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
-use crate::jir::semantic::{BodySemantic, CallSemantic, Callee, HostPayload, Terminator};
-use crate::jir::types::{BoundaryKind, RepresentationCandidate, TypeId, TypeKind, TypeTable};
+use crate::jir::semantic::{BodySemantic, CallSemantic, Callee, HostPayload};
+use crate::jir::types::{BoundaryKind, TypeId, TypeKind, TypeTable};
 use crate::jsast;
 use crate::jslex::TokenKind;
 use crate::opts::Opts;
@@ -200,31 +200,206 @@ fn is_js_getrandom_bytes_call(
         && is_primitive_or_zst(types, call.arguments[1].ty)
 }
 
-fn is_opaque_host_handle(table: &TypeTable, ty: TypeId) -> bool {
-    let check = |t: TypeId| {
-        table.get(t).is_some_and(|d| {
-            !d.js.is_indirect
-                && matches!(
-                    d.boundary_kind(),
-                    BoundaryKind::HostAny
-                        | BoundaryKind::JsString
-                        | BoundaryKind::JsObject
-                        | BoundaryKind::JsArray
-                        | BoundaryKind::JsUint8Array
-                        | BoundaryKind::JsFn
-                        | BoundaryKind::Promise
-                        | BoundaryKind::TypedPromise
-                        | BoundaryKind::Opaque
-                        | BoundaryKind::DisposableCallback
-                        | BoundaryKind::JsCallback
-                )
-        })
-    };
-    check(ty) || check(table.peeled(ty))
+fn is_opaque_host_handle_desc(desc: &mires_object::jir::types::TypeDescriptor) -> bool {
+    !desc.js.is_indirect
+        && matches!(
+            desc.boundary_kind(),
+            BoundaryKind::HostAny
+                | BoundaryKind::JsString
+                | BoundaryKind::JsObject
+                | BoundaryKind::JsArray
+                | BoundaryKind::JsUint8Array
+                | BoundaryKind::JsFn
+                | BoundaryKind::Promise
+                | BoundaryKind::TypedPromise
+                | BoundaryKind::Opaque
+                | BoundaryKind::DisposableCallback
+                | BoundaryKind::JsCallback
+        )
 }
 
-fn is_box_sym_safe_host_ty(table: &TypeTable, ty: TypeId, depth: u8) -> bool {
-    if is_primitive_or_zst(table, ty) || is_opaque_host_handle(table, ty) {
+/// Walks transparent wrappers step-by-step and returns `true` iff `ty` resolves to an opaque
+/// host handle without crossing `is_indirect`, a transparent union, or a non-opaque boundary kind
+/// such as `HostBox`, `HostHashMap`, or `HostHashSet` (whose `js.peeled` points to `HostHandle`).
+fn is_opaque_host_handle(table: &TypeTable, mut ty: TypeId) -> bool {
+    let mut seen = BTreeSet::new();
+    while seen.insert(ty) {
+        let Some(desc) = table.get(ty) else {
+            return false;
+        };
+        if desc.js.is_indirect || desc.js.crosses_transparent_union {
+            return false;
+        }
+        if is_opaque_host_handle_desc(desc) {
+            return true;
+        }
+        if desc.boundary_kind() != BoundaryKind::None {
+            return false;
+        }
+        if let TypeKind::Pattern(inner) = desc.kind {
+            ty = inner;
+            continue;
+        }
+        if let Some(transparent) = desc.js.transparent {
+            ty = transparent.ty;
+            continue;
+        }
+        if desc.js.peeled != ty {
+            ty = desc.js.peeled;
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HostTyPosition {
+    /// Argument to `#[js_extern]` or `js!{}`: `host_argument` unwraps `Option<T>` regardless of
+    /// `is_indirect`.
+    Arg,
+    /// Plain return of `#[js_extern]` or `js!{}`: `boundary_value` passes non-`&str` values
+    /// directly without wrapping into a fresh Rust aggregate.
+    PlainReturn,
+}
+
+fn is_box_sym_safe_scalar(table: &TypeTable, ty: TypeId) -> bool {
+    is_primitive_or_zst(table, ty) || table.is_primitive_enum(table.peeled(ty))
+}
+
+fn is_pinned_host_error(table: &TypeTable, ty: TypeId) -> bool {
+    is_opaque_host_handle(table, ty)
+        || table.get(ty).is_some_and(|d| {
+            !d.js.is_indirect
+                && !d.js.crosses_transparent_union
+                && d.boundary() == mires_object::jir::types::PinnedBoundary::Host
+                && d.boundary_kind() == BoundaryKind::None
+                && d.js.transparent.is_none()
+        })
+}
+
+fn option_non_zst_payload(table: &TypeTable, ty: TypeId) -> Option<Option<TypeId>> {
+    let peeled = table.peeled(ty);
+    let desc = table.get(peeled)?;
+    if desc.boundary_kind() != BoundaryKind::Option {
+        return None;
+    }
+    let TypeKind::Adt {
+        kind: mires_object::jir::types::AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if variants.len() != 2 {
+        return None;
+    }
+    let mut non_zst: Option<TypeId> = None;
+    for variant in variants {
+        for field in &variant.fields {
+            if !table.is_zst(field.ty) {
+                if non_zst.is_some() {
+                    return None;
+                }
+                non_zst = Some(field.ty);
+            }
+        }
+    }
+    Some(non_zst)
+}
+
+fn result_variant_payloads(
+    table: &TypeTable,
+    interns: &crate::jir::Interns,
+    ty: TypeId,
+) -> Option<(Option<TypeId>, TypeId)> {
+    let peeled = table.peeled(ty);
+    let desc = table.get(peeled)?;
+    if desc.boundary_kind() != BoundaryKind::Result {
+        return None;
+    }
+    let TypeKind::Adt {
+        kind: mires_object::jir::types::AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    let variants = variants.as_slice();
+    if variants.len() != 2 {
+        return None;
+    }
+    let (ok_idx, err_idx) = match desc.result_ok_variant() {
+        Some(mires_object::jir::types::VariantIdx(0)) => (0usize, 1usize),
+        Some(mires_object::jir::types::VariantIdx(1)) => (1usize, 0usize),
+        _ => match (interns.str(variants[0].name), interns.str(variants[1].name)) {
+            (Some("Ok"), Some("Err")) => (0usize, 1usize),
+            (Some("Err"), Some("Ok")) => (1usize, 0usize),
+            _ => return None,
+        },
+    };
+    if variants[ok_idx].fields.len() > 1 || variants[err_idx].fields.len() != 1 {
+        return None;
+    }
+    let ok_ty = variants[ok_idx].fields.first().map(|f| f.ty);
+    let err_ty = variants[err_idx].fields.first()?.ty;
+    Some((ok_ty, err_ty))
+}
+
+fn variadic_slice_elem_ty(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    let peeled = table.peeled(ty);
+    let TypeKind::Reference { pointee, .. } = table.get(peeled)?.kind else {
+        return None;
+    };
+    let TypeKind::Slice(elem) = table.get(table.peeled(pointee))?.kind else {
+        return None;
+    };
+    Some(elem)
+}
+
+fn box_sym_debug_enabled() -> bool {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "opt-in MIRES_BOX_SYM_DEBUG diagnostic trace"
+    )]
+    std::env::var_os("MIRES_BOX_SYM_DEBUG").is_some()
+}
+
+fn box_sym_trace(reason: &str, detail: impl std::fmt::Display) {
+    if box_sym_debug_enabled() {
+        eprintln!("[box_sym] fallback ({reason}): {detail}");
+    }
+}
+
+fn describe_ty_for_box_sym_debug(interns: &crate::jir::Interns, ty: TypeId) -> String {
+    let Some(desc) = interns.types.get(ty) else {
+        return format!("{ty:?}(<missing>)");
+    };
+    let name = desc.name.and_then(|id| interns.str(id)).unwrap_or("<anon>");
+    format!(
+        "{ty:?}({name} bk={:?} b={:?} ind={} kind={:?})",
+        desc.boundary_kind(),
+        desc.boundary(),
+        desc.js.is_indirect,
+        desc.kind,
+    )
+}
+
+fn is_shared_str_ref_ty(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        table.get(table.peeled(ty)).map(|d| &d.kind),
+        Some(TypeKind::Reference {
+            pointee,
+            mutable: false,
+        }) if matches!(
+            table.get(table.peeled(*pointee)).map(|d| &d.kind),
+            Some(TypeKind::Str)
+        )
+    )
+}
+
+fn is_box_sym_safe_host_ty(table: &TypeTable, ty: TypeId, pos: HostTyPosition, depth: u8) -> bool {
+    if is_box_sym_safe_scalar(table, ty) || is_opaque_host_handle(table, ty) {
         return true;
     }
     if depth >= 3 {
@@ -245,124 +420,708 @@ fn is_box_sym_safe_host_ty(table: &TypeTable, ty: TypeId, depth: u8) -> bool {
             ) || is_opaque_host_handle(table, *pointee)
         }
         TypeKind::Adt {
-            kind: mires_object::jir::types::AdtKind::Enum { variants, .. },
+            kind: mires_object::jir::types::AdtKind::Enum { .. },
             ..
-        } if !desc.js.is_indirect
-            && desc.boundary_kind() == BoundaryKind::Option
-            && variants.len() == 2 =>
+        } if desc.boundary_kind() == BoundaryKind::Option
+            && (pos == HostTyPosition::Arg || !desc.js.is_indirect) =>
         {
-            let non_zst_fields: Vec<TypeId> = variants
-                .iter()
-                .flat_map(|v| v.fields.iter().map(|f| f.ty))
-                .filter(|&fty| !table.is_zst(fty))
-                .collect();
-            non_zst_fields.len() <= 1
-                && non_zst_fields
-                    .into_iter()
-                    .all(|fty| is_box_sym_safe_host_ty(table, fty, depth + 1))
+            option_non_zst_payload(table, peeled).is_some_and(|payload| {
+                payload.is_none_or(|fty| is_box_sym_safe_host_ty(table, fty, pos, depth + 1))
+            })
         }
         _ => false,
     }
 }
 
-/// Whether a JIR call is a `Host(Block | Extern)` call whose arguments or return value could pass
-/// or receive a non-primitive Rust aggregate by identity (allowing external JS to observe an
-/// enumerable `Symbol("mires.box")` property via `{ ...obj }` or `assert.deepStrictEqual`). Pure
-/// scalar/ZST/opaque-host-handle calls (such as `RandomState` entropy, `js_getrandom_bytes`,
-/// `performance.now()`, or React/DOM `#[js_extern]` handle calls) cannot expose any boxed Rust
-/// aggregate.
+/// Whether a JIR call is a host crossing (`Host(Block | Extern | Marker)`) whose arguments or
+/// return value could pass or receive a non-primitive Rust aggregate by identity (allowing
+/// external JS to observe an enumerable `Symbol("mires.box")` property via `{ ...obj }` or
+/// `assert.deepStrictEqual`).
+///
+/// Pure scalar/ZST/opaque-host-handle calls (such as `RandomState` entropy, `js_getrandom_bytes`,
+/// `performance.now()`, React/DOM `#[js_extern]` handle calls, `#[js(nullable)]` `Option<safe>`,
+/// `#[js(fallible)]` `Result<safe, JsValue>`, `#[js(variadic)]` `&[safe]`, and representation-
+/// opaque `opaque_into_js` prop envelopes) cannot expose any boxed Rust aggregate.
 pub(crate) fn host_call_may_expose_box_sym(
     interns: Option<&crate::jir::Interns>,
     call: &mires_object::jir::semantic::Call,
 ) -> bool {
-    if !matches!(
-        call.semantic,
-        CallSemantic::Host(HostPayload::Block(_) | HostPayload::Extern(_))
-    ) {
-        return false;
-    }
-    let Some(interns) = interns else {
-        return true;
-    };
-    if is_js_getrandom_bytes_call(interns, call) {
-        return false;
-    }
-    let types = &interns.types;
-    !is_box_sym_safe_host_ty(types, call.destination.ty, 0)
-        || call
+    let exposes = host_call_may_expose_box_sym_inner(interns, call);
+    if exposes && box_sym_debug_enabled() {
+        let label = match &call.semantic {
+            CallSemantic::Host(HostPayload::Marker { section, .. }) => format!(
+                "marker={}",
+                interns.and_then(|i| i.str(*section)).unwrap_or("<unknown>")
+            ),
+            CallSemantic::Host(HostPayload::Block(_)) => "host_block".to_owned(),
+            CallSemantic::Host(HostPayload::Extern(bytes)) => format!(
+                "extern={}",
+                interns
+                    .and_then(|i| i.bytes(*bytes))
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or("<unknown>")
+            ),
+            other => format!("{other:?}"),
+        };
+        let dest_kind = interns
+            .and_then(|i| i.types.get(i.types.peeled(call.destination.ty)))
+            .map(|d| format!("{:?}/{:?}", d.boundary_kind(), d.kind));
+        let arg_kinds: Vec<String> = call
             .arguments
             .iter()
-            .any(|arg| !is_box_sym_safe_host_ty(types, arg.ty, 0))
+            .map(|a| {
+                interns
+                    .and_then(|i| i.types.get(i.types.peeled(a.ty)))
+                    .map_or_else(
+                        || format!("{:?}", a.ty),
+                        |d| format!("{:?}/{:?}", d.boundary_kind(), d.kind),
+                    )
+            })
+            .collect();
+        box_sym_trace(
+            "host_call",
+            format_args!("{label} ret={dest_kind:?} args={arg_kinds:?}"),
+        );
+    }
+    exposes
 }
 
-/// Whether `ty` crossing an external JS↔Rust entry boundary is guaranteed to be a JS primitive,
-/// `undefined`, an opaque JS host handle (`JsValue`/`JsObject`/`#[js_opaque]`), or a
-/// freshly-marshaled JS string/array/null containing only safe values (never a Rust
-/// aggregate/object passed by identity that could enter `_boxes` / `_offset0_of` and have an
-/// enumerable Symbol property observed via `assert.deepStrictEqual` or `{ ...obj }`).
-fn is_box_sym_safe_boundary_ty(table: &TypeTable, ty: TypeId, is_wrapped_js_export: bool) -> bool {
-    is_box_sym_safe_boundary_ty_at(table, ty, is_wrapped_js_export, 0)
-}
-
-fn is_box_sym_safe_boundary_ty_at(
-    table: &TypeTable,
-    ty: TypeId,
-    is_wrapped_js_export: bool,
-    depth: u8,
+fn host_call_may_expose_box_sym_inner(
+    interns: Option<&crate::jir::Interns>,
+    call: &mires_object::jir::semantic::Call,
 ) -> bool {
-    if is_primitive_or_zst(table, ty) || is_opaque_host_handle(table, ty) {
-        return true;
-    }
-    if !is_wrapped_js_export || depth >= 4 {
-        return false;
-    }
-    let peeled = table.peeled(ty);
-    let Some(desc) = table.get(peeled) else {
-        return false;
-    };
-    match &desc.kind {
-        TypeKind::Reference {
-            pointee,
-            mutable: false,
-        } => matches!(
-            table.get(table.peeled(*pointee)).map(|d| &d.kind),
-            Some(TypeKind::Str)
-        ),
-        TypeKind::Adt { kind, .. } => {
-            if desc.candidate() == RepresentationCandidate::String
-                || desc.boundary_kind() == mires_object::jir::types::BoundaryKind::String
+    match &call.semantic {
+        CallSemantic::Host(HostPayload::Marker { section, .. }) => {
+            let Some(interns) = interns else {
+                return true;
+            };
+            let types = &interns.types;
+            match interns.str(*section) {
+                Some("mires.host.rawtojs") => !call.arguments.first().is_some_and(|arg| {
+                    is_box_sym_safe_scalar(types, arg.ty) || is_opaque_host_handle(types, arg.ty)
+                }),
+                Some("mires.host.rawfromjs") => {
+                    !(is_box_sym_safe_scalar(types, call.destination.ty)
+                        || is_opaque_host_handle(types, call.destination.ty))
+                }
+                // `nv_to_arr` returns `v.buf` by identity; opaque host handles cannot carry
+                // `_pbv_sym`/`_box_sym`/`_offset0_of`/`_fvs_sym`, while POD `Vec<T>` fails closed.
+                Some("mires.host.vecarr") => !call
+                    .arguments
+                    .first()
+                    .and_then(|arg| crate::analysis::heap::global_vec_elem_ty(types, arg.ty))
+                    .is_some_and(|elem| is_opaque_host_handle(types, elem)),
+                Some("mires.host.erase") => !call.arguments.first().is_some_and(|arg| {
+                    is_box_sym_safe_host_ty(types, arg.ty, HostTyPosition::Arg, 0)
+                }),
+                Some("mires.host.read") => !is_box_sym_safe_host_ty(
+                    types,
+                    call.destination.ty,
+                    HostTyPosition::PlainReturn,
+                    0,
+                ),
+                Some(
+                    "mires.host.objlit" | "mires.host.arrlit" | "mires.host.propset"
+                    | "mires.host.slotset",
+                ) => call
+                    .arguments
+                    .iter()
+                    .any(|arg| !is_box_sym_safe_host_ty(types, arg.ty, HostTyPosition::Arg, 0)),
+                _ => false,
+            }
+        }
+        CallSemantic::Host(HostPayload::Block(_)) => {
+            let Some(interns) = interns else {
+                return true;
+            };
+            let types = &interns.types;
+            !is_box_sym_safe_host_ty(types, call.destination.ty, HostTyPosition::PlainReturn, 0)
+                || call
+                    .arguments
+                    .iter()
+                    .any(|arg| !is_box_sym_safe_host_ty(types, arg.ty, HostTyPosition::Arg, 0))
+        }
+        CallSemantic::Host(HostPayload::Extern(bytes)) => {
+            let Some(interns) = interns else {
+                return true;
+            };
+            if is_js_getrandom_bytes_call(interns, call) {
+                return false;
+            }
+            let descriptor = interns
+                .bytes(*bytes)
+                .and_then(|raw| std::str::from_utf8(raw).ok())
+                .and_then(|text| crate::descriptor::Descriptor::decode(text).ok());
+            let types = &interns.types;
+            let ret_safe = match descriptor
+                .as_ref()
+                .map(crate::descriptor::Descriptor::return_kind)
             {
+                Some(crate::descriptor::ReturnKind::Nullable) => {
+                    is_box_sym_safe_host_ty(
+                        types,
+                        call.destination.ty,
+                        HostTyPosition::PlainReturn,
+                        0,
+                    ) || option_non_zst_payload(types, call.destination.ty).is_some_and(|payload| {
+                        payload.is_none_or(|inner| {
+                            is_box_sym_safe_host_ty(types, inner, HostTyPosition::PlainReturn, 1)
+                        })
+                    })
+                }
+                Some(crate::descriptor::ReturnKind::Fallible) => {
+                    is_box_sym_safe_host_ty(
+                        types,
+                        call.destination.ty,
+                        HostTyPosition::PlainReturn,
+                        0,
+                    ) || result_variant_payloads(types, interns, call.destination.ty).is_some_and(
+                        |(ok_ty, err_ty)| {
+                            ok_ty.is_none_or(|ok| {
+                                is_box_sym_safe_host_ty(types, ok, HostTyPosition::PlainReturn, 1)
+                            }) && is_pinned_host_error(types, err_ty)
+                        },
+                    )
+                }
+                Some(crate::descriptor::ReturnKind::Plain) | None => is_box_sym_safe_host_ty(
+                    types,
+                    call.destination.ty,
+                    HostTyPosition::PlainReturn,
+                    0,
+                ),
+            };
+            if !ret_safe {
                 return true;
             }
-            if let Some(elem_ty) = crate::analysis::heap::global_vec_elem_ty(table, ty) {
-                return is_box_sym_safe_boundary_ty_at(table, elem_ty, true, depth + 1);
-            }
-            if desc.boundary_kind() == mires_object::jir::types::BoundaryKind::Option {
-                if let mires_object::jir::types::AdtKind::Enum { variants, .. } = kind {
-                    if variants.len() == 2 {
-                        let non_zst_fields: Vec<TypeId> = variants
-                            .iter()
-                            .flat_map(|v| v.fields.iter().map(|f| f.ty))
-                            .filter(|&fty| !table.is_zst(fty))
-                            .collect();
-                        if non_zst_fields.len() <= 1 {
-                            return non_zst_fields.into_iter().all(|fty| {
-                                is_box_sym_safe_boundary_ty_at(table, fty, true, depth + 1)
-                            });
-                        }
+            let is_variadic = descriptor
+                .as_ref()
+                .is_some_and(crate::descriptor::Descriptor::is_variadic);
+            let last_idx = call.arguments.len().saturating_sub(1);
+            call.arguments.iter().enumerate().any(|(idx, arg)| {
+                if is_variadic && idx == last_idx {
+                    if let Some(elem_ty) = variadic_slice_elem_ty(types, arg.ty) {
+                        return !is_box_sym_safe_host_ty(types, elem_ty, HostTyPosition::Arg, 1);
                     }
                 }
-            }
-            false
+                !is_box_sym_safe_host_ty(types, arg.ty, HostTyPosition::Arg, 0)
+            })
         }
         _ => false,
     }
 }
 
+fn marshal_semantic_needs_box_sym_non_enum(
+    semantic: BodySemantic,
+    sig: &mires_object::jir::semantic::Signature,
+    interns: Option<&crate::jir::Interns>,
+) -> bool {
+    if !matches!(
+        semantic,
+        BodySemantic::JsExportOut
+            | BodySemantic::JsMarshalToJs
+            | BodySemantic::JsMarshalFromJs
+            | BodySemantic::JsCodecToJs
+            | BodySemantic::JsCodecFromJs
+    ) {
+        return false;
+    }
+    let body = crate::jir::Body::Function(mires_object::jir::semantic::FnBody {
+        item: mires_object::jir::semantic::ItemId {
+            definition: mires_object::jir::semantic::DefinitionId {
+                crate_id: 0,
+                local_hash: 0,
+            },
+            instantiation: 0,
+        },
+        signature: sig.clone(),
+        locals: Default::default(),
+        blocks: Default::default(),
+        semantic,
+    });
+    crate::link::partition::body_needs_box_sym_non_enum(Some(&body), interns)
+}
+
+fn is_json_marshal_owned_struct(interns: &crate::jir::Interns, ty: TypeId) -> bool {
+    let Some(desc) = interns.types.get(ty) else {
+        return false;
+    };
+    matches!(
+        &desc.kind,
+        TypeKind::Adt {
+            kind: mires_object::jir::types::AdtKind::Struct { name, fields, .. },
+            ..
+        } if interns.str(*name) == Some("__MiresJsonOwned") && fields.len() == 1
+    )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EntryBoundaryKind {
+    /// Direct (unwrapped) exported, root, or `test_main` function whose arguments and return cross
+    /// the boundary without marshaling.
+    Direct,
+    /// Wrapped `#[js_export]` facade whose JS→Rust arguments are decoded under
+    /// `InputStyle::ExportChecked` (`boundary_checks: true`) or `InputStyle::Export`
+    /// (`boundary_checks: false`), and whose return is marshaled under `OutputStyle::Export`.
+    WrappedJsExport { boundary_checks: bool },
+    /// Synthesized `(bstr facade)` / `(fat-str facade)` export wrapper converting `&str` across
+    /// the JS boundary while forwarding scalar / opaque-host-handle parameters and returns.
+    StrFacade,
+}
+
+fn canonical_key_for_checked_export_in(interns: &crate::jir::Interns, mut ty: TypeId) -> TypeId {
+    use mires_object::jir::types::{PinnedBoundary, PointerForm};
+
+    let table = &interns.types;
+    let mut seen = BTreeSet::new();
+    while seen.insert(ty) {
+        let Some(desc) = table.get(ty) else {
+            break;
+        };
+        if desc.boundary_kind() != BoundaryKind::None
+            || desc.boundary() == PinnedBoundary::Host
+            || desc.js.crosses_transparent_union
+        {
+            break;
+        }
+        if let TypeKind::Pattern(inner) = desc.kind {
+            ty = inner;
+            continue;
+        }
+        if let Some(transparent) = desc.js.transparent {
+            if !interns.export_schema(ty).is_some_and(|s| !s.is_empty()) {
+                ty = transparent.ty;
+                continue;
+            }
+        }
+        if let TypeKind::Reference {
+            pointee,
+            mutable: false,
+        } = desc.kind
+        {
+            if table.pointer_form(ty) == Some(PointerForm::Thin) {
+                ty = pointee;
+                continue;
+            }
+        }
+        break;
+    }
+    ty
+}
+
+fn push_non_omitted_export_fields(
+    interns: &crate::jir::Interns,
+    ty: TypeId,
+    v_idx: u32,
+    fields: &[mires_object::jir::types::FieldDescriptor],
+    worklist: &mut Vec<TypeId>,
+) {
+    use mires_object::jir::types::{FieldIdx, VariantIdx};
+
+    for (f_idx, field) in fields.iter().enumerate() {
+        let is_omit = interns
+            .export_schema(ty)
+            .and_then(|s| s.field(VariantIdx(v_idx), FieldIdx(f_idx as u32)))
+            .copied()
+            .unwrap_or_default()
+            .is_omit();
+        if !is_omit {
+            worklist.push(field.ty);
+        }
+    }
+}
+
+fn checked_export_in_boundary_kind(
+    interns: &crate::jir::Interns,
+    key_ty: TypeId,
+    desc: &mires_object::jir::types::TypeDescriptor,
+    worklist: &mut Vec<TypeId>,
+) -> Option<bool> {
+    use mires_object::jir::types::{AdtKind, AllocatorIdentity, FieldIdx};
+
+    let table = &interns.types;
+    let non_custom_vec_elem = |vec_ty: TypeId| -> Option<TypeId> {
+        let vdesc = table.get(vec_ty)?;
+        if vdesc.boundary_kind() != BoundaryKind::Vec
+            || vdesc.allocator() == AllocatorIdentity::Custom
+        {
+            return None;
+        }
+        let TypeKind::Adt { args, .. } = &vdesc.kind else {
+            return None;
+        };
+        args.first().copied()
+    };
+    let struct_args = |expected: usize| -> Option<&[TypeId]> {
+        let TypeKind::Adt {
+            args,
+            kind: AdtKind::Struct { .. },
+            ..
+        } = &desc.kind
+        else {
+            return None;
+        };
+        (args.len() == expected).then_some(args.as_slice())
+    };
+
+    match desc.boundary_kind() {
+        BoundaryKind::JsMapEntries | BoundaryKind::JsBTreeMapEntries => {
+            let Some(args) = struct_args(2) else {
+                return Some(false);
+            };
+            let Some(transparent) = desc.js.transparent else {
+                return Some(false);
+            };
+            let Some(pair_ty) = non_custom_vec_elem(transparent.ty) else {
+                return Some(false);
+            };
+            worklist.push(pair_ty);
+            worklist.push(args[0]);
+            worklist.push(args[1]);
+            Some(true)
+        }
+        BoundaryKind::JsSetEntries | BoundaryKind::JsBTreeSetEntries => {
+            if struct_args(1).is_none() {
+                return Some(false);
+            }
+            let Some(transparent) = desc.js.transparent else {
+                return Some(false);
+            };
+            let Some(elem) = non_custom_vec_elem(transparent.ty) else {
+                return Some(false);
+            };
+            worklist.push(elem);
+            Some(true)
+        }
+        BoundaryKind::HostHashMap => {
+            let Some(args) = struct_args(2) else {
+                return Some(false);
+            };
+            worklist.push(args[0]);
+            worklist.push(args[1]);
+            Some(true)
+        }
+        BoundaryKind::HostHashSet => {
+            let Some(args) = struct_args(1) else {
+                return Some(false);
+            };
+            worklist.push(args[0]);
+            Some(true)
+        }
+        BoundaryKind::String => Some(true),
+        BoundaryKind::Vec => {
+            let Some(elem) = non_custom_vec_elem(key_ty) else {
+                return Some(false);
+            };
+            worklist.push(elem);
+            Some(true)
+        }
+        BoundaryKind::Box => {
+            if desc.allocator() == AllocatorIdentity::Custom {
+                return Some(false);
+            }
+            let TypeKind::Adt { args, .. } = &desc.kind else {
+                return Some(false);
+            };
+            let Some(&inner_ty) = args.first() else {
+                return Some(false);
+            };
+            if !table.get(inner_ty).is_some_and(|d| d.layout.is_sized()) {
+                return Some(false);
+            }
+            worklist.push(inner_ty);
+            Some(true)
+        }
+        BoundaryKind::Option => {
+            let peeled = table.peeled(key_ty);
+            let TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } = &desc.kind
+            else {
+                return Some(false);
+            };
+            if variants.len() != 2 || table.enum_repr(peeled).is_none() {
+                return Some(false);
+            }
+            let mut saw_none = false;
+            let mut some_ty = None;
+            for variant in variants {
+                match interns.str(variant.name) {
+                    Some("None") if variant.fields.is_empty() => saw_none = true,
+                    Some("Some") if variant.fields.len() == 1 => {
+                        some_ty = Some(variant.fields[FieldIdx(0)].ty);
+                    }
+                    _ => return Some(false),
+                }
+            }
+            let (true, Some(inner)) = (saw_none, some_ty) else {
+                return Some(false);
+            };
+            worklist.push(inner);
+            Some(true)
+        }
+        BoundaryKind::HostAny
+        | BoundaryKind::JsString
+        | BoundaryKind::JsObject
+        | BoundaryKind::JsArray
+        | BoundaryKind::JsUint8Array
+        | BoundaryKind::JsFn
+        | BoundaryKind::Promise
+        | BoundaryKind::TypedPromise
+        | BoundaryKind::Opaque
+        | BoundaryKind::DisposableCallback
+        | BoundaryKind::JsCallback => Some(!desc.js.is_indirect),
+        BoundaryKind::StdHashMap
+        | BoundaryKind::StdHashSet
+        | BoundaryKind::HostBox
+        | BoundaryKind::BTreeMap
+        | BoundaryKind::BTreeSet => Some(false),
+        BoundaryKind::None | BoundaryKind::Result => None,
+    }
+}
+
+fn check_checked_export_in_enum(
+    interns: &crate::jir::Interns,
+    key_ty: TypeId,
+    desc: &mires_object::jir::types::TypeDescriptor,
+    variants: &[mires_object::jir::types::VariantDescriptor],
+    worklist: &mut Vec<TypeId>,
+) -> bool {
+    use mires_object::jir::types::{EnumRepr, SpecializedEnumRepr, WireEnumRepr};
+
+    let Some(repr) = interns.types.enum_repr(key_ty) else {
+        return false;
+    };
+    match repr {
+        EnumRepr::Wire(WireEnumRepr::Number { .. } | WireEnumRepr::Tag { fieldless: true })
+        | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true }) => true,
+        EnumRepr::Specialized(
+            SpecializedEnumRepr::NullNiche { .. }
+            | SpecializedEnumRepr::SentinelNiche { .. }
+            | SpecializedEnumRepr::ZeroNicheU32 { .. },
+        ) => {
+            let has_schema_or_tag = interns.export_schema(key_ty).is_some_and(|s| !s.is_empty())
+                || desc
+                    .tag_key()
+                    .and_then(|id| interns.str(id))
+                    .is_some_and(|tag| !tag.is_empty());
+            if has_schema_or_tag {
+                if variants.is_empty() {
+                    return false;
+                }
+                for (v_idx, variant) in variants.iter().enumerate() {
+                    push_non_omitted_export_fields(
+                        interns,
+                        key_ty,
+                        v_idx as u32,
+                        variant.fields.as_slice(),
+                        worklist,
+                    );
+                }
+            } else {
+                let Some((_, some_variant, some_field)) = repr.niche_variants() else {
+                    return false;
+                };
+                let Some(payload) = variants
+                    .get(some_variant.as_usize())
+                    .and_then(|v| v.fields.get(some_field))
+                    .map(|f| f.ty)
+                else {
+                    return false;
+                };
+                worklist.push(payload);
+            }
+            true
+        }
+        EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false })
+        | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false }) => {
+            if variants.is_empty() {
+                return false;
+            }
+            // Under `InputStyle::ExportChecked`, `enum_tagged_decode_js_to_rust` validates every
+            // variant and constructs a fresh enum object (throwing `TypeError` on unknown tags).
+            for (v_idx, variant) in variants.iter().enumerate() {
+                push_non_omitted_export_fields(
+                    interns,
+                    key_ty,
+                    v_idx as u32,
+                    variant.fields.as_slice(),
+                    worklist,
+                );
+            }
+            true
+        }
+        EnumRepr::Wire(WireEnumRepr::State)
+        | EnumRepr::Specialized(
+            SpecializedEnumRepr::ErrBox { .. }
+            | SpecializedEnumRepr::TypeofUnion(_)
+            | SpecializedEnumRepr::TaggedInt(_),
+        ) => false,
+    }
+}
+
+/// Iterative worklist proof that decoding `root_ty` under `InputStyle::ExportChecked`
+/// (`opts.boundary_checks() && !semantic.is_js_export_unchecked()`) never retains an external JS
+/// object, array, or `TypedArray` by identity in Rust storage.
+///
+/// Unlike unchecked `InputStyle::Export`, `ExportChecked` validates and allocates fresh JS→Rust
+/// containers for tuples, fixed-length arrays, non-empty structs, and tagged enums. Zero-copy
+/// `&[T]` inputs, fieldless non-ZST structs, `HostBox`, `BTree*`/`StdHash*`, and unsupported enum
+/// representations still fail closed.
+fn is_box_sym_safe_checked_export_arg(interns: &crate::jir::Interns, root_ty: TypeId) -> bool {
+    use mires_object::jir::types::{AdtKind, PinnedBoundary, PointerForm};
+
+    let table = &interns.types;
+    let trace_fail = |reason: &str, ty: TypeId| {
+        if box_sym_debug_enabled() {
+            box_sym_trace(
+                "unsafe_checked_export_arg",
+                format_args!("{reason} ty={}", describe_ty_for_box_sym_debug(interns, ty)),
+            );
+        }
+    };
+    let mut visited = BTreeSet::new();
+    let mut worklist = vec![root_ty];
+
+    while let Some(ty) = worklist.pop() {
+        if table.is_zst(ty) {
+            continue;
+        }
+        let key_ty = canonical_key_for_checked_export_in(interns, ty);
+        if table.is_zst(key_ty) || !visited.insert(key_ty) {
+            continue;
+        }
+        let Some(desc) = table.get(key_ty) else {
+            trace_fail("missing_desc", key_ty);
+            return false;
+        };
+
+        if let Some(handled) = checked_export_in_boundary_kind(interns, key_ty, desc, &mut worklist)
+        {
+            if !handled {
+                trace_fail("unsafe_boundary_kind", key_ty);
+                return false;
+            }
+            continue;
+        }
+
+        if desc.js.crosses_transparent_union {
+            trace_fail("crosses_transparent_union", key_ty);
+            return false;
+        }
+        if desc.boundary() == PinnedBoundary::Host {
+            if is_opaque_host_handle(table, key_ty) {
+                continue;
+            }
+            trace_fail("pinned_host", key_ty);
+            return false;
+        }
+
+        match &desc.kind {
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Never => {}
+            TypeKind::Reference { mutable: false, .. } => {
+                // `&str` decodes to a fresh string/byte buffer; `&[T]` (`PointerForm::FatSlice`)
+                // remains zero-copy over caller `TypedArray`/arrays even under `ExportChecked`.
+                if table.pointer_form(key_ty) != Some(PointerForm::Str) {
+                    trace_fail("unsafe_ref", key_ty);
+                    return false;
+                }
+            }
+            TypeKind::Tuple(elems) => {
+                if elems.is_empty() {
+                    trace_fail("empty_tuple", key_ty);
+                    return false;
+                }
+                worklist.extend(elems.iter().copied());
+            }
+            TypeKind::Array { element, length } => {
+                if *length != 0 && !table.is_zst(*element) {
+                    worklist.push(*element);
+                }
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => {
+                // Non-ZST fieldless struct returns `expr` unchanged under `ExportChecked`.
+                if fields.is_empty() {
+                    trace_fail("identity_empty_struct", key_ty);
+                    return false;
+                }
+                push_non_omitted_export_fields(
+                    interns,
+                    key_ty,
+                    0,
+                    fields.as_slice(),
+                    &mut worklist,
+                );
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } => {
+                if !check_checked_export_in_enum(
+                    interns,
+                    key_ty,
+                    desc,
+                    variants.as_slice(),
+                    &mut worklist,
+                ) {
+                    trace_fail("unsafe_enum", key_ty);
+                    return false;
+                }
+            }
+            _ => {
+                trace_fail("unsupported_kind", key_ty);
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+/// Whether `arg_ty` crossing an external `#[js_export]` wrapper parameter is guaranteed to be a
+/// primitive, opaque host handle, or freshly decoded Rust value (never an external JS object or
+/// zero-copy `TypedArray`/slice retained by identity in Rust storage).
+fn is_box_sym_safe_wrapped_export_arg(
+    interns: &crate::jir::Interns,
+    arg_ty: TypeId,
+    boundary_checks: bool,
+) -> bool {
+    if is_json_marshal_owned_struct(interns, arg_ty) {
+        return false;
+    }
+    if boundary_checks {
+        return is_box_sym_safe_checked_export_arg(interns, arg_ty);
+    }
+    let sig = mires_object::jir::semantic::Signature {
+        arguments: vec![arg_ty],
+        result: arg_ty,
+        abi: mires_object::jir::semantic::AbiSignature::default(),
+    };
+    !marshal_semantic_needs_box_sym_non_enum(BodySemantic::JsMarshalFromJs, &sig, Some(interns))
+}
+
+/// Whether `ret_ty` crossing an external `#[js_export]` wrapper return is guaranteed to be a
+/// primitive, opaque host handle, unwrapped `Result<safe, safe>`, or freshly marshaled JS value
+/// (never an internal Rust aggregate returned by identity).
+fn is_box_sym_safe_wrapped_export_return(interns: &crate::jir::Interns, ret_ty: TypeId) -> bool {
+    let sig = mires_object::jir::semantic::Signature {
+        arguments: vec![ret_ty],
+        result: ret_ty,
+        abi: mires_object::jir::semantic::AbiSignature::default(),
+    };
+    !marshal_semantic_needs_box_sym_non_enum(BodySemantic::JsExportOut, &sig, Some(interns))
+}
+
 /// Selects [`BoxSymMode::FastDirect`] iff the unit is an optimized single-unit bundle whose
-/// externally visible entry points cannot pass or return any Rust aggregate/reference/opaque
-/// object by identity (e.g. scalar/void/`#[js_export]` string-only entry points with no user JS
-/// imports or `marshal_to_js` / async export bridges). Falls back conservatively to
+/// externally visible entry points and marshal/host crossings cannot pass or return any Rust
+/// aggregate/reference/zero-copy slice by identity. Falls back conservatively to
 /// [`BoxSymMode::NonEnumerable`] whenever any uncertainty exists.
 #[cfg(test)]
 pub(in super::super) fn select_box_sym_mode(
@@ -382,6 +1141,95 @@ pub(in super::super) fn select_box_sym_mode(
     )
 }
 
+fn resolve_entry_boundary<'a>(
+    opts: &Opts,
+    items: &[&'a LinkItem],
+    item: &'a LinkItem,
+    by_name: &mut Option<BTreeMap<&'a str, &'a LinkItem>>,
+) -> Option<(
+    &'a mires_object::jir::semantic::Signature,
+    &'a crate::jir::Interns,
+    EntryBoundaryKind,
+)> {
+    if let (Some(fn_sig), Some(interns)) = (item.jir.fn_signature(), item.jir.interns()) {
+        return Some((fn_sig, interns, EntryBoundaryKind::Direct));
+    }
+    if item.debug_path.ends_with("(js_export wrapper)") {
+        let lookup = by_name.get_or_insert_with(|| {
+            items
+                .iter()
+                .map(|cand| (cand.name.as_str(), *cand))
+                .collect()
+        });
+        let prefix = format!("{}$rs", item.name.as_str());
+        let mut inner_matches = item
+            .refs
+            .iter()
+            .filter(|r| r.as_str().starts_with(&prefix))
+            .filter_map(|r| lookup.get(r.as_str()).copied());
+        let Some(inner) = inner_matches.next() else {
+            box_sym_trace("missing_js_export_inner", item.name.as_str());
+            return None;
+        };
+        if inner_matches.next().is_some() {
+            box_sym_trace("ambiguous_js_export_inner", item.name.as_str());
+            return None;
+        }
+        let (Some(inner_semantic), Some(inner_sig), Some(interns)) = (
+            inner.jir.semantic(),
+            inner.jir.fn_signature(),
+            inner.jir.interns(),
+        ) else {
+            box_sym_trace("missing_js_export_inner_jir", inner.name.as_str());
+            return None;
+        };
+        if !inner_semantic.is_js_export() {
+            box_sym_trace("non_js_export_inner_semantic", inner.name.as_str());
+            return None;
+        }
+        let boundary_checks = opts.boundary_checks() && !inner_semantic.is_js_export_unchecked();
+        return Some((
+            inner_sig,
+            interns,
+            EntryBoundaryKind::WrappedJsExport { boundary_checks },
+        ));
+    }
+    if item.debug_path.ends_with("(bstr facade)") || item.debug_path.ends_with("(fat-str facade)") {
+        let lookup = by_name.get_or_insert_with(|| {
+            items
+                .iter()
+                .map(|cand| (cand.name.as_str(), *cand))
+                .collect()
+        });
+        let prefix = format!("{}$", item.name.as_str());
+        let mut inner_matches = item
+            .refs
+            .iter()
+            .filter(|r| r.as_str().starts_with(&prefix))
+            .filter_map(|r| lookup.get(r.as_str()).copied())
+            .filter(|cand| cand.kind == ItemKind::Fn);
+        let Some(inner) = inner_matches.next() else {
+            box_sym_trace("missing_str_facade_inner", item.name.as_str());
+            return None;
+        };
+        if inner_matches.next().is_some() {
+            box_sym_trace("ambiguous_str_facade_inner", item.name.as_str());
+            return None;
+        }
+        let (Some(inner_sig), Some(interns)) = (inner.jir.fn_signature(), inner.jir.interns())
+        else {
+            box_sym_trace("missing_str_facade_inner_jir", inner.name.as_str());
+            return None;
+        };
+        return Some((inner_sig, interns, EntryBoundaryKind::StrFacade));
+    }
+    box_sym_trace(
+        "entry_without_jir",
+        format_args!("{} ({})", item.name.as_str(), item.debug_path),
+    );
+    None
+}
+
 /// ThinLTO-aware counterpart to `select_box_sym_mode`, evaluated during `LoweredProgram::finalize`
 /// before `LinkItem -> EmittedItem` drops JIR bodies and type tables.
 ///
@@ -389,8 +1237,7 @@ pub(in super::super) fn select_box_sym_mode(
 /// [`BoxSymMode::NonEnumerable`]. When [`super::super::BoxSymPrescan::BodiesSafe`], skips per-item
 /// JIR body scanning (already aggregated across cache-hit and cache-miss partitions) while still
 /// checking non-shim `Import` items and verifying every exported, root, or `test_main` entry
-/// point's boundary signature via [`is_box_sym_safe_boundary_ty`] (failing closed if any entry
-/// lacks `fn_signature` or `interns`).
+/// point's boundary signature (failing closed if any entry lacks `fn_signature` or `interns`).
 pub(in super::super) fn select_box_sym_mode_with_prescan(
     opts: &Opts,
     total_units: usize,
@@ -404,6 +1251,15 @@ pub(in super::super) fn select_box_sym_mode_with_prescan(
         || has_extra_exports
         || prescan == super::super::BoxSymPrescan::NeedsNonEnumerable
     {
+        box_sym_trace(
+            "preconditions",
+            format_args!(
+                "opt={} units={} extra_exports={} prescan={prescan:?}",
+                opts.is_optimized(),
+                total_units,
+                has_extra_exports
+            ),
+        );
         return BoxSymMode::NonEnumerable;
     }
     let skip_body_scan = prescan == super::super::BoxSymPrescan::BodiesSafe;
@@ -417,29 +1273,41 @@ pub(in super::super) fn select_box_sym_mode_with_prescan(
                 Some(mires_object::item::SynthesizedItem::ExternImport { .. })
             )
         {
+            box_sym_trace("non_shim_import", item.name.as_str());
             return BoxSymMode::NonEnumerable;
         }
         if !skip_body_scan {
             if let Some(body_ref) = item.jir.body_ref() {
-                if matches!(
-                    body_ref.semantic(),
-                    Some(BodySemantic::JsMarshalToJs | BodySemantic::JsExportOut)
-                ) {
-                    return BoxSymMode::NonEnumerable;
-                }
                 let interns = item.jir.interns();
-                let has_host_block_or_extern = match body_ref {
-                    crate::item::BodyRef::EvictedFn(header) => header.has_host_block_or_extern,
-                    crate::item::BodyRef::Decoded(body) => body.as_fn().is_some_and(|fn_body| {
-                        fn_body.blocks.iter().any(|block| {
-                            matches!(
-                                &block.terminator,
-                                Terminator::Call(call) if host_call_may_expose_box_sym(interns, call)
-                            )
-                        })
-                    }),
+                let body_needs_non_enum = match body_ref {
+                    crate::item::BodyRef::EvictedFn(header) => {
+                        let marshal_bad = marshal_semantic_needs_box_sym_non_enum(
+                            header.semantic,
+                            &header.signature,
+                            interns,
+                        );
+                        if header.has_host_block_or_extern || marshal_bad {
+                            box_sym_trace(
+                                "evicted_body_needs_non_enum",
+                                format_args!(
+                                    "{} has_host_or_extern={} marshal_bad={} semantic={:?}",
+                                    item.name.as_str(),
+                                    header.has_host_block_or_extern,
+                                    marshal_bad,
+                                    header.semantic,
+                                ),
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    crate::item::BodyRef::Decoded(body) => {
+                        crate::link::partition::body_needs_box_sym_non_enum(Some(body), interns)
+                    }
                 };
-                if has_host_block_or_extern {
+                if body_needs_non_enum {
+                    box_sym_trace("body_needs_non_enum", item.name.as_str());
                     return BoxSymMode::NonEnumerable;
                 }
             }
@@ -452,6 +1320,7 @@ pub(in super::super) fn select_box_sym_mode_with_prescan(
             continue;
         }
         if item.kind != ItemKind::Fn {
+            box_sym_trace("non_fn_entry", item.name.as_str());
             return BoxSymMode::NonEnumerable;
         }
         if item.linkage.is_exported()
@@ -460,55 +1329,77 @@ pub(in super::super) fn select_box_sym_mode_with_prescan(
                 ExportWireName::Class { .. }
             )
         {
+            box_sym_trace("class_export", item.name.as_str());
             return BoxSymMode::NonEnumerable;
         }
-        let (fn_sig, interns, is_wrapped_js_export) =
-            if let (Some(fn_sig), Some(interns)) = (item.jir.fn_signature(), item.jir.interns()) {
-                (fn_sig, interns, false)
-            } else if item.debug_path.ends_with("(js_export wrapper)") {
-                let lookup = by_name.get_or_insert_with(|| {
-                    items
-                        .iter()
-                        .map(|item| (item.name.as_str(), *item))
-                        .collect()
-                });
-                let prefix = format!("{}$rs", item.name.as_str());
-                let mut inner_matches = item
-                    .refs
-                    .iter()
-                    .filter(|r| r.as_str().starts_with(&prefix))
-                    .filter_map(|r| lookup.get(r.as_str()).copied());
-                let Some(inner) = inner_matches.next() else {
-                    return BoxSymMode::NonEnumerable;
-                };
-                if inner_matches.next().is_some() {
-                    return BoxSymMode::NonEnumerable;
-                }
-                let (Some(inner_semantic), Some(inner_sig), Some(interns)) = (
-                    inner.jir.semantic(),
-                    inner.jir.fn_signature(),
-                    inner.jir.interns(),
-                ) else {
-                    return BoxSymMode::NonEnumerable;
-                };
-                if !inner_semantic.is_js_export() {
-                    return BoxSymMode::NonEnumerable;
-                }
-                (inner_sig, interns, true)
-            } else {
-                return BoxSymMode::NonEnumerable;
-            };
+        let Some((fn_sig, interns, entry_kind)) =
+            resolve_entry_boundary(opts, items, item, &mut by_name)
+        else {
+            return BoxSymMode::NonEnumerable;
+        };
         if fn_sig.abi.spread.is_some() {
+            box_sym_trace("spread_abi_entry", item.name.as_str());
             return BoxSymMode::NonEnumerable;
         }
-        let types = &interns.types;
-        let all_safe = fn_sig
-            .arguments
-            .iter()
-            .copied()
-            .chain(std::iter::once(fn_sig.result))
-            .all(|ty| is_box_sym_safe_boundary_ty(types, ty, is_wrapped_js_export));
+        let all_safe = match entry_kind {
+            EntryBoundaryKind::WrappedJsExport { boundary_checks } => {
+                let args_ok = fn_sig.arguments.iter().all(|&arg_ty| {
+                    is_box_sym_safe_wrapped_export_arg(interns, arg_ty, boundary_checks)
+                });
+                let ret_ok = is_box_sym_safe_wrapped_export_return(interns, fn_sig.result);
+                if !(args_ok && ret_ok) {
+                    box_sym_trace(
+                        "unsafe_wrapped_export",
+                        format_args!(
+                            "{} boundary_checks={boundary_checks} args_ok={args_ok} ret_ok={ret_ok}",
+                            item.name.as_str()
+                        ),
+                    );
+                }
+                args_ok && ret_ok
+            }
+            EntryBoundaryKind::StrFacade => {
+                let types = &interns.types;
+                fn_sig
+                    .arguments
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(fn_sig.result))
+                    .all(|ty| {
+                        is_box_sym_safe_scalar(types, ty)
+                            || is_opaque_host_handle(types, ty)
+                            || is_shared_str_ref_ty(types, ty)
+                    })
+            }
+            EntryBoundaryKind::Direct => {
+                let types = &interns.types;
+                fn_sig
+                    .arguments
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(fn_sig.result))
+                    .all(|ty| is_box_sym_safe_scalar(types, ty) || is_opaque_host_handle(types, ty))
+            }
+        };
         if !all_safe {
+            if !matches!(entry_kind, EntryBoundaryKind::WrappedJsExport { .. })
+                && box_sym_debug_enabled()
+            {
+                let args: Vec<String> = fn_sig
+                    .arguments
+                    .iter()
+                    .map(|&ty| describe_ty_for_box_sym_debug(interns, ty))
+                    .collect();
+                let ret = describe_ty_for_box_sym_debug(interns, fn_sig.result);
+                box_sym_trace(
+                    "unsafe_direct_or_facade_entry",
+                    format_args!(
+                        "{} ({entry_kind:?}) args=[{}] ret={ret}",
+                        item.name.as_str(),
+                        args.join(", "),
+                    ),
+                );
+            }
             return BoxSymMode::NonEnumerable;
         }
         saw_verified_entry = true;
@@ -516,6 +1407,7 @@ pub(in super::super) fn select_box_sym_mode_with_prescan(
     if saw_verified_entry {
         BoxSymMode::FastDirect
     } else {
+        box_sym_trace("no_verified_entry", "0 entries");
         BoxSymMode::NonEnumerable
     }
 }

@@ -182,6 +182,16 @@ impl<'a> JsCx<'a> {
                 format!("constant at type {:032x} missing from the type table", ty.0),
             ));
         };
+        if self.heap().is_native_weak_ty(table, ty)
+            && crate::analysis::heap::native_rc::is_dangling_weak_const_tree(tree)
+            && self
+                .heap()
+                .native_rc_or_weak_pointee(table, ty)
+                .and_then(|pt| table.get(pt))
+                .is_some_and(|d| d.layout.is_sized())
+        {
+            return Ok(self.native_weak_dead_const_expr(ty));
+        }
         // A transparent wrapper *is* its field: backend-transparent wrappers were already decoded
         // at the field's type (`encode.rs::const_tree`), while link-time erased single-field
         // newtypes may carry a `ConstTree::Aggregate` matching the struct's variant fields when
@@ -405,6 +415,32 @@ impl<'a> JsCx<'a> {
         }
     }
 
+    /// Shared frozen dead-cell singleton for a dangling `Weak::new()` constant lowered under
+    /// `NativeRc`, matching `lower::js::call::native_rc::lower_native_weak_new` so `Weak::ptr_eq`
+    /// agrees between const-evaluated and runtime `Weak::new()` values.
+    fn native_weak_dead_const_expr(&self, weak_ty: TypeId) -> Expr {
+        let dead_cell = shim_call(ShimHelper::RcDeadCell, Vec::new());
+        if self.table.is_indirect(weak_ty) {
+            let field =
+                super::call::native_rc::rc_ptr_field_name(self.table, self.interns, weak_ty);
+            jsast::object(vec![(field, dead_cell)])
+        } else {
+            dead_cell
+        }
+    }
+
+    fn try_dangling_native_weak_scalar(&self, bits: u128, ty: TypeId) -> Option<Expr> {
+        let table = self.table;
+        (bits == u128::from(u32::MAX)
+            && self.heap().is_native_weak_ty(table, ty)
+            && self
+                .heap()
+                .native_rc_or_weak_pointee(table, ty)
+                .and_then(|pt| table.get(pt))
+                .is_some_and(|d| d.layout.is_sized()))
+        .then(|| self.native_weak_dead_const_expr(ty))
+    }
+
     /// `Scalar { bits }` at `ty` (`constant.rs::scalar_to_expr`): the primitives directly, and
     /// the register-sized aggregates by reading the bits at their type.
     fn scalar_expr(&self, bits: u128, ty: TypeId) -> Res<Expr> {
@@ -425,6 +461,9 @@ impl<'a> JsCx<'a> {
                 "scalar constant at an unknown type",
             ));
         };
+        if let Some(dead) = self.try_dangling_native_weak_scalar(bits, ty) {
+            return Ok(dead);
+        }
         // A transparent wrapper *is* its one non-ZST field, and a pattern type *is* its base
         // type. Peel both on every recursive step so a `NonZero<T>` or custom `repr(transparent)`
         // wrapper inside an enum, struct, tuple or array decodes to its inner scalar instead of
@@ -2751,6 +2790,7 @@ mod tests {
                     Some(i) => mires_object::jir::types::JsShape::Int(i),
                     None => mires_object::jir::types::JsShape::Plain,
                 },
+                is_freeze: false,
             },
         }
     }

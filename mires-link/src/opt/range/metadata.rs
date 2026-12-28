@@ -729,8 +729,41 @@ impl Analysis {
                 _ => break,
             }
         }
-        self.metadata_bound(func, table, pointer, bits)
-            .saturating_sub(trim)
+        let bound = self
+            .metadata_bound(func, table, pointer, bits)
+            .saturating_sub(trim);
+        if trim == 0 {
+            return self.tighten_nonempty_adt_slice_field(ctx, pointer, bound);
+        }
+        bound
+    }
+
+    fn tighten_nonempty_adt_slice_field(
+        &self,
+        ctx: RangeInputs<'_>,
+        pointer: ValueId,
+        bound: Iv,
+    ) -> Iv {
+        let Some(af) = ctx.arena_facts else {
+            return bound;
+        };
+        if af.nonempty_adt_slice_fields.is_empty() || bound.hi() < 1 {
+            return bound;
+        }
+        let is_nonempty = crate::analysis::arena::adt_slice_field_of_slice(
+            ctx.func,
+            ctx.table,
+            ctx.interns,
+            &|v| self.def_kind(ctx.func, v),
+            pointer,
+        )
+        .is_some_and(|key| af.nonempty_adt_slice_fields.contains(&key));
+        if is_nonempty {
+            if let Some(tight) = Iv::try_new(bound.lo().max(1), bound.hi()) {
+                return tight;
+            }
+        }
+        bound
     }
 
     /// True if field `target_field` of `base_canon` (an `Aggregate` or by-value `ConstTree`

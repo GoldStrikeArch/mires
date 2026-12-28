@@ -58,6 +58,19 @@ pub(super) const BUDGET_FLOOR: u64 = 384;
 pub(super) const SPEED_SHARED_CALLEE_FOOTPRINT: u64 = 320;
 pub(super) const SPEED_TRACK_CALLER_SHARED_FOOTPRINT: u64 = 384;
 pub(super) const SPEED_LOOP_CALLEE_FOOTPRINT: u64 = 1_280;
+/// Wider hot-loop footprint for compact single-loop inline leaves (`callee_loop_shape == (1, 1)`
+/// and `callee_is_inline_leaf`, e.g. an inlined binary search leaf) under `ReleaseSpeed`.
+pub(super) const SPEED_SINGLE_LOOP_LEAF_IN_LOOP_FOOTPRINT: u64 = 2_048;
+/// Maximum JS byte footprint for a tiny single-block `#[inline(always)]` wrapper (e.g. a 1–2 op
+/// host block forwarding wrapper) exempt from caller-size caps via [`is_speed_tiny_exempt`].
+pub(super) const SPEED_TINY_INLINE_ALWAYS_WRAPPER_FOOTPRINT: u64 = 96;
+/// Wider sizing-probe ceiling for a straight-line `#[inline(always)]` `HostPayload::Extern`
+/// forwarding wrapper (e.g. `Object.assign(b, a); return b;`, preceded by zero-cost host markers)
+/// whose unminified probe name alone exceeds [`SPEED_TINY_INLINE_ALWAYS_WRAPPER_FOOTPRINT`].
+pub(super) const SPEED_TINY_INLINE_ALWAYS_EXTERN_WRAPPER_FOOTPRINT: u64 = 384;
+/// Maximum JS byte footprint for a small call-free acyclic leaf called inside a loop, protected
+/// from being stranded out-of-line by recursive caller-size caps after outer inlining.
+pub(super) const SPEED_SMALL_IN_LOOP_LEAF_FOOTPRINT: u64 = 256;
 /// Wider hot-loop footprint for acyclic loop-nested helpers (sole-caller, intra-SCC, or
 /// closure-taking helpers such as `OnceCell::get_or_init`) under `ReleaseSpeed`.
 pub(super) const SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT: u64 = 1_536;
@@ -79,15 +92,95 @@ pub(super) const SIZE_CALLER_CAP: u64 = 20_480;
 pub(super) const SPEED_CALLER_CAP: u64 = 16_384;
 /// Modest extra ceiling reserved for hot-loop leaves and tiny leaves before hitting the hard wall.
 pub(super) const SPEED_HOT_LOOP_CALLER_CAP: u64 = 18_432;
+/// Maximum JS byte footprint for a tiny `#[inline]` acyclic non-recursive leaf taking
+/// reference/slot arguments (e.g. `RangeBounds::contains(&RangeInclusive<u8>, &u8)`) allowed to
+/// inline at loop sites past `SPEED_CALLER_CAP` / `SPEED_HOT_LOOP_CALLER_CAP` to eliminate
+/// per-iteration `{ $b, $o }` slot allocations.
+pub(super) const SPEED_IN_LOOP_TINY_REF_LEAF_FOOTPRINT: u64 = 160;
+/// Hard caller size ceiling for [`SPEED_IN_LOOP_TINY_REF_LEAF_FOOTPRINT`] in-loop inlines past
+/// `SPEED_CALLER_CAP`, keeping megafunctions bounded.
+pub(super) const SPEED_TINY_REF_LEAF_CALLER_CAP: u64 = 24_576;
 /// Hard caller size ceiling under `ReleaseSpeed` for recursive callers (self-recursive or
 /// mutual-recursion SCC members) when inlining non-tiny callees outside loops, keeping recursive
 /// dispatchers lean for V8 TurboFan register allocation and stack-frame pressure.
 pub(super) const SPEED_RECURSIVE_CALLER_CAP: u64 = 4_096;
 /// Caller size ceiling under `ReleaseSpeed` for loop-nested small acyclic callees
-/// (`<= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT`) inside a recursive or mutual-recursion SCC caller,
-/// so hot iterative loops in SCC members avoid per-iteration call overhead without bloating giant
-/// recursive dispatchers.
+/// (`<= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT`) or compact single-loop leaves
+/// (`<= SPEED_RECURSIVE_COMPACT_LOOP_LEAF_FOOTPRINT`) inside a recursive or mutual-recursion SCC
+/// caller, so hot iterative loops in SCC members avoid per-iteration call overhead without
+/// bloating giant recursive dispatchers.
 pub(super) const SPEED_RECURSIVE_LOOP_CALLER_CAP: u64 = 8_192;
+/// Maximum JS byte footprint for a non-recursive compact single-loop inline leaf (e.g.
+/// `slice::iter::find`) eligible for [`SPEED_RECURSIVE_LOOP_CALLER_CAP`] at loop sites inside a
+/// recursive / mutual-SCC caller.
+pub(super) const SPEED_RECURSIVE_COMPACT_LOOP_LEAF_FOOTPRINT: u64 = 512;
+/// Maximum JS byte footprint for a single-loop `#[inline]` closure-taking helper (e.g.
+/// `slice::binary_search_by`, `slice::partition_point`) allowed to inline into a compact
+/// non-recursive caller under `ReleaseSpeed` to scalarize closure captures.
+pub(super) const SPEED_SINGLE_LOOP_CLOSURE_HELPER_FOOTPRINT: u64 = 1_536;
+/// Maximum caller JS byte size for non-loop inlining of a compact single-loop `#[inline]`
+/// closure-taking helper under `ReleaseSpeed`.
+pub(super) const SPEED_SINGLE_LOOP_CLOSURE_CALLER_CAP: u64 = 2_048;
+/// Maximum JS byte footprint for a sole-caller or tiny-fanout (`<= 2` callers) non-recursive
+/// multi-loop iterator-style callee (`<= 3` loops, taking `&mut Struct` state) allowed to inline
+/// under `ReleaseSpeed` so PEA can scalarize the mutable iterator state.
+pub(super) const SPEED_SOLE_ITER_MULTI_LOOP_MAX_BYTES: u64 = 2_048;
+/// Maximum JIR op count for a sole-caller/tiny-fanout multi-loop iterator-style callee.
+pub(super) const SPEED_SOLE_ITER_MULTI_LOOP_MAX_OPS: usize = 320;
+/// Maximum natural loop count and nesting depth for a sole-caller/tiny-fanout multi-loop
+/// iterator-style callee.
+pub(super) const SPEED_SOLE_ITER_MULTI_LOOP_MAX_LOOPS: usize = 3;
+/// Strict caller + callee post-inline size budget for sole-caller/tiny-fanout multi-loop
+/// iterator-style inlining under `ReleaseSpeed`.
+pub(super) const SPEED_SOLE_ITER_CALLER_CAP: u64 = 8_192;
+/// Maximum JS byte footprint for a small non-recursive 2-loop callee with a loop-free, call-free
+/// entry early-exit path allowed at conditional loop sites under `ReleaseSpeed`.
+pub(super) const SPEED_EARLY_EXIT_MULTI_LOOP_MAX_BYTES: u64 = 896;
+/// Maximum JS byte footprint for a compact non-recursive single-loop inline leaf with a
+/// loop-free, call-free entry early-exit path (e.g. an empty-slice fast path guarding a binary
+/// search) allowed into compact non-recursive callers under `ReleaseSpeed`.
+pub(super) const SPEED_EARLY_EXIT_SINGLE_LOOP_MAX_BYTES: u64 = 896;
+/// Strict caller size ceiling for non-loop inlining of a compact entry-early-exit single-loop
+/// leaf under `ReleaseSpeed`.
+pub(super) const SPEED_EARLY_EXIT_SINGLE_LOOP_CALLER_CAP: u64 = 2_048;
+/// Maximum JS byte footprint for a compact non-recursive single-loop inline leaf called with a
+/// small constant integer argument (`0..=SPEED_CONST_BOUND_MAX_VAL`, e.g. `equal_same_length`
+/// with `N = 0, 1, 2`), exposing zero-trip elimination and small-array scalarization.
+pub(super) const SPEED_CONST_BOUND_SINGLE_LOOP_MAX_BYTES: u64 = 1_536;
+/// Caller size ceiling for non-loop inlining of a compact single-loop inline leaf invoked with a
+/// small constant integer argument under `ReleaseSpeed`.
+pub(super) const SPEED_CONST_BOUND_SINGLE_LOOP_CALLER_CAP: u64 = 8_192;
+/// Maximum constant integer argument value qualifying a compact single-loop leaf for
+/// constant-bound specialization under `ReleaseSpeed`.
+pub(super) const SPEED_CONST_BOUND_MAX_VAL: u128 = 4;
+/// Maximum JS byte footprint for an acyclic, loop-free, low-fanout aggregate constructor
+/// (returning a PEA-eligible indirect struct/tuple/enum) whose return value is consumed by a loop
+/// in the caller, allowing expansion past `SPEED_NON_LOOP_GROWTH_CAP` up to `SPEED_CALLER_CAP`.
+pub(super) const SPEED_LOOP_AGG_CTOR_MAX_BYTES: u64 = 1_280;
+/// Maximum direct caller fanout for [`SPEED_LOOP_AGG_CTOR_MAX_BYTES`] aggregate constructors.
+pub(super) const SPEED_LOOP_AGG_CTOR_MAX_CALLERS: u8 = 4;
+/// Maximum JS byte footprint for a shared acyclic closure-taking helper with a fast-exit branch
+/// allowed to inline under `ReleaseSpeed` to eliminate per-call closure-capture allocation.
+pub(super) const SPEED_FAST_EXIT_CLOSURE_HELPER_FOOTPRINT: u64 = 1_280;
+/// Maximum JS byte footprint for a sole-caller acyclic closure-taking helper with a fast-exit
+/// branch allowed to inline under `ReleaseSpeed` (including into recursive callers up to
+/// `SPEED_SOLE_CLOSURE_RECURSIVE_CALLER_CAP`) with ~zero net program growth.
+pub(super) const SPEED_SOLE_CLOSURE_HELPER_FOOTPRINT: u64 = 2_560;
+/// Caller size ceiling under `ReleaseSpeed` for sole-caller acyclic fast-exit closure-taking
+/// wrappers inlined into a recursive caller (~zero net program growth because the sole-caller
+/// callee is deleted after inlining, eliminating per-call closure-capture allocation).
+pub(super) const SPEED_SOLE_CLOSURE_RECURSIVE_CALLER_CAP: u64 = 12_288;
+/// Maximum JIR op count for an intra-SCC acyclic fast-exit closure-taking helper unfolded along
+/// strict DAG rank order.
+pub(super) const SPEED_FAST_EXIT_CLOSURE_INTRA_SCC_MAX_OPS: usize = 160;
+/// Maximum JS byte footprint for an imported (non-eligible) callee pre-inlined bottom-up inside
+/// a filtered partition DAG (`SpeedFirst`) so tiny leaf/closure calls fold before callers size it.
+pub(super) const IMPORTED_PREINLINE_MAX_BYTES_SPEED: u64 = 1_536;
+/// Tighter byte footprint cap for imported-callee pre-inlining in `SizeFirst` mode.
+pub(super) const IMPORTED_PREINLINE_MAX_BYTES_SIZE: u64 = 1_024;
+/// Maximum byte footprint for a leaf/closure/`#[inline]` callee that triggers bottom-up
+/// pre-inlining into a compact imported wrapper.
+pub(super) const IMPORTED_PREINLINE_LEAF_MAX_BYTES: u64 = 512;
 /// Maximum JIR op count for a tiny acyclic helper/wrapper exempt from `SPEED_RECURSIVE_CALLER_CAP`
 /// and `SPEED_RECURSIVE_CALLEE_CAP`.
 pub(super) const SPEED_RECURSIVE_TINY_OPS: usize = 25;
@@ -679,6 +772,102 @@ fn is_tiny_native_map_leaf(callee_func: &Func, callee_bytes: u64) -> bool {
     })
 }
 
+/// Whether `callee_func` is a tiny straight-line acyclic `#[inline(always)]` wrapper (`<= 4` real
+/// ops, `<= 1` non-marker call, no branches/invokes — either `<= 96 B` for any tiny wrapper or
+/// `<= 384 B` for a single `HostPayload::Extern` forwarding wrapper like `Object.assign(b, a);
+/// return b` with zero-cost `HostPayload::Marker` setup blocks) that should bypass
+/// `SPEED_CALLER_CAP` / `SPEED_HOT_LOOP_CALLER_CAP` / `SPEED_NON_LOOP_GROWTH_CAP` via
+/// [`is_speed_tiny_exempt`].
+fn is_tiny_inline_always_wrapper(callee_func: &Func, callee_bytes: u64) -> bool {
+    use crate::jir::repr::RTerm;
+    use crate::jir::semantic::{CallSemantic, HostPayload};
+    use mires_object::jir::semantic::DropGlue;
+
+    if !callee_func.sig.abi.inline.is_always()
+        || callee_bytes > SPEED_TINY_INLINE_ALWAYS_EXTERN_WRAPPER_FOOTPRINT
+        || callee_func.blocks.is_empty()
+        || callee_func.blocks.len() > 16
+        || callee_func.has_invoke()
+    {
+        return false;
+    }
+    let mut visited = vec![false; callee_func.blocks.len()];
+    let mut cur = RBlockId(0);
+    let mut non_nop_ops = 0usize;
+    let mut call_ops = 0usize;
+    let mut extern_host_ops = 0usize;
+    let mut has_non_extern_call = false;
+    loop {
+        let idx = cur.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            return false;
+        }
+        visited[idx] = true;
+        let block = &callee_func.blocks[cur];
+        if block.plain_ops.len() > 16 {
+            return false;
+        }
+        for op in &block.plain_ops {
+            if matches!(
+                op.kind,
+                OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Field { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+                    | OpKind::Call {
+                        semantic: CallSemantic::Host(HostPayload::Marker { .. }),
+                        ..
+                    }
+                    | OpKind::Host {
+                        payload: HostPayload::Marker { .. },
+                        ..
+                    }
+            ) {
+                continue;
+            }
+            non_nop_ops += 1;
+            if non_nop_ops > 4 {
+                return false;
+            }
+            match &op.kind {
+                OpKind::Call {
+                    semantic: CallSemantic::Host(HostPayload::Extern(_)),
+                    ..
+                }
+                | OpKind::Host {
+                    payload: HostPayload::Extern(_),
+                    ..
+                } => {
+                    call_ops += 1;
+                    extern_host_ops += 1;
+                }
+                OpKind::Call { .. } | OpKind::Host { .. } => {
+                    call_ops += 1;
+                    has_non_extern_call = true;
+                }
+                _ => {}
+            }
+            if call_ops > 1 {
+                return false;
+            }
+        }
+        match &block.term {
+            RTerm::Goto(target) => cur = target.block,
+            RTerm::Return(_) => break,
+            _ => return false,
+        }
+    }
+    if callee_bytes <= SPEED_TINY_INLINE_ALWAYS_WRAPPER_FOOTPRINT {
+        true
+    } else {
+        extern_host_ops == 1 && call_ops == 1 && !has_non_extern_call
+    }
+}
+
 /// Whether a callee qualifies for the `ReleaseSpeed` cap- and budget-exempt tiny-leaf fast path.
 pub(super) fn is_speed_tiny_exempt(
     callee_func: &Func,
@@ -687,6 +876,7 @@ pub(super) fn is_speed_tiny_exempt(
 ) -> bool {
     trivial_leaf
         || is_tiny_native_map_leaf(callee_func, callee_bytes)
+        || is_tiny_inline_always_wrapper(callee_func, callee_bytes)
         || (callee_is_inline_leaf(callee_func)
             && (callee_bytes <= 120
                 || (callee_func.blocks.len() <= 2

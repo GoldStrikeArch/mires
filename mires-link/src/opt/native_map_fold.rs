@@ -6,14 +6,15 @@
 //! mutable slots) when no potentially rehashing map op, key-memory mutation, or opaque call
 //! intervenes between `Probe`/`SlotReadRef` and its use.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use mires_jir_ssa::repr::{
-    Decision, Func, FuncMut, FuncStage, NativeMapAction, NativeMapKey, NativeMapMeta, NativeMapOp,
-    OpKind, Proj, RBlockId, RTerm, Root, ValueId, VerifiedFunc,
+    BlockTarget, Decision, Func, FuncMut, FuncStage, NativeMapAction, NativeMapKey, NativeMapMeta,
+    NativeMapOp, OpKind, Proj, RBlockId, RTerm, Root, ValueId, VerifiedFunc,
 };
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::interns::Interns;
+use mires_object::jir::semantic::DropGlue;
 use mires_object::jir::verify::VerifyError;
 
 use crate::jir::TypeTable;
@@ -116,8 +117,19 @@ struct SlotRewrite {
     kind: OpKind,
 }
 
+struct OptionThread {
+    merge_bb: RBlockId,
+    /// `(pred_bb, edge_idx, replacement_target)` where `edge_idx` is the zero-based target index
+    /// visited by `RTerm::for_each_target_mut` on `pred_bb`.
+    edge_rewrites: Vec<(RBlockId, usize, BlockTarget)>,
+    /// Values disconnected from `merge_bb` edge arguments (candidates for pure dead-def cleanup).
+    disconnected_args: Vec<ValueId>,
+}
+
 pub(crate) struct SlotRewritePlan {
     rewrites: Vec<SlotRewrite>,
+    dead_ops: BTreeSet<(RBlockId, usize)>,
+    option_threads: Vec<OptionThread>,
 }
 
 struct FoldAnalysis {
@@ -139,17 +151,17 @@ pub(crate) fn plan_slot_ref_folds(
     func: &Func,
     table: &TypeTable,
 ) -> Decision<bool, SlotRewritePlan> {
-    let rewrites = analyze(func, table);
-    if rewrites.is_empty() {
+    let plan = analyze(func, table);
+    if plan.rewrites.is_empty() && plan.option_threads.is_empty() {
         Decision::Skip(false)
     } else {
-        Decision::Rewrite(SlotRewritePlan { rewrites })
+        Decision::Rewrite(plan)
     }
 }
 
 /// Applies a non-empty [`SlotRewritePlan`] produced by [`plan_slot_ref_folds`].
 pub(crate) fn apply_slot_ref_folds(func: &mut Func, plan: SlotRewritePlan) -> bool {
-    apply(func, plan.rewrites)
+    apply(func, plan)
 }
 
 /// Runs native-map `SlotReadRef` folding through a dirty-tracking [`FuncMut`] handle, leaving the
@@ -212,9 +224,13 @@ fn has_slot_read_ref(func: &Func) -> bool {
     })
 }
 
-fn analyze(func: &Func, table: &TypeTable) -> Vec<SlotRewrite> {
+fn analyze(func: &Func, table: &TypeTable) -> SlotRewritePlan {
     if !has_slot_read_ref(func) {
-        return Vec::new();
+        return SlotRewritePlan {
+            rewrites: Vec::new(),
+            dead_ops: BTreeSet::new(),
+            option_threads: Vec::new(),
+        };
     }
     let analysis = collect_analysis(func, table);
     let mut rewrites = Vec::new();
@@ -238,17 +254,426 @@ fn analyze(func: &Func, table: &TypeTable) -> Vec<SlotRewrite> {
             }
         }
     }
-    rewrites
+    let (dead_ops, option_threads) = plan_option_threads(func, &analysis, &rewrites);
+    SlotRewritePlan {
+        rewrites,
+        dead_ops,
+        option_threads,
+    }
 }
 
-fn apply(func: &mut Func, rewrites: Vec<SlotRewrite>) -> bool {
-    if rewrites.is_empty() {
+/// Traces `scrut` through `Copy`/`Move` inside `block` to `Discriminant(opt)` and traces `opt`
+/// through `Copy`/`Move` inside `block` back to `param`.
+fn block_scrut_is_param_discriminant(
+    block: &mires_jir_ssa::repr::RBlock,
+    mut scrut: ValueId,
+    param: ValueId,
+) -> bool {
+    for _ in 0..8 {
+        let mut stepped = false;
+        for op in &block.plain_ops {
+            if op.result == Some(scrut) {
+                match op.kind {
+                    OpKind::Copy(s) | OpKind::Move(s) => {
+                        scrut = s;
+                        stepped = true;
+                        break;
+                    }
+                    OpKind::Discriminant(mut opt) => {
+                        for _ in 0..8 {
+                            if opt == param {
+                                return true;
+                            }
+                            let mut opt_stepped = false;
+                            for op2 in &block.plain_ops {
+                                if op2.result == Some(opt) {
+                                    if let OpKind::Copy(s2) | OpKind::Move(s2) = op2.kind {
+                                        opt = s2;
+                                        opt_stepped = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !opt_stepped {
+                                return false;
+                            }
+                        }
+                        return false;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        if !stepped {
+            break;
+        }
+    }
+    false
+}
+
+/// Plans jump-threading of `Option<&V>` merge blocks whose payload unpacks were folded away (or
+/// never existed, e.g. `map.get(&k).is_some()`), so that `SlotReadRef` (`{$b:[v],$o:0}` /
+/// `Object.defineProperty`) and `Option` construction become completely dead.
+fn plan_option_threads(
+    func: &Func,
+    analysis: &FoldAnalysis,
+    rewrites: &[SlotRewrite],
+) -> (BTreeSet<(RBlockId, usize)>, Vec<OptionThread>) {
+    let rewrite_map: BTreeMap<(RBlockId, usize), &OpKind> = rewrites
+        .iter()
+        .map(|rw| ((rw.block, rw.op_idx), &rw.kind))
+        .collect();
+    let mut all_dead_ops: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+    let mut option_threads: Vec<OptionThread> = Vec::new();
+    let mut threaded_blocks: BTreeSet<RBlockId> = BTreeSet::new();
+    let mut protected_blocks: BTreeSet<RBlockId> = BTreeSet::new();
+
+    for (merge_bb, block) in func.blocks.iter_enumerated() {
+        if merge_bb == RBlockId(0)
+            || block.params.len() != 1
+            || threaded_blocks.contains(&merge_bb)
+            || protected_blocks.contains(&merge_bb)
+        {
+            continue;
+        }
+        let param = block.params[0];
+        if analysis.preds[merge_bb].is_empty() || analysis.preds[merge_bb].contains(&merge_bb) {
+            continue;
+        }
+        let RTerm::Switch {
+            scrut,
+            cases,
+            default,
+            ..
+        } = &block.term
+        else {
+            continue;
+        };
+        if !block_scrut_is_param_discriminant(block, *scrut, param) {
+            continue;
+        }
+        let merge_ops_pure = block.plain_ops.iter().all(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Copy(_) | OpKind::Move(_) | OpKind::Discriminant(_)
+            ) || matches!(
+                &op.kind,
+                OpKind::Drop {
+                    path,
+                    glue: DropGlue::None,
+                    ..
+                } if path.is_empty()
+            )
+        });
+        if !merge_ops_pure {
+            continue;
+        }
+
+        let mut merge_defs: BTreeSet<ValueId> = BTreeSet::new();
+        merge_defs.insert(param);
+        for op in &block.plain_ops {
+            if let Some(res) = op.result {
+                merge_defs.insert(res);
+            }
+        }
+
+        let mut targets_valid = true;
+        block.term.for_each_target(|target| {
+            if target.block == merge_bb
+                || threaded_blocks.contains(&target.block)
+                || target.args.iter().any(|a| merge_defs.contains(a))
+            {
+                targets_valid = false;
+            }
+        });
+        if !targets_valid {
+            continue;
+        }
+
+        // Verify every incoming edge to `merge_bb` supplies a statically known enum variant
+        // discriminant, with at least one `WrappedSlotRef` so we strictly target `SlotReadRef`
+        // Option merges.
+        let mut saw_wrapped_slot_ref = false;
+        let mut edge_rewrites: Vec<(RBlockId, usize, BlockTarget)> = Vec::new();
+        let mut disconnected_args: Vec<ValueId> = Vec::new();
+        let mut preds_ok = true;
+        for (pred_bb, pred_blk) in func.blocks.iter_enumerated() {
+            if threaded_blocks.contains(&pred_bb) {
+                continue;
+            }
+            let mut edge_idx = 0usize;
+            pred_blk.term.for_each_target(|target| {
+                if target.block == merge_bb {
+                    if pred_bb == merge_bb || target.args.len() != 1 {
+                        preds_ok = false;
+                    } else {
+                        let arg = target.args[0];
+                        let variant =
+                            match fact_in_block(&analysis.facts, &analysis.idom, pred_bb, arg) {
+                                ValueFact::WrappedSlotRef { variant, .. } => {
+                                    saw_wrapped_slot_ref = true;
+                                    Some(variant)
+                                }
+                                ValueFact::FieldlessVariant(variant) => Some(variant),
+                                _ => None,
+                            };
+                        if let Some(v) = variant {
+                            let new_target = cases
+                                .iter()
+                                .find(|c| c.value == u128::from(v))
+                                .map(|c| c.target.clone())
+                                .unwrap_or_else(|| default.clone());
+                            edge_rewrites.push((pred_bb, edge_idx, new_target));
+                            disconnected_args.push(arg);
+                        } else {
+                            preds_ok = false;
+                        }
+                    }
+                }
+                edge_idx += 1;
+            });
+            if !preds_ok {
+                break;
+            }
+        }
+        if !preds_ok || !saw_wrapped_slot_ref || edge_rewrites.is_empty() {
+            continue;
+        }
+
+        // Collect all pure unpack values outside `merge_bb` derived from `merge_defs`.
+        let mut derived = merge_defs.clone();
+        for _ in 0..MAX_CHAIN_HOPS {
+            let mut changed = false;
+            for (bb, blk) in func.blocks.iter_enumerated() {
+                if bb == merge_bb || threaded_blocks.contains(&bb) {
+                    continue;
+                }
+                for (op_idx, op) in blk.plain_ops.iter().enumerate() {
+                    if all_dead_ops.contains(&(bb, op_idx))
+                        || rewrite_map.contains_key(&(bb, op_idx))
+                    {
+                        continue;
+                    }
+                    let Some(res) = op.result else {
+                        continue;
+                    };
+                    if derived.contains(&res) {
+                        continue;
+                    }
+                    let is_pure_unpack = match &op.kind {
+                        OpKind::Copy(src) | OpKind::Move(src) | OpKind::Field { base: src, .. } => {
+                            derived.contains(src)
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(src),
+                            path,
+                            ..
+                        } => {
+                            derived.contains(src)
+                                && path.iter().all(|p| {
+                                    matches!(
+                                        p,
+                                        Proj::Downcast { .. } | Proj::Field { .. } | Proj::Deref
+                                    )
+                                })
+                        }
+                        OpKind::Deref(src) => {
+                            derived.contains(src)
+                                && matches!(analysis.facts[*src], ValueFact::DoubleSlotRef(_))
+                        }
+                        _ => false,
+                    };
+                    if is_pure_unpack {
+                        derived.insert(res);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Count remaining uses outside `merge_bb` (using post-rewrite kinds).
+        let mut uses = vec![0usize; func.values.len()];
+        for (bb, blk) in func.blocks.iter_enumerated() {
+            if bb == merge_bb || threaded_blocks.contains(&bb) {
+                continue;
+            }
+            for (op_idx, op) in blk.plain_ops.iter().enumerate() {
+                if all_dead_ops.contains(&(bb, op_idx)) {
+                    continue;
+                }
+                let kind = rewrite_map.get(&(bb, op_idx)).copied().unwrap_or(&op.kind);
+                kind.for_each_use(|v| uses[v.0 as usize] += 1);
+            }
+            if let Some(inv) = blk.term.invoke_op() {
+                inv.as_op().kind.for_each_use(|v| uses[v.0 as usize] += 1);
+            }
+            blk.term.for_each_use(|v| uses[v.0 as usize] += 1);
+        }
+
+        // Iteratively peel dead pure unpack ops and no-op drops on `derived`.
+        let mut local_dead_ops: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+        loop {
+            let mut peeled = false;
+            for (bb, blk) in func.blocks.iter_enumerated() {
+                if bb == merge_bb || threaded_blocks.contains(&bb) {
+                    continue;
+                }
+                for (op_idx, op) in blk.plain_ops.iter().enumerate() {
+                    if all_dead_ops.contains(&(bb, op_idx))
+                        || local_dead_ops.contains(&(bb, op_idx))
+                        || rewrite_map.contains_key(&(bb, op_idx))
+                    {
+                        continue;
+                    }
+                    let removable = match &op.kind {
+                        OpKind::Drop {
+                            root: Root::Value(v),
+                            path,
+                            glue: DropGlue::None,
+                        } if path.is_empty() && derived.contains(v) => true,
+                        _ => op.result.is_some_and(|res| {
+                            derived.contains(&res)
+                                && !merge_defs.contains(&res)
+                                && uses[res.0 as usize] == 0
+                        }),
+                    };
+                    if removable {
+                        local_dead_ops.insert((bb, op_idx));
+                        op.kind.for_each_use(|v| uses[v.0 as usize] -= 1);
+                        peeled = true;
+                    }
+                }
+            }
+            if !peeled {
+                break;
+            }
+        }
+
+        // Fail closed if any value defined in `merge_bb` still has a live use outside `merge_bb`.
+        if !merge_defs.iter().all(|v| uses[v.0 as usize] == 0) {
+            continue;
+        }
+
+        threaded_blocks.insert(merge_bb);
+        for (pred_bb, _, new_target) in &edge_rewrites {
+            protected_blocks.insert(*pred_bb);
+            protected_blocks.insert(new_target.block);
+        }
+        all_dead_ops.extend(local_dead_ops);
+        option_threads.push(OptionThread {
+            merge_bb,
+            edge_rewrites,
+            disconnected_args,
+        });
+    }
+
+    (all_dead_ops, option_threads)
+}
+
+fn apply(func: &mut Func, plan: SlotRewritePlan) -> bool {
+    if plan.rewrites.is_empty() && plan.option_threads.is_empty() {
         return false;
     }
-    for rw in rewrites {
+    for rw in plan.rewrites {
         func.blocks[rw.block].plain_ops[rw.op_idx].kind = rw.kind;
     }
+    let needs_compact = !plan.dead_ops.is_empty() || !plan.option_threads.is_empty();
+    if !plan.dead_ops.is_empty() {
+        let mut by_block: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
+        for (bb, op_idx) in plan.dead_ops {
+            by_block.entry(bb).or_default().push(op_idx);
+        }
+        for (bb, mut idxs) in by_block {
+            idxs.sort_unstable();
+            for op_idx in idxs.into_iter().rev() {
+                func.blocks[bb].plain_ops.remove(op_idx);
+            }
+        }
+    }
+    let mut dead_seed_vals: BTreeSet<ValueId> = BTreeSet::new();
+    for thread in plan.option_threads {
+        dead_seed_vals.extend(thread.disconnected_args);
+        let mut by_pred: BTreeMap<RBlockId, BTreeMap<usize, BlockTarget>> = BTreeMap::new();
+        for (pred_bb, edge_idx, new_target) in thread.edge_rewrites {
+            by_pred
+                .entry(pred_bb)
+                .or_default()
+                .insert(edge_idx, new_target);
+        }
+        for (pred_bb, mut map) in by_pred {
+            let mut idx = 0usize;
+            func.blocks[pred_bb].term.for_each_target_mut(|target| {
+                if let Some(replacement) = map.remove(&idx) {
+                    *target = replacement;
+                }
+                idx += 1;
+            });
+        }
+        let merge = &mut func.blocks[thread.merge_bb];
+        merge.params.clear();
+        merge.plain_ops.clear();
+        merge.term = RTerm::Unreachable;
+    }
+    if !dead_seed_vals.is_empty() {
+        prune_dead_option_producer_ops(func, dead_seed_vals);
+    }
+    if needs_compact {
+        crate::opt::dce::cleanup::compact_values(func);
+    }
     true
+}
+
+/// Removes pure `Aggregate`, `Copy`, `Move`, and `NativeMapAction::SlotReadRef` producer ops that
+/// became completely unused after jump-threading an `OptionMerge` block.
+fn prune_dead_option_producer_ops(func: &mut Func, mut candidates: BTreeSet<ValueId>) {
+    let mut uses = vec![0usize; func.values.len()];
+    for blk in func.blocks.iter() {
+        for op in &blk.plain_ops {
+            op.kind.for_each_use(|v| uses[v.0 as usize] += 1);
+        }
+        if let Some(inv) = blk.term.invoke_op() {
+            inv.as_op().kind.for_each_use(|v| uses[v.0 as usize] += 1);
+        }
+        blk.term.for_each_use(|v| uses[v.0 as usize] += 1);
+    }
+
+    loop {
+        let mut removed_any = false;
+        for blk in func.blocks.iter_mut() {
+            let mut i = blk.plain_ops.len();
+            while i > 0 {
+                i -= 1;
+                let op = &blk.plain_ops[i];
+                let Some(res) = op.result else {
+                    continue;
+                };
+                if !candidates.contains(&res) || uses[res.0 as usize] != 0 {
+                    continue;
+                }
+                let is_pure_producer = matches!(
+                    &op.kind,
+                    OpKind::Aggregate { .. } | OpKind::Copy(_) | OpKind::Move(_)
+                ) || matches!(
+                    &op.kind,
+                    OpKind::NativeMap(m) if matches!(m.action, NativeMapAction::SlotReadRef { .. })
+                );
+                if is_pure_producer {
+                    let removed = blk.plain_ops.remove(i);
+                    removed.kind.for_each_use(|v| {
+                        uses[v.0 as usize] -= 1;
+                        candidates.insert(v);
+                    });
+                    removed_any = true;
+                }
+            }
+        }
+        if !removed_any {
+            break;
+        }
+    }
 }
 
 fn op_is_rehash_barrier(kind: &OpKind) -> bool {
@@ -1882,6 +2307,9 @@ mod tests {
                 fold_native_map_slot_refs(&mut func, &table),
                 "case {case_id}: Option-merge RMW get_mut must fold"
             );
+            let RTerm::Return(Some(ret_next)) = func.blocks[bb_some].term else {
+                panic!("case {case_id}: bb_some must still return the incremented value");
+            };
             let some_ops = &func.blocks[bb_some].plain_ops;
             assert!(
                 some_ops.iter().any(|o| matches!(
@@ -1896,7 +2324,7 @@ mod tests {
                     some_ops.iter().any(|o| matches!(
                         &o.kind,
                         OpKind::NativeMap(nm)
-                            if matches!(&nm.action, NativeMapAction::Insert { map: m, key: k, val } if *m == map && k.primary_val() == key && *val == next)
+                            if matches!(&nm.action, NativeMapAction::Insert { map: m, key: k, val } if *m == map && k.primary_val() == key && *val == ret_next)
                     )),
                     "case {case_id}: unboxed Tier-2 StoreThrough(*v = next) must fold to Insert"
                 );
@@ -1905,14 +2333,322 @@ mod tests {
                     some_ops.iter().any(|o| matches!(
                         &o.kind,
                         OpKind::NativeMap(nm)
-                            if matches!(nm.action, NativeMapAction::SlotWriteVal { map: m, slot: s, val } if m == map && s == slot && val == next)
+                            if matches!(nm.action, NativeMapAction::SlotWriteVal { map: m, slot: s, val } if m == map && s == slot && val == ret_next)
                     )),
                     "case {case_id}: Tier-1 StoreThrough(*v = next) must fold to SlotWriteVal"
                 );
             }
             func.verify_carriers(&table, native_map_carriers())
                 .expect("post-fold Option-merge RMW IR must verify");
+            assert!(
+                !has_slot_read_ref(&func),
+                "case {case_id}: jump-threading bb_merge must eliminate dead SlotReadRef completely"
+            );
         }
+    }
+
+    #[test]
+    fn option_merge_copied_get_threads_merge_and_eliminates_slot_read_ref() {
+        let (_, table) = make_table_with_option();
+        let meta = unboxed_js_map_meta();
+        let sig = make_sig(vec![MAP_TY, U32, U32], U32);
+        let mut b = FuncBuilder::new(test_item(30), sig);
+        let map = b.param(MAP_TY, O);
+        let key = b.param(U32, O);
+        let fallback = b.param(U32, O);
+
+        let bb0 = FuncBuilder::ENTRY;
+        let bb_hit = b.block();
+        let bb_miss = b.block();
+        let bb_merge = b.block();
+        let bb_some = b.block();
+        let bb_none = b.block();
+
+        let slot = b.op_with_carrier(
+            bb0,
+            probe_op(meta, map, key),
+            SLOT_TY,
+            Carrier::NativeMap,
+            O,
+        );
+        let exists = b.op(
+            bb0,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta,
+                action: NativeMapAction::SlotIsHit { slot },
+            })),
+            BOOL,
+            O,
+        );
+        b.terminate(
+            bb0,
+            RTerm::Switch {
+                scrut: exists,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(bb_hit),
+                }],
+                default: BlockTarget::bare(bb_miss),
+            },
+        );
+
+        let slot_ref = b.op(bb_hit, slot_ref_op(meta, map, slot, false), MUT_REF_U32, O);
+        let some_opt = b.op(
+            bb_hit,
+            OpKind::Aggregate {
+                ty: OPT_MUT_REF_U32,
+                variant: 1,
+                active_field: None,
+                fields: vec![slot_ref],
+            },
+            OPT_MUT_REF_U32,
+            O,
+        );
+        b.terminate(
+            bb_hit,
+            RTerm::Goto(BlockTarget {
+                block: bb_merge,
+                args: vec![some_opt],
+            }),
+        );
+
+        let none_opt = b.op(
+            bb_miss,
+            OpKind::Aggregate {
+                ty: OPT_MUT_REF_U32,
+                variant: 0,
+                active_field: None,
+                fields: vec![],
+            },
+            OPT_MUT_REF_U32,
+            O,
+        );
+        b.terminate(
+            bb_miss,
+            RTerm::Goto(BlockTarget {
+                block: bb_merge,
+                args: vec![none_opt],
+            }),
+        );
+
+        let opt_param = b.block_param(bb_merge, OPT_MUT_REF_U32, O);
+        let disc = b.op(bb_merge, OpKind::Discriminant(opt_param), U32, O);
+        b.terminate(
+            bb_merge,
+            RTerm::Switch {
+                scrut: disc,
+                scrut_ty: U32,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(bb_some),
+                }],
+                default: BlockTarget::bare(bb_none),
+            },
+        );
+
+        let unpacked = b.op(
+            bb_some,
+            OpKind::Field {
+                base: opt_param,
+                variant: Some(1),
+                field: 0,
+            },
+            MUT_REF_U32,
+            O,
+        );
+        let val = b.op(bb_some, OpKind::Deref(unpacked), U32, O);
+        b.effect(
+            bb_some,
+            OpKind::Drop {
+                root: Root::Value(opt_param),
+                path: vec![],
+                glue: DropGlue::None,
+            },
+            O,
+        );
+        b.terminate(bb_some, RTerm::Return(Some(val)));
+        b.terminate(bb_none, RTerm::Return(Some(fallback)));
+
+        let mut func = b.finish();
+        func.verify_carriers(&table, native_map_carriers())
+            .expect("pre-fold copied get IR must verify");
+
+        assert!(fold_native_map_slot_refs(&mut func, &table));
+        assert!(
+            !has_slot_read_ref(&func),
+            "copied get must eliminate SlotReadRef completely"
+        );
+        assert!(matches!(
+            func.blocks[bb_hit].term,
+            RTerm::Goto(BlockTarget { block, .. }) if block == bb_some
+        ));
+        assert!(matches!(
+            func.blocks[bb_miss].term,
+            RTerm::Goto(BlockTarget { block, .. }) if block == bb_none
+        ));
+        assert!(func.blocks[bb_some].plain_ops.iter().any(|o| matches!(
+            &o.kind,
+            OpKind::NativeMap(nm)
+                if matches!(nm.action, NativeMapAction::SlotReadVal { map: m, slot: s } if m == map && s == slot)
+        )));
+        func.verify_carriers(&table, native_map_carriers())
+            .expect("post-fold copied get IR must verify");
+    }
+
+    #[test]
+    fn option_merge_is_some_without_deref_threads_and_escapes_fail_closed() {
+        let (_, table) = make_table_with_option();
+        let meta = unboxed_js_map_meta();
+
+        let run_case = |escape_opt: bool, merge_side_effect: bool| -> (bool, bool) {
+            let ret_ty = if escape_opt { OPT_MUT_REF_U32 } else { U32 };
+            let sig = make_sig(vec![MAP_TY, U32], ret_ty);
+            let mut b = FuncBuilder::new(
+                test_item(if escape_opt {
+                    31
+                } else if merge_side_effect {
+                    32
+                } else {
+                    33
+                }),
+                sig,
+            );
+            let map = b.param(MAP_TY, O);
+            let key = b.param(U32, O);
+
+            let bb0 = FuncBuilder::ENTRY;
+            let bb_hit = b.block();
+            let bb_miss = b.block();
+            let bb_merge = b.block();
+            let bb_some = b.block();
+            let bb_none = b.block();
+
+            let slot = b.op_with_carrier(
+                bb0,
+                probe_op(meta, map, key),
+                SLOT_TY,
+                Carrier::NativeMap,
+                O,
+            );
+            let exists = b.op(
+                bb0,
+                OpKind::NativeMap(Box::new(NativeMapOp {
+                    meta,
+                    action: NativeMapAction::SlotIsHit { slot },
+                })),
+                BOOL,
+                O,
+            );
+            b.terminate(
+                bb0,
+                RTerm::Switch {
+                    scrut: exists,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase {
+                        value: 1,
+                        target: BlockTarget::bare(bb_hit),
+                    }],
+                    default: BlockTarget::bare(bb_miss),
+                },
+            );
+
+            let slot_ref = b.op(bb_hit, slot_ref_op(meta, map, slot, false), MUT_REF_U32, O);
+            let some_opt = b.op(
+                bb_hit,
+                OpKind::Aggregate {
+                    ty: OPT_MUT_REF_U32,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![slot_ref],
+                },
+                OPT_MUT_REF_U32,
+                O,
+            );
+            b.terminate(
+                bb_hit,
+                RTerm::Goto(BlockTarget {
+                    block: bb_merge,
+                    args: vec![some_opt],
+                }),
+            );
+
+            let none_opt = b.op(
+                bb_miss,
+                OpKind::Aggregate {
+                    ty: OPT_MUT_REF_U32,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![],
+                },
+                OPT_MUT_REF_U32,
+                O,
+            );
+            b.terminate(
+                bb_miss,
+                RTerm::Goto(BlockTarget {
+                    block: bb_merge,
+                    args: vec![none_opt],
+                }),
+            );
+
+            let opt_param = b.block_param(bb_merge, OPT_MUT_REF_U32, O);
+            if merge_side_effect {
+                b.effect(
+                    bb_merge,
+                    OpKind::NativeMap(Box::new(NativeMapOp {
+                        meta,
+                        action: NativeMapAction::Clear { map },
+                    })),
+                    O,
+                );
+            }
+            let disc = b.op(bb_merge, OpKind::Discriminant(opt_param), U32, O);
+            b.terminate(
+                bb_merge,
+                RTerm::Switch {
+                    scrut: disc,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase {
+                        value: 1,
+                        target: BlockTarget::bare(bb_some),
+                    }],
+                    default: BlockTarget::bare(bb_none),
+                },
+            );
+
+            if escape_opt {
+                b.terminate(bb_some, RTerm::Return(Some(opt_param)));
+                b.terminate(bb_none, RTerm::Return(Some(opt_param)));
+            } else {
+                b.terminate(bb_some, RTerm::Return(Some(key)));
+                b.terminate(bb_none, RTerm::Return(Some(key)));
+            }
+
+            let mut func = b.finish();
+            func.verify_carriers(&table, native_map_carriers())
+                .expect("pre-fold IR must verify");
+            let changed = fold_native_map_slot_refs(&mut func, &table);
+            func.verify_carriers(&table, native_map_carriers())
+                .expect("post-fold IR must verify");
+            (changed, has_slot_read_ref(&func))
+        };
+
+        assert_eq!(
+            run_case(false, false),
+            (true, false),
+            "pure is_some OptionMerge must jump-thread and eliminate SlotReadRef"
+        );
+        assert_eq!(
+            run_case(true, false),
+            (false, true),
+            "escaping Option<&T> must fail closed"
+        );
+        assert_eq!(
+            run_case(false, true),
+            (false, true),
+            "side effect in merge_bb must fail closed"
+        );
     }
 
     #[test]

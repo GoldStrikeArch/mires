@@ -1126,6 +1126,7 @@ mod tests {
             peeled: id,
             byte_element: false,
             shape,
+            is_freeze: false,
         };
         interns.intern_type(TypeDescriptor {
             id: u32_ty,

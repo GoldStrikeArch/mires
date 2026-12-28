@@ -10164,6 +10164,16 @@ function _unscale_slow(p, size, mk, cl, tfp) {
         }
       }
     }
+    if (globalThis.__rt._uninit_owner !== null && p.$o === 0) {
+      const own = globalThis.__rt._uninit_owner.get(p.$b);
+      if (own !== undefined && own.size === size) {
+        let untouched = true;
+        for (let i = 0; i < p.$b.length; i++) {
+          if (p.$b[i] !== undefined) { untouched = false; break; }
+        }
+        if (untouched) return { $b: own.buf, $o: own.off };
+      }
+    }
     return { $b: globalThis.__rt._unscale_refuse_view(p.$b, p.$o, size), $o: 0 };
   }
   throw __rt.abort_error(new Error(
@@ -10262,6 +10272,16 @@ function _unscale_scalar_slow(p, size, mk, kind, tfp) {
         return globalThis.__rt._scalar_view(p, size, kind);
       }
       if (block === undefined) {
+        if (globalThis.__rt._uninit_owner !== null && p.$o === 0) {
+          const own = globalThis.__rt._uninit_owner.get(p.$b);
+          if (own !== undefined && own.size === size) {
+            let untouched = true;
+            for (let i = 0; i < p.$b.length; i++) {
+              if (p.$b[i] !== undefined) { untouched = false; break; }
+            }
+            if (untouched) return { $b: own.buf, $o: own.off };
+          }
+        }
         return globalThis.__rt._scalar_view(p, size, kind);
       }
       if (block.typed !== undefined && p.$b !== block.typed && block.hdr === undefined
@@ -10276,6 +10296,16 @@ function _unscale_scalar_slow(p, size, mk, kind, tfp) {
         return p;
       }
       return globalThis.__rt._retype(p, block, size, mk, kind, undefined, globalThis.__rt._scalar_view);
+    }
+    if (globalThis.__rt._uninit_owner !== null && p.$o === 0) {
+      const own = globalThis.__rt._uninit_owner.get(p.$b);
+      if (own !== undefined && own.size === size) {
+        let untouched = true;
+        for (let i = 0; i < p.$b.length; i++) {
+          if (p.$b[i] !== undefined) { untouched = false; break; }
+        }
+        if (untouched) return { $b: own.buf, $o: own.off };
+      }
     }
     return globalThis.__rt._scalar_view(p, size, kind);
   }
@@ -10303,6 +10333,16 @@ globalThis.__rt.unscale_pod_scalar = (p, elemSize, count, kind, dag, tfp) => {
   const mk = () => globalThis.__rt._dag_init(dag, root);
   const cl = (v) => globalThis.__rt._dag_clone(dag, root, v);
   if (p !== null && typeof p === "object" && p.$s === undefined && typeof p.$b !== "number") {
+    if (globalThis.__rt._uninit_owner !== null && p.$o === 0) {
+      const own = globalThis.__rt._uninit_owner.get(p.$b);
+      if (own !== undefined && own.size === size) {
+        let untouched = true;
+        for (let i = 0; i < p.$b.length; i++) {
+          if (p.$b[i] !== undefined) { untouched = false; break; }
+        }
+        if (untouched) return { $b: own.buf, $o: own.off };
+      }
+    }
     if (globalThis.__rt._blocks !== null) {
       const rawBuf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.unwrap_buf(p.$b) : p.$b;
       const block = globalThis.__rt._heap_block(rawBuf);
@@ -10982,15 +11022,15 @@ const _bstr_utf8_to_latin1 =
     ? (s) => Buffer.from(s, "utf8").toString("latin1")
     : null;
 
-// _bstr_is_ascii(s): fast non-RegExp ASCII predicate. Short strings (`< 16`
-// code units) and `Buffer`-free environments use a 4x-unrolled `charCodeAt`
-// bitwise-OR loop that V8 TurboFan inlines directly into callers without
-// RegExp or Node C++ FFI stub overhead; medium/longer strings (`>= 16`) use
+// _bstr_is_ascii(s): fast non-RegExp ASCII predicate. Short/medium strings
+// (`< 128` code units) and `Buffer`-free environments use a 4x-unrolled
+// `charCodeAt` bitwise-OR loop that V8 TurboFan inlines directly into callers
+// without RegExp or Node C++ FFI stub overhead; longer strings (`>= 128`) use
 // `Buffer.byteLength(s) === s.length` when `Buffer` is available (exact for all
 // UTF-16 including lone surrogates).
 globalThis.__rt._bstr_is_ascii = (s) => {
   const n = s.length;
-  if (n >= 16 && _bstr_is_ascii_buf !== null) return _bstr_is_ascii_buf(s);
+  if (n >= 128 && _bstr_is_ascii_buf !== null) return _bstr_is_ascii_buf(s);
   let i = 0;
   for (; i + 3 < n; i += 4) {
     if (
@@ -11018,14 +11058,14 @@ const _bstr_is_ascii_buf =
 //   with zero allocation.
 // - Short ASCII strings containing convertible letters finish the ASCII check and
 //   delegate to native `s.toLowerCase()` / `s.toUpperCase()`.
-// - Medium/long strings (`>= 16`) use `Buffer.byteLength` SIMD ASCII check when
+// - Long strings (`>= 128`) use `Buffer.byteLength` SIMD ASCII check when
 //   available (faster than a JS `charCodeAt` loop + `toLowerCase()`).
 // - Any non-ASCII byte (`> 127`) bails out immediately to `bstr_out` -> Unicode
 //   case fold -> `bstr_in`.
 globalThis.__rt.bstr_to_lowercase = (s) => {
   const n = s.length;
   if (n === 0) return "";
-  if (n >= 16 && _bstr_is_ascii_buf !== null) {
+  if (n >= 128 && _bstr_is_ascii_buf !== null) {
     return _bstr_is_ascii_buf(s)
       ? s.toLowerCase()
       : globalThis.__rt.bstr_in(globalThis.__rt.bstr_out(s).toLowerCase());
@@ -11084,7 +11124,7 @@ globalThis.__rt.bstr_to_lowercase = (s) => {
 globalThis.__rt.bstr_to_uppercase = (s) => {
   const n = s.length;
   if (n === 0) return "";
-  if (n >= 16 && _bstr_is_ascii_buf !== null) {
+  if (n >= 128 && _bstr_is_ascii_buf !== null) {
     return _bstr_is_ascii_buf(s)
       ? s.toUpperCase()
       : globalThis.__rt.bstr_in(globalThis.__rt.bstr_out(s).toUpperCase());
@@ -11143,7 +11183,7 @@ globalThis.__rt.bstr_to_uppercase = (s) => {
 globalThis.__rt._bstr_is_ascii_range = (s, off, len) => {
   if (len === 0) return true;
   if (off === 0 && len === s.length) return globalThis.__rt._bstr_is_ascii(s);
-  if (len > 32 && _bstr_is_ascii_buf !== null) {
+  if (len >= 128 && _bstr_is_ascii_buf !== null) {
     return _bstr_is_ascii_buf(s.slice(off, off + len));
   }
   let i = off;
@@ -11259,14 +11299,20 @@ globalThis.__rt.bytes_is_ascii = (s) => {
 // always well-formed UTF-8 (Rust's invariant), so ASCII text comes back as is;
 // non-ASCII strings <= 48 bytes decode in pure JS (zero Uint8Array /
 // TextDecoder C++ call), 49..=1024 reuse a shared scratch Uint8Array, and larger
-// strings allocate a fresh Uint8Array.
+// strings allocate a fresh Uint8Array. Small/medium strings (1..=256 bytes) hit
+// a 256-slot direct-mapped cache without retaining large buffers.
 globalThis.__rt.bstr_out = (s) => {
-  if (s === _bout_k0) return _bout_v0;
   const n = s.length;
+  if (n === 0) return "";
+  let h = 0;
+  if (n <= 256) {
+    h = (n ^ (s.charCodeAt(0) * 31) ^ (s.charCodeAt(n >> 1) * 17) ^ (s.charCodeAt(n - 1) * 7)) & 255;
+    if (_bout_k[h] === s) return _bout_v[h];
+  }
   if (globalThis.__rt._bstr_is_ascii(s)) {
     if (n <= 256) {
-      _bout_k0 = s;
-      _bout_v0 = s;
+      _bout_k[h] = s;
+      _bout_v[h] = s;
     }
     return s;
   }
@@ -11310,8 +11356,8 @@ globalThis.__rt.bstr_out = (s) => {
     out = globalThis.__rt._decoder.decode(bytes);
   }
   if (n <= 256) {
-    _bout_k0 = s;
-    _bout_v0 = out;
+    _bout_k[h] = s;
+    _bout_v[h] = out;
   }
   return out;
 };
@@ -11320,8 +11366,8 @@ const _bstr_latin1_to_utf8 =
     ? (s) => Buffer.from(s, "latin1").toString("utf8")
     : null;
 let _bstr_out_buf;
-let _bout_k0 = "";
-let _bout_v0 = "";
+const _bout_k = new Array(256).fill("");
+const _bout_v = new Array(256).fill("");
 
 // bstr_char(point): the byte string of one Rust `char`, its UTF-8 bytes.
 globalThis.__rt.bstr_char = (c) => {
@@ -13055,6 +13101,7 @@ globalThis.__rt.bstr_pop_non_ascii = (s) => {
 };
 
 globalThis.__rt.hstr_is_well_formed = (s) => {
+  if (_hstr_has_iwf) return s.isWellFormed();
   const n = s.length;
   for (let i = 0; i < n; i++) {
     const u = s.charCodeAt(i);
@@ -13071,8 +13118,10 @@ globalThis.__rt.hstr_is_well_formed = (s) => {
   }
   return true;
 };
+const _hstr_has_iwf = typeof "".isWellFormed === "function";
 
 globalThis.__rt.hstr_to_well_formed = (s) => {
+  if (_hstr_has_twf_u) return s.toWellFormed();
   const n = s.length;
   let out = "";
   let last = 0;
@@ -13092,6 +13141,7 @@ globalThis.__rt.hstr_to_well_formed = (s) => {
   }
   return last === 0 ? s : out + s.slice(last);
 };
+const _hstr_has_twf_u = typeof "".toWellFormed === "function";
 
 globalThis.__rt.ustr_reverse = (s, start, end) => {
   if (end - start <= 1) return s;
@@ -14498,8 +14548,22 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
     p = p.$b;
   }
   let buf = p === null || typeof p !== "object" ? null : p.$b;
-  if (globalThis.__rt._bv !== null && buf !== null && buf !== undefined) {
-    buf = globalThis.__rt._bv.unwrap_buf(buf);
+  while (buf !== null && buf !== undefined && typeof buf === "object") {
+    if (globalThis.__rt._bv !== null) {
+      const u = globalThis.__rt._bv.unwrap_buf(buf);
+      if (u !== buf) {
+        buf = u;
+        continue;
+      }
+    }
+    if (globalThis.__rt._pod_view_of !== null) {
+      const pv = globalThis.__rt._pod_view_of.get(buf);
+      if (pv !== undefined) {
+        buf = pv.buf;
+        continue;
+      }
+    }
+    break;
   }
   if (buf === null || buf === undefined) {
     throw __rt.abort_error(new Error(
@@ -14536,7 +14600,7 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
     if (
       ((block.zeroed && block.fresh) ||
         (block.zfill && block.es === 1 && Array.isArray(active) && active.every((e) => e === 0))) &&
-      (active instanceof Uint8Array || Array.isArray(active))
+      (ArrayBuffer.isView(active) || Array.isArray(active))
     ) {
       // Fresh `alloc_zeroed` byte buffer (or default `Allocator::allocate_zeroed` `alloc` +
       // full-block `write_bytes(0)`): convert to `[header, 0, ..., 0]` without rejecting the
@@ -14546,7 +14610,7 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
       target = new Array(nextLen);
       for (let i = 1; i < nextLen; i++) target[i] = 0;
       if (active !== target) {
-        if (active instanceof Uint8Array) {
+        if (ArrayBuffer.isView(active)) {
           active[globalThis.__rt._retyped] = true;
           _has_retyped = true;
         } else {
@@ -14559,6 +14623,11 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
           globalThis.__rt._addr_on_transfer(active, target, tail_es);
         }
       }
+    } else if (ArrayBuffer.isView(active)) {
+      throw __rt.abort_error(new Error(
+        "mires: this heap block has already been typed as a numeric array, so it " +
+          "cannot be reshaped into a header plus an unsized tail",
+      ));
     } else {
       for (let i = 0; i < active.length; i++) {
         if (active[i] !== undefined) {
@@ -14625,12 +14694,27 @@ globalThis.__rt.tail_slice = (record, key, len) => {
   }
   const slot = globalThis.__rt._boxes.get(record);
   let sbuf = slot === undefined ? undefined : slot.$b;
-  if (globalThis.__rt._bv !== null && sbuf !== undefined) {
-    sbuf = globalThis.__rt._bv.unwrap_buf(sbuf);
+  while (sbuf !== null && sbuf !== undefined && typeof sbuf === "object") {
+    if (globalThis.__rt._bv !== null) {
+      const u = globalThis.__rt._bv.unwrap_buf(sbuf);
+      if (u !== sbuf) {
+        sbuf = u;
+        continue;
+      }
+    }
+    if (globalThis.__rt._pod_view_of !== null) {
+      const pv = globalThis.__rt._pod_view_of.get(sbuf);
+      if (pv !== undefined) {
+        sbuf = pv.buf;
+        continue;
+      }
+    }
+    break;
   }
-  const block = sbuf === undefined ? undefined : globalThis.__rt._heap_block(sbuf);
+  const block = sbuf === undefined || sbuf === null ? undefined : globalThis.__rt._heap_block(sbuf);
   if (block !== undefined && block.hdr !== undefined) {
-    return { $b: slot.$b, $o: slot.$o + block.hdr, $l: len };
+    const active = block.typed !== undefined ? block.typed : sbuf;
+    return { $b: active, $o: slot.$o + block.hdr, $l: len };
   }
   return { $b: record[key], $o: 0, $l: len };
 };
@@ -14640,12 +14724,27 @@ globalThis.__rt.tail_slice_raw = (p, key) => {
     return { $b: slot, $o: 0, $l: p.$m };
   }
   let sbuf = slot.$b;
-  if (globalThis.__rt._bv !== null && sbuf !== undefined) {
-    sbuf = globalThis.__rt._bv.unwrap_buf(sbuf);
+  while (sbuf !== null && sbuf !== undefined && typeof sbuf === "object") {
+    if (globalThis.__rt._bv !== null) {
+      const u = globalThis.__rt._bv.unwrap_buf(sbuf);
+      if (u !== sbuf) {
+        sbuf = u;
+        continue;
+      }
+    }
+    if (globalThis.__rt._pod_view_of !== null) {
+      const pv = globalThis.__rt._pod_view_of.get(sbuf);
+      if (pv !== undefined) {
+        sbuf = pv.buf;
+        continue;
+      }
+    }
+    break;
   }
-  const block = sbuf === undefined ? undefined : globalThis.__rt._heap_block(sbuf);
+  const block = sbuf === undefined || sbuf === null ? undefined : globalThis.__rt._heap_block(sbuf);
   if (block !== undefined && block.hdr !== undefined) {
-    return { $b: slot.$b, $o: slot.$o + block.hdr, $l: p.$m };
+    const active = block.typed !== undefined ? block.typed : sbuf;
+    return { $b: active, $o: slot.$o + block.hdr, $l: p.$m };
   }
   const rec = slot.$b[slot.$o];
   return { $b: rec !== null && typeof rec === "object" ? rec[key] : rec, $o: 0, $l: p.$m };
@@ -15259,8 +15358,22 @@ globalThis.__rt.rc_str_from_raw = (p) => {
       return { $p: (2147483648 + p.$o) >>> 0, $m: p.$l };
     }
     let buf = p.$b;
-    if (globalThis.__rt._bv !== null && buf !== null && buf !== undefined) {
-      buf = globalThis.__rt._bv.unwrap_buf(buf);
+    while (buf !== null && buf !== undefined && typeof buf === "object") {
+      if (globalThis.__rt._bv !== null) {
+        const u = globalThis.__rt._bv.unwrap_buf(buf);
+        if (u !== buf) {
+          buf = u;
+          continue;
+        }
+      }
+      if (globalThis.__rt._pod_view_of !== null) {
+        const pv = globalThis.__rt._pod_view_of.get(buf);
+        if (pv !== undefined) {
+          buf = pv.buf;
+          continue;
+        }
+      }
+      break;
     }
     if (buf !== null && typeof buf === "object") {
       if (globalThis.__rt._blocks !== null) {
@@ -15311,11 +15424,22 @@ globalThis.__rt.rc_str_to_raw = (p) => {
   ));
 };
 
+// Module-local WeakMap and frozen dead-cell singleton for GC-native Rc/Arc/Weak
+// raw-pointer recovery and dangling Weak::new() constants without mutating globalThis.
+let _rc_raw_map = null;
+globalThis.__rt.rc_raw_map = () => _rc_raw_map || (_rc_raw_map = new WeakMap());
+let _rc_dead_cell = null;
+globalThis.__rt.rc_dead_cell = () =>
+  _rc_dead_cell || (_rc_dead_cell = Object.freeze({ $rc: 0, $wc: 0, $v: void 0 }));
+
+
+const _map_empty_slice = Object.freeze({ $b: Object.freeze([]), $o: 0, $l: 0 });
 
 // mires::collections restricts keys through MapKey. Rust owns each Option<V>
 // entry so it can move out the old value on replacement or removal. Snapshot
 // the keys before iteration so later changes cannot mutate the returned slice.
 globalThis.__rt.map_keys = (m) => {
+  if (m.size === 0) return _map_empty_slice;
   const keys = Array.from(m.keys());
   return { $b: keys, $o: 0, $l: keys.length };
 };
@@ -15324,6 +15448,7 @@ globalThis.__rt.map_keys = (m) => {
 // entries in the same insertion order as `map_keys`, eliminating per-entry
 // `Map.has`/`Map.get` lookups during `HashMap::iter`.
 globalThis.__rt.map_values = (m) => {
+  if (m.size === 0) return _map_empty_slice;
   const vals = Array.from(m.values());
   return { $b: vals, $o: 0, $l: vals.length };
 };
@@ -16421,11 +16546,31 @@ globalThis.__rt.arr_repeat_fn = (n, f) => {
   return a;
 };
 globalThis.__rt._mk_arr = (n) => {
+  if (n <= 0) return [];
+  switch (n) {
+    case 1: return [undefined];
+    case 2: return [undefined, undefined];
+    case 3: return [undefined, undefined, undefined];
+    case 4: return [undefined, undefined, undefined, undefined];
+    case 5: return [undefined, undefined, undefined, undefined, undefined];
+    case 6: return [undefined, undefined, undefined, undefined, undefined, undefined];
+    case 7: return [undefined, undefined, undefined, undefined, undefined, undefined, undefined];
+    case 8: return [undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined];
+  }
   if (n > 4096) return new Array(n);
-  const a = [];
-  for (let i = 0; i < n; i++) a.push(undefined);
-  return a;
+  if (_mk_arr_tpl === null) {
+    const t = [];
+    for (let i = 0; i < 64; i++) t.push(undefined);
+    _mk_arr_tpl = t;
+  }
+  while (_mk_arr_tpl.length < n) {
+    const cap = _mk_arr_tpl.length * 2;
+    const lim = cap > 4096 ? 4096 : cap;
+    for (let i = _mk_arr_tpl.length; i < lim; i++) _mk_arr_tpl.push(undefined);
+  }
+  return _mk_arr_tpl.slice(0, n);
 };
+let _mk_arr_tpl = null;
 globalThis.__rt._grow_arr = (a, next) => {
   if (next - a.length > 4096) {
     a.length = next;
@@ -17242,6 +17387,446 @@ globalThis.__rt.t1_next_slot = (m, i) => {
   return i < n ? i : -1;
 };
 
+// Hybrid Managed B-Tree (`size <= 32` single flat leaf -> B=16 B-Tree, MIN=15, MAX=32).
+// Map shape: `{ r: { k, v: [...] | null, c: [...] | null }, size }`.
+// `cmp`: `null` = native `<`/`>`, `1` = `utf8_cmp_utf16`, or custom `fn(a, b)`.
+// Shared result tuple `_bt_r = [node, idx, oldOrRemovedVal, removedKey]`.
+globalThis.__rt._bt_r = [null, 0, undefined, undefined];
+
+globalThis.__rt._bt_cmp = (a, b, cmp) =>
+  cmp === null ? (a < b ? -1 : a > b ? 1 : 0) : cmp === 1 ? globalThis.__rt.utf8_cmp_utf16(a, b) : cmp(a, b);
+
+globalThis.__rt._bt_bs = (ks, k, cmp) => {
+  let lo = 0, hi = ks.length;
+  if (cmp === null) {
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1, mk = ks[mid];
+      if (mk < k) lo = mid + 1;
+      else if (mk > k) hi = mid;
+      else return mid;
+    }
+    return ~lo;
+  }
+  const fn = cmp === 1 ? globalThis.__rt.utf8_cmp_utf16 : cmp;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1, d = fn(ks[mid], k);
+    if (d < 0) lo = mid + 1;
+    else if (d > 0) hi = mid;
+    else return mid;
+  }
+  return ~lo;
+};
+
+globalThis.__rt._bt_left = (n, fn, fi) => {
+  while (n.c !== null) { fn.push(n); fi.push(0); n = n.c[0]; }
+  fn.push(n); fi.push(0);
+};
+
+globalThis.__rt._bt_right = (n, bn, bi) => {
+  while (n.c !== null) { bn.push(n); bi.push(n.k.length - 1); n = n.c[n.c.length - 1]; }
+  bn.push(n); bi.push(n.k.length - 1);
+};
+
+globalThis.__rt._bt_fix = (m, pn, pi) => {
+  while (pn.length > 0) {
+    const p = pn.pop(), idx = pi.pop(), ch = p.c[idx];
+    if (ch.k.length >= 15) return;
+    const hv = p.v !== null;
+    if (idx > 0 && p.c[idx - 1].k.length > 15) {
+      const l = p.c[idx - 1];
+      ch.k.unshift(p.k[idx - 1]); p.k[idx - 1] = l.k.pop();
+      if (hv) { ch.v.unshift(p.v[idx - 1]); p.v[idx - 1] = l.v.pop(); }
+      if (ch.c !== null) ch.c.unshift(l.c.pop());
+      return;
+    }
+    if (idx + 1 < p.c.length && p.c[idx + 1].k.length > 15) {
+      const r = p.c[idx + 1];
+      ch.k.push(p.k[idx]); p.k[idx] = r.k.shift();
+      if (hv) { ch.v.push(p.v[idx]); p.v[idx] = r.v.shift(); }
+      if (ch.c !== null) ch.c.push(r.c.shift());
+      return;
+    }
+    const li = idx > 0 ? idx - 1 : idx;
+    const l = p.c[li], r = p.c[li + 1];
+    l.k.push(p.k[li]);
+    for (let j = 0; j < r.k.length; j++) l.k.push(r.k[j]);
+    if (hv) { l.v.push(p.v[li]); for (let j = 0; j < r.v.length; j++) l.v.push(r.v[j]); }
+    if (l.c !== null) { for (let j = 0; j < r.c.length; j++) l.c.push(r.c[j]); }
+    p.k.splice(li, 1);
+    if (hv) p.v.splice(li, 1);
+    p.c.splice(li + 1, 1);
+    if (p === m.r && p.k.length === 0) { m.r = l; return; }
+  }
+};
+
+globalThis.__rt.bt_new = (isSet) => ({ r: { k: [], v: isSet ? null : [], c: null }, size: 0 });
+
+globalThis.__rt.bt_has = (m, k, cmp) => {
+  if (m.size === 0) return false;
+  let n = m.r;
+  while (true) {
+    const i = globalThis.__rt._bt_bs(n.k, k, cmp);
+    if (i >= 0) return true;
+    if (n.c === null) return false;
+    n = n.c[~i];
+  }
+};
+
+globalThis.__rt.bt_find = (m, k, cmp) => {
+  if (m.size === 0) return false;
+  let n = m.r;
+  while (true) {
+    const i = globalThis.__rt._bt_bs(n.k, k, cmp);
+    if (i >= 0) { const out = globalThis.__rt._bt_r; out[0] = n; out[1] = i; return true; }
+    if (n.c === null) return false;
+    n = n.c[~i];
+  }
+};
+
+globalThis.__rt.bt_get = (m, k, cmp) => {
+  if (m.size === 0) return undefined;
+  let n = m.r;
+  while (true) {
+    const i = globalThis.__rt._bt_bs(n.k, k, cmp);
+    if (i >= 0) return n.v !== null ? n.v[i] : undefined;
+    if (n.c === null) return undefined;
+    n = n.c[~i];
+  }
+};
+
+globalThis.__rt.bt_set = (m, k, v, cmp, ok) => {
+  const out = globalThis.__rt._bt_r, hasOk = ok !== undefined;
+  let n = m.r, pn = null, pi = null;
+  while (true) {
+    const len = n.k.length;
+    let ins;
+    if (n.c === null && (len === 0 || (cmp === null && n.k[len - 1] < k))) {
+      ins = len;
+    } else {
+      const pos = globalThis.__rt._bt_bs(n.k, k, cmp);
+      if (pos >= 0) {
+        if (hasOk) { const pair = n.v[pos]; out[2] = pair[0]; pair[0] = v; }
+        else if (n.v !== null) { out[2] = n.v[pos]; n.v[pos] = v; }
+        else out[2] = undefined;
+        out[0] = n; out[1] = pos;
+        return true;
+      }
+      ins = ~pos;
+    }
+    if (n.c === null) {
+      const sv = hasOk ? [v, ok] : v;
+      if (ins === len) { n.k.push(k); if (n.v !== null) n.v.push(sv); }
+      else { n.k.splice(ins, 0, k); if (n.v !== null) n.v.splice(ins, 0, sv); }
+      m.size++;
+      let tn = n, ti = ins;
+      while (n.k.length > 32) {
+        const rk = n.k.splice(17), pk = n.k.pop();
+        let rv = null, pv = undefined;
+        if (n.v !== null) { rv = n.v.splice(17); pv = n.v.pop(); }
+        const right = { k: rk, v: rv, c: n.c !== null ? n.c.splice(17) : null };
+        const tr = tn === n;
+        if (pn === null || pn.length === 0) {
+          const root = { k: [pk], v: n.v !== null ? [pv] : null, c: [n, right] };
+          m.r = root;
+          if (tr) { if (ti === 16) { tn = root; ti = 0; } else if (ti > 16) { tn = right; ti -= 17; } }
+          break;
+        }
+        const p = pn.pop(), idx = pi.pop();
+        p.k.splice(idx, 0, pk);
+        if (p.v !== null) p.v.splice(idx, 0, pv);
+        p.c.splice(idx + 1, 0, right);
+        if (tr) { if (ti === 16) { tn = p; ti = idx; } else if (ti > 16) { tn = right; ti -= 17; } }
+        n = p;
+      }
+      out[0] = tn; out[1] = ti;
+      return false;
+    }
+    if (pn === null) { pn = []; pi = []; }
+    pn.push(n); pi.push(ins);
+    n = n.c[ins];
+  }
+};
+
+globalThis.__rt.bt_del = (m, k, cmp) => {
+  if (m.size === 0) return false;
+  const out = globalThis.__rt._bt_r;
+  let n = m.r, pn = null, pi = null;
+  while (true) {
+    const pos = globalThis.__rt._bt_bs(n.k, k, cmp);
+    if (pos >= 0) {
+      out[3] = n.k[pos];
+      out[2] = n.v !== null ? n.v[pos] : undefined;
+      if (n.c === null) {
+        n.k.splice(pos, 1);
+        if (n.v !== null) n.v.splice(pos, 1);
+      } else {
+        if (pn === null) { pn = []; pi = []; }
+        pn.push(n); pi.push(pos);
+        let cur = n.c[pos];
+        while (cur.c !== null) {
+          const lc = cur.c.length - 1;
+          pn.push(cur); pi.push(lc); cur = cur.c[lc];
+        }
+        n.k[pos] = cur.k.pop();
+        if (n.v !== null) n.v[pos] = cur.v.pop();
+      }
+      m.size--;
+      if (pn !== null) globalThis.__rt._bt_fix(m, pn, pi);
+      return true;
+    }
+    if (n.c === null) return false;
+    const ins = ~pos;
+    if (pn === null) { pn = []; pi = []; }
+    pn.push(n); pi.push(ins);
+    n = n.c[ins];
+  }
+};
+
+globalThis.__rt.bt_first = (m) => {
+  if (m.size === 0) return false;
+  let n = m.r;
+  while (n.c !== null) n = n.c[0];
+  const out = globalThis.__rt._bt_r; out[0] = n; out[1] = 0;
+  return true;
+};
+
+globalThis.__rt.bt_last = (m) => {
+  if (m.size === 0) return false;
+  let n = m.r;
+  while (n.c !== null) n = n.c[n.c.length - 1];
+  const out = globalThis.__rt._bt_r; out[0] = n; out[1] = n.k.length - 1;
+  return true;
+};
+
+globalThis.__rt.bt_pop_first = (m) => {
+  if (m.size === 0) return false;
+  const out = globalThis.__rt._bt_r;
+  let n = m.r, pn = null, pi = null;
+  while (n.c !== null) {
+    if (pn === null) { pn = []; pi = []; }
+    pn.push(n); pi.push(0); n = n.c[0];
+  }
+  out[3] = n.k.shift();
+  out[2] = n.v !== null ? n.v.shift() : undefined;
+  m.size--;
+  if (pn !== null) globalThis.__rt._bt_fix(m, pn, pi);
+  return true;
+};
+
+globalThis.__rt.bt_pop_last = (m) => {
+  if (m.size === 0) return false;
+  const out = globalThis.__rt._bt_r;
+  let n = m.r, pn = null, pi = null;
+  while (n.c !== null) {
+    if (pn === null) { pn = []; pi = []; }
+    const lc = n.c.length - 1;
+    pn.push(n); pi.push(lc); n = n.c[lc];
+  }
+  out[3] = n.k.pop();
+  out[2] = n.v !== null ? n.v.pop() : undefined;
+  m.size--;
+  if (pn !== null) globalThis.__rt._bt_fix(m, pn, pi);
+  return true;
+};
+
+globalThis.__rt.bt_iter_empty = () => ({ fn: [], fi: [], bn: [], bi: [], rem: 0 });
+
+globalThis.__rt.bt_iter = (m) => {
+  if (m.size === 0) return { fn: [], fi: [], bn: [], bi: [], rem: 0 };
+  const r = m.r;
+  if (r.c === null) return { fn: [r], fi: [0], bn: [r], bi: [r.k.length - 1], rem: m.size };
+  const fn = [], fi = [], bn = [], bi = [];
+  globalThis.__rt._bt_left(r, fn, fi);
+  globalThis.__rt._bt_right(r, bn, bi);
+  return { fn: fn, fi: fi, bn: bn, bi: bi, rem: m.size };
+};
+
+globalThis.__rt.bt_range = (m, lo, loKind, hi, hiKind, cmp) => {
+  if (loKind !== 0 && hiKind !== 0) {
+    const d = globalThis.__rt._bt_cmp(lo, hi, cmp);
+    if (d > 0 || (d === 0 && loKind === 2 && hiKind === 2)) {
+      const msg = d > 0 ? "range start is greater than range end in BTreeMap" : "range start and end are equal and excluded in BTreeMap";
+      if (globalThis.__rt._unwind_panic !== null) globalThis.__rt.js_panic_error(msg);
+      globalThis.__rt.js_abort(msg);
+    }
+    if (d === 0 && (loKind === 2 || hiKind === 2)) return { fn: [], fi: [], bn: [], bi: [], rem: 0 };
+  }
+  if (m.size === 0) return { fn: [], fi: [], bn: [], bi: [], rem: 0 };
+  if (loKind === 0 && hiKind === 0) return globalThis.__rt.bt_iter(m);
+  const fn = [], fi = [], bn = [], bi = [];
+  if (loKind === 0) globalThis.__rt._bt_left(m.r, fn, fi);
+  else {
+    let n = m.r;
+    while (true) {
+      const r = globalThis.__rt._bt_bs(n.k, lo, cmp);
+      if (r >= 0) {
+        if (loKind === 1) { fn.push(n); fi.push(r); }
+        else {
+          if (r + 1 < n.k.length) { fn.push(n); fi.push(r + 1); }
+          if (n.c !== null) globalThis.__rt._bt_left(n.c[r + 1], fn, fi);
+        }
+        break;
+      }
+      const ins = ~r;
+      if (ins < n.k.length) { fn.push(n); fi.push(ins); }
+      if (n.c === null) break;
+      n = n.c[ins];
+    }
+  }
+  if (fn.length === 0) return { fn: [], fi: [], bn: [], bi: [], rem: 0 };
+  if (hiKind === 0) globalThis.__rt._bt_right(m.r, bn, bi);
+  else {
+    let n = m.r;
+    while (true) {
+      const r = globalThis.__rt._bt_bs(n.k, hi, cmp);
+      if (r >= 0) {
+        if (hiKind === 1) { bn.push(n); bi.push(r); }
+        else {
+          if (r > 0) { bn.push(n); bi.push(r - 1); }
+          if (n.c !== null) globalThis.__rt._bt_right(n.c[r], bn, bi);
+        }
+        break;
+      }
+      const ins = ~r;
+      if (ins > 0) { bn.push(n); bi.push(ins - 1); }
+      if (n.c === null) break;
+      n = n.c[ins];
+    }
+  }
+  if (bn.length === 0) return { fn: [], fi: [], bn: [], bi: [], rem: 0 };
+  if (globalThis.__rt._bt_cmp(fn[fn.length - 1].k[fi[fi.length - 1]], bn[bn.length - 1].k[bi[bi.length - 1]], cmp) > 0) {
+    return { fn: [], fi: [], bn: [], bi: [], rem: 0 };
+  }
+  return { fn: fn, fi: fi, bn: bn, bi: bi, rem: fn.length === 1 && bn.length === 1 && fn[0] === bn[0] ? bi[0] - fi[0] + 1 : -1 };
+};
+
+globalThis.__rt.bt_next = (it) => {
+  const fn = it.fn, top = fn.length - 1;
+  if (top < 0) return false;
+  const fi = it.fi, n = fn[top], i = fi[top], out = globalThis.__rt._bt_r;
+  out[0] = n; out[1] = i;
+  const bn = it.bn, btop = bn.length - 1;
+  if (n.c === null) {
+    const nxt = i + 1;
+    if (bn[btop] !== n) {
+      if (it.rem > 0) it.rem--;
+      if (nxt < n.k.length) fi[top] = nxt;
+      else { fn.pop(); fi.pop(); }
+      return true;
+    }
+    if (i < it.bi[btop]) {
+      if (it.rem > 0) it.rem--;
+      fi[top] = nxt;
+      return true;
+    }
+    fn.length = fi.length = bn.length = it.bi.length = 0;
+    if (it.rem > 0) it.rem = 0;
+    return true;
+  }
+  if (bn[btop] === n && it.bi[btop] === i) {
+    fn.length = fi.length = bn.length = it.bi.length = 0;
+    if (it.rem > 0) it.rem = 0;
+    return true;
+  }
+  if (it.rem > 0) it.rem--;
+  const ch = n.c[i + 1];
+  if (i + 1 < n.k.length) fi[top] = i + 1;
+  else { fn.pop(); fi.pop(); }
+  globalThis.__rt._bt_left(ch, fn, fi);
+  return true;
+};
+
+globalThis.__rt.bt_next_back = (it) => {
+  const bn = it.bn, top = bn.length - 1;
+  if (top < 0) return false;
+  const bi = it.bi, n = bn[top], i = bi[top], out = globalThis.__rt._bt_r;
+  out[0] = n; out[1] = i;
+  const fn = it.fn, ftop = fn.length - 1;
+  if (n.c === null) {
+    if (fn[ftop] !== n) {
+      if (it.rem > 0) it.rem--;
+      if (i > 0) bi[top] = i - 1;
+      else { bn.pop(); bi.pop(); }
+      return true;
+    }
+    if (i > it.fi[ftop]) {
+      if (it.rem > 0) it.rem--;
+      bi[top] = i - 1;
+      return true;
+    }
+    fn.length = it.fi.length = bn.length = bi.length = 0;
+    if (it.rem > 0) it.rem = 0;
+    return true;
+  }
+  if (fn[ftop] === n && it.fi[ftop] === i) {
+    fn.length = it.fi.length = bn.length = bi.length = 0;
+    if (it.rem > 0) it.rem = 0;
+    return true;
+  }
+  if (it.rem > 0) it.rem--;
+  const ch = n.c[i];
+  if (i > 0) bi[top] = i - 1;
+  else { bn.pop(); bi.pop(); }
+  globalThis.__rt._bt_right(ch, bn, bi);
+  return true;
+};
+
+globalThis.__rt.bt_iter_clone = (it) => ({
+  fn: it.fn.slice(), fi: it.fi.slice(), bn: it.bn.slice(), bi: it.bi.slice(), rem: it.rem,
+});
+
+globalThis.__rt.bt_iter_drop = (it, dk, dv) => {
+  if (!dk && !dv) { it.fn.length = it.fi.length = it.bn.length = it.bi.length = it.rem = 0; return; }
+  const out = globalThis.__rt._bt_r;
+  const drain = () => {
+    while (globalThis.__rt.bt_next(it)) {
+      const n = out[0], i = out[1], k = n.k[i], v = n.v !== null ? n.v[i] : undefined;
+      if (dk && dv) {
+        try { dk(k, v); } catch (e) {
+          try { dv(v, k); } catch (e2) { globalThis.__rt.js_abort("panic in a destructor during cleanup"); }
+          throw e;
+        }
+        dv(v, k);
+      } else if (dk) dk(k, v);
+      else dv(v, k);
+    }
+  };
+  try { drain(); } catch (e) {
+    try { drain(); } catch (e2) { globalThis.__rt.js_abort("panic in a destructor during cleanup"); }
+    throw e;
+  }
+};
+
+globalThis.__rt.bt_clone = (m, ck, cv) => {
+  const go = !ck && !cv
+    ? (n) => {
+        const c = n.c !== null ? new Array(n.c.length) : null;
+        if (c !== null) { for (let i = 0; i < c.length; i++) c[i] = go(n.c[i]); }
+        return { k: n.k.slice(), v: n.v === null ? null : n.v.slice(), c: c };
+      }
+    : (n) => {
+        const len = n.k.length, k = new Array(len), v = n.v === null ? null : new Array(len);
+        const c = n.c !== null ? new Array(len + 1) : null;
+        for (let i = 0; i < len; i++) {
+          if (c !== null) c[i] = go(n.c[i]);
+          k[i] = ck ? ck(n.k[i]) : n.k[i];
+          if (v !== null) v[i] = cv ? cv(n.v[i]) : n.v[i];
+        }
+        if (c !== null) c[len] = go(n.c[len]);
+        return { k: k, v: v, c: c };
+      };
+  return { r: go(m.r), size: m.size };
+};
+
+globalThis.__rt.bt_clear = (m, dk, dv) => {
+  const root = m.r, sz = m.size;
+  m.r = { k: [], v: root.v === null ? null : [], c: null };
+  m.size = 0;
+  if (sz === 0 || (!dk && !dv)) return;
+  globalThis.__rt.bt_iter_drop(globalThis.__rt.bt_iter({ r: root, size: sz }), dk, dv);
+};
+
+
 
 
 // Std-support helpers. Append below, do not reorder.
@@ -17299,37 +17884,47 @@ globalThis.__rt.js_catch_unwind = (fn, arg) => {
 
 // Wave 2: Unified closure bridge, HostBox direct GC handles, and class FinalizationRegistry.
 // Append below, do not reorder.
-globalThis.__rt._drop_fr = () => {
-  const key = Symbol.for("mires.drop-fr.v1");
-  let reg = globalThis[key];
-  if (reg === undefined) {
-    reg = typeof FinalizationRegistry === "function"
-      ? new FinalizationRegistry((held) => {
-          if (typeof held === "function") held();
-          else if (held && typeof held.f === "function") held.f(held.p);
-        })
-      : null;
-    globalThis[key] = reg;
-  }
-  return reg;
-};
+globalThis.__rt._drop_fr = (() => {
+  let cache;
+  return () => {
+    if (cache === undefined) {
+      const key = Symbol.for("mires.drop-fr.v1");
+      let reg = globalThis[key];
+      if (reg === undefined) {
+        reg = typeof FinalizationRegistry === "function"
+          ? new FinalizationRegistry((held) => {
+              if (typeof held === "function") held();
+              else if (held && typeof held.f === "function") held.f(held.p);
+            })
+          : null;
+        globalThis[key] = reg;
+      }
+      cache = reg;
+    }
+    return cache;
+  };
+})();
 globalThis.__rt.cb_once = (fn, drop) => {
   let done = false;
+  if (drop === undefined || drop === null) {
+    return (...a) => {
+      if (done) throw new Error("mires FnOnce callback was already invoked");
+      done = true;
+      return fn(...a);
+    };
+  }
+  const reg = globalThis.__rt._drop_fr();
   const f = (...a) => {
     if (done) throw new Error("mires FnOnce callback was already invoked");
     done = true;
-    const reg = globalThis.__rt._drop_fr();
-    if (reg !== null && drop !== undefined) reg.unregister(f);
+    if (reg !== null) reg.unregister(f);
     try {
       return fn(...a);
     } finally {
-      if (drop !== undefined) drop();
+      drop();
     }
   };
-  if (drop !== undefined) {
-    const reg = globalThis.__rt._drop_fr();
-    if (reg !== null) reg.register(f, drop, f);
-  }
+  if (reg !== null) reg.register(f, drop, f);
   return f;
 };
 globalThis.__rt.cb_mut = (fn) => {
@@ -17347,6 +17942,8 @@ globalThis.__rt.cb_mut = (fn) => {
 globalThis.__rt.cb_disposable = (fn, drop) => {
   let dead = false;
   let busy = false;
+  const hasDrop = drop !== undefined && drop !== null;
+  const reg = hasDrop ? globalThis.__rt._drop_fr() : null;
   const f = (...a) => {
     if (dead) throw new Error("mires callback was already disposed");
     if (busy) throw new Error("mires callback re-entrantly invoked");
@@ -17361,22 +17958,29 @@ globalThis.__rt.cb_disposable = (fn, drop) => {
     if (dead) return;
     if (busy) throw new Error("mires callback cannot be disposed while running");
     dead = true;
-    const reg = globalThis.__rt._drop_fr();
-    if (reg !== null && drop !== undefined) reg.unregister(f);
-    if (drop !== undefined) drop();
+    if (hasDrop) {
+      if (reg !== null) reg.unregister(f);
+      drop();
+    }
   };
-  if (drop !== undefined) {
-    const reg = globalThis.__rt._drop_fr();
-    if (reg !== null) reg.register(f, drop, f);
-  }
+  if (reg !== null) reg.register(f, drop, f);
   return f;
 };
 globalThis.__rt.cb_fn = (fn, drop) => {
-  if (drop !== undefined) {
+  if (drop !== undefined && drop !== null) {
     const reg = globalThis.__rt._drop_fr();
     if (reg !== null) reg.register(fn, drop, fn);
   }
   return fn;
+};
+globalThis.__rt.cb_replace = (fn, prev) => {
+  if (typeof prev === "function" && Object.prototype.hasOwnProperty.call(prev, "$f")) {
+    prev.$f = fn;
+    return prev;
+  }
+  const w = (...a) => w.$f(...a);
+  w.$f = fn;
+  return w;
 };
 globalThis.__rt.cb_scoped = (fn, scope) => {
   let dead = false;
@@ -17426,7 +18030,7 @@ globalThis.__rt.cb_scoped_once = (fn, scope) => {
 };
 globalThis.__rt.box_new = (val, drop) => {
   const cell = { $v: val, $b: 0, $d: drop };
-  if (drop !== undefined) {
+  if (drop !== undefined && drop !== null) {
     const reg = globalThis.__rt._drop_fr();
     if (reg !== null) reg.register(cell, { f: drop, p: val }, cell);
   }
@@ -17436,16 +18040,18 @@ globalThis.__rt.box_replace = (cell, val, drop) => {
   if (!cell || typeof cell.$b !== "number" || cell.$b !== 0) {
     return globalThis.__rt.box_new(val, drop);
   }
-  const reg = globalThis.__rt._drop_fr();
   const old_d = cell.$d;
   const old_v = cell.$v;
-  if (reg !== null && old_d !== undefined) reg.unregister(cell);
+  const hasOld = old_d !== undefined && old_d !== null;
+  const hasNew = drop !== undefined && drop !== null;
+  const reg = hasOld || hasNew ? globalThis.__rt._drop_fr() : null;
+  if (reg !== null && hasOld) reg.unregister(cell);
   cell.$v = val;
   cell.$d = drop;
-  if (drop !== undefined && reg !== null) {
+  if (hasNew && reg !== null) {
     reg.register(cell, { f: drop, p: val }, cell);
   }
-  if (old_d !== undefined) old_d(old_v);
+  if (hasOld) old_d(old_v);
   return cell;
 };
 globalThis.__rt.box_ref = (cell, fn) => {
@@ -17475,8 +18081,10 @@ globalThis.__rt.box_take = (cell) => {
   if (cell.$b === -2) return { ok: false, value: undefined };
   if (cell.$b !== 0) throw new Error("mires HostBox cannot be taken while borrowed");
   cell.$b = -2;
-  const reg = globalThis.__rt._drop_fr();
-  if (reg !== null && cell.$d !== undefined) reg.unregister(cell);
+  if (cell.$d !== undefined && cell.$d !== null) {
+    const reg = globalThis.__rt._drop_fr();
+    if (reg !== null) reg.unregister(cell);
+  }
   const v = cell.$v;
   cell.$v = undefined;
   cell.$d = undefined;
@@ -17487,13 +18095,16 @@ globalThis.__rt.box_drop = (cell) => {
   if (cell.$b === -2) return;
   if (cell.$b !== 0) throw new Error("mires HostBox cannot be dropped while borrowed");
   cell.$b = -2;
-  const reg = globalThis.__rt._drop_fr();
   const d = cell.$d;
   const v = cell.$v;
-  if (reg !== null && d !== undefined) reg.unregister(cell);
+  const hasD = d !== undefined && d !== null;
+  if (hasD) {
+    const reg = globalThis.__rt._drop_fr();
+    if (reg !== null) reg.unregister(cell);
+  }
   cell.$v = undefined;
   cell.$d = undefined;
-  if (d !== undefined) d(v);
+  if (hasD) d(v);
 };
 globalThis.__rt.box_alive = (cell) => !!cell && typeof cell.$b === "number" && cell.$b !== -2;
 

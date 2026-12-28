@@ -72,6 +72,7 @@ fn atomic_u8_fixture() -> (Interns, Func, Vec<Proj>) {
                 } else {
                     mires_object::jir::types::JsShape::Plain
                 },
+                is_freeze: false,
             },
         }
     };

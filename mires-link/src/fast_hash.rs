@@ -395,10 +395,6 @@ impl<K> LookupSet<K> {
         self.0.is_empty()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "standard LookupSet mutation API")
-    )]
     #[inline]
     pub(crate) fn clear(&mut self) {
         self.0.clear();

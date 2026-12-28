@@ -696,8 +696,22 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
     p = p.$b;
   }
   let buf = p === null || typeof p !== "object" ? null : p.$b;
-  if (globalThis.__rt._bv !== null && buf !== null && buf !== undefined) {
-    buf = globalThis.__rt._bv.unwrap_buf(buf);
+  while (buf !== null && buf !== undefined && typeof buf === "object") {
+    if (globalThis.__rt._bv !== null) {
+      const u = globalThis.__rt._bv.unwrap_buf(buf);
+      if (u !== buf) {
+        buf = u;
+        continue;
+      }
+    }
+    if (globalThis.__rt._pod_view_of !== null) {
+      const pv = globalThis.__rt._pod_view_of.get(buf);
+      if (pv !== undefined) {
+        buf = pv.buf;
+        continue;
+      }
+    }
+    break;
   }
   if (buf === null || buf === undefined) {
     throw __rt.abort_error(new Error(
@@ -734,7 +748,7 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
     if (
       ((block.zeroed && block.fresh) ||
         (block.zfill && block.es === 1 && Array.isArray(active) && active.every((e) => e === 0))) &&
-      (active instanceof Uint8Array || Array.isArray(active))
+      (ArrayBuffer.isView(active) || Array.isArray(active))
     ) {
       // Fresh `alloc_zeroed` byte buffer (or default `Allocator::allocate_zeroed` `alloc` +
       // full-block `write_bytes(0)`): convert to `[header, 0, ..., 0]` without rejecting the
@@ -744,7 +758,7 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
       target = new Array(nextLen);
       for (let i = 1; i < nextLen; i++) target[i] = 0;
       if (active !== target) {
-        if (active instanceof Uint8Array) {
+        if (ArrayBuffer.isView(active)) {
           active[globalThis.__rt._retyped] = true;
           _has_retyped = true;
         } else {
@@ -757,6 +771,11 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
           globalThis.__rt._addr_on_transfer(active, target, tail_es);
         }
       }
+    } else if (ArrayBuffer.isView(active)) {
+      throw __rt.abort_error(new Error(
+        "mires: this heap block has already been typed as a numeric array, so it " +
+          "cannot be reshaped into a header plus an unsized tail",
+      ));
     } else {
       for (let i = 0; i < active.length; i++) {
         if (active[i] !== undefined) {
@@ -823,12 +842,27 @@ globalThis.__rt.tail_slice = (record, key, len) => {
   }
   const slot = globalThis.__rt._boxes.get(record);
   let sbuf = slot === undefined ? undefined : slot.$b;
-  if (globalThis.__rt._bv !== null && sbuf !== undefined) {
-    sbuf = globalThis.__rt._bv.unwrap_buf(sbuf);
+  while (sbuf !== null && sbuf !== undefined && typeof sbuf === "object") {
+    if (globalThis.__rt._bv !== null) {
+      const u = globalThis.__rt._bv.unwrap_buf(sbuf);
+      if (u !== sbuf) {
+        sbuf = u;
+        continue;
+      }
+    }
+    if (globalThis.__rt._pod_view_of !== null) {
+      const pv = globalThis.__rt._pod_view_of.get(sbuf);
+      if (pv !== undefined) {
+        sbuf = pv.buf;
+        continue;
+      }
+    }
+    break;
   }
-  const block = sbuf === undefined ? undefined : globalThis.__rt._heap_block(sbuf);
+  const block = sbuf === undefined || sbuf === null ? undefined : globalThis.__rt._heap_block(sbuf);
   if (block !== undefined && block.hdr !== undefined) {
-    return { $b: slot.$b, $o: slot.$o + block.hdr, $l: len };
+    const active = block.typed !== undefined ? block.typed : sbuf;
+    return { $b: active, $o: slot.$o + block.hdr, $l: len };
   }
   return { $b: record[key], $o: 0, $l: len };
 };
@@ -838,12 +872,27 @@ globalThis.__rt.tail_slice_raw = (p, key) => {
     return { $b: slot, $o: 0, $l: p.$m };
   }
   let sbuf = slot.$b;
-  if (globalThis.__rt._bv !== null && sbuf !== undefined) {
-    sbuf = globalThis.__rt._bv.unwrap_buf(sbuf);
+  while (sbuf !== null && sbuf !== undefined && typeof sbuf === "object") {
+    if (globalThis.__rt._bv !== null) {
+      const u = globalThis.__rt._bv.unwrap_buf(sbuf);
+      if (u !== sbuf) {
+        sbuf = u;
+        continue;
+      }
+    }
+    if (globalThis.__rt._pod_view_of !== null) {
+      const pv = globalThis.__rt._pod_view_of.get(sbuf);
+      if (pv !== undefined) {
+        sbuf = pv.buf;
+        continue;
+      }
+    }
+    break;
   }
-  const block = sbuf === undefined ? undefined : globalThis.__rt._heap_block(sbuf);
+  const block = sbuf === undefined || sbuf === null ? undefined : globalThis.__rt._heap_block(sbuf);
   if (block !== undefined && block.hdr !== undefined) {
-    return { $b: slot.$b, $o: slot.$o + block.hdr, $l: p.$m };
+    const active = block.typed !== undefined ? block.typed : sbuf;
+    return { $b: active, $o: slot.$o + block.hdr, $l: p.$m };
   }
   const rec = slot.$b[slot.$o];
   return { $b: rec !== null && typeof rec === "object" ? rec[key] : rec, $o: 0, $l: p.$m };
@@ -1457,8 +1506,22 @@ globalThis.__rt.rc_str_from_raw = (p) => {
       return { $p: (2147483648 + p.$o) >>> 0, $m: p.$l };
     }
     let buf = p.$b;
-    if (globalThis.__rt._bv !== null && buf !== null && buf !== undefined) {
-      buf = globalThis.__rt._bv.unwrap_buf(buf);
+    while (buf !== null && buf !== undefined && typeof buf === "object") {
+      if (globalThis.__rt._bv !== null) {
+        const u = globalThis.__rt._bv.unwrap_buf(buf);
+        if (u !== buf) {
+          buf = u;
+          continue;
+        }
+      }
+      if (globalThis.__rt._pod_view_of !== null) {
+        const pv = globalThis.__rt._pod_view_of.get(buf);
+        if (pv !== undefined) {
+          buf = pv.buf;
+          continue;
+        }
+      }
+      break;
     }
     if (buf !== null && typeof buf === "object") {
       if (globalThis.__rt._blocks !== null) {
@@ -1508,5 +1571,13 @@ globalThis.__rt.rc_str_to_raw = (p) => {
     "mires: cannot cast `RcInner<str>` / `ArcInner<str>` pointer to `*const str`",
   ));
 };
+
+// Module-local WeakMap and frozen dead-cell singleton for GC-native Rc/Arc/Weak
+// raw-pointer recovery and dangling Weak::new() constants without mutating globalThis.
+let _rc_raw_map = null;
+globalThis.__rt.rc_raw_map = () => _rc_raw_map || (_rc_raw_map = new WeakMap());
+let _rc_dead_cell = null;
+globalThis.__rt.rc_dead_cell = () =>
+  _rc_dead_cell || (_rc_dead_cell = Object.freeze({ $rc: 0, $wc: 0, $v: void 0 }));
 
 

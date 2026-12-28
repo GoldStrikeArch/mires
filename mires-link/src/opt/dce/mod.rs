@@ -18,7 +18,9 @@ use crate::jir::repr::{
     Carrier, CellId, Dominators, Func, FuncMut, OpKind, Proj, RBlockId, RCallee, RTerm, Root,
     ValueId,
 };
-use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, GlobalReference, TypeId, UnaryOp};
+use crate::jir::semantic::{
+    BinaryOp, CastKind, ConstTree, DropGlue, GlobalReference, TypeId, UnaryOp,
+};
 use crate::jir::types::{AdtKind, EnumTagLayout, TypeDescriptor, TypeKind};
 use crate::jir::TypeTable;
 
@@ -738,7 +740,7 @@ fn prune_constant_cfg_tracked(func: &mut FuncMut<'_>, table: &TypeTable) -> bool
             .has(OpPresence::NON_ENTRY_PARAMS)
         {
             round |= cache.record_ops(
-                cleanup::remove_trivial_params(func, table, true, &mut scratch),
+                cleanup::remove_trivial_params(func, table, true, &mut cfg, &mut scratch),
                 OpPresence::SCALAR_CONST
                     | OpPresence::CONST_COMPOUND
                     | OpPresence::ENUM_CTOR
@@ -1085,7 +1087,7 @@ fn run_pre_comparison_folds(
     }
     let p = cache.presence(func, table);
     if p.has(OpPresence::DISCR) {
-        let step = const_fold::fold_constant_discriminants(func, table, cache);
+        let step = const_fold::fold_constant_discriminants(func, table, interns, cfg, cache);
         round |= cache.record_ops(step, OpPresence::SCALAR_CONST);
         if p.has(OpPresence::SWITCH) && func.blocks.len() > 1 {
             let dom_step = const_fold::fold_dominating_discriminants(func, table, interns, cfg);
@@ -1238,6 +1240,7 @@ fn run_dce_round_folds(
             let step = copy_elide::elide_redundant_copies_with(
                 func,
                 table,
+                interns,
                 ctx.cfg,
                 ctx.scratch,
                 ctx.fresh_cache,
@@ -1290,6 +1293,20 @@ fn run_dce_round_folds(
             round |= ctx.cache.record_ops(ctx.cfg.record(collapsed), 0);
         }
         let p = ctx.cache.presence(func, table);
+        if p.has(OpPresence::SWITCH)
+            && p.has(OpPresence::NON_ENTRY_PARAMS)
+            && p.has(OpPresence::SCALAR_CONST | OpPresence::ENUM_CTOR)
+        {
+            let folded = const_fold::fold_two_arm_const_params(func, table, ctx.cfg, ctx.cache);
+            if matches!(folded, CfgMutation::CfgChanged) {
+                cfg_mutated = true;
+            }
+            round |= ctx.cache.record_ops(
+                ctx.cfg.record(folded),
+                OpPresence::SCALAR_CONST | OpPresence::COPY | OpPresence::SWITCH,
+            );
+        }
+        let p = ctx.cache.presence(func, table);
         if p.has(OpPresence::SWITCH) {
             let collapsed =
                 switch_collapse::collapse_identical_switches(func, table, interns, ctx.cfg);
@@ -1305,6 +1322,38 @@ fn run_dce_round_folds(
             && p.has(OpPresence::ENUM_CTOR)
         {
             let step = jump_thread::thread_variant_switches(
+                func,
+                table,
+                ctx.witnesses,
+                ctx.cfg,
+                ctx.cache,
+            );
+            if step {
+                cfg_mutated = true;
+            }
+            round |= ctx.cache.record_ops(step, OpPresence::NON_ENTRY_PARAMS);
+        }
+        let p = ctx.cache.presence(func, table);
+        if p.has(OpPresence::SWITCH) && p.has(OpPresence::DISCR) && func.blocks.len() > 2 {
+            let step = jump_thread::thread_dominating_discr_switches(
+                func,
+                table,
+                interns,
+                ctx.witnesses,
+                ctx.cfg,
+                ctx.cache,
+            );
+            if step {
+                cfg_mutated = true;
+            }
+            round |= ctx.cache.record_ops(step, OpPresence::NON_ENTRY_PARAMS);
+        }
+        let p = ctx.cache.presence(func, table);
+        if p.has(OpPresence::SWITCH)
+            && p.has(OpPresence::NON_ENTRY_PARAMS)
+            && p.has(OpPresence::SCALAR_CONST)
+        {
+            let step = jump_thread::thread_constant_param_switches(
                 func,
                 table,
                 ctx.witnesses,
@@ -1451,6 +1500,7 @@ pub(crate) fn run_scoped_with_workspace_and_interns_tracked(
                         func,
                         table,
                         ctx.policy.fold_constant_params,
+                        ctx.cfg,
                         ctx.scratch,
                     ),
                     OpPresence::SCALAR_CONST
@@ -1497,7 +1547,8 @@ pub(super) fn signed_value(bits: u128, width: u32) -> i128 {
 }
 
 /// Populates `pinned` with values that are non-baseline or used outside
-/// `Discriminant`/`Field`/`Copy`/edge arguments.
+/// `Discriminant`/`Field`/`Copy`/`Move`/no-op `Drop`/edge arguments (propagating pinnedness
+/// backward across `Move` chains so mutating a moved alias pins its source too).
 fn fill_pinned_values(func: &Func, pinned: &mut IndexVec<ValueId, bool>) {
     reset_index_vec(pinned, func.values.len(), false);
     for (id, def) in func.values.iter_enumerated() {
@@ -1505,17 +1556,50 @@ fn fill_pinned_values(func: &Func, pinned: &mut IndexVec<ValueId, bool>) {
             pinned[id] = true;
         }
     }
+    let mut move_edges: Vec<(ValueId, ValueId)> = Vec::new();
     for block in &func.blocks {
         for op in block.all_ops() {
+            if let (Some(res), OpKind::Move(src)) = (op.result, &op.kind) {
+                move_edges.push((res, *src));
+                continue;
+            }
             if matches!(
                 op.kind,
-                OpKind::Discriminant(_) | OpKind::Field { .. } | OpKind::Copy(_)
+                OpKind::Discriminant(_)
+                    | OpKind::Field { .. }
+                    | OpKind::Copy(_)
+                    | OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
             ) {
                 continue;
             }
             op.kind.for_each_use(|v| {
                 pinned[v] = true;
             });
+        }
+    }
+    propagate_pinned_through_moves(&move_edges, pinned);
+}
+
+fn propagate_pinned_through_moves(
+    move_edges: &[(ValueId, ValueId)],
+    pinned: &mut IndexVec<ValueId, bool>,
+) {
+    if move_edges.is_empty() {
+        return;
+    }
+    loop {
+        let mut changed = false;
+        for &(res, src) in move_edges {
+            if pinned[res] && !pinned[src] {
+                pinned[src] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
         }
     }
 }
@@ -1550,11 +1634,20 @@ fn compute_pinned_and_built(
         }
     }
     let mut cands: Vec<CtorCandidate> = Vec::new();
+    let mut move_edges: Vec<(ValueId, ValueId)> = Vec::new();
     for block in &func.blocks {
         for op in block.all_ops() {
-            if !matches!(
+            if let (Some(res), OpKind::Move(src)) = (op.result, &op.kind) {
+                move_edges.push((res, *src));
+            } else if !matches!(
                 op.kind,
-                OpKind::Discriminant(_) | OpKind::Field { .. } | OpKind::Copy(_)
+                OpKind::Discriminant(_)
+                    | OpKind::Field { .. }
+                    | OpKind::Copy(_)
+                    | OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
             ) {
                 op.kind.for_each_use(|v| {
                     pinned[v] = true;
@@ -1599,6 +1692,7 @@ fn compute_pinned_and_built(
             }
         }
     }
+    propagate_pinned_through_moves(&move_edges, pinned);
     built.entries.clear();
     if cands.is_empty() {
         built.by_val.clear();

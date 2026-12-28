@@ -45,20 +45,33 @@ use super::cfg::{Cfg, DefUse};
 use super::tx::{Evidence, WitnessProof};
 use super::witness::{self, VtablePicGuard, WitnessedPass};
 
-/// Maximum number of distinct live vtables emitted as guarded PIC arms at one call/drop site.
+/// Maximum number of distinct live vtables emitted as guarded PIC arms at a general call/drop site.
 pub(crate) const MAX_PIC_TARGETS: usize = 4;
 
 /// Maximum live vtables collected per trait principal before per-site signature filtering
-/// (e.g. `FnMut` shared across unrelated closure signatures).
-pub(crate) const MAX_CHA_COLLECT_VTABLES: usize = 32;
+/// (e.g. `FnMut`/`Fn`/`FnOnce` shared across many unrelated closure signatures).
+pub(crate) const MAX_CHA_COLLECT_VTABLES: usize = 64;
 
 /// Budget caps preventing SSA PIC block splitting from inflating huge callers across rounds.
 const MAX_PIC_CALLER_BLOCKS: usize = 400;
 const MAX_PIC_CALLER_OPS: usize = 3_000;
 const MAX_PIC_CHECKS_PER_CALLER: usize = 8;
 const MAX_NON_LOOP_PIC_CHECKS_PER_CALLER: usize = 4;
+/// Cumulative check ceiling for non-loop closed-world exhaustive compact PICs
+/// (`checks_needed < MAX_PIC_TARGETS`, completely eliminating virtual dispatch and enabling
+/// default-method constant inlining across up to three compact sites in one dispatcher).
+const MAX_EXHAUSTIVE_NON_LOOP_PIC_CHECKS_PER_CALLER: usize = 9;
 const MAX_MULTI_ARM_OPEN_PIC_CALLER_BLOCKS: usize = 64;
 const MAX_MULTI_ARM_OPEN_PIC_CALLER_OPS: usize = 250;
+
+/// Expanded SSA PIC caps for compact looping or self-recursive higher-order functions dispatching
+/// on a loop-invariant / parameter trait object (e.g. recursive `&mut dyn FnMut` traversals with
+/// 5..=12 call sites, which exceed V8's 4-target polymorphic IC cap and become megamorphic).
+const MAX_HOT_EXHAUSTIVE_PIC_TARGETS: usize = 12;
+const MAX_HOT_EXHAUSTIVE_PIC_CHECKS_PER_CALLER: usize = 12;
+const MAX_HOT_OPEN_PIC_TARGETS: usize = 8;
+const MAX_HOT_PIC_CALLER_BLOCKS: usize = 64;
+const MAX_HOT_PIC_CALLER_OPS: usize = 250;
 
 /// Policy knobs for [`run_with_config`] and [`run_with_world_and_config`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -229,6 +242,7 @@ enum DevirtRewrite<N> {
         block: RBlockId,
         op: usize,
         fat: ValueId,
+        vtable_eq_fat: ValueId,
         dyn_ty: TypeId,
         bool_ty: TypeId,
         arms: PicArms<PicVirtualArm<N>>,
@@ -293,6 +307,7 @@ impl<N> DevirtRewrite<N> {
                 block,
                 op,
                 fat,
+                vtable_eq_fat,
                 dyn_ty,
                 bool_ty,
                 arms,
@@ -301,6 +316,7 @@ impl<N> DevirtRewrite<N> {
                 block,
                 op,
                 fat,
+                vtable_eq_fat,
                 dyn_ty,
                 bool_ty,
                 arms: arms.map(|arm| PicVirtualArm {
@@ -1489,14 +1505,47 @@ const fn is_non_forging_cha_standard_op(op: StandardOperation) -> bool {
         | S::PartialOrdLt
         | S::ZipNew
         | S::ManagedDealloc
-        | S::NoAllocShimMarker => true,
+        | S::NoAllocShimMarker
+        | S::NativeRcNew
+        | S::NativeRcClone
+        | S::NativeRcDeref
+        | S::NativeRcStrongCount
+        | S::NativeRcWeakCount
+        | S::NativeRcDowngrade
+        | S::NativeRcGetMutUnchecked
+        | S::NativeRcIsUnique
+        | S::NativeRcDetachWeak
+        | S::NativeRcTryTake
+        | S::NativeRcFromVec
+        | S::NativeRcFromSliceCopy
+        | S::NativeRcFromStr
+        | S::NativeRcFromString
+        | S::NativeRcAsPtr
+        | S::NativeRcIntoRaw
+        | S::NativeRcIncStrong
+        | S::NativeRcNewCyclicAlloc
+        | S::NativeRcNewCyclicInit
+        | S::NativeRcDowncastUnchecked
+        | S::NativeWeakNew
+        | S::NativeWeakClone
+        | S::NativeWeakUpgrade
+        | S::NativeWeakStrongCount
+        | S::NativeWeakWeakCount
+        | S::NativeWeakPtrEq
+        | S::NativeWeakAsPtr
+        | S::NativeWeakIntoRaw => true,
         // Fail closed: raw byte reinterpretation, raw-parts vector synthesis, arbitrary drop glue,
-        // or global panic hook (`Box<dyn Fn(...)>`).
+        // raw-pointer reconstruction, or global panic hook (`Box<dyn Fn(...)>`).
         S::SliceAlignTo
         | S::NativeVecFromRawParts
         | S::DropInPlace
         | S::PanicHasCustomHook
-        | S::PanicHookInstall => false,
+        | S::PanicHookInstall
+        | S::NativeRcDrop
+        | S::NativeRcFromRaw
+        | S::NativeRcDecStrong
+        | S::NativeWeakDrop
+        | S::NativeWeakFromRaw => false,
     }
 }
 
@@ -3119,12 +3168,22 @@ fn apply_rewrites(rewritten: &mut Func, rewrites: &NonEmpty<ResolvedRewrite>) ->
                 block: block_id,
                 op: op_idx,
                 fat,
+                vtable_eq_fat,
                 dyn_ty,
                 bool_ty,
                 arms,
                 ..
             } => {
-                if apply_pic_virtual(rewritten, *block_id, *op_idx, *fat, *dyn_ty, *bool_ty, arms) {
+                if apply_pic_virtual(
+                    rewritten,
+                    *block_id,
+                    *op_idx,
+                    *fat,
+                    *vtable_eq_fat,
+                    *dyn_ty,
+                    *bool_ty,
+                    arms,
+                ) {
                     applied_count += 1;
                 }
             }
@@ -3148,11 +3207,16 @@ fn apply_rewrites(rewritten: &mut Func, rewrites: &NonEmpty<ResolvedRewrite>) ->
     (applied_count > 0).then_some(applied_count)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "applies a resolved PicVirtual rewrite with distinct data and VtableEq fat operands"
+)]
 fn apply_pic_virtual(
     func: &mut Func,
     block_id: RBlockId,
     op_idx: usize,
     fat: ValueId,
+    vtable_eq_fat: ValueId,
     dyn_ty: TypeId,
     bool_ty: TypeId,
     arms: &PicArms<PicVirtualArm<StrId>>,
@@ -3334,7 +3398,15 @@ fn apply_pic_virtual(
         }
     };
 
-    emit_vtable_eq_chain(func, block_id, fat, bool_ty, origin, &checks, final_default);
+    emit_vtable_eq_chain(
+        func,
+        block_id,
+        vtable_eq_fat,
+        bool_ty,
+        origin,
+        &checks,
+        final_default,
+    );
     true
 }
 
@@ -3586,6 +3658,7 @@ struct PlanCx<'a, S> {
     bool_ty: Option<TypeId>,
     total_ops: usize,
     existing_vtable_eqs: usize,
+    is_self_recursive: bool,
     pic_budget_ok: bool,
     pic_checks_used: usize,
     def_use: DefUse,
@@ -3619,18 +3692,28 @@ impl<'a, S> PlanCx<'a, S> {
         }
         let mut total_ops = 0usize;
         let mut existing_vtable_eqs = 0usize;
+        let mut is_self_recursive = false;
         for block in &func.blocks {
             total_ops += block.plain_ops.len() + 1;
-            for op in &block.plain_ops {
-                if matches!(op.kind, OpKind::VtableEq { .. }) {
-                    existing_vtable_eqs += 1;
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::VtableEq { .. } => existing_vtable_eqs += 1,
+                    OpKind::Call {
+                        callee: RCallee::Direct { item, .. },
+                        semantic,
+                        ..
+                    } if !semantic.is_host() && *item == func.item => {
+                        is_self_recursive = true;
+                    }
+                    _ => {}
                 }
             }
         }
         let pic_budget_ok = config.ssa_pic
             && func.blocks.len() <= MAX_PIC_CALLER_BLOCKS
             && total_ops <= MAX_PIC_CALLER_OPS
-            && existing_vtable_eqs < MAX_PIC_CHECKS_PER_CALLER;
+            && existing_vtable_eqs
+                < MAX_PIC_CHECKS_PER_CALLER.max(MAX_EXHAUSTIVE_NON_LOOP_PIC_CHECKS_PER_CALLER);
         let bool_ty = pic_budget_ok
             .then(|| find_bool_ty(&caller_interns.types))
             .flatten();
@@ -3645,6 +3728,7 @@ impl<'a, S> PlanCx<'a, S> {
             bool_ty,
             total_ops,
             existing_vtable_eqs,
+            is_self_recursive,
             pic_budget_ok,
             pic_checks_used: existing_vtable_eqs,
             def_use,
@@ -3677,7 +3761,9 @@ impl<'a, S> PlanCx<'a, S> {
         if self.existing_vtable_eqs == 0 {
             return excluded;
         }
-        let target_fat = peel_fat_value(self.func, &self.def_use, &self.forwarded, fat);
+        let caller_types = &self.caller_interns.types;
+        let target_fat =
+            peel_fat_value(self.func, &self.def_use, &self.forwarded, caller_types, fat);
         let func = self.func;
         let def_use = &self.def_use;
         let forwarded = &self.forwarded;
@@ -3693,7 +3779,8 @@ impl<'a, S> PlanCx<'a, S> {
                 if let Some((eq_fat, vt_str)) =
                     switch_false_vtable_eq(func, def_use, forwarded, caller_interns, pred, cur)
                 {
-                    if peel_fat_value(func, def_use, forwarded, eq_fat) == target_fat {
+                    if peel_fat_value(func, def_use, forwarded, caller_types, eq_fat) == target_fat
+                    {
                         if let Some(vt_name) = caller_interns.str(vt_str) {
                             excluded.insert(vt_name);
                         }
@@ -3708,36 +3795,132 @@ impl<'a, S> PlanCx<'a, S> {
         excluded
     }
 
+    /// Peels read-only copies, subtype casts, and whole-trait-object reborrows (`&*f` / `&mut *f`)
+    /// without peeling `OpKind::Move`, returning an equivalent dominating `Baseline` fat-pointer
+    /// reference suitable for `OpKind::VtableEq` (allowing LICM to hoist vtable identity checks
+    /// out of loops that reborrow a parameter `&mut dyn FnMut`).
+    fn peel_vtable_eq_fat(&self, mut v: ValueId) -> ValueId {
+        for _ in 0..64 {
+            if let Some(def) = self.def_use.def_kind(self.func, v) {
+                let next = match def {
+                    OpKind::Copy(inner)
+                    | OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: inner,
+                        ..
+                    } => Some(*inner),
+                    OpKind::BorrowView {
+                        root: Root::Value(inner),
+                        path,
+                        ..
+                    } if path.as_slice() == [Proj::Deref] => Some(*inner),
+                    _ => None,
+                };
+                if let Some(inner) = next {
+                    let inner_def = self.func.values[inner];
+                    if inner_def.carrier == Carrier::Baseline && self.is_dyn_ref(inner_def.ty) {
+                        v = inner;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if let Some(&arg) = self.forwarded.get(&v) {
+                let arg_def = self.func.values[arg];
+                if arg_def.carrier == Carrier::Baseline && self.is_dyn_ref(arg_def.ty) {
+                    v = arg;
+                    continue;
+                }
+            }
+            break;
+        }
+        v
+    }
+
+    /// Returns `true` iff `fat` traces (through copies, moves, subtype casts, and whole-trait-
+    /// object reborrows) to a function parameter or, when `in_loop`, to a value defined in a
+    /// non-looping block outside the loop.
+    fn fat_is_invariant_at(&mut self, fat: ValueId, in_loop: bool) -> bool {
+        let peeled = peel_fat_value(
+            self.func,
+            &self.def_use,
+            &self.forwarded,
+            &self.caller_interns.types,
+            fat,
+        );
+        if self.func.params().contains(&peeled) {
+            return true;
+        }
+        if !in_loop {
+            return false;
+        }
+        match self.def_use.def(peeled) {
+            super::cfg::ValueDef::Op { block, .. } | super::cfg::ValueDef::Param { block, .. } => {
+                !self.is_looping_block(block)
+            }
+            super::cfg::ValueDef::Undefined => false,
+        }
+    }
+
     fn can_emit_ssa_pic(
         &mut self,
         block: RBlockId,
+        fat: ValueId,
         checks_needed: usize,
         matched_vtables: usize,
         exhaustive: bool,
     ) -> bool {
-        if !self.pic_budget_ok || checks_needed == 0 || matched_vtables > MAX_PIC_TARGETS {
+        if !self.pic_budget_ok || checks_needed == 0 {
             return false;
         }
         let in_loop = self.is_looping_block(block);
-        let limit = if in_loop {
-            MAX_PIC_CHECKS_PER_CALLER
-        } else {
-            MAX_NON_LOOP_PIC_CHECKS_PER_CALLER
-        };
-        if self.pic_checks_used.saturating_add(checks_needed) > limit {
-            return false;
+        // Closed-world exhaustive sites whose grouped target arms absorb the largest group
+        // (e.g. a shared default trait method) into the unconditional `default` arm only emit
+        // `checks_needed` `VtableEq` branches; when `checks_needed < MAX_PIC_TARGETS` (at most 3
+        // checks and 4 arms), the emitted PIC is no larger than a standard 4-vtable exhaustive PIC.
+        let compact_exhaustive = exhaustive && checks_needed < MAX_PIC_TARGETS;
+        if matched_vtables <= MAX_PIC_TARGETS || compact_exhaustive {
+            let limit = if in_loop {
+                MAX_PIC_CHECKS_PER_CALLER
+            } else if compact_exhaustive {
+                MAX_EXHAUSTIVE_NON_LOOP_PIC_CHECKS_PER_CALLER
+            } else {
+                MAX_NON_LOOP_PIC_CHECKS_PER_CALLER
+            };
+            if self.pic_checks_used.saturating_add(checks_needed) > limit {
+                return false;
+            }
+            // In large non-loop callers, skip multi-arm open-world SSA PIC splits and leave them to
+            // Phase-C's compact ternary PIC (`emit_virtual_call`) rather than duplicating SSA blocks.
+            if !exhaustive
+                && matched_vtables > 1
+                && !in_loop
+                && (self.func.blocks.len() > MAX_MULTI_ARM_OPEN_PIC_CALLER_BLOCKS
+                    || self.total_ops > MAX_MULTI_ARM_OPEN_PIC_CALLER_OPS)
+            {
+                return false;
+            }
+            return true;
         }
-        // In large non-loop callers, skip multi-arm open-world SSA PIC splits and leave them to
-        // Phase-C's compact ternary PIC (`emit_virtual_call`) rather than duplicating SSA blocks.
-        if !exhaustive
-            && matched_vtables > 1
-            && !in_loop
-            && (self.func.blocks.len() > MAX_MULTI_ARM_OPEN_PIC_CALLER_BLOCKS
-                || self.total_ops > MAX_MULTI_ARM_OPEN_PIC_CALLER_OPS)
+
+        // Expanded PIC tier for compact looping or self-recursive higher-order functions
+        // dispatching on an invariant / parameter trait object (eliminating megamorphic
+        // `f.$m[slot](...)` calls when 5..=12 callers pass distinct closures).
+        if !(in_loop || self.is_self_recursive)
+            || self.func.blocks.len() > MAX_HOT_PIC_CALLER_BLOCKS
+            || self.total_ops > MAX_HOT_PIC_CALLER_OPS
+            || !self.fat_is_invariant_at(fat, in_loop)
         {
             return false;
         }
-        true
+        if exhaustive {
+            matched_vtables <= MAX_HOT_EXHAUSTIVE_PIC_TARGETS
+                && self.pic_checks_used.saturating_add(checks_needed)
+                    <= MAX_HOT_EXHAUSTIVE_PIC_CHECKS_PER_CALLER
+        } else {
+            matched_vtables <= MAX_HOT_OPEN_PIC_TARGETS
+                && self.pic_checks_used.saturating_add(checks_needed) <= MAX_PIC_CHECKS_PER_CALLER
+        }
     }
 
     fn resolve(&self, mut v: ValueId) -> Option<&'a OpKind> {
@@ -4479,7 +4662,7 @@ impl<'a, S> PlanCx<'a, S> {
             grouped.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0[0].cmp(b.0[0])));
             let grouped = AtLeastTwo::from_vec(grouped)?;
             let checks_needed: usize = grouped.split_last().0.map(|(vts, _, _, _)| vts.len()).sum();
-            if !self.can_emit_ssa_pic(block, checks_needed, matched_vtables, true) {
+            if !self.can_emit_ssa_pic(block, fat, checks_needed, matched_vtables, true) {
                 return None;
             }
             let arms = grouped.map(|(vts, item, target_str, cast_to)| PicVirtualArm {
@@ -4495,7 +4678,7 @@ impl<'a, S> PlanCx<'a, S> {
         } else {
             let grouped = NonEmpty::from_vec(grouped)?;
             let checks_needed = matched_vtables;
-            if !self.can_emit_ssa_pic(block, checks_needed, matched_vtables, false) {
+            if !self.can_emit_ssa_pic(block, fat, checks_needed, matched_vtables, false) {
                 return None;
             }
             let map_arm =
@@ -4517,11 +4700,13 @@ impl<'a, S> PlanCx<'a, S> {
             (checks_needed, PicArms::Open(arms))
         };
         let bool_ty = self.bool_ty?;
+        let vtable_eq_fat = self.peel_vtable_eq_fat(fat);
         self.pic_checks_used += checks_needed;
         Some(DevirtRewrite::PicVirtual {
             block,
             op,
             fat,
+            vtable_eq_fat,
             dyn_ty,
             bool_ty,
             arms,
@@ -4700,7 +4885,7 @@ impl<'a, S> PlanCx<'a, S> {
             });
             let grouped = AtLeastTwo::from_vec(grouped)?;
             let checks_needed: usize = grouped.split_last().0.map(|(vts, _)| vts.len()).sum();
-            if !self.can_emit_ssa_pic(block, checks_needed, matched_vtables, true) {
+            if !self.can_emit_ssa_pic(block, fat, checks_needed, matched_vtables, true) {
                 return None;
             }
             let arms = grouped.map(|(vts, target)| PicDropArm {
@@ -4714,7 +4899,7 @@ impl<'a, S> PlanCx<'a, S> {
         } else {
             let grouped = NonEmpty::from_vec(grouped)?;
             let checks_needed = matched_vtables;
-            if !self.can_emit_ssa_pic(block, checks_needed, matched_vtables, false) {
+            if !self.can_emit_ssa_pic(block, fat, checks_needed, matched_vtables, false) {
                 return None;
             }
             let map_arm = |(vts, target): DropArmGroup<'_>| PicDropArm {
@@ -5039,6 +5224,7 @@ fn peel_fat_value(
     func: &Func,
     def_use: &DefUse,
     forwarded: &HashMap<ValueId, ValueId>,
+    table: &TypeTable,
     mut v: ValueId,
 ) -> ValueId {
     for _ in 0..64 {
@@ -5051,6 +5237,22 @@ fn peel_fat_value(
                     v: inner,
                     ..
                 } => v = *inner,
+                OpKind::BorrowView {
+                    root: Root::Value(inner),
+                    path,
+                    ..
+                } if path.as_slice() == [Proj::Deref]
+                    && matches!(
+                        table.get(func.values[*inner].ty).map(|d| &d.kind),
+                        Some(TypeKind::Reference { pointee, .. })
+                            if matches!(
+                                table.get(*pointee).map(|d| &d.kind),
+                                Some(TypeKind::Dynamic { .. })
+                            )
+                    ) =>
+                {
+                    v = *inner;
+                }
                 _ => break,
             }
         } else if let Some(&arg) = forwarded.get(&v) {
@@ -9927,5 +10129,629 @@ mod tests {
             stats4.applied, 0,
             "ThinLTO partial-partition WorldClosure must not run single-target FnPtr devirt"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end SSA fixture exercising 8-target looping, self-recursive, and fail-closed PIC paths"
+    )]
+    fn hot_loop_and_self_recursive_invariant_fat_pic_handles_eight_targets_and_fails_closed() {
+        use crate::jir::semantic::BinaryOp;
+
+        let mut shared_raw = pic_interns();
+        let s_self_rec = shared_raw.intern_str("self_rec_walk");
+        let shared = Arc::new(shared_raw);
+
+        // Build 8 distinct concrete methods implementing `TRAIT_DEF` with `(self, i32) -> i32`.
+        let make_world = |n_vtables: usize| -> (PreAbiFuncMap, BTreeMap<JsName, LinkItem>) {
+            let mut funcs: PreAbiFuncMap = BTreeMap::new();
+            let mut items: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+            let concretes = [(I32, REF_I32), (U32, REF_U32), (U64_TY, REF_U64)];
+            for i in 0..n_vtables {
+                let (concrete_ty, recv_ty) = concretes[i % concretes.len()];
+                let fn_name = format!("cb_{i}");
+                let vt_name = format!("vt_cb_{i}");
+                let fid = 9600 + (i as u64) * 2;
+                let vid = fid + 1;
+                let mut mb = FuncBuilder::new(
+                    item(fid),
+                    Signature {
+                        arguments: vec![recv_ty, I32],
+                        result: I32,
+                        abi: AbiSignature {
+                            parameters: 2,
+                            ..AbiSignature::default()
+                        },
+                    },
+                );
+                let _s = mb.param(recv_ty, OriginId(0));
+                let arg = mb.param(I32, OriginId(0));
+                let c = mb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: i as u128,
+                        width: IntWidth::W32,
+                    }),
+                    I32,
+                    OriginId(0),
+                );
+                let sum = mb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Binary {
+                        op: BinaryOp::Add,
+                        l: arg,
+                        r: c,
+                        ty: I32,
+                    },
+                    I32,
+                    OriginId(0),
+                );
+                mb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sum)));
+                funcs.insert(
+                    JsName::from(fn_name.as_str()),
+                    Ok(mb
+                        .finish()
+                        .into_verified(&shared.types)
+                        .expect("method verifies")),
+                );
+                items.insert(
+                    JsName::from(fn_name.as_str()),
+                    link_item(&fn_name, ItemKind::Fn, Arc::clone(&shared)),
+                );
+                items.insert(
+                    JsName::from(vt_name.as_str()),
+                    make_vtable_item_full(
+                        &vt_name,
+                        vid,
+                        concrete_ty,
+                        Some((item(fid), &fn_name)),
+                        None,
+                    ),
+                );
+            }
+            (funcs, items)
+        };
+
+        // 1. Positive A: compact looping higher-order traversal with 8 closed-world targets
+        //    reborrowing parameter `f: &dyn Trait` inside the loop (`&*f`) -> exhaustive 8-arm
+        //    SSA PIC (7 `VtableEq` on parameter `f`, 8 direct calls, 0 virtual calls).
+        let make_loop_walker = |id: u64, loop_variant_fat: bool| -> Func {
+            let mut b = FuncBuilder::new(
+                item(id),
+                Signature {
+                    arguments: vec![REF_DYN_TRAIT, I32],
+                    result: I32,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let f_param = b.param(REF_DYN_TRAIT, OriginId(0));
+            let n = b.param(I32, OriginId(0));
+            let hdr = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let p_i = b.block_param(hdr, I32, OriginId(0));
+            let p_acc = b.block_param(hdr, I32, OriginId(0));
+            let p_fat_loop = if loop_variant_fat {
+                Some(b.block_param(hdr, REF_DYN_TRAIT, OriginId(0)))
+            } else {
+                None
+            };
+            let zero = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                I32,
+                OriginId(0),
+            );
+            let mut entry_args = vec![n, zero];
+            if loop_variant_fat {
+                entry_args.push(f_param);
+            }
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Goto(BlockTarget::new(hdr, entry_args)),
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: p_i,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let recv_for_call = if let Some(loop_f) = p_fat_loop {
+                loop_f
+            } else {
+                b.op(
+                    body,
+                    OpKind::BorrowView {
+                        root: Root::Value(f_param),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                    REF_DYN_TRAIT,
+                    OriginId(0),
+                )
+            };
+            let call_res = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Virtual {
+                        slot: 3,
+                        receiver: DYN_TRAIT,
+                    },
+                    args: vec![recv_for_call, p_i],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                OriginId(0),
+            );
+            let one = b.op(
+                body,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                I32,
+                OriginId(0),
+            );
+            let next_i = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Sub,
+                    l: p_i,
+                    r: one,
+                    ty: I32,
+                },
+                I32,
+                OriginId(0),
+            );
+            let next_acc = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: p_acc,
+                    r: call_res,
+                    ty: I32,
+                },
+                I32,
+                OriginId(0),
+            );
+            let mut back_args = vec![next_i, next_acc];
+            if let Some(loop_f) = p_fat_loop {
+                back_args.push(loop_f);
+            }
+            b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, back_args)));
+            b.terminate(exit, RTerm::Return(Some(p_acc)));
+            b.finish()
+        };
+
+        // 2. Positive B: compact self-recursive tree walker (0 loops, self-recursive direct call)
+        //    with 8 closed-world targets -> exhaustive 8-arm SSA PIC.
+        let make_self_rec_walker = |id: u64| -> Func {
+            let mut b = FuncBuilder::new(
+                item(id),
+                Signature {
+                    arguments: vec![REF_DYN_TRAIT, I32],
+                    result: I32,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let f_param = b.param(REF_DYN_TRAIT, OriginId(0));
+            let depth = b.param(I32, OriginId(0));
+            let bb_rec = b.block();
+            let bb_base = b.block();
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: depth,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase::bare(0, bb_base)],
+                    default: BlockTarget::bare(bb_rec),
+                },
+            );
+            let cur = b.op(
+                bb_rec,
+                OpKind::Call {
+                    callee: RCallee::Virtual {
+                        slot: 3,
+                        receiver: DYN_TRAIT,
+                    },
+                    args: vec![f_param, depth],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                OriginId(0),
+            );
+            let one = b.op(
+                bb_rec,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                I32,
+                OriginId(0),
+            );
+            let d1 = b.op(
+                bb_rec,
+                OpKind::Binary {
+                    op: BinaryOp::Sub,
+                    l: depth,
+                    r: one,
+                    ty: I32,
+                },
+                I32,
+                OriginId(0),
+            );
+            let sub = b.op(
+                bb_rec,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(id),
+                        link_name: s_self_rec,
+                    },
+                    args: vec![f_param, d1],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                OriginId(0),
+            );
+            let total = b.op(
+                bb_rec,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: cur,
+                    r: sub,
+                    ty: I32,
+                },
+                I32,
+                OriginId(0),
+            );
+            b.terminate(bb_rec, RTerm::Return(Some(total)));
+            let zero = b.op(
+                bb_base,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                I32,
+                OriginId(0),
+            );
+            b.terminate(bb_base, RTerm::Return(Some(zero)));
+            b.finish()
+        };
+
+        // 3. Negative A: non-looping, non-recursive function with 8 targets must stay capped at 4.
+        let make_plain_caller = |id: u64| -> Func {
+            let mut b = FuncBuilder::new(
+                item(id),
+                Signature {
+                    arguments: vec![REF_DYN_TRAIT, I32],
+                    result: I32,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let f_param = b.param(REF_DYN_TRAIT, OriginId(0));
+            let x = b.param(I32, OriginId(0));
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Virtual {
+                        slot: 3,
+                        receiver: DYN_TRAIT,
+                    },
+                    args: vec![f_param, x],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            b.finish()
+        };
+
+        // Run with 8 vtables: loop invariant + self-recursive emit exhaustive 8-arm PIC;
+        // loop-variant fat and plain non-loop caller stay untouched.
+        {
+            let (mut funcs, mut items) = make_world(8);
+            for (name, f) in [
+                ("loop_inv", make_loop_walker(9700, false)),
+                ("loop_var", make_loop_walker(9701, true)),
+                ("self_rec_walk", make_self_rec_walker(9702)),
+                ("plain_caller", make_plain_caller(9703)),
+            ] {
+                funcs.insert(
+                    JsName::from(name),
+                    Ok(f.into_verified(&shared.types).expect("walker verifies")),
+                );
+                items.insert(
+                    JsName::from(name),
+                    link_item(name, ItemKind::Fn, Arc::clone(&shared)),
+                );
+            }
+            let live: BTreeSet<JsName> = items.keys().cloned().collect();
+            let world = WorldClosure::analyze(&items, &funcs, &live);
+            let stats = run_with_world_and_config(
+                &mut funcs,
+                &mut items,
+                &VtableIndex::new(),
+                &world,
+                None,
+                DevirtConfig { ssa_pic: true },
+            );
+            assert_eq!(
+                stats.items,
+                BTreeSet::from([JsName::from("loop_inv"), JsName::from("self_rec_walk")]),
+                "only loop-invariant and self-recursive walkers should emit 8-arm exhaustive PIC"
+            );
+            let loop_inv_func = funcs[&JsName::from("loop_inv")].as_ref().unwrap().as_func();
+            let (eqs, directs, virtuals) = count_devirt_ops(loop_inv_func);
+            assert_eq!(
+                eqs, 7,
+                "8-arm exhaustive PIC needs exactly 7 VtableEq checks"
+            );
+            assert_eq!(directs, 8, "8-arm exhaustive PIC emits 8 direct calls");
+            assert_eq!(
+                virtuals, 0,
+                "exhaustive PIC must eliminate the virtual call"
+            );
+            // Every VtableEq must target the loop-invariant parameter `ValueId(0)`, not the
+            // per-iteration reborrow `BorrowView`.
+            let f_param = loop_inv_func.params()[0];
+            for op in loop_inv_func.blocks.iter().flat_map(|b| b.plain_ops.iter()) {
+                if let OpKind::VtableEq { fat, .. } = op.kind {
+                    assert_eq!(
+                        fat, f_param,
+                        "VtableEq must peel reborrow to loop-invariant parameter"
+                    );
+                }
+            }
+
+            let self_rec_func = funcs[&JsName::from("self_rec_walk")]
+                .as_ref()
+                .unwrap()
+                .as_func();
+            let (sr_eqs, sr_directs, sr_virtuals) = count_devirt_ops(self_rec_func);
+            assert_eq!(sr_eqs, 7);
+            // 8 PIC direct arms + 1 self-recursive direct call = 9.
+            assert_eq!(sr_directs, 9);
+            assert_eq!(sr_virtuals, 0);
+        }
+
+        // Negative B: 13 closed-world targets (> MAX_HOT_EXHAUSTIVE_PIC_TARGETS = 12) fail closed.
+        {
+            let (mut funcs, mut items) = make_world(13);
+            funcs.insert(
+                JsName::from("loop_inv"),
+                Ok(make_loop_walker(9710, false)
+                    .into_verified(&shared.types)
+                    .expect("walker verifies")),
+            );
+            items.insert(
+                JsName::from("loop_inv"),
+                link_item("loop_inv", ItemKind::Fn, Arc::clone(&shared)),
+            );
+            let live: BTreeSet<JsName> = items.keys().cloned().collect();
+            let world = WorldClosure::analyze(&items, &funcs, &live);
+            let stats = run_with_world_and_config(
+                &mut funcs,
+                &mut items,
+                &VtableIndex::new(),
+                &world,
+                None,
+                DevirtConfig { ssa_pic: true },
+            );
+            assert_eq!(
+                stats.applied, 0,
+                "13 targets exceeding MAX_HOT_EXHAUSTIVE_PIC_TARGETS must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn wave9c_exhaustive_grouped_default_method_pic_and_fail_closed() {
+        // Closed-world 11-vtable trait where 8 concrete types inherit one default trait method
+        // (`default_fn`) and 3 concrete types override it (`override_0..=2`): grouping places the
+        // 8-vtable default arm last as the unconditional `default`, so only 3 `VtableEq` checks
+        // (`< MAX_PIC_TARGETS`) are needed even though `matched_vtables == 11 > MAX_PIC_TARGETS`!
+        let shared = Arc::new(pic_interns());
+        let mk_method = |local_hash: u64, ret_val: i32| -> Func {
+            let mut b = FuncBuilder::new(
+                item(local_hash),
+                Signature {
+                    arguments: vec![REF_I32],
+                    result: I32,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let _self = b.param(REF_I32, O);
+            let c = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: ret_val as u32 as u128,
+                    width: IntWidth::W32,
+                }),
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(c)));
+            b.finish()
+        };
+        let build_world = |num_overrides: usize, num_defaults: usize, calls_in_caller: usize| {
+            let mut funcs: PreAbiFuncMap = BTreeMap::new();
+            let mut items: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+            funcs.insert(
+                JsName::from("default_fn"),
+                Ok(mk_method(9800, 0)
+                    .into_verified(&shared.types)
+                    .expect("default_fn verifies")),
+            );
+            items.insert(
+                JsName::from("default_fn"),
+                link_item("default_fn", ItemKind::Fn, Arc::clone(&shared)),
+            );
+            for i in 0..num_overrides {
+                let fn_name = format!("override_{i}");
+                let vt_name = format!("vt_override_{i}");
+                let fid = 9810 + (i as u64) * 2;
+                funcs.insert(
+                    JsName::from(fn_name.as_str()),
+                    Ok(mk_method(fid, (i + 1) as i32)
+                        .into_verified(&shared.types)
+                        .expect("override verifies")),
+                );
+                items.insert(
+                    JsName::from(fn_name.as_str()),
+                    link_item(&fn_name, ItemKind::Fn, Arc::clone(&shared)),
+                );
+                items.insert(
+                    JsName::from(vt_name.as_str()),
+                    make_vtable_item_full(
+                        &vt_name,
+                        fid + 1,
+                        I32,
+                        Some((item(fid), &fn_name)),
+                        None,
+                    ),
+                );
+            }
+            for i in 0..num_defaults {
+                let vt_name = format!("vt_default_{i}");
+                let vid = 9900 + i as u64;
+                items.insert(
+                    JsName::from(vt_name.as_str()),
+                    make_vtable_item_full(
+                        &vt_name,
+                        vid,
+                        I32,
+                        Some((item(9800), "default_fn")),
+                        None,
+                    ),
+                );
+            }
+            let caller = make_repeated_virtual_call_caller(9790, calls_in_caller);
+            funcs.insert(
+                JsName::from("caller"),
+                Ok(caller
+                    .into_verified(&shared.types)
+                    .expect("caller verifies")),
+            );
+            items.insert(
+                JsName::from("caller"),
+                link_item("caller", ItemKind::Fn, Arc::clone(&shared)),
+            );
+            (funcs, items)
+        };
+
+        // 1. Positive: 11 closed-world vtables (3 overrides + 8 shared default) with 4 non-loop
+        //    virtual calls in `caller` devirtualizes 3 calls (3 * 3 = 9 checks <= 9 cap),
+        //    leaving the 4th call bounded by `MAX_EXHAUSTIVE_NON_LOOP_PIC_CHECKS_PER_CALLER`.
+        {
+            let (mut funcs, mut items) = build_world(3, 8, 4);
+            let live: BTreeSet<JsName> = items.keys().cloned().collect();
+            let world = WorldClosure::analyze(&items, &funcs, &live);
+            let stats = run_with_world_and_config(
+                &mut funcs,
+                &mut items,
+                &VtableIndex::new(),
+                &world,
+                None,
+                DevirtConfig { ssa_pic: true },
+            );
+            assert_eq!(
+                stats.applied, 3,
+                "3 compact 3-check exhaustive PICs (9 checks) must apply; 4th stays capped"
+            );
+            let caller_func = funcs[&JsName::from("caller")].as_ref().unwrap().as_func();
+            assert_eq!(count_plain_vtable_eqs(caller_func), 9);
+            let direct_default_calls = caller_func
+                .blocks
+                .iter()
+                .flat_map(|b| b.plain_ops.iter())
+                .filter(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::Call {
+                            callee: RCallee::Direct { item: it, .. },
+                            ..
+                        } if *it == item(9800)
+                    )
+                })
+                .count();
+            assert_eq!(
+                direct_default_calls, 3,
+                "each exhaustive PIC must place the 8-vtable default_fn on the unconditional default arm"
+            );
+        }
+
+        // 2. Negative A (fail closed): 4 overrides + 7 defaults (`checks_needed = 4 >= MAX_PIC_TARGETS`)
+        //    in a non-loop caller MUST NOT bypass `MAX_PIC_TARGETS`.
+        {
+            let (mut funcs, mut items) = build_world(4, 7, 1);
+            let live: BTreeSet<JsName> = items.keys().cloned().collect();
+            let world = WorldClosure::analyze(&items, &funcs, &live);
+            let stats = run_with_world_and_config(
+                &mut funcs,
+                &mut items,
+                &VtableIndex::new(),
+                &world,
+                None,
+                DevirtConfig { ssa_pic: true },
+            );
+            assert_eq!(
+                stats.applied, 0,
+                "4 overrides (checks_needed == 4 >= MAX_PIC_TARGETS) in non-loop caller must fail closed"
+            );
+        }
+
+        // 3. Negative B (fail closed): open world (`complete == false`) with 11 vtables (3 overrides
+        //    + 8 defaults) cannot drop checks into a default arm -> MUST fail closed.
+        {
+            let (mut funcs, mut items) = build_world(3, 8, 1);
+            let vts: Vec<JsName> = items
+                .iter()
+                .filter(|(_, v)| v.kind == ItemKind::Vtable)
+                .map(|(k, _)| k.clone())
+                .collect();
+            let open_world = WorldClosure::from_cha_targets(BTreeMap::from([(
+                TRAIT_DEF,
+                ChaTargets::Small {
+                    vtables: vts,
+                    complete: false,
+                },
+            )]));
+            let stats = run_with_world_and_config(
+                &mut funcs,
+                &mut items,
+                &VtableIndex::new(),
+                &open_world,
+                None,
+                DevirtConfig { ssa_pic: true },
+            );
+            assert_eq!(
+                stats.applied, 0,
+                "open-world 11-vtable trait must fail closed (cannot absorb 8 vtables into default)"
+            );
+        }
     }
 }

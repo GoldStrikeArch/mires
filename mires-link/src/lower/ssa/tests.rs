@@ -1187,6 +1187,246 @@ fn a_runtime_check_switch_folds_when_asked() {
     }
 }
 
+/// Rustc's `UnreachablePropagation` turns `if ub_checks() { precondition_check(); } unreachable()`
+/// (used by `hint::unreachable_unchecked` and `NonZero::new_unchecked`) into
+/// `assume(RuntimeCheck(b)); precondition_check() -> bb_unreach`. When `fold_runtime_checks` is
+/// true and `b == false` (release builds), the block collapses to an empty `RTerm::Unreachable`
+/// so dead `precondition_check` calls never reach SSA/JS; when `b == true` (dev builds) or when
+/// folding is off, the check call is preserved.
+#[test]
+fn assume_runtime_check_false_folds_block_to_unreachable_and_preserves_true() {
+    let interns = world(true);
+    let callee = DirectItemRef {
+        item: crate::jir::semantic::ItemId {
+            definition: crate::jir::semantic::DefinitionId {
+                crate_id: 1,
+                local_hash: 99,
+            },
+            instantiation: 99,
+        },
+        link_name: StrId(0),
+    };
+    let make_body = |ub_enabled: bool| {
+        let locals = vec![
+            local(0, LocalRole::Return, I32),
+            local(1, LocalRole::Argument, I32),
+            local(2, LocalRole::Temporary, UNIT),
+        ];
+        let entry = block(
+            vec![],
+            Terminator::Switch {
+                discriminant: copy(1, I32),
+                targets: vec![(0, BlockId(1))],
+                otherwise: BlockId(2),
+            },
+        );
+        let dead_ub = block(
+            vec![
+                assign(place(0, vec![], I32), Rvalue::Use(i32_const(-1))),
+                Statement {
+                    kind: StatementKind::Assume(Operand {
+                        ty: BOOL,
+                        kind: OperandKind::RuntimeCheck(ub_enabled),
+                    }),
+                },
+            ],
+            Terminator::Call(Call {
+                callee: Callee::Direct(callee),
+                semantic: crate::jir::semantic::CallSemantic::Ordinary,
+                arguments: vec![],
+                destination: place(2, vec![], UNIT),
+                target: Some(BlockId(3)),
+                unwind: Unwind::Unreachable,
+                track_caller: CallerLocation::None,
+            }),
+        );
+        let fast = block(
+            vec![assign(place(0, vec![], I32), Rvalue::Use(copy(1, I32)))],
+            Terminator::Return,
+        );
+        let unreach = block(vec![], Terminator::Unreachable);
+        body(
+            signature(vec![I32], I32),
+            locals,
+            vec![entry, dead_ub, fast, unreach],
+        )
+    };
+
+    let has_call = |func: &Func| {
+        func.blocks
+            .iter()
+            .any(|b| b.all_ops().any(|op| matches!(op.kind, OpKind::Call { .. })))
+    };
+
+    // Release (`ub_checks = false`, `fold = true`): `bb1` collapses to empty `Unreachable`.
+    let release_body = make_body(false);
+    let folded = build_with(&release_body, None, &interns.types, &interns, true).expect("builds");
+    folded.verify(&interns.types).expect("verifies");
+    assert!(folded.blocks[RBlockId(1)].plain_ops.is_empty());
+    assert!(matches!(
+        folded.blocks[RBlockId(1)].term,
+        RTerm::Unreachable
+    ));
+    assert!(
+        !has_call(&folded),
+        "folded release SSA must not retain dead precondition_check calls"
+    );
+    assert_eq!(
+        compare(
+            &release_body,
+            &folded,
+            &interns.types,
+            &interns,
+            &BTreeMap::new(),
+            &[(Value::from_int(7, IntWidth::W32, true), None)],
+            1000,
+        ),
+        Verdict::Agree
+    );
+
+    // Unfolded (`fold = false`): preserves the call.
+    let unfolded =
+        build_with(&release_body, None, &interns.types, &interns, false).expect("builds");
+    unfolded.verify(&interns.types).expect("verifies");
+    assert!(has_call(&unfolded));
+
+    // Dev (`ub_checks = true`, `fold = true`): preserves the UB precondition check call.
+    let dev_body = make_body(true);
+    let dev = build_with(&dev_body, None, &interns.types, &interns, true).expect("builds");
+    dev.verify(&interns.types).expect("verifies");
+    assert!(
+        has_call(&dev),
+        "dev builds with RuntimeCheck(true) must preserve precondition_check calls"
+    );
+}
+
+/// Intra-block `RuntimeCheck` local copies, `!RuntimeCheck(true)` negations, cleanup edges on
+/// `Assume(false)` blocks, and entry-block `Assume(false)` (e.g. non-inlined
+/// `hint::unreachable_unchecked`) all fold cleanly and pass SSA verification.
+#[test]
+fn runtime_check_local_copy_negation_and_entry_assume_false_fold_cleanly() {
+    let interns = world(true);
+    let callee = DirectItemRef {
+        item: crate::jir::semantic::ItemId {
+            definition: crate::jir::semantic::DefinitionId {
+                crate_id: 1,
+                local_hash: 100,
+            },
+            instantiation: 100,
+        },
+        link_name: StrId(0),
+    };
+
+    // Case 1: `_2 = RuntimeCheck(true); _3 = !_2; assume(move _3); call f() [unwind: bb_clean]`
+    // in the entry block (standalone `unreachable_unchecked` shape with a cleanup edge).
+    let locals = vec![
+        local(0, LocalRole::Return, I32),
+        local(1, LocalRole::Argument, I32),
+        local(2, LocalRole::Temporary, BOOL),
+        local(3, LocalRole::Temporary, BOOL),
+        local(4, LocalRole::Temporary, UNIT),
+    ];
+    let entry_assume = block(
+        vec![
+            assign(
+                place(2, vec![], BOOL),
+                Rvalue::Use(Operand {
+                    ty: BOOL,
+                    kind: OperandKind::RuntimeCheck(true),
+                }),
+            ),
+            assign(
+                place(3, vec![], BOOL),
+                Rvalue::Unary {
+                    op: crate::jir::semantic::UnaryOp::Not,
+                    value: mv(2, BOOL),
+                },
+            ),
+            Statement {
+                kind: StatementKind::Assume(mv(3, BOOL)),
+            },
+        ],
+        Terminator::Call(Call {
+            callee: Callee::Direct(callee),
+            semantic: crate::jir::semantic::CallSemantic::Ordinary,
+            arguments: vec![],
+            destination: place(4, vec![], UNIT),
+            target: Some(BlockId(1)),
+            unwind: Unwind::Cleanup(BlockId(2)),
+            track_caller: CallerLocation::None,
+        }),
+    );
+    let ret_bb = block(
+        vec![assign(place(0, vec![], I32), Rvalue::Use(copy(1, I32)))],
+        Terminator::Return,
+    );
+    let cleanup_bb = block(vec![], Terminator::UnwindResume);
+    let entry_body = body(
+        signature(vec![I32], I32),
+        locals,
+        vec![entry_assume, ret_bb, cleanup_bb],
+    );
+    let folded_entry =
+        build_with(&entry_body, None, &interns.types, &interns, true).expect("builds");
+    folded_entry.verify(&interns.types).expect("verifies");
+    assert!(folded_entry.blocks[RBlockId(0)].plain_ops.is_empty());
+    assert!(matches!(
+        folded_entry.blocks[RBlockId(0)].term,
+        RTerm::Unreachable
+    ));
+    assert!(
+        folded_entry.blocks.iter().all(|b| b
+            .all_ops()
+            .all(|op| !matches!(op.kind, OpKind::Call { .. }))),
+        "entry Assume(false) must drop call and cleanup edge"
+    );
+
+    // Case 2: `_2 = RuntimeCheck(false); switchInt(move _2) -> [0: bb2, otherwise: bb1]`.
+    let sw_locals = vec![
+        local(0, LocalRole::Return, I32),
+        local(1, LocalRole::Argument, I32),
+        local(2, LocalRole::Temporary, BOOL),
+    ];
+    let sw_entry = block(
+        vec![assign(
+            place(2, vec![], BOOL),
+            Rvalue::Use(Operand {
+                ty: BOOL,
+                kind: OperandKind::RuntimeCheck(false),
+            }),
+        )],
+        Terminator::Switch {
+            discriminant: mv(2, BOOL),
+            targets: vec![(0, BlockId(2))],
+            otherwise: BlockId(1),
+        },
+    );
+    let sw_checked = block(
+        vec![assign(place(0, vec![], I32), Rvalue::Use(i32_const(-1)))],
+        Terminator::Return,
+    );
+    let sw_fast = block(
+        vec![assign(place(0, vec![], I32), Rvalue::Use(copy(1, I32)))],
+        Terminator::Return,
+    );
+    let sw_body = body(
+        signature(vec![I32], I32),
+        sw_locals,
+        vec![sw_entry, sw_checked, sw_fast],
+    );
+    let folded_sw = build_with(&sw_body, None, &interns.types, &interns, true).expect("builds");
+    folded_sw.verify(&interns.types).expect("verifies");
+    assert!(matches!(
+        folded_sw.blocks[RBlockId(0)].term,
+        RTerm::Goto(ref t) if t.block == RBlockId(2)
+    ));
+    assert!(folded_sw.blocks[RBlockId(1)].plain_ops.is_empty());
+    assert!(matches!(
+        folded_sw.blocks[RBlockId(1)].term,
+        RTerm::Unreachable
+    ));
+}
+
 #[test]
 fn a_direct_call_result_flows_to_its_destination() {
     // `fn f(a: i32) -> i32 { g(a) + 1 }` with `g` stubbed to return zero.

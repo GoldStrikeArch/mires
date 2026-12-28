@@ -84,8 +84,7 @@ pub(super) fn is_pure_char_callee(callee: &Expr) -> bool {
 }
 
 /// Pure, non-mutating `Math.*` callees extending `ast_util::is_pure_math_callee` with standard
-/// IEEE-754 rounding/root intrinsics (`ceil`, `floor`, `trunc`, `round`, `sqrt`, `fround`,
-/// `sign`) when `Math` is not shadowed by a local binding.
+/// IEEE-754 rounding/root/trig/log intrinsics when `Math` is not shadowed by a local binding.
 pub(super) fn is_pure_math_callee_ext(callee: &Expr, local_names: &HashSet<String>) -> bool {
     if is_pure_math_callee(callee) {
         return true;
@@ -99,7 +98,31 @@ pub(super) fn is_pure_math_callee_ext(callee: &Expr, local_names: &HashSet<Strin
             if matches!(obj.as_ref(), Expr::Ident(base) if base == "Math")
                 && matches!(
                     prop.as_str(),
-                    "ceil" | "floor" | "trunc" | "round" | "sqrt" | "fround" | "sign"
+                    "ceil"
+                        | "floor"
+                        | "trunc"
+                        | "round"
+                        | "sqrt"
+                        | "fround"
+                        | "sign"
+                        | "sin"
+                        | "cos"
+                        | "tan"
+                        | "asin"
+                        | "acos"
+                        | "atan"
+                        | "atan2"
+                        | "sinh"
+                        | "cosh"
+                        | "tanh"
+                        | "exp"
+                        | "expm1"
+                        | "log"
+                        | "log1p"
+                        | "log2"
+                        | "log10"
+                        | "cbrt"
+                        | "hypot"
                 )
     )
 }

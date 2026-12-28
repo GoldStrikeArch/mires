@@ -19,7 +19,7 @@ use super::std_op::{
     is_ever_intercepted_std_op, is_rc_cell_std_op, std_op_addr_free_arg_mode,
     std_op_deep_param0_addr_mode,
 };
-use super::types::{is_ref_or_raw_ptr, ty_may_contain_ptr, AddrTrackState, FuncAddrAux};
+use super::types::{is_ref_or_raw_ptr, ty_may_contain_tracked_ref, AddrTrackState, FuncAddrAux};
 use super::{
     AddrFreeParamSummary, AddrFreeRefParams, AddrFreeUnsizeDep, Offset0CallDep,
     Offset0ParamSummary, SolvedAddrFreeRefParams, StdOpArgAddrMode, UnsizeVtableKey,
@@ -161,11 +161,11 @@ pub(in crate::analysis::heap) fn extract_func_addr_free_ref_param_summaries(
             candidate_params.push((i, param, AddrTrackState::DirectRef));
             if i == 0
                 && value::pointee_of(table, table.peeled(ty))
-                    .is_some_and(|pt| ty_may_contain_ptr(table, pt))
+                    .is_some_and(|pt| ty_may_contain_tracked_ref(table, pt))
             {
                 candidate_params.push((DEEP_PARAM0_SLOT, param, AddrTrackState::RefToWrappedAgg));
             }
-        } else if ty_may_contain_ptr(table, ty) {
+        } else if ty_may_contain_tracked_ref(table, ty) {
             candidate_params.push((i, param, AddrTrackState::WrappedInAgg));
         }
     }
@@ -181,6 +181,7 @@ pub(in crate::analysis::heap) fn extract_func_addr_free_ref_param_summaries(
         table,
         interns,
         std_crate_ids,
+        oracle: None,
     };
     let mut out = Vec::new();
     for (slot_idx, param, seed_state) in candidate_params {

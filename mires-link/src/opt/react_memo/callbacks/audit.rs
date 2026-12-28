@@ -16,6 +16,7 @@ use crate::opt::memo_slots::call_host_intrinsic;
 
 use super::super::analysis::{is_react_element_ctor_call, ElementCtorHelper};
 use super::super::common::*;
+use super::super::island::is_object_is_call;
 use super::super::MAX_INTERPROC_CALLBACK_STATES;
 use super::helpers::{is_direct_react_element_objlit, is_js_callback_wrapper, js_arg_method_name};
 use super::inner_cache::{InnerCacheMemo, InnerSlotArrayAuditEnv};
@@ -403,7 +404,8 @@ impl<'a> EventOnlyCallbackAuditor<'a> {
             return self.step_intrinsic(cur, bi, oi, op, intrinsic, args);
         }
         if (is_jsx_element_creation_call(op, cur.interns)
-            || is_react_element_ctor_call(op, cur.interns, self.ctx.element_ctors))
+            || is_react_element_ctor_call(op, cur.interns, self.ctx.element_ctors)
+            || is_object_is_call(op, cur.interns))
             && cur.track.is_flat_js()
         {
             return true;
@@ -461,7 +463,14 @@ impl<'a> EventOnlyCallbackAuditor<'a> {
     ) -> bool {
         let is_flat_js = cur.track.is_flat_js();
         match intrinsic {
-            HostIntrinsic::Erase | HostIntrinsic::Read if args == [cur.val] && is_flat_js => {
+            HostIntrinsic::Erase
+            | HostIntrinsic::Read
+            | HostIntrinsic::RawToJs
+            | HostIntrinsic::RawFromJs
+            | HostIntrinsic::OpaqueToJs
+            | HostIntrinsic::OpaqueFromJs
+                if args == [cur.val] && is_flat_js =>
+            {
                 let Some(res) = op.result else { return false };
                 self.push_st(cur.fname.clone(), res, cur.track, cur.stack);
                 true

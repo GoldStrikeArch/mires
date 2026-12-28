@@ -21,13 +21,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use mires_object::index_vec::IndexVec;
 
 use crate::analysis::graph::natural_loops;
+use crate::analysis::heap::is_global_vec_ty;
 use crate::jir::origin::OriginId;
 use crate::jir::repr::{
-    BlockTarget, Carrier, Func, FuncMut, Op, OpKind, RAssertMessage, RBlock, RBlockId, RTerm,
-    SwitchCase, ValueDef, ValueId,
+    BlockTarget, Carrier, Func, FuncMut, Op, OpKind, Proj, RAssertMessage, RBlock, RBlockId, RTerm,
+    Root, SwitchCase, ValueDef, ValueId,
 };
-use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, TypeId, UnaryOp};
-use crate::jir::types::IntWidth;
+use crate::jir::semantic::{
+    BinaryOp, CallSemantic, CastKind, ConstTree, StandardOperation, TypeId, UnaryOp,
+};
+use crate::jir::types::{IntWidth, TypeKind};
 use crate::jir::TypeTable;
 
 use super::cfg::{mask, Cfg};
@@ -971,6 +974,636 @@ fn peel_iv_plus_const(
     None
 }
 
+fn is_slice_or_str_ptr(table: &TypeTable, ty: TypeId) -> bool {
+    let peeled = table.peeled(ty);
+    let pointee = match table.get(peeled).map(|d| &d.kind) {
+        Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+            *pointee
+        }
+        _ => return false,
+    };
+    matches!(
+        table.get(table.peeled(pointee)).map(|d| &d.kind),
+        Some(TypeKind::Slice(_) | TypeKind::Str)
+    )
+}
+
+fn peel_identity_val(func: &Func, table: &TypeTable, defs: &OpDefMap, mut v: ValueId) -> ValueId {
+    for _ in 0..8 {
+        match def_kind(func, defs, v) {
+            Some(OpKind::Copy(src) | OpKind::Move(src)) => v = *src,
+            Some(OpKind::Cast {
+                kind: CastKind::IntToInt | CastKind::Subtype | CastKind::Transmute,
+                v: inner,
+                from,
+                to,
+            }) if from == to && !table.crosses_transparent_union(*from) => v = *inner,
+            Some(OpKind::Field {
+                base,
+                variant: None,
+                field,
+            }) if table
+                .transparent_field(func.values[*base].ty)
+                .is_some_and(|tf| tf.field.0 == *field) =>
+            {
+                v = *base;
+            }
+            Some(OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice,
+                ..
+            }) => match peel_slice_ptr(func, table, defs, *slice) {
+                Ok(len_v) => v = len_v,
+                Err(_) => break,
+            },
+            _ => break,
+        }
+    }
+    v
+}
+
+/// Peels length-preserving slice pointer wrappers. Returns `Ok(len_v)` when the slice was built
+/// directly from an explicit length (`SliceView { len }` or 2-field slice `Aggregate`), or
+/// `Err(peeled_slice_ptr)` otherwise.
+fn peel_slice_ptr(
+    func: &Func,
+    table: &TypeTable,
+    defs: &OpDefMap,
+    slice: ValueId,
+) -> Result<ValueId, ValueId> {
+    let mut cur = peel_copy(func, defs, slice);
+    for _ in 0..8 {
+        let Some(cur_ty) = func.values.get(cur).map(|d| d.ty) else {
+            break;
+        };
+        match def_kind(func, defs, cur) {
+            Some(OpKind::Copy(src) | OpKind::Move(src)) => cur = *src,
+            Some(OpKind::SliceView { len, .. }) => return Ok(peel_copy(func, defs, *len)),
+            Some(OpKind::Aggregate { ty, fields, .. })
+                if fields.len() == 2 && is_slice_or_str_ptr(table, *ty) =>
+            {
+                return Ok(peel_copy(func, defs, fields[1]));
+            }
+            Some(
+                OpKind::BorrowView {
+                    root: Root::Value(inner),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(inner),
+                    path,
+                    ..
+                },
+            ) if path.as_slice() == [Proj::Deref]
+                && is_slice_or_str_ptr(table, cur_ty)
+                && is_slice_or_str_ptr(table, func.values[*inner].ty) =>
+            {
+                cur = peel_copy(func, defs, *inner);
+            }
+            Some(OpKind::Cast {
+                kind:
+                    CastKind::PtrToPtr
+                    | CastKind::PointerCoercion
+                    | CastKind::Subtype
+                    | CastKind::Transmute,
+                v: inner,
+                from,
+                to,
+            }) if is_slice_or_str_ptr(table, *to) && is_slice_or_str_ptr(table, *from) => {
+                cur = peel_copy(func, defs, *inner);
+            }
+            _ => break,
+        }
+    }
+    Err(cur)
+}
+
+fn peel_ref_root(func: &Func, table: &TypeTable, defs: &OpDefMap, mut v: ValueId) -> ValueId {
+    for _ in 0..8 {
+        match def_kind(func, defs, v) {
+            Some(OpKind::Copy(src) | OpKind::Move(src)) => v = *src,
+            Some(OpKind::Field {
+                base,
+                variant: None,
+                field,
+            }) if table
+                .transparent_field(func.values[*base].ty)
+                .is_some_and(|tf| tf.field.0 == *field) =>
+            {
+                v = *base;
+            }
+            Some(
+                OpKind::BorrowView {
+                    root: Root::Value(inner),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(inner),
+                    path,
+                    ..
+                },
+            ) if path.as_slice() == [Proj::Deref] => {
+                v = *inner;
+            }
+            Some(OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                v: inner,
+                ..
+            }) => {
+                v = *inner;
+            }
+            _ => break,
+        }
+    }
+    v
+}
+
+/// Extracts `(container_root, memory_read_val)` when `v` reads a `Vec`/`str` container's length
+/// (`VecLen`, `StrLen`, `PtrMetadata(VecAsSlice|NativeVecAsSlice|...)`, or `Field(vec, len)`).
+/// `memory_read_val` is the op that actually observes container memory (e.g. the `VecAsSlice`
+/// snapshot rather than the later `PtrMetadata` extraction).
+fn vec_len_container_root(
+    func: &Func,
+    table: &TypeTable,
+    defs: &OpDefMap,
+    v: ValueId,
+) -> Option<(ValueId, ValueId)> {
+    let vp = peel_identity_val(func, table, defs, v);
+    match def_kind(func, defs, vp)? {
+        OpKind::Call {
+            semantic: CallSemantic::Standard(StandardOperation::VecLen | StandardOperation::StrLen),
+            args,
+            ..
+        } => args
+            .first()
+            .map(|&a| (peel_ref_root(func, table, defs, a), vp)),
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: slice,
+            ..
+        } => {
+            let Err(sp) = peel_slice_ptr(func, table, defs, *slice) else {
+                return None;
+            };
+            match def_kind(func, defs, sp)? {
+                OpKind::Call {
+                    semantic:
+                        CallSemantic::Standard(
+                            StandardOperation::VecAsSlice
+                            | StandardOperation::NativeVecAsSlice
+                            | StandardOperation::VecAsMutSlice
+                            | StandardOperation::NativeVecAsMutSlice,
+                        ),
+                    args,
+                    ..
+                } => args
+                    .first()
+                    .map(|&a| (peel_ref_root(func, table, defs, a), sp)),
+                _ => None,
+            }
+        }
+        OpKind::Field {
+            base,
+            variant: None,
+            ..
+        } if is_global_vec_ty(table, func.values[*base].ty)
+            && matches!(table.int_info(func.values[vp].ty), Some((false, _))) =>
+        {
+            let bp = peel_copy(func, defs, *base);
+            if let Some(OpKind::Deref(ptr)) = def_kind(func, defs, bp) {
+                Some((peel_ref_root(func, table, defs, *ptr), bp))
+            } else {
+                Some((peel_ref_root(func, table, defs, bp), vp))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_readonly_between_len_reads(kind: &OpKind) -> bool {
+    crate::opt::copy_elide::is_pure_op_no_memory_write(kind)
+        || matches!(
+            kind,
+            OpKind::Call {
+                semantic: CallSemantic::Standard(
+                    StandardOperation::VecLen
+                        | StandardOperation::StrLen
+                        | StandardOperation::VecAsSlice
+                        | StandardOperation::NativeVecAsSlice,
+                ),
+                ..
+            }
+        )
+}
+
+/// Returns `true` iff no potentially memory-writing op can execute on any path between the
+/// definitions of `a` and `b` (both dominating `cx.pred_block`). Fails closed if either value has
+/// no op definition, dominance does not order them, or the path graph exceeds 64 blocks.
+fn no_memory_write_between(cx: &LoopContext<'_>, a: ValueId, b: ValueId) -> bool {
+    let (Some((ba, ia)), Some((bb, ib))) = (cx.defs[a], cx.defs[b]) else {
+        return false;
+    };
+    if ba == bb {
+        let (lo, hi) = if ia <= ib { (ia, ib) } else { (ib, ia) };
+        let blk = &cx.func.blocks[ba];
+        for idx in (lo + 1)..hi {
+            let Some(op) = blk.op(idx) else {
+                return false;
+            };
+            if !is_readonly_between_len_reads(&op.kind) {
+                return false;
+            }
+        }
+        return true;
+    }
+    let (early_b, early_i, late_b, late_i) = if cx.cfg.doms.dominates(ba, bb) {
+        (ba, ia, bb, ib)
+    } else if cx.cfg.doms.dominates(bb, ba) {
+        (bb, ib, ba, ia)
+    } else {
+        return false;
+    };
+    // Check ops after `early_i` in `early_b`.
+    let early_blk = &cx.func.blocks[early_b];
+    let early_total = early_blk.plain_ops.len() + usize::from(early_blk.invoke_op().is_some());
+    for idx in (early_i + 1)..early_total {
+        let Some(op) = early_blk.op(idx) else {
+            return false;
+        };
+        if !is_readonly_between_len_reads(&op.kind) {
+            return false;
+        }
+    }
+    // Check ops before `late_i` in `late_b`.
+    let late_blk = &cx.func.blocks[late_b];
+    for idx in 0..late_i {
+        let Some(op) = late_blk.op(idx) else {
+            return false;
+        };
+        if !is_readonly_between_len_reads(&op.kind) {
+            return false;
+        }
+    }
+    // Walk backward from `late_b` stopping at `early_b` to audit all intermediate blocks.
+    let mut visited: BTreeSet<RBlockId> = BTreeSet::new();
+    let mut work: Vec<RBlockId> = Vec::new();
+    for &p in &cx.cfg.preds[late_b] {
+        if p != early_b && visited.insert(p) {
+            work.push(p);
+        }
+    }
+    while let Some(cur) = work.pop() {
+        if visited.len() > 64 {
+            return false;
+        }
+        if !cx.cfg.doms.dominates(early_b, cur) {
+            return false;
+        }
+        if cx.func.blocks[cur]
+            .all_ops()
+            .any(|op| !is_readonly_between_len_reads(&op.kind))
+        {
+            return false;
+        }
+        for &p in &cx.cfg.preds[cur] {
+            if p != early_b && visited.insert(p) {
+                work.push(p);
+            }
+        }
+    }
+    true
+}
+
+fn same_invariant_len_rich(cx: &LoopContext<'_>, a: ValueId, b: ValueId, depth: u8) -> bool {
+    if depth >= 6 {
+        return false;
+    }
+    let func = cx.func;
+    let table = cx.table;
+    let defs = cx.defs;
+    let ap = peel_identity_val(func, table, defs, a);
+    let bp = peel_identity_val(func, table, defs, b);
+    if ap == bp {
+        return true;
+    }
+    if let (Some(ca), Some(cb)) = (const_u128(func, defs, ap), const_u128(func, defs, bp)) {
+        return ca == cb;
+    }
+    match (def_kind(func, defs, ap), def_kind(func, defs, bp)) {
+        (
+            Some(OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: va,
+                ..
+            }),
+            Some(OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: vb,
+                ..
+            }),
+        ) => {
+            if let (Err(sa), Err(sb)) = (
+                peel_slice_ptr(func, table, defs, *va),
+                peel_slice_ptr(func, table, defs, *vb),
+            ) {
+                if sa == sb {
+                    return true;
+                }
+            }
+        }
+        (
+            Some(OpKind::Unary {
+                op: op1,
+                v: v1,
+                ty: t1,
+            }),
+            Some(OpKind::Unary {
+                op: op2,
+                v: v2,
+                ty: t2,
+            }),
+        ) if op1 == op2 && t1 == t2 && *op1 != UnaryOp::PtrMetadata => {
+            return same_invariant_len_rich(cx, *v1, *v2, depth + 1);
+        }
+        (
+            Some(OpKind::Binary {
+                op: op1,
+                l: l1,
+                r: r1,
+                ty: t1,
+            }),
+            Some(OpKind::Binary {
+                op: op2,
+                l: l2,
+                r: r2,
+                ty: t2,
+            }),
+        ) if op1 == op2 && t1 == t2 => {
+            if same_invariant_len_rich(cx, *l1, *l2, depth + 1)
+                && same_invariant_len_rich(cx, *r1, *r2, depth + 1)
+            {
+                return true;
+            }
+            if matches!(
+                op1,
+                BinaryOp::Add
+                    | BinaryOp::AddUnchecked
+                    | BinaryOp::Mul
+                    | BinaryOp::MulUnchecked
+                    | BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+            ) && same_invariant_len_rich(cx, *l1, *r2, depth + 1)
+                && same_invariant_len_rich(cx, *r1, *l2, depth + 1)
+            {
+                return true;
+            }
+        }
+        (
+            Some(OpKind::Cast {
+                kind: k1,
+                v: v1,
+                from: f1,
+                to: t1,
+            }),
+            Some(OpKind::Cast {
+                kind: k2,
+                v: v2,
+                from: f2,
+                to: t2,
+            }),
+        ) if k1 == k2
+            && f1 == f2
+            && t1 == t2
+            && matches!(
+                k1,
+                CastKind::IntToInt | CastKind::Subtype | CastKind::Transmute
+            )
+            && table.int_info(*f1).is_some()
+            && table.int_info(*t1).is_some()
+            && !table.crosses_transparent_union(*f1)
+            && !table.crosses_transparent_union(*t1) =>
+        {
+            return same_invariant_len_rich(cx, *v1, *v2, depth + 1);
+        }
+        (
+            Some(OpKind::Field {
+                base: b1,
+                variant: v1,
+                field: f1,
+            }),
+            Some(OpKind::Field {
+                base: b2,
+                variant: v2,
+                field: f2,
+            }),
+        ) if v1 == v2
+            && f1 == f2
+            && peel_ref_root(func, table, defs, *b1) == peel_ref_root(func, table, defs, *b2)
+            && no_memory_write_between(cx, ap, bp) =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    if let (Some((ra, site_a)), Some((rb, site_b))) = (
+        vec_len_container_root(func, table, defs, ap),
+        vec_len_container_root(func, table, defs, bp),
+    ) {
+        if ra == rb && no_memory_write_between(cx, site_a, site_b) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PrecondTruth {
+    AlwaysTrue,
+    AlwaysFalse,
+    Unknown,
+}
+
+fn operand_matches(cx: &LoopContext<'_>, a: PrecondOperand, b: PrecondOperand, max: u128) -> bool {
+    match (a, b) {
+        (PrecondOperand::Const(ca), PrecondOperand::Const(cb)) => ca.min(max) == cb.min(max),
+        (PrecondOperand::Val(va), PrecondOperand::Val(vb)) => {
+            same_invariant_len_rich(cx, va, vb, 0)
+        }
+        (PrecondOperand::Val(v), PrecondOperand::Const(c))
+        | (PrecondOperand::Const(c), PrecondOperand::Val(v)) => const_u128(
+            cx.func,
+            cx.defs,
+            peel_identity_val(cx.func, cx.table, cx.defs, v),
+        )
+        .is_some_and(|cv| cv.min(max) == c.min(max)),
+    }
+}
+
+/// Checks whether a dominating `Switch` edge above `cx.pred_block` already proves `pc` true or
+/// false.
+fn dominating_precond_truth(cx: &LoopContext<'_>, pc: Precond, max: u128) -> PrecondTruth {
+    let mut cur = Some(cx.pred_block);
+    while let Some(b) = cur {
+        if b.0 != 0 {
+            if let [pred] = cx.cfg.preds[b].as_slice() {
+                if let RTerm::Switch {
+                    scrut,
+                    cases,
+                    default,
+                    ..
+                } = &cx.func.blocks[*pred].term
+                {
+                    let mut entering: Vec<Option<u128>> = cases
+                        .iter()
+                        .filter(|c| c.target.block == b)
+                        .map(|c| Some(c.value))
+                        .collect();
+                    if default.block == b {
+                        entering.push(None);
+                    }
+                    let positive = match entering.as_slice() {
+                        [Some(0)] => Some(false),
+                        [Some(1)] => Some(true),
+                        [None] if cases.iter().all(|c| c.value == 0) => Some(true),
+                        _ => None,
+                    };
+                    if let (Some(pos), Some(OpKind::Binary { op, l, r, ty })) = (
+                        positive,
+                        def_kind(cx.func, cx.defs, peel_copy(cx.func, cx.defs, *scrut)),
+                    ) {
+                        if *ty == pc.int_ty {
+                            let (el, er) = (PrecondOperand::Val(*l), PrecondOperand::Val(*r));
+                            let same_dir = operand_matches(cx, el, pc.lhs, max)
+                                && operand_matches(cx, er, pc.rhs, max);
+                            let swap_dir = operand_matches(cx, el, pc.rhs, max)
+                                && operand_matches(cx, er, pc.lhs, max);
+                            // Normalize the dominating edge fact to `(pc.lhs) REL (pc.rhs)`.
+                            let rel: Option<BinaryOp> = if same_dir {
+                                Some(if pos {
+                                    *op
+                                } else {
+                                    match op {
+                                        BinaryOp::Lt => BinaryOp::Ge,
+                                        BinaryOp::Le => BinaryOp::Gt,
+                                        BinaryOp::Gt => BinaryOp::Le,
+                                        BinaryOp::Ge => BinaryOp::Lt,
+                                        BinaryOp::Eq => BinaryOp::Ne,
+                                        BinaryOp::Ne => BinaryOp::Eq,
+                                        _ => *op,
+                                    }
+                                })
+                            } else if swap_dir {
+                                Some(if pos {
+                                    match op {
+                                        BinaryOp::Lt => BinaryOp::Gt,
+                                        BinaryOp::Le => BinaryOp::Ge,
+                                        BinaryOp::Gt => BinaryOp::Lt,
+                                        BinaryOp::Ge => BinaryOp::Le,
+                                        BinaryOp::Eq => BinaryOp::Eq,
+                                        BinaryOp::Ne => BinaryOp::Ne,
+                                        _ => *op,
+                                    }
+                                } else {
+                                    match op {
+                                        BinaryOp::Lt => BinaryOp::Le,
+                                        BinaryOp::Le => BinaryOp::Lt,
+                                        BinaryOp::Gt => BinaryOp::Ge,
+                                        BinaryOp::Ge => BinaryOp::Gt,
+                                        BinaryOp::Eq => BinaryOp::Ne,
+                                        BinaryOp::Ne => BinaryOp::Eq,
+                                        _ => *op,
+                                    }
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(rel) = rel {
+                                match (pc.op, rel) {
+                                    (PrecondOp::Le, BinaryOp::Le | BinaryOp::Lt | BinaryOp::Eq)
+                                    | (PrecondOp::Lt, BinaryOp::Lt) => {
+                                        return PrecondTruth::AlwaysTrue;
+                                    }
+                                    (PrecondOp::Le, BinaryOp::Gt)
+                                    | (PrecondOp::Lt, BinaryOp::Ge | BinaryOp::Gt | BinaryOp::Eq) =>
+                                    {
+                                        return PrecondTruth::AlwaysFalse;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = cx.cfg.doms.idom[b];
+    }
+    PrecondTruth::Unknown
+}
+
+/// Classifies whether an unsigned BCE precondition `pc` is provably tautological (`AlwaysTrue`),
+/// provably unsatisfiable (`AlwaysFalse`), or genuinely runtime-dependent (`Unknown`).
+fn classify_precond(cx: &LoopContext<'_>, pc: Precond) -> PrecondTruth {
+    let Some((false, bits)) = cx.table.int_info(pc.int_ty) else {
+        return PrecondTruth::Unknown;
+    };
+    let max = width_max(bits);
+    let resolve = |op: PrecondOperand| -> PrecondOperand {
+        match op {
+            PrecondOperand::Const(c) => PrecondOperand::Const(c.min(max)),
+            PrecondOperand::Val(v) => {
+                let vp = peel_identity_val(cx.func, cx.table, cx.defs, v);
+                if let Some(c) = const_u128(cx.func, cx.defs, vp) {
+                    PrecondOperand::Const(c.min(max))
+                } else {
+                    PrecondOperand::Val(vp)
+                }
+            }
+        }
+    };
+    let lhs = resolve(pc.lhs);
+    let rhs = resolve(pc.rhs);
+    match (lhs, pc.op, rhs) {
+        (PrecondOperand::Const(a), PrecondOp::Le, PrecondOperand::Const(b)) => {
+            return if a <= b {
+                PrecondTruth::AlwaysTrue
+            } else {
+                PrecondTruth::AlwaysFalse
+            };
+        }
+        (PrecondOperand::Const(a), PrecondOp::Lt, PrecondOperand::Const(b)) => {
+            return if a < b {
+                PrecondTruth::AlwaysTrue
+            } else {
+                PrecondTruth::AlwaysFalse
+            };
+        }
+        (PrecondOperand::Const(0), PrecondOp::Le, _) => return PrecondTruth::AlwaysTrue,
+        (_, PrecondOp::Le, PrecondOperand::Const(b)) if b >= max => {
+            return PrecondTruth::AlwaysTrue;
+        }
+        (_, PrecondOp::Lt, PrecondOperand::Const(0)) => return PrecondTruth::AlwaysFalse,
+        (PrecondOperand::Const(a), PrecondOp::Lt, _) if a >= max => {
+            return PrecondTruth::AlwaysFalse;
+        }
+        (PrecondOperand::Val(va), PrecondOp::Le, PrecondOperand::Val(vb))
+            if same_invariant_len_rich(cx, va, vb, 0) =>
+        {
+            return PrecondTruth::AlwaysTrue;
+        }
+        (PrecondOperand::Val(va), PrecondOp::Lt, PrecondOperand::Val(vb))
+            if same_invariant_len_rich(cx, va, vb, 0) =>
+        {
+            return PrecondTruth::AlwaysFalse;
+        }
+        _ => {}
+    }
+    dominating_precond_truth(cx, pc, max)
+}
+
 fn same_invariant_len(
     func: &Func,
     defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
@@ -1508,9 +2141,16 @@ fn synthesize_preconds(
     let is_invariant = &|v: ValueId| cx.is_invariant(v);
     let mut preconds: Vec<Precond> = Vec::new();
     let mut seen: BTreeSet<Precond> = BTreeSet::new();
-    let mut push = |p: Precond| {
-        if seen.insert(p) {
-            preconds.push(p);
+    let mut has_contradiction = false;
+    let mut push = |p: Precond| match classify_precond(cx, p) {
+        PrecondTruth::AlwaysTrue => {}
+        PrecondTruth::AlwaysFalse => {
+            has_contradiction = true;
+        }
+        PrecondTruth::Unknown => {
+            if seen.insert(p) {
+                preconds.push(p);
+            }
         }
     };
     let mut const_len_guards: Vec<(ValueId, u128, TypeId, IntWidth)> = Vec::new();
@@ -1521,7 +2161,7 @@ fn synthesize_preconds(
                     .iter_mut()
                     .find(|(existing_len, _, existing_ty, _)| {
                         *existing_ty == int_ty
-                            && same_invariant_len(func, defs, *existing_len, len_p)
+                            && same_invariant_len_rich(cx, *existing_len, len_p, 0)
                     })
             {
                 entry.1 = entry.1.max(max_idx);
@@ -1685,16 +2325,28 @@ fn synthesize_preconds(
                     if !check_hoisted
                         && idx_matches_trip_iv(func, defs, idx, tg, has_lim_minus_iv, 0)
                     {
-                        if !same_invariant_len(func, defs, tg.lim, len_p) {
-                            push(Precond {
+                        if !same_invariant_len_rich(cx, tg.lim, len_p, 0) {
+                            let pc = Precond {
                                 lhs: tg.lim_operand(),
                                 op: needed_op,
                                 rhs: PrecondOperand::Val(len_p),
                                 int_ty,
                                 width,
-                            });
-                            trip_triggered = true;
-                            check_hoisted = true;
+                            };
+                            match classify_precond(cx, pc) {
+                                PrecondTruth::AlwaysTrue => {
+                                    if tg.k > 0 || tg.cmp_op == BinaryOp::Le {
+                                        trip_triggered = true;
+                                        check_hoisted = true;
+                                    }
+                                }
+                                PrecondTruth::AlwaysFalse => {}
+                                PrecondTruth::Unknown => {
+                                    push(pc);
+                                    trip_triggered = true;
+                                    check_hoisted = true;
+                                }
+                            }
                         } else if tg.k > 0 || tg.cmp_op == BinaryOp::Le {
                             trip_triggered = true;
                             check_hoisted = true;
@@ -1766,7 +2418,7 @@ fn synthesize_preconds(
                                             int_ty,
                                             width,
                                         });
-                                        if !same_invariant_len(func, defs, hi_v, len_p) {
+                                        if !same_invariant_len_rich(cx, hi_v, len_p, 0) {
                                             push(Precond {
                                                 lhs: PrecondOperand::Val(hi_v),
                                                 op: needed_op,
@@ -1849,6 +2501,9 @@ fn synthesize_preconds(
         }
     }
 
+    if has_contradiction {
+        return (Vec::new(), first_origin, 0);
+    }
     (preconds, first_origin, hoistable_checks)
 }
 
@@ -3751,6 +4406,856 @@ mod tests {
                 "rolled-back clone must not leave LCSSA params behind"
             );
             func.verify(&table).expect("post-rollback verifies");
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests tautological precondition filtering across SliceView/Cast/VecLen equalities, partial filtering, and fail-closed intervening call"
+    )]
+    fn filters_tautological_preconds_without_cloning_and_fails_closed_across_effect_call() {
+        use crate::jir::repr::RCallee;
+        use crate::jir::semantic::{CallSemantic, StandardOperation};
+        use crate::jir::types::{
+            AdtKind, HeapAllocator, NominalAbi, PinnedBoundary, StructCandidate, StructMeta,
+        };
+        use mires_object::jir::interns::StrId;
+
+        const VEC_U8: TypeId = TypeId(20);
+        const REF_VEC_U8: TypeId = TypeId(21);
+        const PTR_SLICE_U8: TypeId = TypeId(22);
+        const UNIT: TypeId = TypeId(23);
+
+        let mut table = make_table();
+        let sized = LayoutFacts::unknown(true);
+        table.insert(TypeDescriptor {
+            id: VEC_U8,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 100,
+                },
+                args: vec![U8],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(0),
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: sized,
+            js: base_js(VEC_U8),
+        });
+        let mut rvec_js = base_js(REF_VEC_U8);
+        rvec_js.shape = JsShape::Pointer(PointerForm::Thin);
+        table.insert(TypeDescriptor {
+            id: REF_VEC_U8,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: VEC_U8,
+                mutable: true,
+            },
+            layout: sized,
+            js: rvec_js,
+        });
+        let mut pslice_js = base_js(PTR_SLICE_U8);
+        pslice_js.shape = JsShape::Pointer(PointerForm::FatSlice);
+        table.insert(TypeDescriptor {
+            id: PTR_SLICE_U8,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: SLICE_U8,
+                mutable: false,
+            },
+            layout: sized,
+            js: pslice_js,
+        });
+        table.insert(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: base_js(UNIT),
+        });
+
+        let mk_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+
+        // 1. Positive: `lim = PtrMetadata(s)` and `len = PtrMetadata(Cast(s as *const [u8]))`:
+        //    tautological `r <= l` must be recognized as identical so ZERO loop cloning happens
+        //    and `range` eliminates the bounds check in-place!
+        {
+            let mut b = make_builder(vec![REF_SLICE_U8], U32);
+            let e = FuncBuilder::ENTRY;
+            let s = b.param(REF_SLICE_U8, O);
+            let lim = b.op(
+                e,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: s,
+                    ty: REF_SLICE_U8,
+                },
+                U32,
+                O,
+            );
+            let s_raw = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: s,
+                    from: REF_SLICE_U8,
+                    to: PTR_SLICE_U8,
+                },
+                PTR_SLICE_U8,
+                O,
+            );
+            let len = b.op(
+                e,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: s_raw,
+                    ty: PTR_SLICE_U8,
+                },
+                U32,
+                O,
+            );
+            let c0 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let c1 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let hdr = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let i = b.block_param(hdr, U32, O);
+            b.terminate(e, RTerm::Goto(BlockTarget::new(hdr, vec![c0])));
+            let cond = b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: lim,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let chk = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: len,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.effect(
+                body,
+                OpKind::Assert {
+                    cond: chk,
+                    expected: true,
+                    msg: RAssertMessage::BoundsCheck {
+                        index: i,
+                        length: len,
+                    },
+                    track_caller: CallerLocation::NotTracked,
+                },
+                O,
+            );
+            let next = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: c1,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![next])));
+            b.terminate(exit, RTerm::Return(Some(i)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre-hoist verifies");
+            let blocks_before = func.blocks.len();
+            let mut hoist_w = Vec::new();
+            assert!(
+                !run(&mut func, &table, &mut hoist_w),
+                "tautological PtrMetadata(s) <= PtrMetadata(Cast(s)) must NOT clone the loop"
+            );
+            assert_eq!(func.blocks.len(), blocks_before);
+        }
+
+        // 1b. Positive: `lim` vs `len = PtrMetadata(SliceView { ptr, len: lim })`:
+        //     tautological `r <= l` must NOT clone the loop, and `range` eliminates the bounds
+        //     check in-place with a verified witness!
+        {
+            const PTR_U8: TypeId = TypeId(24);
+            let mut ptr_u8_js = base_js(PTR_U8);
+            ptr_u8_js.shape = JsShape::Pointer(PointerForm::Thin);
+            table.insert(TypeDescriptor {
+                id: PTR_U8,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: U8,
+                    mutable: false,
+                },
+                layout: sized,
+                js: ptr_u8_js,
+            });
+            let mut b = make_builder(vec![PTR_U8, U32], U32);
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(PTR_U8, O);
+            let lim = b.param(U32, O);
+            let sv = b.op(e, OpKind::SliceView { ptr: p, len: lim }, REF_SLICE_U8, O);
+            let len = b.op(
+                e,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: sv,
+                    ty: REF_SLICE_U8,
+                },
+                U32,
+                O,
+            );
+            let c0 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let c1 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let hdr = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let i = b.block_param(hdr, U32, O);
+            b.terminate(e, RTerm::Goto(BlockTarget::new(hdr, vec![c0])));
+            let cond = b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: lim,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let chk = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: len,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.effect(
+                body,
+                OpKind::Assert {
+                    cond: chk,
+                    expected: true,
+                    msg: RAssertMessage::BoundsCheck {
+                        index: i,
+                        length: len,
+                    },
+                    track_caller: CallerLocation::NotTracked,
+                },
+                O,
+            );
+            let next = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: c1,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![next])));
+            b.terminate(exit, RTerm::Return(Some(i)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre-hoist verifies");
+            let blocks_before = func.blocks.len();
+            let mut hoist_w = Vec::new();
+            assert!(
+                !run(&mut func, &table, &mut hoist_w),
+                "tautological lim <= PtrMetadata(SliceView {{ len: lim }}) must NOT clone the loop"
+            );
+            assert_eq!(func.blocks.len(), blocks_before);
+            let mut range_w = witness::WitnessBatch::new();
+            let stats = range::run(&mut func, &table, &mut range_w);
+            assert_eq!(
+                stats.asserts_removed, 1,
+                "range eliminates SliceView bounds check in-place"
+            );
+            range_w
+                .check(&func, &table)
+                .expect("range witness verifies");
+        }
+
+        // 2. Positive & Negative: `lim = VecLen(v)` vs `len = PtrMetadata(NativeVecAsSlice(v))`
+        //    (a) With no intervening write -> `AlwaysTrue`, empty preconditions, ZERO loop clone!
+        //    (b) With an intervening opaque call between `VecLen` and `NativeVecAsSlice` ->
+        //        `Unknown`, MUST synthesize the runtime `lim <= len` precondition!
+        //    (c) With `NativeVecAsSlice` BEFORE the opaque call and `PtrMetadata` + `VecLen`
+        //        AFTER -> MUST still fail closed (`Unknown`), because the slice snapshot occurred
+        //        before the opaque call!
+        for mode in [0u8, 1, 2] {
+            let mut b = make_builder(vec![REF_VEC_U8], U32);
+            let e = FuncBuilder::ENTRY;
+            let v = b.param(REF_VEC_U8, O);
+            let (lim, len) = if mode == 2 {
+                let slice = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(103),
+                            link_name: StrId(0),
+                        },
+                        args: vec![v],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+                    },
+                    REF_SLICE_U8,
+                    O,
+                );
+                let _eff = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(102),
+                            link_name: StrId(0),
+                        },
+                        args: vec![v],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    UNIT,
+                    O,
+                );
+                let len = b.op(
+                    e,
+                    OpKind::Unary {
+                        op: UnaryOp::PtrMetadata,
+                        v: slice,
+                        ty: REF_SLICE_U8,
+                    },
+                    U32,
+                    O,
+                );
+                let lim = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(101),
+                            link_name: StrId(0),
+                        },
+                        args: vec![v],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::VecLen),
+                    },
+                    U32,
+                    O,
+                );
+                (lim, len)
+            } else {
+                let lim = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(101),
+                            link_name: StrId(0),
+                        },
+                        args: vec![v],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::VecLen),
+                    },
+                    U32,
+                    O,
+                );
+                if mode == 1 {
+                    let _eff = b.op(
+                        e,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: mk_item(102),
+                                link_name: StrId(0),
+                            },
+                            args: vec![v],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        UNIT,
+                        O,
+                    );
+                }
+                let slice = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(103),
+                            link_name: StrId(0),
+                        },
+                        args: vec![v],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+                    },
+                    REF_SLICE_U8,
+                    O,
+                );
+                let len = b.op(
+                    e,
+                    OpKind::Unary {
+                        op: UnaryOp::PtrMetadata,
+                        v: slice,
+                        ty: REF_SLICE_U8,
+                    },
+                    U32,
+                    O,
+                );
+                (lim, len)
+            };
+            let c0 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let c1 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let hdr = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let i = b.block_param(hdr, U32, O);
+            b.terminate(e, RTerm::Goto(BlockTarget::new(hdr, vec![c0])));
+            let cond = b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: lim,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let chk = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: len,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.effect(
+                body,
+                OpKind::Assert {
+                    cond: chk,
+                    expected: true,
+                    msg: RAssertMessage::BoundsCheck {
+                        index: i,
+                        length: len,
+                    },
+                    track_caller: CallerLocation::NotTracked,
+                },
+                O,
+            );
+            let next = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: c1,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![next])));
+            b.terminate(exit, RTerm::Return(Some(i)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre-hoist verifies");
+            let cfg = Cfg::of(&func);
+            let (defs, def_block) = index_defs(&func);
+            let loop_blocks: BTreeSet<RBlockId> = [hdr, body].into_iter().collect();
+            let cx = LoopContext {
+                func: &func,
+                table: &table,
+                cfg: &cfg,
+                header: hdr,
+                pred_block: e,
+                loop_blocks: &loop_blocks,
+                defs: &defs,
+                def_block: &def_block,
+            };
+            let tg = find_trip_guard(&cx, &[c0]);
+            let (preconds, _, _) = synthesize_preconds(&cx, tg);
+            let lim_le_len = Precond {
+                lhs: PrecondOperand::Val(lim),
+                op: PrecondOp::Le,
+                rhs: PrecondOperand::Val(len),
+                int_ty: U32,
+                width: IntWidth::W32,
+            };
+            if mode == 0 {
+                assert_eq!(classify_precond(&cx, lim_le_len), PrecondTruth::AlwaysTrue);
+                assert!(
+                    preconds.is_empty(),
+                    "tautological VecLen(v) <= PtrMetadata(NativeVecAsSlice(v)) must synthesize no preconditions"
+                );
+                let mut hoist_w = Vec::new();
+                assert!(
+                    !run(&mut func, &table, &mut hoist_w) && hoist_w.is_empty(),
+                    "tautological VecLen(v) <= PtrMetadata(NativeVecAsSlice(v)) with no intervening write must NOT clone"
+                );
+            } else {
+                assert_eq!(
+                    classify_precond(&cx, lim_le_len),
+                    PrecondTruth::Unknown,
+                    "intervening opaque call (mode={mode}) MUST fail closed on VecLen vs NativeVecAsSlice"
+                );
+                assert!(
+                    preconds.contains(&lim_le_len),
+                    "intervening opaque call (mode={mode}) MUST synthesize runtime lim <= len guard (got {preconds:?})"
+                );
+            }
+        }
+
+        // 2d. Negative: two distinct Vecs `v1, v2` (`lim = VecLen(v1)`, `len = PtrMetadata(NativeVecAsSlice(v2))`)
+        //     must NOT be treated as tautological and MUST version with verified witness!
+        {
+            let mut b = make_builder(vec![REF_VEC_U8, REF_VEC_U8], U32);
+            let e = FuncBuilder::ENTRY;
+            let v1 = b.param(REF_VEC_U8, O);
+            let v2 = b.param(REF_VEC_U8, O);
+            let lim = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(101),
+                        link_name: StrId(0),
+                    },
+                    args: vec![v1],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::VecLen),
+                },
+                U32,
+                O,
+            );
+            let slice = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(103),
+                        link_name: StrId(0),
+                    },
+                    args: vec![v2],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+                },
+                REF_SLICE_U8,
+                O,
+            );
+            let len = b.op(
+                e,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: slice,
+                    ty: REF_SLICE_U8,
+                },
+                U32,
+                O,
+            );
+            let c0 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let c1 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let hdr = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let i = b.block_param(hdr, U32, O);
+            b.terminate(e, RTerm::Goto(BlockTarget::new(hdr, vec![c0])));
+            let cond = b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: lim,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let chk = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: len,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.effect(
+                body,
+                OpKind::Assert {
+                    cond: chk,
+                    expected: true,
+                    msg: RAssertMessage::BoundsCheck {
+                        index: i,
+                        length: len,
+                    },
+                    track_caller: CallerLocation::NotTracked,
+                },
+                O,
+            );
+            let next = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: c1,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![next])));
+            b.terminate(exit, RTerm::Return(Some(i)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre-hoist verifies");
+            let mut hoist_w = Vec::new();
+            assert!(
+                run(&mut func, &table, &mut hoist_w),
+                "distinct Vec lengths MUST still version with runtime lim <= len guard"
+            );
+            witness::check_anchored(&hoist_w, &func, &table)
+                .expect("LoopVersioned witness verifies");
+        }
+
+        // 3. Positive: partial tautology (`iv_init == lim` is tautological `lim <= lim`, while
+        //    `lim <= len` is a real precondition) -> versions with ONLY the real guards, NEVER
+        //    emitting a tautological `lim <= lim` guard block!
+        {
+            let mut b = make_builder(vec![REF_SLICE_U8, U32], U32);
+            let e = FuncBuilder::ENTRY;
+            let s = b.param(REF_SLICE_U8, O);
+            let lim = b.param(U32, O);
+            let len = b.op(
+                e,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: s,
+                    ty: REF_SLICE_U8,
+                },
+                U32,
+                O,
+            );
+            let c1 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let hdr = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let i = b.block_param(hdr, U32, O);
+            // `iv_init = lim` so `iv_init <= lim` is literally `lim <= lim` (tautological!).
+            b.terminate(e, RTerm::Goto(BlockTarget::new(hdr, vec![lim])));
+            let cond = b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: lim,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let chk = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: len,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.effect(
+                body,
+                OpKind::Assert {
+                    cond: chk,
+                    expected: true,
+                    msg: RAssertMessage::BoundsCheck {
+                        index: i,
+                        length: len,
+                    },
+                    track_caller: CallerLocation::NotTracked,
+                },
+                O,
+            );
+            let next = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: c1,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![next])));
+            b.terminate(exit, RTerm::Return(Some(i)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre-hoist verifies");
+            let mut hoist_w = Vec::new();
+            assert!(run(&mut func, &table, &mut hoist_w));
+            witness::check_anchored(&hoist_w, &func, &table)
+                .expect("LoopVersioned witness verifies");
+            let [AnchoredWitness::LoopVersioned { guard_blocks, .. }] = hoist_w.as_slice() else {
+                panic!("expected one LoopVersioned witness");
+            };
+            for &gb in guard_blocks {
+                for op in &func.blocks[gb].plain_ops {
+                    if let OpKind::Binary {
+                        op: BinaryOp::Le,
+                        l,
+                        r,
+                        ..
+                    } = op.kind
+                    {
+                        assert_ne!(l, r, "must never emit tautological `x <= x` guard block");
+                    }
+                }
+            }
         }
     }
 }

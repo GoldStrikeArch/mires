@@ -616,6 +616,23 @@ impl<'a> ScanEnv<'a> {
                     }
                 }
             }
+            HostIntrinsic::CallbackScoped
+            | HostIntrinsic::CallbackScopedMut
+            | HostIntrinsic::CallbackScopedOnce => {
+                // Both `args[0]` (the scoped callback, e.g. `use_state`/`use_memo` lazy init) and
+                // `args[1]` (the synchronous scope body, e.g. calling `react_use_state`) execute
+                // synchronously during the call and must be included in island reachability,
+                // hook classification, plugin needs, and hook rewriting.
+                for &clos in args.iter().take(2) {
+                    if let Some(cfn) =
+                        resolve_closure_fn_name(func.values[clos].ty, interns, self.prog.items)
+                    {
+                        if !self.runtime.runtime_fns.contains(&cfn) {
+                            acc.box_or_memo_closures.push(cfn);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1687,9 +1704,18 @@ impl<'a> ForeignUseAuditor<'a> {
                 continue;
             }
             for op in blk.all_ops() {
-                if call_host_intrinsic(op, self.interns) == Some(HostIntrinsic::BoxRef) {
+                if let Some(ret_clos_idx) = match call_host_intrinsic(op, self.interns) {
+                    Some(
+                        HostIntrinsic::BoxRef
+                        | HostIntrinsic::CallbackScoped
+                        | HostIntrinsic::CallbackScopedMut
+                        | HostIntrinsic::CallbackScopedOnce,
+                    ) => Some(1),
+                    Some(HostIntrinsic::Try) => Some(0),
+                    _ => None,
+                } {
                     if let OpKind::Call { args, .. } = &op.kind {
-                        if let Some(&clos) = args.get(1) {
+                        if let Some(&clos) = args.get(ret_clos_idx) {
                             if let Some(cfn) = resolve_closure_fn_name(
                                 self.func.values[clos].ty,
                                 self.interns,

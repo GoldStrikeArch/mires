@@ -108,7 +108,7 @@ pub(super) fn emit_zero_param_props_and_builder(
 
             #(#cfg_attrs)*
             impl #decl_gen ::core::clone::Clone for #props_ident #arg_gen #where_clause {
-                #[inline]
+                #[inline(always)]
                 fn clone(&self) -> Self {
                     Self {
                         __mires_marker: ::core::marker::PhantomData,
@@ -225,14 +225,14 @@ pub(super) fn emit_zero_param_props_and_builder(
         #(#cfg_attrs)*
         impl #decl_gen #builder_ty #where_clause {
             #[doc(hidden)]
-            #[inline]
+            #[inline(always)]
             #[allow(dead_code, reason = "called by rsx! {...spread} macro expansion")]
             pub fn __mires_spread(self, _src: #props_ty) -> Self {
                 self
             }
 
             #[doc(hidden)]
-            #[inline]
+            #[inline(always)]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
             pub fn build(self) -> #props_ty {
                 #build_ret
@@ -290,7 +290,7 @@ pub(super) fn emit_props_marker_structs(bctx: &PropsBuilderCtx<'_>) -> TokenStre
 
                     #(#cfg_attrs)*
                     impl #decl_gen #trait_ident #arg_gen for #set_ident<#field_ty> #where_clause {
-                        #[inline]
+                        #[inline(always)]
                         fn __mires_unwrap(self) -> #field_ty {
                             self.0
                         }
@@ -371,7 +371,7 @@ pub(super) fn emit_props_struct_def(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
 
             #(#cfg_attrs)*
             impl #decl_gen ::core::clone::Clone for #props_ident #arg_gen #clone_where {
-                #[inline]
+                #[inline(always)]
                 fn clone(&self) -> Self {
                     Self {
                         #(#clone_fields,)*
@@ -754,7 +754,7 @@ pub(super) fn emit_required_setters(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
         };
         let main_method = quote! {
             #[doc(hidden)]
-            #[inline]
+            #[inline(always)]
             #[allow(
                 dead_code,
                 non_snake_case,
@@ -786,7 +786,7 @@ pub(super) fn emit_required_setters(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
                 }
 
                 #[doc(hidden)]
-                #[inline]
+                #[inline(always)]
                 #[allow(
                     dead_code,
                     non_snake_case,
@@ -867,7 +867,7 @@ fn emit_spread_and_mixin_methods(
         let rest_ident = &rest_param.ident;
         main.push(quote! {
             #[doc(hidden)]
-            #[inline]
+            #[inline(always)]
             #[allow(
                 dead_code,
                 reason = "called by rsx! {...spread} expansion on Rust components with rest props"
@@ -893,7 +893,7 @@ fn emit_spread_and_mixin_methods(
                 let __mires_r = self
                     .#rest_ident
                     .get_or_insert_with(::mires_react::__private::RestProps::new);
-                __mires_r.set(__mires_key, __mires_val);
+                ::mires_react::__private::props_set_rest(*__mires_r, __mires_key, __mires_val);
                 self
             }
         });
@@ -953,7 +953,7 @@ fn emit_spread_and_mixin_methods(
         });
         main.push(quote! {
             #[doc(hidden)]
-            #[inline]
+            #[inline(always)]
             #[allow(
                 dead_code,
                 reason = "called by rsx! {...spread} expansion on Rust components"
@@ -1243,7 +1243,7 @@ fn emit_defaulted_value_quad(
             (
                 quote! {
                     #[doc(hidden)]
-                    #[inline]
+                    #[inline(always)]
                     #[allow(
                         dead_code,
                         non_snake_case,
@@ -1287,7 +1287,7 @@ fn emit_defaulted_value_quad(
             (
                 quote! {
                     #[doc(hidden)]
-                    #[inline]
+                    #[inline(always)]
                     #[allow(
                         dead_code,
                         non_snake_case,
@@ -1322,7 +1322,7 @@ fn emit_defaulted_value_quad(
         (
             quote! {
                 #[doc(hidden)]
-                #[inline]
+                #[inline(always)]
                 #[allow(
                     dead_code,
                     non_snake_case,
@@ -1661,28 +1661,63 @@ pub(super) fn emit_spread_trait_and_impls(bctx: &PropsBuilderCtx<'_>) -> TokenSt
         String::from("pass `RestProps`, `&RestProps`, `JsObject`, or `JsValue`")
     };
 
-    let js_spread_types = [
-        quote! { ::mires_react::__private::RestProps },
-        quote! { ::mires_react::__private::mires::JsObject },
-        quote! { ::mires_react::__private::mires::JsValue },
-    ];
-    let js_spread_impls = js_spread_types.into_iter().map(|src_ty| {
-        quote! {
-            #(#cfg_attrs)*
-            impl #impl_gen #spread_trait_ident<#builder_ty> for #src_ty #where_clause {
-                type Output = #builder_ty;
+    let rest_spread_impl = quote! {
+        #(#cfg_attrs)*
+        impl #impl_gen #spread_trait_ident<#builder_ty>
+            for ::mires_react::__private::RestProps
+        #where_clause
+        {
+            type Output = #builder_ty;
 
-                #[inline]
-                fn __mires_apply_spread(self, mut __mires_builder: #builder_ty) -> Self::Output {
-                    let __mires_r = __mires_builder
-                        .#rest_ident
-                        .get_or_insert_with(::mires_react::__private::RestProps::new);
-                    __mires_r.assign(self);
-                    __mires_builder
-                }
+            #[inline(always)]
+            fn __mires_apply_spread(self, mut __mires_builder: #builder_ty) -> Self::Output {
+                let __mires_r = __mires_builder
+                    .#rest_ident
+                    .get_or_insert_with(::mires_react::__private::RestProps::new);
+                ::mires_react::__private::props_assign_obj_val(
+                    __mires_r.as_object(),
+                    self.as_object(),
+                );
+                __mires_builder
             }
         }
-    });
+    };
+    let obj_spread_impl = quote! {
+        #(#cfg_attrs)*
+        impl #impl_gen #spread_trait_ident<#builder_ty>
+            for ::mires_react::__private::mires::JsObject
+        #where_clause
+        {
+            type Output = #builder_ty;
+
+            #[inline(always)]
+            fn __mires_apply_spread(self, mut __mires_builder: #builder_ty) -> Self::Output {
+                let __mires_r = __mires_builder
+                    .#rest_ident
+                    .get_or_insert_with(::mires_react::__private::RestProps::new);
+                ::mires_react::__private::props_assign_obj_val(__mires_r.as_object(), self);
+                __mires_builder
+            }
+        }
+    };
+    let val_spread_impl = quote! {
+        #(#cfg_attrs)*
+        impl #impl_gen #spread_trait_ident<#builder_ty>
+            for ::mires_react::__private::mires::JsValue
+        #where_clause
+        {
+            type Output = #builder_ty;
+
+            #[inline(always)]
+            fn __mires_apply_spread(self, mut __mires_builder: #builder_ty) -> Self::Output {
+                let __mires_r = __mires_builder
+                    .#rest_ident
+                    .get_or_insert_with(::mires_react::__private::RestProps::new);
+                ::mires_react::__private::props_assign(&__mires_r.as_object(), self);
+                __mires_builder
+            }
+        }
+    };
 
     let lt = Lifetime::new("'__mires_lt", Span::call_site());
     let ref_impl_gen = generics.builder_decl_tokens_with_lt(&lt, bctx.req_type_params());
@@ -1694,12 +1729,15 @@ pub(super) fn emit_spread_trait_and_impls(bctx: &PropsBuilderCtx<'_>) -> TokenSt
         {
             type Output = #builder_ty;
 
-            #[inline]
+            #[inline(always)]
             fn __mires_apply_spread(self, mut __mires_builder: #builder_ty) -> Self::Output {
                 let __mires_r = __mires_builder
                     .#rest_ident
                     .get_or_insert_with(::mires_react::__private::RestProps::new);
-                __mires_r.assign(self);
+                ::mires_react::__private::props_assign_obj_val(
+                    __mires_r.as_object(),
+                    (*self).as_object(),
+                );
                 __mires_builder
             }
         }
@@ -1743,7 +1781,7 @@ pub(super) fn emit_spread_trait_and_impls(bctx: &PropsBuilderCtx<'_>) -> TokenSt
         impl #impl_gen #spread_trait_ident<#builder_ty> for #props_ty #where_clause {
             type Output = #complete_ty;
 
-            #[inline]
+            #[inline(always)]
             fn __mires_apply_spread(self, __mires_builder: #builder_ty) -> Self::Output {
                 #bind_declared_self
                 #builder_ident {
@@ -1760,14 +1798,17 @@ pub(super) fn emit_spread_trait_and_impls(bctx: &PropsBuilderCtx<'_>) -> TokenSt
         {
             type Output = #complete_ty;
 
-            #[inline]
+            #[inline(always)]
             fn __mires_apply_spread(self, mut __mires_builder: #builder_ty) -> Self::Output {
                 #bind_tuple_self
                 if let ::core::option::Option::Some(__mires_in) = __mires_in_rest {
                     let __mires_r = __mires_builder
                         .#rest_ident
                         .get_or_insert_with(::mires_react::__private::RestProps::new);
-                    __mires_r.assign(__mires_in);
+                    ::mires_react::__private::props_assign_obj_val(
+                        __mires_r.as_object(),
+                        __mires_in.as_object(),
+                    );
                 }
                 #builder_ident {
                     #(#props_spread_fields,)*
@@ -1783,13 +1824,13 @@ pub(super) fn emit_spread_trait_and_impls(bctx: &PropsBuilderCtx<'_>) -> TokenSt
             impl #impl_gen #spread_trait_ident<#builder_ty> for #export_props_ident #where_clause {
                 type Output = #complete_ty;
 
-                #[inline]
+                #[inline(always)]
                 fn __mires_apply_spread(self, __mires_builder: #builder_ty) -> Self::Output {
                     let __mires_p: #props_ty = ::core::convert::Into::into(self);
-                    #builder_ident {
-                        #(#props_spread_fields,)*
-                        #marker_init
-                    }
+                    <#props_ty as #spread_trait_ident<#builder_ty>>::__mires_apply_spread(
+                        __mires_p,
+                        __mires_builder,
+                    )
                 }
             }
         }
@@ -1812,7 +1853,9 @@ pub(super) fn emit_spread_trait_and_impls(bctx: &PropsBuilderCtx<'_>) -> TokenSt
             fn __mires_apply_spread(self, __mires_builder: __MiresB) -> Self::Output;
         }
 
-        #(#js_spread_impls)*
+        #rest_spread_impl
+        #obj_spread_impl
+        #val_spread_impl
         #ref_rest_impl
         #internal_props_impl
         #export_props_impl
@@ -1914,7 +1957,7 @@ pub(super) fn emit_build_impl(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
         #(#cfg_attrs)*
         impl #impl_gen #builder_ident #self_args #where_clause_impl {
             #[doc(hidden)]
-            #[inline]
+            #[inline(always)]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
             pub fn build(self) -> #build_ret_ty
             #build_where

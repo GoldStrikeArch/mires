@@ -9,7 +9,7 @@ use mires_object::jir::types::{
     TypeId, TypeKind, TypeTable, VariantDescriptor,
 };
 
-use super::classify::{can_omit_zst_struct_fields, key_name};
+use super::classify::{can_omit_zst_struct_fields, field_expr, field_key_name, key_name};
 use super::clone_helpers::{
     clone_helper_name, enum_needs_clone_helper_with_policy, enum_payload_needs_deep_or_proto_clone,
     struct_needs_clone_helper_size,
@@ -576,6 +576,8 @@ pub fn clone_expr_with_pod_flat(
                 split_i64_fields: None,
                 soa: None,
                 native_map_iters: None,
+                committed_collections: None,
+                heap: None,
                 string_capacity_observed: None,
             },
         },
@@ -818,9 +820,6 @@ fn vec_can_be_bare_arr(
     if elem_desc.layout.is_zst() {
         return false;
     }
-    if crate::analysis::heap::native_vec_ta_kind(table, interns, elem).is_none() {
-        return true;
-    }
     let Some(vec_desc) = table.get(peeled_ty) else {
         return true;
     };
@@ -833,6 +832,9 @@ fn vec_can_be_bare_arr(
         || vec_desc.js.crosses_transparent_union
     {
         return false;
+    }
+    if crate::analysis::heap::native_vec_ta_kind(table, interns, elem).is_none() {
+        return true;
     }
     let Some((kind, bytes)) = crate::analysis::heap::peeled_typed_array_kind(table, interns, elem)
     else {
@@ -848,6 +850,70 @@ fn vec_can_be_bare_arr(
             ..
         })
     )
+}
+
+/// Returns `true` when `expr` is a pure side-effect-free local identifier or short static
+/// property chain rooted at a local identifier (e.g. `c`, `c.data`, `c.extended.ctrl`).
+fn is_pure_ident_member_chain(expr: &Expr, max_depth: u8) -> bool {
+    match expr {
+        Expr::Ident(_) => true,
+        Expr::Member(base, _) if max_depth > 0 => is_pure_ident_member_chain(base, max_depth - 1),
+        _ => false,
+    }
+}
+
+fn clone_vec_boxed_expr(value: Expr) -> Expr {
+    if is_pure_ident_member_chain(&value, 3) {
+        jsast::object_of(vec![
+            ("buf", jsast::member(value.clone(), "buf")),
+            ("len", jsast::member(value, "len")),
+        ])
+    } else {
+        clone_once(value, "$cv", |v| {
+            jsast::object_of(vec![
+                ("buf", jsast::member(v.clone(), "buf")),
+                ("len", jsast::member(v, "len")),
+            ])
+        })
+    }
+}
+
+fn clone_native_vec_inline(
+    table: &TypeTable,
+    interns: &Interns,
+    peeled_ty: TypeId,
+    plans: FlatPlans<'_>,
+    value: Expr,
+) -> Expr {
+    let is_soa = plans.soa.is_some_and(|soa| {
+        crate::analysis::heap::global_vec_elem_ty(table, peeled_ty)
+            .is_some_and(|e| soa.get(table, e).is_some())
+    });
+    if matches!(value, Expr::Array(_)) {
+        value
+    } else if is_soa {
+        clone_vec_boxed_expr(value)
+    } else if let Some(heap) = plans.heap.filter(|h| h.native_vec_enabled()) {
+        // Authoritative post-Phase-O `HeapPlan`: matches `zero.rs` and `call/native_vec.rs`.
+        if heap.is_bare_arr_vec(table, peeled_ty) {
+            value
+        } else {
+            clone_vec_boxed_expr(value)
+        }
+    } else if !vec_can_be_bare_arr(table, interns, peeled_ty, plans) {
+        clone_vec_boxed_expr(value)
+    } else {
+        clone_once(value, "$cv", |v| {
+            jsast::cond(
+                jsast::method_call(jsast::id("Array"), "isArray", vec![v.clone()]),
+                v.clone(),
+                jsast::object_of(vec![
+                    ("buf", jsast::member(v.clone(), "buf")),
+                    ("len", jsast::member(v, "len")),
+                ]),
+            )
+        })
+    }
 }
 
 pub(super) fn clone_struct_inline(
@@ -946,27 +1012,7 @@ pub(super) fn clone_struct_inline(
                 && descriptor.allocator()
                     == mires_object::jir::types::AllocatorIdentity::Global =>
         {
-            if matches!(value, Expr::Array(_)) {
-                value
-            } else if !vec_can_be_bare_arr(table, interns, peeled_ty, plans) {
-                clone_once(value, "$cv", |v| {
-                    jsast::object_of(vec![
-                        ("buf", jsast::member(v.clone(), "buf")),
-                        ("len", jsast::member(v, "len")),
-                    ])
-                })
-            } else {
-                clone_once(value, "$cv", |v| {
-                    jsast::cond(
-                        jsast::method_call(jsast::id("Array"), "isArray", vec![v.clone()]),
-                        v.clone(),
-                        jsast::object_of(vec![
-                            ("buf", jsast::member(v.clone(), "buf")),
-                            ("len", jsast::member(v, "len")),
-                        ]),
-                    )
-                })
-            }
+            clone_native_vec_inline(table, interns, peeled_ty, plans, value)
         }
         RepresentationCandidate::String if nested_clone.native_string => {
             if plans.string_capacity_observed.unwrap_or(true) {
@@ -980,17 +1026,27 @@ pub(super) fn clone_struct_inline(
                 jsast::object_of(vec![("s", jsast::member(value, "s"))])
             }
         }
-        RepresentationCandidate::BTreeMap if nested_clone.map => clone_once(value, "$cm", |v| {
-            jsast::cond(
-                jsast::binary(
-                    BinOp::StrictNe,
-                    jsast::member(v.clone(), "size"),
-                    jsast::undefined(),
-                ),
-                v.clone(),
-                struct_clone(v),
-            )
-        }),
+        RepresentationCandidate::BTreeMap if nested_clone.map => {
+            if let Some(committed) = plans.committed_collections {
+                if committed.contains_key(&peeled_ty) {
+                    value
+                } else {
+                    struct_clone(value)
+                }
+            } else {
+                clone_once(value, "$cm", |v| {
+                    jsast::cond(
+                        jsast::binary(
+                            BinOp::StrictNe,
+                            jsast::member(v.clone(), "size"),
+                            jsast::undefined(),
+                        ),
+                        v.clone(),
+                        struct_clone(v),
+                    )
+                })
+            }
+        }
         RepresentationCandidate::Rc | RepresentationCandidate::Arc
             if nested_clone.rc_cell
                 && descriptor.allocator()
@@ -1072,25 +1128,33 @@ pub(super) fn clone_struct_inline(
                 BoundaryKind::StdHashMap | BoundaryKind::StdHashSet | BoundaryKind::HostHashMap
             ) =>
         {
-            clone_once(value, "$cm", |v| {
-                jsast::cond(
-                    jsast::binary(
-                        BinOp::Or,
+            if let Some(committed) = plans.committed_collections {
+                if committed.contains_key(&peeled_ty) {
+                    value
+                } else {
+                    struct_clone(value)
+                }
+            } else {
+                clone_once(value, "$cm", |v| {
+                    jsast::cond(
                         jsast::binary(
-                            BinOp::StrictNe,
-                            jsast::member(v.clone(), "size"),
-                            jsast::undefined(),
+                            BinOp::Or,
+                            jsast::binary(
+                                BinOp::StrictNe,
+                                jsast::member(v.clone(), "size"),
+                                jsast::undefined(),
+                            ),
+                            jsast::binary(
+                                BinOp::StrictNe,
+                                jsast::member(v.clone(), "c"),
+                                jsast::undefined(),
+                            ),
                         ),
-                        jsast::binary(
-                            BinOp::StrictNe,
-                            jsast::member(v.clone(), "c"),
-                            jsast::undefined(),
-                        ),
-                    ),
-                    v.clone(),
-                    struct_clone(v),
-                )
-            })
+                        v.clone(),
+                        struct_clone(v),
+                    )
+                })
+            }
         }
         _ => struct_clone(value),
     }
@@ -1249,6 +1313,11 @@ fn clone_enum(cx: CloneCx<'_>, ty: TypeId, variants: &[VariantDescriptor], value
                 uniform_shallow_clone_object(v, &union_keys)
             });
         }
+        if let Some(rebuilt) =
+            clone_small_shallow_tagged_enum(table, interns, ty, variants, policy, &value)
+        {
+            return rebuilt;
+        }
         return shallow_clone(value);
     }
     if enum_needs_clone_helper_with_policy(table, interns, ty, policy) {
@@ -1335,4 +1404,234 @@ fn clone_enum(cx: CloneCx<'_>, ty: TypeId, variants: &[VariantDescriptor], value
         );
     }
     copy
+}
+
+/// Exact tag-branch literal rebuild for small/known non-`IntTag` tagged enums whose payload fields
+/// require no deep clone and contain no `__proto__` keys (e.g., wire-pinned `Option<f64>` or
+/// `Option<HtmlElement>`), avoiding megamorphic `Object.assign({}, v)` calls in V8.
+fn clone_small_shallow_tagged_enum(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    variants: &[VariantDescriptor],
+    policy: ClonePolicy,
+    value: &Expr,
+) -> Option<Expr> {
+    let max_variants = match policy {
+        ClonePolicy::Speed => 8,
+        ClonePolicy::Size => 4,
+    };
+    if variants.is_empty() || variants.len() > max_variants {
+        return None;
+    }
+    let mut total_fields = 0usize;
+    let mut payload_indices: Vec<usize> = Vec::new();
+    let mut unit_indices: Vec<usize> = Vec::new();
+    for (index, variant) in variants.iter().enumerate() {
+        if variant.fields.is_empty() {
+            unit_indices.push(index);
+            continue;
+        }
+        total_fields += variant.fields.len();
+        if total_fields > 16 {
+            return None;
+        }
+        for field in &variant.fields {
+            let key = field_key_name(interns, field.key)?;
+            if key == jsast::PROTO_KEY {
+                return None;
+            }
+        }
+        payload_indices.push(index);
+    }
+    Some(clone_once(value.clone(), "$ce", |v| {
+        let variant_copy = |index: usize| {
+            let variant = &variants[index];
+            let tag = variant_tag(table, interns, ty, index as u32)
+                .unwrap_or_else(|| tag_literal(interns, variant));
+            let mut entries = Vec::with_capacity(1 + variant.fields.len());
+            entries.push((TAG.to_string(), tag.clone()));
+            for field in &variant.fields {
+                let key = field_key_name(interns, field.key).unwrap_or_default();
+                entries.push((key, field_expr(interns, v.clone(), field.key)));
+            }
+            (tag, jsast::object(entries))
+        };
+        let (tested, mut copy) = match unit_indices.as_slice() {
+            [] => {
+                let Some((&last_idx, rest)) = payload_indices.split_last() else {
+                    return jsast::object_of(vec![(TAG, jsast::member(v, TAG))]);
+                };
+                (rest, variant_copy(last_idx).1)
+            }
+            &[sole_unit] => {
+                let variant = &variants[sole_unit];
+                let tag = variant_tag(table, interns, ty, sole_unit as u32)
+                    .unwrap_or_else(|| tag_literal(interns, variant));
+                (
+                    payload_indices.as_slice(),
+                    jsast::object_of(vec![(TAG, tag)]),
+                )
+            }
+            _ => (
+                payload_indices.as_slice(),
+                jsast::object_of(vec![(TAG, jsast::member(v.clone(), TAG))]),
+            ),
+        };
+        for &index in tested.iter().rev() {
+            let (tag, rebuilt) = variant_copy(index);
+            copy = jsast::cond(
+                jsast::binary(BinOp::StrictEq, jsast::member(v.clone(), TAG), tag),
+                rebuilt,
+                copy,
+            );
+        }
+        copy
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use mires_jsast::jsast;
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::semantic::DefinitionId;
+    use mires_object::jir::types::{
+        AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, FloatWidth, JsFacts, JsShape,
+        LayoutFacts, NominalAbi, PinnedBoundary, TypeDescriptor, TypeId, TypeKind,
+        VariantDescriptor, WireEnumRepr,
+    };
+
+    use super::{clone_expr_with_policy, ClonePolicy};
+
+    #[test]
+    fn shallow_tagged_enum_clones_with_exact_tag_branch_literal_not_object_assign() {
+        const F64: TypeId = TypeId(1);
+        const OPT_F64: TypeId = TypeId(2);
+        const PROTO_ENUM: TypeId = TypeId(3);
+
+        let mut interns = Interns::new();
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("_0");
+        let s_proto = interns.intern_str("__proto__");
+
+        interns.types.insert(TypeDescriptor {
+            id: F64,
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F64),
+            layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+            js: JsFacts::plain(F64),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: OPT_F64,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: vec![F64],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: F64,
+                                offset: 8,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(mires_object::jir::types::IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(OPT_F64)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: PROTO_ENUM,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 11,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![VariantDescriptor {
+                        name: s_some,
+                        logical_discr: 0,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_proto),
+                            ty: F64,
+                            offset: 0,
+                        }]),
+                    }]),
+                    tag_layout: EnumTagLayout::Direct(mires_object::jir::types::IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(PROTO_ENUM)
+            },
+        });
+
+        let cloned = clone_expr_with_policy(
+            &interns.types,
+            &interns,
+            OPT_F64,
+            jsast::id("v"),
+            crate::lower::NestedClone::default(),
+            ClonePolicy::Speed,
+        );
+        let js = jsast::expr_to_string(&cloned);
+        assert!(
+            !js.contains("Object.assign")
+                && js.contains("\"Some\"")
+                && js.contains("\"None\"")
+                && js.contains("_0"),
+            "small tagged Option<f64> must clone via exact tag-branch object literal, not Object.assign:\n{js}"
+        );
+
+        let proto_cloned = clone_expr_with_policy(
+            &interns.types,
+            &interns,
+            PROTO_ENUM,
+            jsast::id("v"),
+            crate::lower::NestedClone::default(),
+            ClonePolicy::Speed,
+        );
+        let proto_js = jsast::expr_to_string(&proto_cloned);
+        assert!(
+            proto_js.contains("[\"__proto__\"]") && !proto_js.contains("Object.assign"),
+            "SOUNDNESS: enum with __proto__ field must use computed own-property key [\"__proto__\"]:\n{proto_js}"
+        );
+    }
 }

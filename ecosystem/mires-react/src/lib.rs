@@ -537,6 +537,17 @@ mod tests {
             use_effect(|| {}, EveryRender);
             use_effect(|| {}, (count.get(), "k"));
             use_effect_with_cleanup(|| Some(Box::new(|| {}) as Box<dyn FnOnce()>), ());
+            use_effect_with_cleanup(|| Some(Box::new(|| {})), ());
+            use_effect_with_cleanup(|| Some(|| {}), ());
+            use_layout_effect_with_cleanup(
+                move || {
+                    if count.get() == 0 {
+                        return None;
+                    }
+                    Some(Box::new(|| {}))
+                },
+                count.get(),
+            );
             let _memo = use_memo(|| 123_i32, count.get());
             let r = use_ref(|| String::from("abc"));
             r.set(String::from("def"));

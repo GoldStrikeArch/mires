@@ -2024,12 +2024,12 @@ pub(super) fn op_is_keyed_absorbable(op: &Op, ctx: &SliceFuncCtx<'_>) -> bool {
                     | HostIntrinsic::OpaqueToJs
                     | HostIntrinsic::OpaqueFromJs
                     | HostIntrinsic::Init
-                    | HostIntrinsic::Once
-                    | HostIntrinsic::Callback0
+                    | HostIntrinsic::Once => true,
+                    HostIntrinsic::Callback0
                     | HostIntrinsic::Callback1
                     | HostIntrinsic::Callback2
                     | HostIntrinsic::Callback3
-                    | HostIntrinsic::Callback4 => true,
+                    | HostIntrinsic::Callback4 => args.len() == 1,
                     _ => false,
                 };
             }

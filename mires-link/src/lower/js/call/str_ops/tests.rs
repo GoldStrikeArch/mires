@@ -59,6 +59,7 @@ fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescri
                 Some(i) => mires_object::jir::types::JsShape::Int(i),
                 None => mires_object::jir::types::JsShape::Plain,
             },
+            is_freeze: false,
         },
     }
 }
@@ -1994,4 +1995,2255 @@ fn folds_tracked_const_encode_utf8_and_fails_closed_when_buffer_too_small() {
         js_small.contains("encode_utf8") && js_small.contains("src/url.rs"),
         "undersized buffer MUST fail closed and preserve tracked encode_utf8 panic location:\n{js_small}"
     );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tests StrIsAscii and core::slice::ascii::is_ascii::runtime in HostUtf16, Bytes, FatSlice, spoof negative, and Node execution"
+)]
+fn str_is_ascii_and_core_slice_is_ascii_runtime_lower_and_run_in_node() {
+    const RUNTIME: &str = include_str!("../../../../../../runtime/shim.js");
+
+    let mut interns = Interns::new();
+    let u8_ty = TypeId(1);
+    let bool_ty = TypeId(2);
+    let str_ty = TypeId(3);
+    let ref_str_ty = TypeId(4);
+    let slice_u8_ty = TypeId(5);
+    let ref_slice_u8_ty = TypeId(6);
+
+    interns.intern_type(mk_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W8,
+        },
+        1,
+        false,
+    ));
+    interns.intern_type(mk_desc(2, TypeKind::Bool, 1, false));
+    interns.intern_type(mk_desc(3, TypeKind::Str, 0, true));
+    let mut ref_str_desc = mk_desc(
+        4,
+        TypeKind::Reference {
+            pointee: str_ty,
+            mutable: false,
+        },
+        8,
+        false,
+    );
+    ref_str_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Str);
+    interns.intern_type(ref_str_desc);
+    interns.intern_type(mk_desc(5, TypeKind::Slice(u8_ty), 0, true));
+    let mut ref_slice_desc = mk_desc(
+        6,
+        TypeKind::Reference {
+            pointee: slice_u8_ty,
+            mutable: false,
+        },
+        8,
+        false,
+    );
+    ref_slice_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
+    interns.intern_type(ref_slice_desc);
+
+    let sym_str_ascii = interns.intern_str("core$str$impl_0_is_ascii$h0123456789abcdef");
+    let sym_core_rt = interns.intern_str("core$slice$ascii$is_ascii$runtime$h0123456789abcdef");
+    let item_str_ascii = mk_item(10);
+    let item_core_rt = mk_item(11);
+    let item_spoof_rt = mk_item(12);
+
+    let mut items = host::ItemIndex::new();
+    items.insert(
+        item_str_ascii,
+        mk_entry("core$str$impl_0_is_ascii$h0123456789abcdef", 1, true),
+    );
+    items.insert(
+        item_core_rt,
+        mk_entry(
+            "core$slice$ascii$is_ascii$runtime$h0123456789abcdef",
+            1,
+            true,
+        ),
+    );
+    items.insert(
+        item_spoof_rt,
+        mk_entry(
+            "core$slice$ascii$is_ascii$runtime$h0123456789abcdef",
+            1,
+            false,
+        ),
+    );
+
+    assert!(is_core_slice_is_ascii_link_name(
+        "core$slice$ascii$is_ascii$runtime$h0123456789abcdef"
+    ));
+    assert!(is_core_slice_is_ascii_link_name(
+        "core$slice$ascii$is_ascii$h0123456789abcdef"
+    ));
+    assert!(is_core_slice_is_ascii_link_name(
+        "core$slice$ascii$is_ascii_simple$h0123456789abcdef"
+    ));
+    assert!(!is_core_slice_is_ascii_link_name(
+        "user$slice$ascii$is_ascii$runtime$h0123456789abcdef"
+    ));
+
+    let lower_with_repr = |name: &str, func: &Func, str_repr: crate::lower::StrWireRepr| {
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let js_name = JsName::new(name.to_owned());
+        let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
+        let vtables = unsize::VtableIndex::new();
+        let plans = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            str_repr,
+            origin_object: None,
+            plans: &plans,
+            ascii: None,
+        };
+        let verified = func
+            .clone()
+            .into_verified::<crate::jir::repr::AnyStage>(input.table)
+            .expect("valid func");
+        jsast::stmt_to_string(
+            &crate::lower::lower_func_probe(&input, &verified)
+                .expect("lower")
+                .decl,
+        )
+    };
+
+    // 1. Direct `StandardOperation::StrIsAscii` in `HostUtf16`.
+    let f_str_ascii = Func {
+        item: mk_item(100),
+        sig: Signature {
+            arguments: vec![ref_str_ty],
+            result: bool_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        values: IndexVec::from(vec![
+            ValueDef {
+                ty: ref_str_ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+            ValueDef {
+                ty: bool_ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+        ]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![mk_op(
+                Some(ValueId(1)),
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_str_ascii,
+                        link_name: sym_str_ascii,
+                    },
+                    args: vec![ValueId(0)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::StrIsAscii),
+                },
+            )],
+            term: RTerm::Return(Some(ValueId(1))),
+        }]),
+    };
+
+    // 2. MIR-inlined `s.is_ascii()` -> `Cast(&str -> &[u8])` + `core::slice::ascii::is_ascii::runtime`.
+    let mk_inlined_str_ascii = |local_hash: u64, callee_item: ItemId| Func {
+        item: mk_item(local_hash),
+        sig: Signature {
+            arguments: vec![ref_str_ty],
+            result: bool_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        values: IndexVec::from(vec![
+            ValueDef {
+                ty: ref_str_ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+            ValueDef {
+                ty: ref_slice_u8_ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+            ValueDef {
+                ty: bool_ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+        ]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                mk_op(
+                    Some(ValueId(1)),
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v: ValueId(0),
+                        from: ref_str_ty,
+                        to: ref_slice_u8_ty,
+                    },
+                ),
+                mk_op(
+                    Some(ValueId(2)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: callee_item,
+                            link_name: sym_core_rt,
+                        },
+                        args: vec![ValueId(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(2))),
+        }]),
+    };
+
+    // 3. Raw `&[u8]` -> `core::slice::ascii::is_ascii::runtime`.
+    let f_slice_rt = Func {
+        item: mk_item(103),
+        sig: Signature {
+            arguments: vec![ref_slice_u8_ty],
+            result: bool_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        values: IndexVec::from(vec![
+            ValueDef {
+                ty: ref_slice_u8_ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+            ValueDef {
+                ty: bool_ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+        ]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![mk_op(
+                Some(ValueId(1)),
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_core_rt,
+                        link_name: sym_core_rt,
+                    },
+                    args: vec![ValueId(0)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            )],
+            term: RTerm::Return(Some(ValueId(1))),
+        }]),
+    };
+
+    let js_host_std = lower_with_repr(
+        "str_ascii_host",
+        &f_str_ascii,
+        crate::lower::StrWireRepr::HostUtf16,
+    );
+    let js_host_rt = lower_with_repr(
+        "str_ascii_rt_host",
+        &mk_inlined_str_ascii(101, item_core_rt),
+        crate::lower::StrWireRepr::HostUtf16,
+    );
+    let js_bytes_rt = lower_with_repr(
+        "str_ascii_rt_bytes",
+        &mk_inlined_str_ascii(101, item_core_rt),
+        crate::lower::StrWireRepr::Bytes,
+    );
+    let js_slice_fat = lower_with_repr(
+        "slice_ascii_rt_fat",
+        &f_slice_rt,
+        crate::lower::StrWireRepr::FatSlice,
+    );
+    let js_spoof = lower_with_repr(
+        "str_ascii_spoof",
+        &mk_inlined_str_ascii(102, item_spoof_rt),
+        crate::lower::StrWireRepr::Bytes,
+    );
+
+    assert!(
+        js_host_std.contains("__rt._bstr_is_ascii(") && !js_host_std.contains("is_ascii$h"),
+        "HostUtf16 StrIsAscii must emit __rt._bstr_is_ascii:\n{js_host_std}"
+    );
+    assert!(
+        js_host_rt.contains("__rt._bstr_is_ascii(")
+            && !js_host_rt.contains("is_ascii$runtime")
+            && !js_host_rt.contains("bstr_utf8_bytes"),
+        "HostUtf16 MIR-inlined core::slice::ascii::is_ascii::runtime on &str must emit __rt._bstr_is_ascii directly:\n{js_host_rt}"
+    );
+    assert!(
+        js_bytes_rt.contains("__rt._bstr_is_ascii(")
+            && !js_bytes_rt.contains("is_ascii$runtime")
+            && !js_bytes_rt.contains("bstr_bytes"),
+        "Bytes MIR-inlined core::slice::ascii::is_ascii::runtime on &str must emit __rt._bstr_is_ascii directly:\n{js_bytes_rt}"
+    );
+    assert!(
+        js_slice_fat.contains("__rt.bytes_is_ascii(") && !js_slice_fat.contains("is_ascii$runtime"),
+        "FatSlice core::slice::ascii::is_ascii::runtime on &[u8] must emit __rt.bytes_is_ascii:\n{js_slice_fat}"
+    );
+    assert!(
+        js_spoof.contains("core$slice$ascii$is_ascii$runtime$h0123456789abcdef"),
+        "spoofed non-core is_ascii::runtime MUST fail closed:\n{js_spoof}"
+    );
+
+    // Execute in Node across empty, ASCII, long ASCII (>=16B Buffer.byteLength path), Latin-1
+    // `\u{80}`, BMP `\u{20AC}`, surrogate pair `😀`, and lone surrogate `\u{D800}`.
+    let script = format!(
+        "{RUNTIME}\n\
+         {js_host_std}\n\
+         {js_host_rt}\n\
+         {js_bytes_rt}\n\
+         {js_slice_fat}\n\
+         const cases = [\n\
+           ['empty', '', true],\n\
+           ['ascii_short', 'hello\\x00\\x7f', true],\n\
+           ['ascii_long', 'a'.repeat(64), true],\n\
+           ['latin1_80', '\\x80', false],\n\
+           ['latin1_long', 'a'.repeat(40) + '\\x80', false],\n\
+           ['bmp_euro', 'price: €10', false],\n\
+           ['bmp_long', 'a'.repeat(40) + '€', false],\n\
+           ['surrogate_emoji', 'hi 😀!', false],\n\
+           ['surrogate_long', 'a'.repeat(40) + '😀', false],\n\
+         ];\n\
+         for (const [label, s, expected] of cases) {{\n\
+           if (str_ascii_host(s) !== expected) throw new Error('host_std ' + label);\n\
+           if (str_ascii_rt_host(s) !== expected) throw new Error('host_rt ' + label);\n\
+           const bs = __rt.bstr_in(s);\n\
+           if (str_ascii_rt_bytes(bs) !== expected) throw new Error('bytes_rt ' + label);\n\
+           const u8 = new TextEncoder().encode(s);\n\
+           if (slice_ascii_rt_fat({{ $b: u8, $o: 0, $l: u8.length }}) !== expected) throw new Error('slice_fat ' + label);\n\
+         }}\n\
+         // Lone surrogate code unit must also return false in HostUtf16\n\
+         if (str_ascii_host('\\uD800') !== false) throw new Error('lone surrogate');\n\
+         if (str_ascii_host('a'.repeat(32) + '\\uD800') !== false) throw new Error('long lone surrogate');\n\
+         console.log('ok');\n"
+    );
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .expect("node execution");
+    assert!(
+        out.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Node verification of HostUtf16 StrByteAt, BstrFindChar/RfindChar, and trim{,_start,_end}_matches across BMP, astral surrogate pairs, and predicate call order"
+)]
+fn wave7a_host_utf16_str_byte_at_find_char_and_trim_matches_execute_in_node() {
+    use mires_object::jir::semantic::BinaryOp;
+    use mires_object::jir::types::{IntWidth, SigAbi, SigDescriptor};
+
+    let mut interns = Interns::new();
+    let bool_ty = TypeId(1);
+    let u8_ty = TypeId(2);
+    let u32_ty = TypeId(3);
+    let char_ty = TypeId(4);
+    let str_ty = TypeId(5);
+    let ref_str_ty = TypeId(6);
+    let fndef_ty = TypeId(7);
+    let clos_ty = TypeId(8);
+    let ref_mut_clos_ty = TypeId(9);
+
+    interns.types.insert(mk_desc(1, TypeKind::Bool, 1, false));
+    interns.types.insert(mk_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        1,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        3,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(4, TypeKind::Char, 4, false));
+    let mut str_desc = mk_desc(5, TypeKind::Str, 0, false);
+    str_desc.layout = mires_object::jir::types::LayoutFacts::unknown(false);
+    interns.types.insert(str_desc);
+    let mut ref_str_desc = mk_desc(
+        6,
+        TypeKind::Reference {
+            pointee: str_ty,
+            mutable: false,
+        },
+        8,
+        false,
+    );
+    ref_str_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Str);
+    interns.types.insert(ref_str_desc);
+
+    let fndef_def = DefinitionId {
+        crate_id: 2,
+        local_hash: 701,
+    };
+    let clos_def = DefinitionId {
+        crate_id: 2,
+        local_hash: 702,
+    };
+    let pred_sig = interns.intern_sig(SigDescriptor {
+        inputs: vec![char_ty],
+        output: bool_ty,
+        abi: SigAbi::Rust,
+        track_caller: false,
+        unwind: false,
+    });
+    interns.types.insert(mk_desc(
+        7,
+        TypeKind::FnDef {
+            def: fndef_def,
+            sig: pred_sig,
+            instance: None,
+        },
+        0,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        8,
+        TypeKind::Closure {
+            def: clos_def,
+            upvars: Vec::new(),
+            fn_pointer_shim: None,
+        },
+        0,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        9,
+        TypeKind::Reference {
+            pointee: clos_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+
+    let s_ascii_lit = interns.intern_str("\\/_+.#\"@[({&");
+    let s_byte_at = interns.intern_str("core$str$bstr_byte_at");
+    let s_str_len = interns.intern_str("core$str$len");
+    let s_find_char = interns.intern_str("core$str$bstr_find_char");
+    let s_rfind_char = interns.intern_str("core$str$bstr_rfind_char");
+    let s_trim_both = interns.intern_str("core$str$impl_0_trim_matches$h0123456789abcdef");
+    let s_trim_start = interns.intern_str("core$str$impl_0_trim_start_matches$h0123456789abcdef");
+    let s_trim_end = interns.intern_str("core$str$impl_0_trim_end_matches$h0123456789abcdef");
+
+    let item_trim_core = mk_item(801);
+    let item_trim_spoof = mk_item(802);
+
+    let mut items = host::ItemIndex::new();
+    items.insert(
+        item_trim_core,
+        mk_entry("core$str$impl_0_trim_matches$h0123456789abcdef", 2, true),
+    );
+    items.insert(
+        item_trim_spoof,
+        mk_entry("core$str$impl_0_trim_matches$h0123456789abcdef", 2, false),
+    );
+    items.insert(
+        ItemId {
+            definition: fndef_def,
+            instantiation: fndef_ty.0,
+        },
+        host::ItemEntry {
+            name: "pred_fn".to_owned(),
+            params: Some(1),
+            result: Some(bool_ty),
+            arguments: vec![char_ty],
+            caller_location: false,
+            caller_location_def: None,
+            is_core: false,
+            is_zst_closure_receiver: false,
+            standard: None,
+        },
+    );
+    items.insert(
+        ItemId {
+            definition: clos_def,
+            instantiation: clos_ty.0,
+        },
+        host::ItemEntry {
+            name: "pred_clos".to_owned(),
+            params: Some(2),
+            result: Some(bool_ty),
+            arguments: vec![ref_mut_clos_ty, char_ty],
+            caller_location: false,
+            caller_location_def: None,
+            is_core: false,
+            is_zst_closure_receiver: true,
+            standard: None,
+        },
+    );
+
+    let lower_host = |name: &str, func: &Func| -> String {
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+        let js_name = JsName::new(name.to_owned());
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
+        let vtables = unsize::VtableIndex::new();
+        let plans = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            str_repr: crate::lower::StrWireRepr::HostUtf16,
+            origin_object: None,
+            plans: &plans,
+            ascii: None,
+        };
+        let verified = func
+            .clone()
+            .into_verified::<crate::jir::repr::AnyStage>(input.table)
+            .expect("valid test func");
+        jsast::stmt_to_string(
+            &crate::lower::lower_func_probe(&input, &verified)
+                .expect("lower")
+                .decl,
+        )
+    };
+
+    let vd = |ty| ValueDef {
+        ty,
+        carrier: Carrier::Baseline,
+        origin: OriginId(0),
+    };
+
+    // 1. StrByteAt: FirstByte (idx 0), LastByte (len - 1), ConstAscii, and fail-closed dynamic idx.
+    let f_first_byte = Func {
+        item: mk_item(1),
+        sig: Signature {
+            arguments: vec![ref_str_ty],
+            result: u8_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vd(ref_str_ty), vd(u32_ty), vd(u8_ty)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                mk_op(
+                    Some(ValueId(1)),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: IntWidth::W32,
+                    }),
+                ),
+                mk_op(
+                    Some(ValueId(2)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(901),
+                            link_name: s_byte_at,
+                        },
+                        args: vec![ValueId(0), ValueId(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::StrByteAt),
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(2))),
+        }]),
+    };
+
+    let f_last_byte = Func {
+        item: mk_item(2),
+        sig: Signature {
+            arguments: vec![ref_str_ty],
+            result: u8_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
+            vd(ref_str_ty),
+            vd(u32_ty),
+            vd(u32_ty),
+            vd(u32_ty),
+            vd(u8_ty),
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                mk_op(
+                    Some(ValueId(1)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(902),
+                            link_name: s_str_len,
+                        },
+                        args: vec![ValueId(0)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::StrLen),
+                    },
+                ),
+                mk_op(
+                    Some(ValueId(2)),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: IntWidth::W32,
+                    }),
+                ),
+                mk_op(
+                    Some(ValueId(3)),
+                    OpKind::Binary {
+                        op: BinaryOp::Sub,
+                        l: ValueId(1),
+                        r: ValueId(2),
+                        ty: u32_ty,
+                    },
+                ),
+                mk_op(
+                    Some(ValueId(4)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(903),
+                            link_name: s_byte_at,
+                        },
+                        args: vec![ValueId(0), ValueId(3)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::StrByteAt),
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(4))),
+        }]),
+    };
+
+    let f_const_ascii_byte = Func {
+        item: mk_item(3),
+        sig: Signature {
+            arguments: vec![u32_ty],
+            result: u8_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vd(u32_ty), vd(ref_str_ty), vd(u8_ty)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                mk_op(Some(ValueId(1)), OpKind::Const(ConstTree::Str(s_ascii_lit))),
+                mk_op(
+                    Some(ValueId(2)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(904),
+                            link_name: s_byte_at,
+                        },
+                        args: vec![ValueId(1), ValueId(0)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::StrByteAt),
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(2))),
+        }]),
+    };
+
+    let f_dyn_byte_fail = Func {
+        item: mk_item(4),
+        sig: Signature {
+            arguments: vec![ref_str_ty, u32_ty],
+            result: u8_ty,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vd(ref_str_ty), vd(u32_ty), vd(u8_ty)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1)],
+            plain_ops: vec![mk_op(
+                Some(ValueId(2)),
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(905),
+                        link_name: s_byte_at,
+                    },
+                    args: vec![ValueId(0), ValueId(1)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::StrByteAt),
+                },
+            )],
+            term: RTerm::Return(Some(ValueId(2))),
+        }]),
+    };
+
+    // 2. BstrFindChar / BstrRfindChar: ConstAsciiHaystack, FullRangeExistsOnly, fail-closed offset.
+    let f_find_const_ascii = Func {
+        item: mk_item(5),
+        sig: Signature {
+            arguments: vec![char_ty],
+            result: u32_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
+            vd(char_ty),
+            vd(ref_str_ty),
+            vd(u32_ty),
+            vd(u32_ty),
+            vd(u32_ty),
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                mk_op(Some(ValueId(1)), OpKind::Const(ConstTree::Str(s_ascii_lit))),
+                mk_op(
+                    Some(ValueId(2)),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: IntWidth::W32,
+                    }),
+                ),
+                mk_op(
+                    Some(ValueId(3)),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 12,
+                        width: IntWidth::W32,
+                    }),
+                ),
+                mk_op(
+                    Some(ValueId(4)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(906),
+                            link_name: s_find_char,
+                        },
+                        args: vec![ValueId(1), ValueId(2), ValueId(3), ValueId(0)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::BstrFindChar),
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(4))),
+        }]),
+    };
+
+    let f_rfind_exists = Func {
+        item: mk_item(6),
+        sig: Signature {
+            arguments: vec![ref_str_ty, char_ty],
+            result: bool_ty,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
+            vd(ref_str_ty),
+            vd(char_ty),
+            vd(u32_ty),
+            vd(u32_ty),
+            vd(u32_ty),
+            vd(u32_ty),
+            vd(bool_ty),
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1)],
+            plain_ops: vec![
+                mk_op(
+                    Some(ValueId(2)),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: IntWidth::W32,
+                    }),
+                ),
+                mk_op(
+                    Some(ValueId(3)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(907),
+                            link_name: s_str_len,
+                        },
+                        args: vec![ValueId(0)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::StrLen),
+                    },
+                ),
+                mk_op(
+                    Some(ValueId(4)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(908),
+                            link_name: s_rfind_char,
+                        },
+                        args: vec![ValueId(0), ValueId(2), ValueId(3), ValueId(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::BstrRfindChar),
+                    },
+                ),
+                mk_op(
+                    Some(ValueId(5)),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: u128::from(u32::MAX),
+                        width: IntWidth::W32,
+                    }),
+                ),
+                mk_op(
+                    Some(ValueId(6)),
+                    OpKind::Binary {
+                        op: BinaryOp::Ne,
+                        l: ValueId(4),
+                        r: ValueId(5),
+                        ty: u32_ty,
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(6))),
+        }]),
+    };
+
+    let f_find_offset_fail = Func {
+        item: mk_item(7),
+        sig: Signature {
+            arguments: vec![ref_str_ty, char_ty],
+            result: u32_ty,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
+            vd(ref_str_ty),
+            vd(char_ty),
+            vd(u32_ty),
+            vd(u32_ty),
+            vd(u32_ty),
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1)],
+            plain_ops: vec![
+                mk_op(
+                    Some(ValueId(2)),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: IntWidth::W32,
+                    }),
+                ),
+                mk_op(
+                    Some(ValueId(3)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(909),
+                            link_name: s_str_len,
+                        },
+                        args: vec![ValueId(0)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::StrLen),
+                    },
+                ),
+                mk_op(
+                    Some(ValueId(4)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(910),
+                            link_name: s_find_char,
+                        },
+                        args: vec![ValueId(0), ValueId(2), ValueId(3), ValueId(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::BstrFindChar),
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(4))),
+        }]),
+    };
+
+    // 3. trim_matches / trim_start_matches / trim_end_matches (const BMP, const astral, runtime char, FnDef, ZST Closure, spoof).
+    let mk_const_char_trim = |id: u64, sym: mires_object::jir::interns::StrId, ch: char| Func {
+        item: mk_item(id),
+        sig: Signature {
+            arguments: vec![ref_str_ty],
+            result: ref_str_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vd(ref_str_ty), vd(char_ty), vd(ref_str_ty)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                mk_op(
+                    Some(ValueId(1)),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: u128::from(ch as u32),
+                        width: IntWidth::W32,
+                    }),
+                ),
+                mk_op(
+                    Some(ValueId(2)),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: item_trim_core,
+                            link_name: sym,
+                        },
+                        args: vec![ValueId(0), ValueId(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(2))),
+        }]),
+    };
+
+    let mk_param_trim =
+        |id: u64, callee_item: ItemId, sym: mires_object::jir::interns::StrId, pred_ty: TypeId| {
+            Func {
+                item: mk_item(id),
+                sig: Signature {
+                    arguments: vec![ref_str_ty, pred_ty],
+                    result: ref_str_ty,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+                cells: IndexVec::new(),
+                values: IndexVec::from(vec![vd(ref_str_ty), vd(pred_ty), vd(ref_str_ty)]),
+                blocks: IndexVec::from(vec![RBlock {
+                    params: vec![ValueId(0), ValueId(1)],
+                    plain_ops: vec![mk_op(
+                        Some(ValueId(2)),
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: callee_item,
+                                link_name: sym,
+                            },
+                            args: vec![ValueId(0), ValueId(1)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    )],
+                    term: RTerm::Return(Some(ValueId(2))),
+                }]),
+            }
+        };
+
+    let js_first = lower_host("first_byte", &f_first_byte);
+    let js_last = lower_host("last_byte", &f_last_byte);
+    let js_const_b = lower_host("const_ascii_byte", &f_const_ascii_byte);
+    let js_dyn_fail = lower_host("dyn_byte_fail", &f_dyn_byte_fail);
+    let js_find_const = lower_host("find_const_ascii", &f_find_const_ascii);
+    let js_rfind_ex = lower_host("rfind_exists", &f_rfind_exists);
+    let js_find_off_fail = lower_host("find_off_fail", &f_find_offset_fail);
+
+    let js_trim_bmp = lower_host("trim_bmp", &mk_const_char_trim(10, s_trim_both, '€'));
+    let js_trim_astral = lower_host("trim_astral", &mk_const_char_trim(11, s_trim_both, '🎉'));
+    let js_trim_start_astral = lower_host(
+        "trim_start_astral",
+        &mk_const_char_trim(12, s_trim_start, '🎉'),
+    );
+    let js_trim_end_astral =
+        lower_host("trim_end_astral", &mk_const_char_trim(13, s_trim_end, '🎉'));
+    let js_trim_dyn_char = lower_host(
+        "trim_dyn_char",
+        &mk_param_trim(14, item_trim_core, s_trim_both, char_ty),
+    );
+    let js_trim_fndef = lower_host(
+        "trim_fndef",
+        &mk_param_trim(15, item_trim_core, s_trim_both, fndef_ty),
+    );
+    let js_trim_clos = lower_host(
+        "trim_clos",
+        &mk_param_trim(16, item_trim_core, s_trim_both, clos_ty),
+    );
+    let js_trim_start_clos = lower_host(
+        "trim_start_clos",
+        &mk_param_trim(17, item_trim_core, s_trim_start, clos_ty),
+    );
+    let js_trim_end_clos = lower_host(
+        "trim_end_clos",
+        &mk_param_trim(18, item_trim_core, s_trim_end, clos_ty),
+    );
+    let js_trim_spoof = lower_host(
+        "trim_spoof",
+        &mk_param_trim(19, item_trim_spoof, s_trim_both, char_ty),
+    );
+
+    // Structural assertions: direct lowering on positive cases, fail-closed on negatives.
+    assert!(
+        !js_first.contains("bstr_byte_at") && js_first.contains("charCodeAt(0)"),
+        "HostUtf16 FirstByte must lower inline via charCodeAt(0):\n{js_first}"
+    );
+    assert!(
+        !js_last.contains("bstr_byte_at") && !js_last.contains("utf8_byte_len"),
+        "HostUtf16 LastByte must lower inline via O(1) UTF-16 trailing unit:\n{js_last}"
+    );
+    assert!(
+        !js_const_b.contains("bstr_byte_at") && js_const_b.contains("charCodeAt("),
+        "HostUtf16 ConstAscii StrByteAt must lower via charCodeAt:\n{js_const_b}"
+    );
+    assert!(
+        js_dyn_fail.contains("core$str$bstr_byte_at"),
+        "HostUtf16 arbitrary-index StrByteAt MUST fail closed:\n{js_dyn_fail}"
+    );
+    assert!(
+        !js_find_const.contains("bstr_find_char") && js_find_const.contains("indexOf("),
+        "HostUtf16 ConstAsciiHaystack BstrFindChar must lower via indexOf:\n{js_find_const}"
+    );
+    assert!(
+        !js_rfind_ex.contains("bstr_rfind_char")
+            && !js_rfind_ex.contains("utf8_byte_len")
+            && (js_rfind_ex.contains("indexOf(") || js_rfind_ex.contains("includes(")),
+        "HostUtf16 FullRangeExistsOnly BstrRfindChar must lower via indexOf/includes without utf8_byte_len:\n{js_rfind_ex}"
+    );
+    assert!(
+        js_find_off_fail.contains("core$str$bstr_find_char"),
+        "HostUtf16 offset-exposing BstrFindChar MUST fail closed:\n{js_find_off_fail}"
+    );
+    assert!(
+        !js_trim_bmp.contains("trim_matches")
+            && !js_trim_astral.contains("trim_matches")
+            && !js_trim_fndef.contains("trim_matches")
+            && !js_trim_clos.contains("trim_matches"),
+        "HostUtf16 authenticated trim_matches must lower directly without calling Bytes fallback"
+    );
+    assert!(
+        js_trim_spoof.contains("core$str$impl_0_trim_matches$h0123456789abcdef"),
+        "non-core spoofed trim_matches MUST fail closed:\n{js_trim_spoof}"
+    );
+
+    // Behavioral Node execution matching exact Rust UTF-8 semantics across BMP + astral scalars.
+    let script = format!(
+        "{js_first}\n{js_last}\n{js_const_b}\n{js_find_const}\n{js_rfind_ex}\n\
+         {js_trim_bmp}\n{js_trim_astral}\n{js_trim_start_astral}\n{js_trim_end_astral}\n\
+         {js_trim_dyn_char}\n{js_trim_fndef}\n{js_trim_clos}\n{js_trim_start_clos}\n{js_trim_end_clos}\n\
+         const te = new TextEncoder();\n\
+         // 1. StrByteAt FirstByte / LastByte across 1B, 2B, 3B, and 4B astral boundaries\n\
+         const byteCases = ['A', 'hello', '\\x7f', '\\u0080', 'é', '\\u07ff', '\\u0800', '€', '\\u3000', '\\uffff', '\\u{{10000}}', '🎉', '\\u{{10ffff}}', '🎉aé', 'é🎉'];\n\
+         for (const s of byteCases) {{\n\
+           const u8 = te.encode(s);\n\
+           if (first_byte(s) !== u8[0]) throw new Error('first_byte mismatch for ' + s + ': got ' + first_byte(s) + ' want ' + u8[0]);\n\
+           if (last_byte(s) !== u8[u8.length - 1]) throw new Error('last_byte mismatch for ' + s + ': got ' + last_byte(s) + ' want ' + u8[u8.length - 1]);\n\
+         }}\n\
+         if (const_ascii_byte(0) !== 92 || const_ascii_byte(11) !== 38) throw new Error('const_ascii_byte');\n\
+         // 2. BstrFindChar ConstAsciiHaystack + FullRangeExistsOnly\n\
+         if (find_const_ascii(47) !== 1) throw new Error('find slash');\n\
+         if (find_const_ascii(38) !== 11) throw new Error('find amp');\n\
+         if (find_const_ascii(0x20ac) !== 4294967295) throw new Error('find non-ascii in ascii');\n\
+         if (find_const_ascii(0x1f389) !== 4294967295) throw new Error('find emoji in ascii');\n\
+         if (!rfind_exists('a🎉b€c', 0x1f389) || !rfind_exists('a🎉b€c', 0x20ac) || !rfind_exists('a🎉b€c', 99)) throw new Error('rfind hit');\n\
+         if (rfind_exists('a🎉b€c', 0x1f600) || rfind_exists('', 97)) throw new Error('rfind miss');\n\
+         // 3. trim_matches / trim_start_matches / trim_end_matches const BMP / astral / runtime char\n\
+         if (trim_bmp('€€hi€') !== 'hi' || trim_bmp('€€') !== '' || trim_bmp('') !== '') throw new Error('trim_bmp');\n\
+         if (trim_astral('🎉🎉a🎉b🎉') !== 'a🎉b' || trim_astral('🎉🎉') !== '' || trim_astral('a') !== 'a') throw new Error('trim_astral');\n\
+         if (trim_start_astral('🎉🎉a🎉') !== 'a🎉' || trim_end_astral('🎉a🎉🎉') !== '🎉a') throw new Error('trim_start_end_astral');\n\
+         if (trim_dyn_char('🎉🎉x🎉', 0x1f389) !== 'x' || trim_dyn_char('  x  ', 32) !== 'x') throw new Error('trim_dyn_char');\n\
+         // 4. Predicate evaluation order & exact call count (first rejected char NEVER called twice!)\n\
+         let log = [];\n\
+         function pred_fn(cp) {{ log.push(cp); return cp === 0x1f389 || cp === 32; }}\n\
+         function pred_clos(env, cp) {{ if (env !== void 0) throw new Error('bad env'); log.push(cp); return cp === 0x1f389 || cp === 32; }}\n\
+         if (trim_fndef('🎉 a 🎉', void 0) !== 'a') throw new Error('trim_fndef basic');\n\
+         // Exact Rust CharPredicateSearcher call order: front matches 🎉, ' ', rejects 'a'; back matches 🎉, ' ', stops at bound!\n\
+         const want1 = [0x1f389, 32, 97, 0x1f389, 32];\n\
+         if (JSON.stringify(log) !== JSON.stringify(want1)) throw new Error('fndef order: ' + JSON.stringify(log));\n\
+         // Single non-matching astral char: predicate called ONCE (not twice!)\n\
+         log = [];\n\
+         if (trim_clos('😀', void 0) !== '😀') throw new Error('trim_clos single astral');\n\
+         if (JSON.stringify(log) !== JSON.stringify([0x1f600])) throw new Error('single astral called twice: ' + JSON.stringify(log));\n\
+         // All-matching string: backward scan skipped!\n\
+         log = [];\n\
+         if (trim_clos('🎉 ', void 0) !== '') throw new Error('trim_clos all match');\n\
+         if (JSON.stringify(log) !== JSON.stringify([0x1f389, 32])) throw new Error('all match order: ' + JSON.stringify(log));\n\
+         // Empty string: zero predicate calls!\n\
+         log = [];\n\
+         if (trim_clos('', void 0) !== '') throw new Error('trim_clos empty');\n\
+         if (log.length !== 0) throw new Error('empty called pred');\n\
+         // Start & end with ZST closure over astral pairs\n\
+         if (trim_start_clos('🎉 😀🎉', void 0) !== '😀🎉') throw new Error('trim_start_clos');\n\
+         if (trim_end_clos('🎉😀 🎉', void 0) !== '🎉😀') throw new Error('trim_end_clos');\n\
+         console.log('OK');\n"
+    );
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .expect("node execution");
+    assert!(
+        out.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Node-executed BMP + astral UTF-16 parity tests for Wave 7B InternalUtf8Search and diverging formatted panic_fmt"
+)]
+fn wave7b_host_utf16_internal_utf8_search_and_div_panic_fmt_execute_in_node() {
+    use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, SwitchCase};
+    use mires_object::jir::origin::SourceFact;
+    use mires_object::jir::semantic::{DirectItemRef, UnaryOp};
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts,
+        NominalAbi, PinnedBoundary, PointerForm, SigAbi, SigDescriptor, StructMeta, TypeDescriptor,
+    };
+    use std::num::NonZeroU64;
+
+    let mut interns = Interns::new();
+    let sized = |s: u64, a: u64| LayoutFacts::sized(s, NonZeroU64::new(a).unwrap());
+    let def = |h: u64| DefinitionId {
+        crate_id: 2,
+        local_hash: h,
+    };
+
+    let t_unit = TypeId(1);
+    let t_bool = TypeId(2);
+    let t_u8 = TypeId(3);
+    let t_u32 = TypeId(4);
+    let t_char = TypeId(5);
+    let t_never = TypeId(6);
+    let t_str = TypeId(7);
+    let t_ref_str = TypeId(8);
+    let t_const_str = TypeId(9);
+    let t_ref_ref_str = TypeId(10);
+    let t_const_ref_str = TypeId(11);
+    let t_const_unit = TypeId(12);
+    let t_slice_u8 = TypeId(13);
+    let t_ref_slice_u8 = TypeId(14);
+    let t_const_slice_u8 = TypeId(15);
+    let t_const_u8 = TypeId(16);
+    let t_arr_u8_4 = TypeId(17);
+    let t_ref_arr_u8_4 = TypeId(18);
+    let t_fndef_disp_core = TypeId(19);
+    let t_fnptr_disp = TypeId(20);
+    let t_fnptr_erased = TypeId(21);
+    let t_arg_type = TypeId(22);
+    let t_argument = TypeId(23);
+    let t_arr_arg_1 = TypeId(24);
+    let t_ref_arr_arg_1 = TypeId(25);
+    let t_arr_arg_2 = TypeId(26);
+    let t_ref_arr_arg_2 = TypeId(27);
+    let t_const_argument = TypeId(28);
+    let t_arguments = TypeId(29);
+    let t_location = TypeId(30);
+
+    let s_f0 = interns.intern_str("0");
+    let s_f1 = interns.intern_str("1");
+    let s_loc = interns.intern_str("Location");
+    let s_file_k = interns.intern_str("file");
+    let s_line_k = interns.intern_str("line");
+    let s_col_k = interns.intern_str("col");
+    let s_arg_type = interns.intern_str("ArgumentType");
+    let s_argument = interns.intern_str("Argument");
+    let s_arguments = interns.intern_str("Arguments");
+    let s_find_char = interns.intern_str("core$str$bstr_find_char");
+    let s_rfind_char = interns.intern_str("core$str$bstr_rfind_char");
+    let s_panic_fmt = interns.intern_str("core$panicking$panic_fmt$h0123456789abcdef");
+    let s_disp_core = interns.intern_str("core$fmt$impl_82_fmt$had4f12404cb275a9");
+    let s_file_ascii = interns.intern_str("src/test.rs");
+    let fact_ascii = interns.intern_source_fact(SourceFact {
+        file: s_file_ascii,
+        line: 42,
+        col: 9,
+    });
+
+    let core_panic_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 920,
+        },
+        instantiation: 0,
+    };
+    let spoof_panic_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 9,
+            local_hash: 920,
+        },
+        instantiation: 0,
+    };
+    let core_disp_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 921,
+        },
+        instantiation: 0,
+    };
+
+    interns.types.insert(TypeDescriptor {
+        id: t_unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(t_unit),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_bool,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: sized(1, 1),
+        js: JsFacts::plain(t_bool),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_u8,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        layout: sized(1, 1),
+        js: JsFacts {
+            byte_element: true,
+            shape: JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W8,
+            }),
+            ..JsFacts::plain(t_u8)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: sized(4, 4),
+        js: JsFacts {
+            shape: JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            ..JsFacts::plain(t_u32)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_char,
+        name: None,
+        kind: TypeKind::Char,
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_char),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_never,
+        name: None,
+        kind: TypeKind::Never,
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(t_never),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_str,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
+        js: JsFacts::plain(t_str),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            mutable: false,
+            pointee: t_str,
+        },
+        layout: sized(8, 4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Str),
+            ..JsFacts::plain(t_ref_str)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_const_str,
+        name: None,
+        kind: TypeKind::RawPointer {
+            mutable: false,
+            pointee: t_str,
+        },
+        layout: sized(8, 4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Str),
+            ..JsFacts::plain(t_const_str)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            mutable: false,
+            pointee: t_ref_str,
+        },
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_ref_ref_str),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_const_ref_str,
+        name: None,
+        kind: TypeKind::RawPointer {
+            mutable: false,
+            pointee: t_ref_str,
+        },
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_const_ref_str),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_const_unit,
+        name: None,
+        kind: TypeKind::RawPointer {
+            mutable: false,
+            pointee: t_unit,
+        },
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_const_unit),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_slice_u8,
+        name: None,
+        kind: TypeKind::Slice(t_u8),
+        layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
+        js: JsFacts::plain(t_slice_u8),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_slice_u8,
+        name: None,
+        kind: TypeKind::Reference {
+            mutable: false,
+            pointee: t_slice_u8,
+        },
+        layout: sized(8, 4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::FatSlice),
+            ..JsFacts::plain(t_ref_slice_u8)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_const_slice_u8,
+        name: None,
+        kind: TypeKind::RawPointer {
+            mutable: false,
+            pointee: t_slice_u8,
+        },
+        layout: sized(8, 4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::FatSlice),
+            ..JsFacts::plain(t_const_slice_u8)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_const_u8,
+        name: None,
+        kind: TypeKind::RawPointer {
+            mutable: false,
+            pointee: t_u8,
+        },
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_const_u8),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_arr_u8_4,
+        name: None,
+        kind: TypeKind::Array {
+            element: t_u8,
+            length: 4,
+        },
+        layout: sized(4, 1),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(t_arr_u8_4)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_arr_u8_4,
+        name: None,
+        kind: TypeKind::Reference {
+            mutable: false,
+            pointee: t_arr_u8_4,
+        },
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_ref_arr_u8_4),
+    });
+    let sig_disp = interns.intern_sig(SigDescriptor {
+        inputs: vec![t_ref_ref_str],
+        output: t_bool,
+        abi: SigAbi::Rust,
+        track_caller: false,
+        unwind: false,
+    });
+    let sig_erased = interns.intern_sig(SigDescriptor {
+        inputs: vec![t_const_unit],
+        output: t_bool,
+        abi: SigAbi::Rust,
+        track_caller: false,
+        unwind: false,
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_fndef_disp_core,
+        name: None,
+        kind: TypeKind::FnDef {
+            def: core_disp_id.definition,
+            sig: sig_disp,
+            instance: Some(DirectItemRef {
+                item: core_disp_id,
+                link_name: s_disp_core,
+            }),
+        },
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(t_fndef_disp_core),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_fnptr_disp,
+        name: None,
+        kind: TypeKind::FnPtr { sig: sig_disp },
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_fnptr_disp),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_fnptr_erased,
+        name: None,
+        kind: TypeKind::FnPtr { sig: sig_erased },
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_fnptr_erased),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_arg_type,
+        name: Some(s_arg_type),
+        kind: TypeKind::Adt {
+            def: def(10),
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_arg_type,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_const_unit,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_f1),
+                        ty: t_fnptr_erased,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: sized(8, 4),
+        js: JsFacts::plain(t_arg_type),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_argument,
+        name: Some(s_argument),
+        kind: TypeKind::Adt {
+            def: def(11),
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_argument,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_f0),
+                    ty: t_arg_type,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: sized(8, 4),
+        js: JsFacts::plain(t_argument),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_arr_arg_1,
+        name: None,
+        kind: TypeKind::Array {
+            element: t_argument,
+            length: 1,
+        },
+        layout: sized(8, 4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(t_arr_arg_1)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_arr_arg_1,
+        name: None,
+        kind: TypeKind::Reference {
+            mutable: false,
+            pointee: t_arr_arg_1,
+        },
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_ref_arr_arg_1),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_arr_arg_2,
+        name: None,
+        kind: TypeKind::Array {
+            element: t_argument,
+            length: 2,
+        },
+        layout: sized(16, 4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(t_arr_arg_2)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_arr_arg_2,
+        name: None,
+        kind: TypeKind::Reference {
+            mutable: false,
+            pointee: t_arr_arg_2,
+        },
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_ref_arr_arg_2),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_const_argument,
+        name: None,
+        kind: TypeKind::RawPointer {
+            mutable: false,
+            pointee: t_argument,
+        },
+        layout: sized(4, 4),
+        js: JsFacts::plain(t_const_argument),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_arguments,
+        name: Some(s_arguments),
+        kind: TypeKind::Adt {
+            def: def(12),
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_arguments,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_const_u8,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_f1),
+                        ty: t_const_argument,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: sized(8, 4),
+        js: JsFacts::plain(t_arguments),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_location,
+        name: Some(s_loc),
+        kind: TypeKind::Adt {
+            def: def(13),
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_loc,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_file_k),
+                        ty: t_ref_str,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_line_k),
+                        ty: t_u32,
+                        offset: 8,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_col_k),
+                        ty: t_u32,
+                        offset: 12,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: sized(16, 4),
+        js: JsFacts::plain(t_location),
+    });
+
+    let mut items = host::ItemIndex::new();
+    items.insert(
+        core_panic_id,
+        host::ItemEntry {
+            name: "core$panicking$panic_fmt$h0123456789abcdef".to_owned(),
+            params: Some(2),
+            arguments: vec![t_arguments],
+            result: Some(t_never),
+            caller_location: true,
+            caller_location_def: None,
+            is_core: true,
+            is_zst_closure_receiver: false,
+            standard: None,
+        },
+    );
+    items.insert(
+        spoof_panic_id,
+        host::ItemEntry {
+            name: "core$panicking$panic_fmt$h0123456789abcdef".to_owned(),
+            params: Some(2),
+            arguments: vec![t_arguments],
+            result: Some(t_never),
+            caller_location: true,
+            caller_location_def: None,
+            is_core: false,
+            is_zst_closure_receiver: false,
+            standard: None,
+        },
+    );
+    items.insert(
+        core_disp_id,
+        host::ItemEntry {
+            name: "core$fmt$impl_82_fmt$had4f12404cb275a9".to_owned(),
+            params: Some(1),
+            arguments: vec![t_ref_ref_str],
+            result: Some(t_bool),
+            caller_location: false,
+            caller_location_def: None,
+            is_core: true,
+            is_zst_closure_receiver: false,
+            standard: None,
+        },
+    );
+
+    let mut hoisted: std::collections::BTreeMap<JsName, jsast::Expr> =
+        std::collections::BTreeMap::new();
+    let mut lower_with_repr =
+        |fn_name: &str, f: &Func, repr: crate::lower::StrWireRepr| -> String {
+            let body = Body::Function(FnBody {
+                item: f.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: f.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(fn_name), None);
+            let js_name = JsName::new(fn_name.to_owned());
+            let opts = Opts::default()
+                .with_optimizer(OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSpeed));
+            let vtables = unsize::VtableIndex::new();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: repr,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = f
+                .clone()
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid test func");
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lower");
+            hoisted.extend(lowered.hoisted_consts);
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+    // Part A: InternalUtf8Search (`BstrFindChar` / `BstrRfindChar`) feeding a pure `&str` prefix
+    // sub-slice (`*const str -> *const u8 -> Offset -> SliceView -> *const str -> &str`).
+    let mk_internal_split = |id: u64, std_op: StandardOperation, const_ch: Option<char>| -> Func {
+        let mut args_sig = vec![t_ref_str];
+        if const_ch.is_none() {
+            args_sig.push(t_char);
+        }
+        let mut b = FuncBuilder::new(
+            mk_item(id),
+            Signature {
+                arguments: args_sig.clone(),
+                result: t_ref_str,
+                abi: AbiSignature {
+                    parameters: args_sig.len() as u16,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let s = b.param(t_ref_str, OriginId(0));
+        let needle = match const_ch {
+            Some(ch) => b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: u128::from(ch as u32),
+                    width: IntWidth::W32,
+                }),
+                t_char,
+                OriginId(0),
+            ),
+            None => b.param(t_char, OriginId(0)),
+        };
+        let bb_hit = b.block();
+        let bb_miss = b.block();
+        let as_bytes = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: s,
+                from: t_ref_str,
+                to: t_ref_slice_u8,
+            },
+            t_ref_slice_u8,
+            OriginId(0),
+        );
+        let end = b.op(
+            e,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: as_bytes,
+                ty: t_ref_slice_u8,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        let link = if std_op == StandardOperation::BstrFindChar {
+            s_find_char
+        } else {
+            s_rfind_char
+        };
+        let found = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(800 + id),
+                    link_name: link,
+                },
+                args: vec![s, zero, end, needle],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(std_op),
+            },
+            t_u32,
+            OriginId(0),
+        );
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: found,
+                scrut_ty: t_u32,
+                cases: vec![SwitchCase::bare(u128::from(u32::MAX), bb_miss)],
+                default: BlockTarget::bare(bb_hit),
+            },
+        );
+        let raw_s = b.op(
+            bb_hit,
+            OpKind::RawView {
+                root: Root::Value(s),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            t_const_str,
+            OriginId(0),
+        );
+        let raw_u8 = b.op(
+            bb_hit,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: raw_s,
+                from: t_const_str,
+                to: t_const_u8,
+            },
+            t_const_u8,
+            OriginId(0),
+        );
+        let sv = b.op(
+            bb_hit,
+            OpKind::SliceView {
+                ptr: raw_u8,
+                len: found,
+            },
+            t_const_slice_u8,
+            OriginId(0),
+        );
+        let back_str = b.op(
+            bb_hit,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: sv,
+                from: t_const_slice_u8,
+                to: t_const_str,
+            },
+            t_const_str,
+            OriginId(0),
+        );
+        let res_str = b.op(
+            bb_hit,
+            OpKind::BorrowView {
+                root: Root::Value(back_str),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            t_ref_str,
+            OriginId(0),
+        );
+        b.terminate(bb_hit, RTerm::Return(Some(res_str)));
+        b.terminate(bb_miss, RTerm::Return(Some(s)));
+        b.finish()
+    };
+
+    let js_split_ascii = lower_with_repr(
+        "split_ascii",
+        &mk_internal_split(1, StandardOperation::BstrFindChar, Some(' ')),
+        crate::lower::StrWireRepr::HostUtf16,
+    );
+    let js_split_bmp = lower_with_repr(
+        "split_bmp",
+        &mk_internal_split(2, StandardOperation::BstrFindChar, Some('é')),
+        crate::lower::StrWireRepr::HostUtf16,
+    );
+    let js_split_astral = lower_with_repr(
+        "split_astral",
+        &mk_internal_split(3, StandardOperation::BstrFindChar, Some('😀')),
+        crate::lower::StrWireRepr::HostUtf16,
+    );
+    let js_rsplit_dyn = lower_with_repr(
+        "rsplit_dyn",
+        &mk_internal_split(4, StandardOperation::BstrRfindChar, None),
+        crate::lower::StrWireRepr::HostUtf16,
+    );
+
+    assert!(
+        js_split_ascii.contains("__rt.bstr_in(")
+            && !js_split_ascii.contains("core$str$bstr_find_char"),
+        "InternalUtf8Search const ASCII must lower via __rt.bstr_in:\n{js_split_ascii}"
+    );
+    assert!(
+        js_split_bmp.contains("__rt.bstr_in(") && !js_split_bmp.contains("core$str$bstr_find_char"),
+        "InternalUtf8Search const BMP must lower via __rt.bstr_in:\n{js_split_bmp}"
+    );
+    assert!(
+        js_split_astral.contains("__rt.bstr_in(")
+            && !js_split_astral.contains("core$str$bstr_find_char"),
+        "InternalUtf8Search const astral must lower via __rt.bstr_in:\n{js_split_astral}"
+    );
+    assert!(
+        js_rsplit_dyn.contains("__rt.bstr_in(") && js_rsplit_dyn.contains("__rt.bstr_rfind_char("),
+        "InternalUtf8Search runtime char must lower via __rt.bstr_in + __rt.bstr_rfind_char:\n{js_rsplit_dyn}"
+    );
+
+    // Part B: Diverging formatted `&str` `core::panicking::panic_fmt` cell conversion.
+    let mk_panic_fn = |id: u64, panic_cid: ItemId, dup_placeholder: bool| -> Func {
+        let mut b = FuncBuilder::new(
+            mk_item(id),
+            Signature {
+                arguments: vec![t_bool, t_ref_str],
+                result: t_ref_str,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let cond = b.param(t_bool, OriginId(0));
+        let op_str = b.param(t_ref_str, OriginId(0));
+        let bb_ok = b.block();
+        let bb_panic = b.block();
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: t_bool,
+                cases: vec![SwitchCase::bare(1, bb_ok)],
+                default: BlockTarget::bare(bb_panic),
+            },
+        );
+        b.terminate(bb_ok, RTerm::Return(Some(op_str)));
+        let cell = b.cell(t_ref_str, true, OriginId(0));
+        b.effect(bb_panic, OpKind::CellAlloc(cell), OriginId(0));
+        b.effect(bb_panic, OpKind::CellStore { cell, v: op_str }, OriginId(0));
+        let mk_arg = |b: &mut FuncBuilder| -> ValueId {
+            let rc = b.op(
+                bb_panic,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                t_ref_ref_str,
+                OriginId(0),
+            );
+            let rw = b.op(
+                bb_panic,
+                OpKind::RawView {
+                    root: Root::Value(rc),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                t_const_ref_str,
+                OriginId(0),
+            );
+            let ev = b.op(
+                bb_panic,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: rw,
+                    from: t_const_ref_str,
+                    to: t_const_unit,
+                },
+                t_const_unit,
+                OriginId(0),
+            );
+            let fd = b.op(
+                bb_panic,
+                OpKind::Const(ConstTree::Unit),
+                t_fndef_disp_core,
+                OriginId(0),
+            );
+            let fp = b.op(
+                bb_panic,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: fd,
+                    from: t_fndef_disp_core,
+                    to: t_fnptr_disp,
+                },
+                t_fnptr_disp,
+                OriginId(0),
+            );
+            let fpe = b.op(
+                bb_panic,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: fp,
+                    from: t_fnptr_disp,
+                    to: t_fnptr_erased,
+                },
+                t_fnptr_erased,
+                OriginId(0),
+            );
+            let at = b.op(
+                bb_panic,
+                OpKind::Aggregate {
+                    ty: t_arg_type,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![ev, fpe],
+                },
+                t_arg_type,
+                OriginId(0),
+            );
+            b.op(
+                bb_panic,
+                OpKind::Aggregate {
+                    ty: t_argument,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![at],
+                },
+                t_argument,
+                OriginId(0),
+            )
+        };
+        let (arr_ty, ref_arr_ty, elems) = if dup_placeholder {
+            let a0 = mk_arg(&mut b);
+            let a1 = mk_arg(&mut b);
+            (t_arr_arg_2, t_ref_arr_arg_2, vec![a0, a1])
+        } else {
+            let a0 = mk_arg(&mut b);
+            (t_arr_arg_1, t_ref_arr_arg_1, vec![a0])
+        };
+        let arr_v = b.op(
+            bb_panic,
+            OpKind::Aggregate {
+                ty: arr_ty,
+                variant: 0,
+                active_field: None,
+                fields: elems,
+            },
+            arr_ty,
+            OriginId(0),
+        );
+        let ref_arr = b.op(
+            bb_panic,
+            OpKind::BorrowView {
+                root: Root::Value(arr_v),
+                path: Vec::new(),
+                mutable: false,
+            },
+            ref_arr_ty,
+            OriginId(0),
+        );
+        let tmpl_c = b.op(
+            bb_panic,
+            OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Aggregate(vec![
+                    ConstTree::Scalar {
+                        bits: 65,
+                        width: IntWidth::W8,
+                    };
+                    4
+                ])))),
+            t_ref_arr_u8_4,
+            OriginId(0),
+        );
+        let tmpl_p = b.op(
+            bb_panic,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: tmpl_c,
+                from: t_ref_arr_u8_4,
+                to: t_const_u8,
+            },
+            t_const_u8,
+            OriginId(0),
+        );
+        let args_p = b.op(
+            bb_panic,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: ref_arr,
+                from: ref_arr_ty,
+                to: t_const_argument,
+            },
+            t_const_argument,
+            OriginId(0),
+        );
+        let fmt_args = b.op(
+            bb_panic,
+            OpKind::Aggregate {
+                ty: t_arguments,
+                variant: 0,
+                active_field: None,
+                fields: vec![tmpl_p, args_p],
+            },
+            t_arguments,
+            OriginId(0),
+        );
+        b.effect(
+            bb_panic,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: panic_cid,
+                    link_name: s_panic_fmt,
+                },
+                args: vec![fmt_args],
+                track_caller: CallerLocation::Site(fact_ascii),
+                semantic: CallSemantic::Ordinary,
+            },
+            OriginId(0),
+        );
+        b.terminate(bb_panic, RTerm::Unreachable);
+        b.finish()
+    };
+
+    let js_panic_one = lower_with_repr(
+        "panic_fmt_one",
+        &mk_panic_fn(10, core_panic_id, false),
+        crate::lower::StrWireRepr::HostUtf16,
+    );
+    let js_panic_dup = lower_with_repr(
+        "panic_fmt_dup",
+        &mk_panic_fn(11, core_panic_id, true),
+        crate::lower::StrWireRepr::HostUtf16,
+    );
+    let js_panic_spoof = lower_with_repr(
+        "panic_fmt_spoof",
+        &mk_panic_fn(12, spoof_panic_id, false),
+        crate::lower::StrWireRepr::HostUtf16,
+    );
+    let js_panic_bytes = lower_with_repr(
+        "panic_fmt_bytes",
+        &mk_panic_fn(13, core_panic_id, false),
+        crate::lower::StrWireRepr::Bytes,
+    );
+
+    assert_eq!(
+        js_panic_one.matches("__rt.bstr_in(").count(),
+        1,
+        "HostUtf16 diverging panic_fmt must emit exactly one __rt.bstr_in:\n{js_panic_one}"
+    );
+    assert_eq!(
+        js_panic_dup.matches("__rt.bstr_in(").count(),
+        1,
+        "HostUtf16 duplicate-placeholder diverging panic_fmt must deduplicate __rt.bstr_in to 1 call:\n{js_panic_dup}"
+    );
+    assert!(
+        !js_panic_spoof.contains("__rt.bstr_in("),
+        "spoofed non-core panic_fmt MUST fail closed without emitting __rt.bstr_in:\n{js_panic_spoof}"
+    );
+    assert!(
+        !js_panic_bytes.contains("__rt.bstr_in("),
+        "Bytes-mode panic_fmt MUST NOT emit __rt.bstr_in:\n{js_panic_bytes}"
+    );
+
+    let hoisted_js: String = hoisted
+        .into_iter()
+        .map(|(name, expr)| {
+            format!(
+                "const {} = {};",
+                name.as_str(),
+                jsast::expr_to_string(&expr)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let shim = mires_runtime::runtime_shim::SHIM;
+    let script = format!(
+        "{shim}\n{hoisted_js}\n\
+         {js_split_ascii}\n{js_split_bmp}\n{js_split_astral}\n{js_rsplit_dyn}\n\
+         {js_panic_one}\n{js_panic_dup}\n\
+         // Part A: UTF-16 BMP + astral parity for InternalUtf8Search + pure &str sub-slice\n\
+         if (split_ascii('hello world') !== 'hello') throw new Error('split_ascii basic');\n\
+         if (split_ascii('café 😀 world') !== 'café') throw new Error('split_ascii bmp+astral: ' + split_ascii('café 😀 world'));\n\
+         if (split_ascii('😀€ world') !== '😀€') throw new Error('split_ascii astral+3b');\n\
+         if (split_ascii('nospace😀') !== 'nospace😀') throw new Error('split_ascii miss');\n\
+         if (split_bmp('🎉café€ world') !== '🎉caf') throw new Error('split_bmp astral prefix: ' + split_bmp('🎉café€ world'));\n\
+         if (split_bmp('éstart') !== '') throw new Error('split_bmp at 0');\n\
+         if (split_astral('café €😀tail') !== 'café €') throw new Error('split_astral bmp prefix: ' + split_astral('café €😀tail'));\n\
+         if (split_astral('😀first') !== '') throw new Error('split_astral at 0');\n\
+         if (rsplit_dyn('🎉café 😀 mid😀end', 0x1f600) !== '🎉café 😀 mid') throw new Error('rsplit_dyn astral: ' + rsplit_dyn('🎉café 😀 mid😀end', 0x1f600));\n\
+         if (rsplit_dyn('a€b€c', 0x20ac) !== 'a€b') throw new Error('rsplit_dyn bmp');\n\
+         if (rsplit_dyn('🎉café', 32) !== '🎉café') throw new Error('rsplit_dyn miss');\n\
+         // Part B: Diverging formatted &str panic_fmt receives exact UTF-8 byte-string (no double encode!)\n\
+         const captured = [];\n\
+         function core$fmt$impl_82_fmt$had4f12404cb275a9(ptr) {{ return ptr.$b[ptr.$o]; }}\n\
+         function core$panicking$panic_fmt$h0123456789abcdef(args, loc) {{\n\
+           const out = [];\n\
+           const arr = args[1].$b;\n\
+           for (let i = 0; i < arr.length; i++) {{\n\
+             const item = arr[i][0];\n\
+             out.push(item[1](item[0]));\n\
+           }}\n\
+           captured.push({{ out, file: loc && loc.file }});\n\
+           throw new Error('PANIC_CAUGHT');\n\
+         }}\n\
+         const te = new TextEncoder();\n\
+         const toBstr = (s) => Array.from(te.encode(s), (b) => String.fromCharCode(b)).join('');\n\
+         for (const s of ['add', 'café€', '🎉😀aé']) {{\n\
+           if (panic_fmt_one(true, s) !== s) throw new Error('ok path mutated ' + s);\n\
+           captured.length = 0;\n\
+           let threw = false;\n\
+           try {{ panic_fmt_one(false, s); }} catch (e) {{ if (e.message !== 'PANIC_CAUGHT') throw new Error('unexpected in panic_fmt_one: ' + e.stack + '\\nJS:\\n' + panic_fmt_one.toString()); threw = true; }}\n\
+           if (!threw || captured.length !== 1 || captured[0].out[0] !== toBstr(s) || captured[0].file !== 'src/test.rs') {{\n\
+             throw new Error('panic_fmt_one mismatch for ' + s + ': ' + JSON.stringify(captured));\n\
+           }}\n\
+           captured.length = 0;\n\
+           threw = false;\n\
+           try {{ panic_fmt_dup(false, s); }} catch (e) {{ if (e.message !== 'PANIC_CAUGHT') throw new Error('unexpected in panic_fmt_dup: ' + e.stack + '\\nJS:\\n' + panic_fmt_dup.toString()); threw = true; }}\n\
+           if (!threw || captured.length !== 1 || captured[0].out.length !== 2 || captured[0].out[0] !== toBstr(s) || captured[0].out[1] !== toBstr(s)) {{\n\
+             throw new Error('panic_fmt_dup double-encode or mismatch for ' + s + ': ' + JSON.stringify(captured));\n\
+           }}\n\
+         }}\n\
+         console.log('OK');\n"
+    );
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .expect("node execution");
+    assert!(
+        out.status.success(),
+        "node failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
 }

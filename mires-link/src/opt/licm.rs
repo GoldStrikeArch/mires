@@ -25,17 +25,17 @@ use crate::jir::repr::{
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, StandardOperation, TypeId, UnaryOp,
 };
-use crate::jir::types::{PointerForm, TypeKind, TypeTable};
+use crate::jir::types::{AdtKind, EnumRepr, PointerForm, SpecializedEnumRepr, TypeKind, TypeTable};
 use crate::lower::semantic_ops;
 use mires_runtime::rt_helper::EffectMask;
 
 use super::cfg::Cfg;
 use super::dynamic_witness::{self, ClonedHelper, LicmShadowSite, WitnessPass};
 use super::gvn::{
-    is_cse_result_ty, is_move_to_copy_safe, is_pure_int_transmute, is_pure_str_to_bytes_cast,
-    is_safe_ref_place, may_mutate_memory, normalize_place_path, peeled_desc,
-    places_provably_disjoint, scan_defs_and_flags, DefsTable, OperandKey, PlaceRoot, ProjKey,
-    StdReadOp, FLAG_MUTATED, FLAG_WRITTEN,
+    is_cse_result_ty, is_freeze_shared_read_place, is_move_to_copy_safe, is_pure_int_transmute,
+    is_pure_str_to_bytes_cast, is_safe_ref_place, may_mutate_memory, normalize_place_path,
+    peeled_desc, places_provably_disjoint, scan_defs_and_flags, DefsTable, OperandKey, PlaceRoot,
+    ProjKey, StdReadOp, FLAG_EXCLUDED, FLAG_MOVED, FLAG_MUTATED, FLAG_NON_PROJ_USE, FLAG_WRITTEN,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -103,8 +103,9 @@ struct LoopEffects {
     vec_effects: FnEffectSummary,
 }
 
-/// Read-only `NativeVec`/`NativeStr`/`VecAsMutSlice` header queries that only read container
-/// metadata (`buf`, `len`, `cap`) without mutating heap memory or throwing.
+/// Read-only `NativeVec`/`NativeStr`/`VecAsMutSlice`/`RcDeref`/`NativeRcDeref` header queries
+/// that only read container metadata (`buf`, `len`, `cap`, `ptr`) without mutating heap memory or
+/// throwing.
 const fn is_readonly_native_container_op(std_op: StandardOperation) -> bool {
     matches!(
         std_op,
@@ -117,6 +118,8 @@ const fn is_readonly_native_container_op(std_op: StandardOperation) -> bool {
             | StandardOperation::NativeStrLen
             | StandardOperation::NativeStrCapacity
             | StandardOperation::NativeStrAsStr
+            | StandardOperation::RcDeref
+            | StandardOperation::NativeRcDeref
     )
 }
 
@@ -596,10 +599,10 @@ fn build_licm_shadow_site(
     {
         return None;
     }
-    let helper = if let OpKind::Deref(ptr) = op.kind {
-        pending_consts
+    let helper = match &op.kind {
+        OpKind::Deref(ptr) => pending_consts
             .iter()
-            .find(|&&(_, _, v)| v == ptr)
+            .find(|&&(_, _, v)| v == *ptr)
             .and_then(|&(b_bb, b_idx, b_val)| {
                 let b_op = &func.blocks[b_bb].plain_ops[b_idx];
                 matches!(b_op.kind, OpKind::BorrowView { .. }).then(|| ClonedHelper {
@@ -608,9 +611,32 @@ fn build_licm_shadow_site(
                     ty: func.values[b_val].ty,
                     origin: b_op.origin,
                 })
-            })
-    } else {
-        None
+            }),
+        OpKind::Call { args, .. } if args.len() == 1 => pending_consts
+            .iter()
+            .find(|&&(_, _, v)| v == args[0])
+            .and_then(|&(b_bb, b_idx, b_val)| {
+                let b_op = &func.blocks[b_bb].plain_ops[b_idx];
+                matches!(b_op.kind, OpKind::BorrowView { .. }).then(|| ClonedHelper {
+                    orig_val: b_val,
+                    kind: b_op.kind.clone(),
+                    ty: func.values[b_val].ty,
+                    origin: b_op.origin,
+                })
+            }),
+        OpKind::Field { base, .. } | OpKind::Discriminant(base) => pending_consts
+            .iter()
+            .find(|&&(_, _, v)| v == *base)
+            .and_then(|&(d_bb, d_idx, d_val)| {
+                let d_op = &func.blocks[d_bb].plain_ops[d_idx];
+                matches!(d_op.kind, OpKind::Deref(_)).then(|| ClonedHelper {
+                    orig_val: d_val,
+                    kind: d_op.kind.clone(),
+                    ty: func.values[d_val].ty,
+                    origin: d_op.origin,
+                })
+            }),
+        _ => None,
     };
     Some(LicmShadowSite {
         pass,
@@ -1201,9 +1227,23 @@ fn operands_invariant_or_single_helper(
         ..
     } = *ctx;
     // A single-use immutable `BorrowView` (e.g. a `PointerForm::Slot` field borrow) whose sole
-    // consumer is `Deref(ptr)` can hoist right before the `Deref` into the preheader so `fuse.rs`
-    // folds both into one direct field load with zero `{$b, $o}` slot allocation.
-    if let OpKind::Deref(ptr) = op.kind {
+    // consumer is `Deref(ptr)` or a single-arg shared-ref `StdReadOp` call (`RcDeref`,
+    // `NativeRcDeref`, `VecLen`, `NativeVecAsSlice`, etc.) can hoist right before its consumer
+    // into the preheader so `fuse.rs` folds both with zero `{$b, $o}` slot allocation.
+    let single_borrow_ptr = match &op.kind {
+        OpKind::Deref(ptr) => Some(*ptr),
+        OpKind::Call {
+            semantic: CallSemantic::Standard(std_op),
+            args,
+            ..
+        } if args.len() == 1
+            && StdReadOp::from_standard(*std_op).is_some_and(StdReadOp::is_shared_ref_read) =>
+        {
+            Some(args[0])
+        }
+        _ => None,
+    };
+    if let Some(ptr) = single_borrow_ptr {
         if let Some(bb) = def_block[ptr] {
             if loop_blocks.contains(&bb) {
                 if use_counts[ptr] != 1 || (val_flags[ptr] & FLAG_MUTATED) != 0 || moved_vals[ptr] {
@@ -1259,6 +1299,41 @@ fn operands_invariant_or_single_helper(
             }
         }
     }
+    // A single-use `Deref(ptr)` inside `loop_blocks` consumed solely by `Field` or `Discriminant`
+    // can hoist right before that projection when `ptr` is loop-invariant.
+    if let OpKind::Field { base, .. } | OpKind::Discriminant(base) = op.kind {
+        if let Some(bb) = def_block[base] {
+            if loop_blocks.contains(&bb) {
+                if use_counts[base] != 1
+                    || (val_flags[base] & (FLAG_EXCLUDED | FLAG_MUTATED | FLAG_WRITTEN)) != 0
+                    || moved_vals[base]
+                    || func.values[base].carrier != Carrier::Baseline
+                {
+                    return false;
+                }
+                let Some((d_bb, d_idx_u32)) = defs[base] else {
+                    return false;
+                };
+                let d_idx = d_idx_u32 as usize;
+                if hoisted_sites.contains(&(d_bb, d_idx)) {
+                    return false;
+                }
+                let Some(d_op) = func.blocks[d_bb].plain_ops.get(d_idx) else {
+                    return false;
+                };
+                let OpKind::Deref(ptr) = d_op.kind else {
+                    return false;
+                };
+                if def_block[ptr].is_some_and(|pb| loop_blocks.contains(&pb))
+                    || loop_fx.mutated_values.contains(&ptr)
+                {
+                    return false;
+                }
+                pending_helpers.push((d_bb, d_idx, base));
+                return true;
+            }
+        }
+    }
 
     let mut ok = true;
     op.kind.for_each_use(|v| {
@@ -1302,8 +1377,6 @@ fn can_hoist_op(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_exe
         cfg,
         defs,
         val_flags,
-        entry_params,
-        func_has_drop,
         loop_fx,
         dom_anchor,
         ..
@@ -1412,103 +1485,15 @@ fn can_hoist_op(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_exe
             base,
             variant,
             field,
-        } => {
-            if !is_cse_result_ty(table, res_def) || loop_fx.mutated_values.contains(base) {
-                return false;
-            }
-            let base_ty = func.values[*base].ty;
-            if (val_flags[*base] & FLAG_WRITTEN) != 0
-                && !loop_fx.is_memory_clean()
-                && !(variant.is_none()
-                    && ctx
-                        .field_effects
-                        .is_some_and(|fe| fe.is_value_immutable(table, base_ty, *field)))
-            {
-                return false;
-            }
-            if table.crosses_transparent_union(base_ty) {
-                return false;
-            }
-            variant.is_none() || is_guaranteed_exec
-        }
+        } => can_hoist_field(ctx, res, *base, *variant, *field, is_guaranteed_exec),
 
-        OpKind::Discriminant(base) => {
-            if !is_cse_result_ty(table, res_def) || loop_fx.mutated_values.contains(base) {
-                return false;
-            }
-            if (val_flags[*base] & FLAG_WRITTEN) != 0 && !loop_fx.is_memory_clean() {
-                return false;
-            }
-            !table.crosses_transparent_union(func.values[*base].ty)
-        }
+        OpKind::Discriminant(base) => can_hoist_discriminant(ctx, res, *base, is_guaranteed_exec),
 
         OpKind::BorrowView { path, mutable, .. } => {
             can_hoist_borrow_view(ctx, res, path, *mutable, is_guaranteed_exec)
         }
 
-        OpKind::Deref(ptr) => {
-            if !is_cse_result_ty(table, res_def) {
-                return false;
-            }
-            let place = resolve_safe_deref_place(func, table, defs, *ptr);
-            if loop_fx.is_memory_clean() {
-                if is_guaranteed_exec {
-                    return true;
-                }
-                return place.is_some_and(|(rr, rp)| {
-                    if let PlaceRoot::Cell(cell) = rr {
-                        return cell_field_place_initialized_before(
-                            func, table, cfg, cell, &rp, dom_anchor,
-                        );
-                    }
-                    is_guaranteed_deref_place(
-                        func,
-                        table,
-                        cfg,
-                        defs,
-                        entry_params,
-                        func_has_drop,
-                        dom_anchor,
-                        rr,
-                        &rp,
-                    )
-                });
-            }
-            let Some((rr, rp)) = place else {
-                return false;
-            };
-            if !place_readable_across_loop(
-                func,
-                table,
-                val_flags,
-                ctx.field_effects,
-                loop_fx,
-                rr,
-                &rp,
-                false,
-            ) {
-                return false;
-            }
-            if is_guaranteed_exec {
-                return true;
-            }
-            if let PlaceRoot::Cell(cell) = rr {
-                return cell_field_place_initialized_before(
-                    func, table, cfg, cell, &rp, dom_anchor,
-                );
-            }
-            is_guaranteed_deref_place(
-                func,
-                table,
-                cfg,
-                defs,
-                entry_params,
-                func_has_drop,
-                dom_anchor,
-                rr,
-                &rp,
-            )
-        }
+        OpKind::Deref(ptr) => can_hoist_deref(ctx, res, *ptr, is_guaranteed_exec),
 
         OpKind::CellLoad(cell) => {
             if !is_cse_result_ty(table, res_def) || loop_fx.written_cells.contains_key(cell) {
@@ -1517,12 +1502,15 @@ fn can_hoist_op(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_exe
             if !place_readable_across_loop(
                 func,
                 table,
+                interns,
+                defs,
                 val_flags,
                 ctx.field_effects,
                 loop_fx,
                 PlaceRoot::Cell(*cell),
                 &[],
                 false,
+                None,
             ) {
                 return false;
             }
@@ -1553,6 +1541,538 @@ fn can_hoist_op(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_exe
     }
 }
 
+enum FieldDerefOrigin {
+    /// Peeled `0..=8` `OpKind::Field` hops back to a safe `OpKind::Deref(ptr)` place `(rr, rp)`.
+    SafeDeref(PlaceRoot, Vec<ProjKey>),
+    /// Peeled `0..=8` `OpKind::Field` hops back to an `OpKind::CellLoad(cell)` place.
+    CellLoad(PlaceRoot, Vec<ProjKey>),
+    /// Hit an unresolvable `OpKind::Deref(ptr)` or exceeded the hop limit (fail closed).
+    Opaque,
+    /// Reached a non-`Deref`, non-`CellLoad` root value (e.g. entry param, `Aggregate`, `Call`).
+    ValueRoot(ValueId),
+}
+
+fn is_proj_only_indirect_val(
+    table: &TypeTable,
+    val_def: mires_jir_ssa::repr::ValueDef,
+    flags: u8,
+) -> bool {
+    val_def.carrier == Carrier::Baseline
+        && table.is_indirect(val_def.ty)
+        && !table.is_zst(val_def.ty)
+        && !table.crosses_transparent_union(val_def.ty)
+        && (flags & (FLAG_EXCLUDED | FLAG_MUTATED | FLAG_WRITTEN | FLAG_MOVED | FLAG_NON_PROJ_USE))
+            == 0
+}
+
+/// Peels up to 8 `OpKind::Field` hops from `base` to determine whether `base` aliases memory
+/// behind an `OpKind::Deref(ptr)` or `OpKind::CellLoad(cell)` (so multi-hop chains like
+/// `Deref(schema) -> Field(states) -> Field(buf) -> Field(ptr)` inherit full place readability
+/// and `Freeze` proofs across opaque calls).
+fn resolve_field_deref_origin(
+    func: &Func,
+    table: &TypeTable,
+    defs: &DefsTable,
+    base: ValueId,
+) -> FieldDerefOrigin {
+    let mut hops: Vec<(Option<u32>, u32, TypeId)> = Vec::new();
+    let mut cur = base;
+    for _ in 0..8 {
+        match def_kind(func, defs, cur) {
+            Some(OpKind::Field {
+                base: next,
+                variant,
+                field,
+            }) => {
+                hops.push((*variant, *field, func.values[cur].ty));
+                cur = *next;
+            }
+            Some(OpKind::Deref(ptr)) => {
+                let Some((rr, mut rp)) = resolve_safe_deref_place(func, table, defs, *ptr) else {
+                    return FieldDerefOrigin::Opaque;
+                };
+                for (variant, field, ty) in hops.into_iter().rev() {
+                    if let Some(v) = variant {
+                        rp.push(ProjKey::Downcast { variant: v });
+                    }
+                    rp.push(ProjKey::Field { field, ty });
+                }
+                return FieldDerefOrigin::SafeDeref(rr, rp);
+            }
+            Some(OpKind::CellLoad(cell)) => {
+                let mut rp = Vec::with_capacity(hops.len() * 2);
+                for (variant, field, ty) in hops.into_iter().rev() {
+                    if let Some(v) = variant {
+                        rp.push(ProjKey::Downcast { variant: v });
+                    }
+                    rp.push(ProjKey::Field { field, ty });
+                }
+                return FieldDerefOrigin::CellLoad(PlaceRoot::Cell(*cell), rp);
+            }
+            _ => return FieldDerefOrigin::ValueRoot(cur),
+        }
+    }
+    FieldDerefOrigin::Opaque
+}
+
+fn can_hoist_field(
+    ctx: &LoopHoistCtx<'_>,
+    res: ValueId,
+    base: ValueId,
+    variant: Option<u32>,
+    field: u32,
+    is_guaranteed_exec: bool,
+) -> bool {
+    let LoopHoistCtx {
+        func,
+        table,
+        interns,
+        cfg,
+        defs,
+        def_block,
+        val_flags,
+        field_effects,
+        entry_params,
+        func_has_drop,
+        loop_blocks,
+        loop_fx,
+        dom_anchor,
+        ..
+    } = *ctx;
+    let res_def = func.values[res];
+    let is_scalar = is_cse_result_ty(table, res_def);
+    let is_indirect_proj = !is_scalar
+        && variant.is_none()
+        && is_proj_only_indirect_val(table, res_def, val_flags[res]);
+    if (!is_scalar && !is_indirect_proj) || loop_fx.mutated_values.contains(&base) {
+        return false;
+    }
+    let base_ty = func.values[base].ty;
+    if table.crosses_transparent_union(base_ty) {
+        return false;
+    }
+    let base_in_loop = def_block[base].is_some_and(|bb| loop_blocks.contains(&bb));
+    let is_safe_niche_typeof_downcast = variant.is_some_and(|var_idx| {
+        !base_in_loop
+            && is_scalar
+            && !table.is_indirect(res_def.ty)
+            && matches!(
+                table.enum_repr(res_def.ty),
+                Some(EnumRepr::Specialized(SpecializedEnumRepr::TypeofUnion(_)))
+            )
+            && matches!(
+                table.enum_repr(base_ty),
+                Some(EnumRepr::Specialized(
+                    SpecializedEnumRepr::NullNiche { some_variant, .. }
+                )) if some_variant.0 == var_idx
+            )
+            || variant.is_some_and(|var_idx| {
+                !base_in_loop
+                    && is_scalar
+                    && !table.is_indirect(res_def.ty)
+                    && matches!(
+                        table.enum_repr(res_def.ty),
+                        Some(EnumRepr::Specialized(SpecializedEnumRepr::TypeofUnion(_)))
+                    )
+                    && matches!(
+                        table.enum_repr(base_ty),
+                        Some(EnumRepr::Specialized(
+                            SpecializedEnumRepr::SentinelNiche {
+                                some_variant,
+                                some_field,
+                                ..
+                            }
+                        )) if some_variant.0 == var_idx && some_field.0 == field
+                    )
+            })
+    });
+    match resolve_field_deref_origin(func, table, defs, base) {
+        FieldDerefOrigin::Opaque => {
+            if base_in_loop
+                || is_indirect_proj
+                || (!loop_fx.is_memory_clean() && table.is_indirect(base_ty))
+            {
+                return false;
+            }
+        }
+        FieldDerefOrigin::SafeDeref(rr, mut rp) => {
+            if base_in_loop
+                || is_indirect_proj
+                || (!loop_fx.is_memory_clean() && table.is_indirect(base_ty))
+            {
+                if let Some(v) = variant {
+                    rp.push(ProjKey::Downcast { variant: v });
+                }
+                rp.push(ProjKey::Field {
+                    field,
+                    ty: res_def.ty,
+                });
+                normalize_place_path(func, table, rr, &mut rp);
+                if !is_safe_ref_place(func, table, rr, &rp) {
+                    return false;
+                }
+                if !loop_fx.is_memory_clean()
+                    && !place_readable_across_loop(
+                        func,
+                        table,
+                        interns,
+                        defs,
+                        val_flags,
+                        field_effects,
+                        loop_fx,
+                        rr,
+                        &rp,
+                        false,
+                        Some(res_def.ty),
+                    )
+                    && !mut_param_field_unwritten_in_loop(ctx, rr, &rp, is_indirect_proj)
+                {
+                    return false;
+                }
+                if variant.is_some() && !is_guaranteed_exec && !is_safe_niche_typeof_downcast {
+                    return false;
+                }
+                if base_in_loop && !is_guaranteed_exec {
+                    if let PlaceRoot::Cell(cell) = rr {
+                        return cell_field_place_initialized_before(
+                            func, table, cfg, cell, &rp, dom_anchor,
+                        );
+                    }
+                    return is_guaranteed_deref_place(
+                        func,
+                        table,
+                        cfg,
+                        defs,
+                        entry_params,
+                        func_has_drop,
+                        dom_anchor,
+                        rr,
+                        &rp,
+                    );
+                }
+                return true;
+            }
+        }
+        FieldDerefOrigin::CellLoad(rr, mut rp) => {
+            if is_indirect_proj || (!loop_fx.is_memory_clean() && table.is_indirect(base_ty)) {
+                if let Some(v) = variant {
+                    rp.push(ProjKey::Downcast { variant: v });
+                }
+                rp.push(ProjKey::Field {
+                    field,
+                    ty: res_def.ty,
+                });
+                normalize_place_path(func, table, rr, &mut rp);
+                if !is_safe_ref_place(func, table, rr, &rp) {
+                    return false;
+                }
+                if !loop_fx.is_memory_clean()
+                    && !place_readable_across_loop(
+                        func,
+                        table,
+                        interns,
+                        defs,
+                        val_flags,
+                        field_effects,
+                        loop_fx,
+                        rr,
+                        &rp,
+                        false,
+                        Some(res_def.ty),
+                    )
+                {
+                    return false;
+                }
+                return variant.is_none() || is_guaranteed_exec || is_safe_niche_typeof_downcast;
+            }
+        }
+        FieldDerefOrigin::ValueRoot(root_v) => {
+            if is_indirect_proj {
+                if base_in_loop
+                    || (val_flags[base] & FLAG_WRITTEN) != 0
+                    || (val_flags[root_v] & FLAG_WRITTEN) != 0
+                    || loop_fx.mutated_values.contains(&root_v)
+                {
+                    return false;
+                }
+                return loop_fx.is_memory_clean()
+                    || entry_params.contains(&root_v)
+                    || matches!(def_kind(func, defs, root_v), Some(OpKind::Aggregate { .. }));
+            }
+        }
+    }
+    if (val_flags[base] & FLAG_WRITTEN) != 0
+        && !loop_fx.is_memory_clean()
+        && !(variant.is_none()
+            && field_effects.is_some_and(|fe| fe.is_value_immutable(table, base_ty, field)))
+    {
+        return false;
+    }
+    variant.is_none() || is_guaranteed_exec || is_safe_niche_typeof_downcast
+}
+
+fn can_hoist_discriminant(
+    ctx: &LoopHoistCtx<'_>,
+    res: ValueId,
+    base: ValueId,
+    is_guaranteed_exec: bool,
+) -> bool {
+    let LoopHoistCtx {
+        func,
+        table,
+        interns,
+        cfg,
+        defs,
+        def_block,
+        val_flags,
+        field_effects,
+        entry_params,
+        func_has_drop,
+        loop_blocks,
+        loop_fx,
+        dom_anchor,
+        ..
+    } = *ctx;
+    let res_def = func.values[res];
+    if !is_cse_result_ty(table, res_def) || loop_fx.mutated_values.contains(&base) {
+        return false;
+    }
+    let base_ty = func.values[base].ty;
+    if table.crosses_transparent_union(base_ty) {
+        return false;
+    }
+    let base_in_loop = def_block[base].is_some_and(|bb| loop_blocks.contains(&bb));
+    match resolve_field_deref_origin(func, table, defs, base) {
+        FieldDerefOrigin::Opaque => {
+            if base_in_loop || (!loop_fx.is_memory_clean() && table.is_indirect(base_ty)) {
+                return false;
+            }
+        }
+        FieldDerefOrigin::SafeDeref(rr, mut rp) => {
+            if base_in_loop || (!loop_fx.is_memory_clean() && table.is_indirect(base_ty)) {
+                normalize_place_path(func, table, rr, &mut rp);
+                if !is_safe_ref_place(func, table, rr, &rp) {
+                    return false;
+                }
+                if !loop_fx.is_memory_clean()
+                    && !place_readable_across_loop(
+                        func,
+                        table,
+                        interns,
+                        defs,
+                        val_flags,
+                        field_effects,
+                        loop_fx,
+                        rr,
+                        &rp,
+                        false,
+                        Some(base_ty),
+                    )
+                {
+                    return false;
+                }
+                if base_in_loop && !is_guaranteed_exec {
+                    if let PlaceRoot::Cell(cell) = rr {
+                        return cell_field_place_initialized_before(
+                            func, table, cfg, cell, &rp, dom_anchor,
+                        );
+                    }
+                    return is_guaranteed_deref_place(
+                        func,
+                        table,
+                        cfg,
+                        defs,
+                        entry_params,
+                        func_has_drop,
+                        dom_anchor,
+                        rr,
+                        &rp,
+                    );
+                }
+                return true;
+            }
+        }
+        FieldDerefOrigin::CellLoad(rr, mut rp) => {
+            if !loop_fx.is_memory_clean() && table.is_indirect(base_ty) {
+                normalize_place_path(func, table, rr, &mut rp);
+                if !is_safe_ref_place(func, table, rr, &rp) {
+                    return false;
+                }
+                return place_readable_across_loop(
+                    func,
+                    table,
+                    interns,
+                    defs,
+                    val_flags,
+                    field_effects,
+                    loop_fx,
+                    rr,
+                    &rp,
+                    false,
+                    Some(base_ty),
+                );
+            }
+        }
+        FieldDerefOrigin::ValueRoot(_) => {}
+    }
+    (val_flags[base] & FLAG_WRITTEN) == 0 || loop_fx.is_memory_clean()
+}
+
+fn can_hoist_deref(
+    ctx: &LoopHoistCtx<'_>,
+    res: ValueId,
+    ptr: ValueId,
+    is_guaranteed_exec: bool,
+) -> bool {
+    let LoopHoistCtx {
+        func,
+        table,
+        interns,
+        cfg,
+        defs,
+        val_flags,
+        field_effects,
+        entry_params,
+        func_has_drop,
+        loop_blocks,
+        loop_fx,
+        dom_anchor,
+        ..
+    } = *ctx;
+    let res_def = func.values[res];
+    let place = resolve_safe_deref_place(func, table, defs, ptr);
+    if !is_cse_result_ty(table, res_def) {
+        // Projection-only thin or slot indirect `Deref(ptr)` (e.g. `d = Deref(r)` feeding `Freeze`
+        // `Field`/`Discriminant` reads or chained indirect `Freeze` projections like
+        // `g.$b[g.$o].states` / `schema.states.buf` / `schema.states.len` across opaque calls).
+        if !is_proj_only_indirect_val(table, res_def, val_flags[res])
+            || !matches!(
+                table.pointer_form(func.values[ptr].ty),
+                Some(PointerForm::Thin | PointerForm::Slot)
+            )
+        {
+            return false;
+        }
+        let Some((rr, rp)) = place else {
+            return false;
+        };
+        let PlaceRoot::Value(rv) = rr else {
+            return false;
+        };
+        if loop_fx.mutated_values.contains(&rv) {
+            return false;
+        }
+        let has_freeze_target = loop_fx.is_memory_clean()
+            || is_freeze_shared_read_place(
+                func, table, interns, defs, val_flags, rr, &rp, res_def.ty,
+            )
+            || loop_blocks.iter().any(|&bb| {
+                func.blocks[bb].plain_ops.iter().any(|op| {
+                    let Some(f_res) = op.result else {
+                        return false;
+                    };
+                    let OpKind::Field {
+                        base,
+                        variant: None,
+                        field,
+                    } = op.kind
+                    else {
+                        return false;
+                    };
+                    if base != res {
+                        return false;
+                    }
+                    let f_def = func.values[f_res];
+                    let f_ty = f_def.ty;
+                    if !is_cse_result_ty(table, f_def)
+                        && !is_proj_only_indirect_val(table, f_def, val_flags[f_res])
+                    {
+                        return false;
+                    }
+                    let mut f_path = rp.clone();
+                    f_path.push(ProjKey::Field { field, ty: f_ty });
+                    normalize_place_path(func, table, rr, &mut f_path);
+                    is_freeze_shared_read_place(
+                        func, table, interns, defs, val_flags, rr, &f_path, f_ty,
+                    )
+                })
+            });
+        if !has_freeze_target {
+            return false;
+        }
+        return is_guaranteed_exec
+            || is_guaranteed_deref_place(
+                func,
+                table,
+                cfg,
+                defs,
+                entry_params,
+                func_has_drop,
+                dom_anchor,
+                rr,
+                &rp,
+            );
+    }
+    if loop_fx.is_memory_clean() {
+        if is_guaranteed_exec {
+            return true;
+        }
+        return place.is_some_and(|(rr, rp)| {
+            if let PlaceRoot::Cell(cell) = rr {
+                return cell_field_place_initialized_before(
+                    func, table, cfg, cell, &rp, dom_anchor,
+                );
+            }
+            is_guaranteed_deref_place(
+                func,
+                table,
+                cfg,
+                defs,
+                entry_params,
+                func_has_drop,
+                dom_anchor,
+                rr,
+                &rp,
+            )
+        });
+    }
+    let Some((rr, rp)) = place else {
+        return false;
+    };
+    if !place_readable_across_loop(
+        func,
+        table,
+        interns,
+        defs,
+        val_flags,
+        field_effects,
+        loop_fx,
+        rr,
+        &rp,
+        false,
+        Some(res_def.ty),
+    ) {
+        return false;
+    }
+    if is_guaranteed_exec {
+        return true;
+    }
+    if let PlaceRoot::Cell(cell) = rr {
+        return cell_field_place_initialized_before(func, table, cfg, cell, &rp, dom_anchor);
+    }
+    is_guaranteed_deref_place(
+        func,
+        table,
+        cfg,
+        defs,
+        entry_params,
+        func_has_drop,
+        dom_anchor,
+        rr,
+        &rp,
+    )
+}
+
 fn can_hoist_borrow_view(
     ctx: &LoopHoistCtx<'_>,
     res: ValueId,
@@ -1563,6 +2083,7 @@ fn can_hoist_borrow_view(
     let LoopHoistCtx {
         func,
         table,
+        interns,
         cfg,
         defs,
         val_flags,
@@ -1598,17 +2119,31 @@ fn can_hoist_borrow_view(
     let Some((rr, rp)) = resolve_borrow_place(func, table, defs, res) else {
         return false;
     };
+    let freeze_target_ty = (!mutable)
+        .then(|| {
+            peeled_desc(table, res_def.ty).and_then(|d| match d.kind {
+                TypeKind::Reference {
+                    mutable: false,
+                    pointee,
+                } => Some(pointee),
+                _ => None,
+            })
+        })
+        .flatten();
     if !is_safe_ref_place(func, table, rr, &rp)
-        || !place_readable_across_loop(
+        || (!place_readable_across_loop(
             func,
             table,
+            interns,
+            defs,
             val_flags,
             field_effects,
             loop_fx,
             rr,
             &rp,
             pform == PointerForm::Thin,
-        )
+            freeze_target_ty,
+        ) && !mut_param_field_unwritten_in_loop(ctx, rr, &rp, pform == PointerForm::Thin))
     {
         return false;
     }
@@ -1744,29 +2279,48 @@ fn can_hoist_call(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_e
                 }
                 return false;
             };
+            let freeze_recv_ty = StdReadOp::from_standard(*std_op)
+                .filter(|op| op.is_shared_ref_read())
+                .and_then(|_| {
+                    peeled_desc(table, func.values[recv].ty).and_then(|d| match d.kind {
+                        TypeKind::Reference {
+                            mutable: false,
+                            pointee,
+                        } => Some(pointee),
+                        _ => None,
+                    })
+                });
             let readable = if vec_resize_free {
                 place_readable_across_loop(
                     func,
                     table,
+                    interns,
+                    defs,
                     val_flags,
                     field_effects,
                     loop_fx,
                     rr,
                     &rp,
                     true,
+                    freeze_recv_ty,
                 ) || (rp == [ProjKey::Deref]
                     && matches!(rr, PlaceRoot::Value(v) if !loop_fx.mutated_values.contains(&v)))
+                    || mut_param_field_unwritten_in_loop(ctx, rr, &rp, true)
             } else {
                 place_readable_across_loop(
                     func,
                     table,
+                    interns,
+                    defs,
                     val_flags,
                     field_effects,
                     loop_fx,
                     rr,
                     &rp,
                     false,
-                )
+                    freeze_recv_ty,
+                ) || (StdReadOp::from_standard(*std_op).is_some_and(StdReadOp::is_vec_read)
+                    && mut_param_field_unwritten_in_loop(ctx, rr, &rp, true))
             };
             if !readable {
                 return false;
@@ -1915,17 +2469,20 @@ fn place_disjoint_from_vec_push(
 /// `true`) is unaffected by every memory write in `loop_fx`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal LICM memory-readability query combining loop effects and field effects"
+    reason = "internal LICM memory-readability query combining loop effects, Freeze, and field effects"
 )]
 fn place_readable_across_loop(
     func: &Func,
     table: &TypeTable,
+    interns: Option<&Interns>,
+    defs: &DefsTable,
     val_flags: &IndexVec<ValueId, u8>,
     field_effects: Option<&FieldEffects>,
     loop_fx: &LoopEffects,
     rr: PlaceRoot,
     rp: &[ProjKey],
     allow_deeper_store: bool,
+    loaded_ty: Option<TypeId>,
 ) -> bool {
     if let PlaceRoot::Cell(cell) = rr {
         if !loop_fx.cell_place_readable(func, table, cell, rp, allow_deeper_store) {
@@ -1941,6 +2498,12 @@ fn place_readable_across_loop(
         rp,
         !allow_deeper_store,
     ) {
+        return true;
+    }
+    if loaded_ty.is_some_and(|ty| {
+        !matches!(rr, PlaceRoot::Value(v) if loop_fx.mutated_values.contains(&v))
+            && is_freeze_shared_read_place(func, table, interns, defs, val_flags, rr, rp, ty)
+    }) {
         return true;
     }
     if loop_fx.has_opaque_write {
@@ -2023,6 +2586,312 @@ fn place_readable_across_loop(
     true
 }
 
+/// Proves that a `Freeze` field prefix `(PlaceRoot::Value(root_v), [Deref, Field(f), ..])` of an
+/// exclusive `&mut S` entry parameter `root_v` (non-union struct, never raw-addressed anywhere in
+/// `func`) is never overwritten or resized inside `ctx.loop_blocks`, even when the loop mutates
+/// disjoint sibling fields (e.g. `HashMap::insert(&mut a.extended, ...)`) or writes strictly into
+/// the field's `Vec` element buffer (`a.data.buf[i] = ...`).
+///
+/// Fails closed on any raw pointer derived from `root_v`, any `Host`/`GlobalAllocator` call, any
+/// potentially aliasing call argument (or unresolved `BlockParam`/call result), or any non-disjoint
+/// `StoreThrough`.
+fn mut_param_field_unwritten_in_loop(
+    ctx: &LoopHoistCtx<'_>,
+    rr: PlaceRoot,
+    rp: &[ProjKey],
+    allow_vec_elem_writes: bool,
+) -> bool {
+    let LoopHoistCtx {
+        func,
+        table,
+        interns,
+        effects,
+        defs,
+        val_flags,
+        entry_params,
+        loop_blocks,
+        ..
+    } = *ctx;
+    let PlaceRoot::Value(root_v) = rr else {
+        return false;
+    };
+    if !entry_params.contains(&root_v) || (val_flags[root_v] & (FLAG_EXCLUDED | FLAG_MUTATED)) != 0
+    {
+        return false;
+    }
+    let Some(TypeKind::Reference {
+        mutable: true,
+        pointee,
+    }) = peeled_desc(table, func.values[root_v].ty).map(|d| &d.kind)
+    else {
+        return false;
+    };
+    if table.crosses_transparent_union(*pointee)
+        || !matches!(
+            peeled_desc(table, *pointee).map(|d| &d.kind),
+            Some(TypeKind::Adt {
+                kind: AdtKind::Struct { .. },
+                ..
+            })
+        )
+    {
+        return false;
+    }
+    let [ProjKey::Deref, ProjKey::Field { field: _, ty: f_ty }, ..] = rp else {
+        return false;
+    };
+    if !table.is_freeze(*f_ty) {
+        return false;
+    }
+    let target_prefix = &rp[..2];
+
+    // Fail closed if `root_v` is ever raw-addressed anywhere in `func`.
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let OpKind::RawView {
+                root: Root::Value(v),
+                ..
+            } = &op.kind
+            {
+                if may_derive_from_val(func, defs, *v, root_v, 0) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    for &bb in loop_blocks {
+        for op in func.blocks[bb].all_ops() {
+            match &op.kind {
+                OpKind::StoreThrough { ptr, .. } => {
+                    match classify_store_through_write(func, table, defs, *ptr) {
+                        StoreWrite::Place((sw_r, sw_p)) => {
+                            if !places_provably_disjoint(
+                                func,
+                                table,
+                                rr,
+                                target_prefix,
+                                sw_r,
+                                &sw_p,
+                            ) {
+                                return false;
+                            }
+                        }
+                        StoreWrite::VecElem {
+                            elem_place: (er, ep),
+                            vec_place,
+                        } if allow_vec_elem_writes => {
+                            let ok =
+                                places_provably_disjoint(func, table, rr, target_prefix, er, &ep)
+                                    || vec_place.as_ref().is_some_and(|(vr, vp)| {
+                                        *vr == rr
+                                            && vp.len() >= target_prefix.len()
+                                            && vp[..target_prefix.len()] == *target_prefix
+                                    });
+                            if !ok {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
+                    if !is_loop_local_fresh_agg(func, defs, loop_blocks, *base) {
+                        return false;
+                    }
+                }
+                OpKind::RawView {
+                    root: Root::Value(v),
+                    ..
+                } => {
+                    if may_derive_from_val(func, defs, *v, root_v, 0) {
+                        return false;
+                    }
+                }
+                OpKind::Drop { root, glue, .. } if *glue != DropGlue::None => {
+                    if licm_may_mutate_memory(op, func, table, interns, effects) {
+                        match root {
+                            Root::Value(v) => {
+                                if may_derive_from_val(func, defs, *v, root_v, 0) {
+                                    return false;
+                                }
+                            }
+                            Root::Cell(_) => {}
+                        }
+                    }
+                }
+                OpKind::Call { semantic, args, .. } => {
+                    if !licm_may_mutate_memory(op, func, table, interns, effects) {
+                        continue;
+                    }
+                    if matches!(
+                        semantic,
+                        CallSemantic::Host(_) | CallSemantic::GlobalAllocator
+                    ) {
+                        return false;
+                    }
+                    for &arg in args {
+                        if !may_derive_from_val(func, defs, arg, root_v, 0) {
+                            continue;
+                        }
+                        let resolved = resolve_borrow_place(func, table, defs, arg)
+                            .or_else(|| resolve_safe_deref_place(func, table, defs, arg));
+                        let disjoint = resolved.is_some_and(|(ar, ap)| {
+                            ar == rr
+                                && places_provably_disjoint(func, table, rr, target_prefix, ar, &ap)
+                        });
+                        if !disjoint {
+                            return false;
+                        }
+                    }
+                }
+                _ => {
+                    if licm_may_mutate_memory(op, func, table, interns, effects) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Conservative backward check: returns `false` ONLY when `val` is provably independent of
+/// `root_v` (bounded depth <= 8). Fails closed (`true`) on unknown `Call`s, `BlockParam`s, or
+/// unresolved memory loads.
+fn may_derive_from_val(
+    func: &Func,
+    defs: &DefsTable,
+    val: ValueId,
+    root_v: ValueId,
+    depth: u8,
+) -> bool {
+    if val == root_v {
+        return true;
+    }
+    if depth >= 8 {
+        return true;
+    }
+    match def_kind(func, defs, val) {
+        None => {
+            // Entry parameter != `root_v` is independent by Rust `&mut` noalias; any non-entry
+            // block parameter fails closed.
+            !func.blocks[RBlockId(0)].params.contains(&val)
+        }
+        Some(OpKind::Const(_)) => false,
+        Some(
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Unary { v: src, .. }
+            | OpKind::Cast { v: src, .. }
+            | OpKind::Field { base: src, .. }
+            | OpKind::Discriminant(src)
+            | OpKind::Deref(src),
+        ) => may_derive_from_val(func, defs, *src, root_v, depth + 1),
+        Some(OpKind::Binary { l, r, .. }) => {
+            may_derive_from_val(func, defs, *l, root_v, depth + 1)
+                || may_derive_from_val(func, defs, *r, root_v, depth + 1)
+        }
+        Some(OpKind::BorrowView {
+            root: Root::Value(r),
+            ..
+        })
+        | Some(OpKind::RawView {
+            root: Root::Value(r),
+            ..
+        }) => may_derive_from_val(func, defs, *r, root_v, depth + 1),
+        Some(OpKind::Aggregate { fields, .. }) => fields
+            .iter()
+            .any(|&f| may_derive_from_val(func, defs, f, root_v, depth + 1)),
+        Some(OpKind::SliceView { ptr, len }) => {
+            may_derive_from_val(func, defs, *ptr, root_v, depth + 1)
+                || may_derive_from_val(func, defs, *len, root_v, depth + 1)
+        }
+        Some(OpKind::Call {
+            semantic: CallSemantic::Standard(std_op),
+            args,
+            ..
+        }) if StdReadOp::from_standard(*std_op).is_some()
+            || is_readonly_native_container_op(*std_op) =>
+        {
+            args.iter()
+                .any(|&a| may_derive_from_val(func, defs, a, root_v, depth + 1))
+        }
+        _ => true,
+    }
+}
+
+/// Checks that a non-entry `BlockParam` of `TypeKind::Reference` never receives an uninitialized
+/// dummy constant (`ConstTree::Unit`, `Address(0)`, etc., such as an inactive `None` payload slot
+/// produced by PEA scalarizing `Option<&T>`) on any incoming CFG edge.
+fn ref_block_param_is_non_null(
+    func: &Func,
+    cfg: &Cfg,
+    defs: &DefsTable,
+    entry_params: &BTreeSet<ValueId>,
+    dom_anchor: RBlockId,
+    param: ValueId,
+    depth: u8,
+) -> bool {
+    if depth >= 4 {
+        return false;
+    }
+    let Some((param_bb, pos)) = func.blocks.iter_enumerated().skip(1).find_map(|(bb, blk)| {
+        blk.params
+            .iter()
+            .position(|&p| p == param)
+            .map(|pos| (bb, pos))
+    }) else {
+        return false;
+    };
+    let mut saw_edge = false;
+    for pred in cfg.reachable_preds(param_bb) {
+        for (target, args) in func.blocks[pred].term.edges() {
+            if target != param_bb {
+                continue;
+            }
+            let Some(&arg) = args.get(pos) else {
+                return false;
+            };
+            saw_edge = true;
+            if arg == param {
+                continue;
+            }
+            let peeled = peel_copy_or_move(func, defs, arg);
+            if entry_params.contains(&peeled) {
+                continue;
+            }
+            let ok = match def_kind(func, defs, peeled) {
+                None => ref_block_param_is_non_null(
+                    func,
+                    cfg,
+                    defs,
+                    entry_params,
+                    dom_anchor,
+                    peeled,
+                    depth + 1,
+                ),
+                Some(OpKind::BorrowView { root, .. }) => match *root {
+                    Root::Cell(c) => cell_initialized_before(func, cfg, c, dom_anchor),
+                    Root::Value(_) => true,
+                },
+                Some(
+                    OpKind::Deref(_)
+                    | OpKind::Field { .. }
+                    | OpKind::CellLoad(_)
+                    | OpKind::Call { .. },
+                ) => true,
+                // Fail closed on `OpKind::Const(_)` (e.g. `ConstTree::Unit` for inactive `Option<&T>`).
+                Some(_) => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    saw_edge
+}
+
 /// Whether dereferencing `(rr, rp)` speculatively before a loop is guaranteed non-null and
 /// initialized (rooted at an entry parameter or a dominating safe Rust reference value not
 /// forged from raw pointers, with only non-union `Deref` and `Field` projections).
@@ -2057,7 +2926,9 @@ fn is_guaranteed_deref_place(
     } else {
         let peeled = peel_copy_or_move(func, defs, root_val);
         match def_kind(func, defs, peeled) {
-            None => true, // Dominating block parameter of safe `TypeKind::Reference`
+            None => {
+                ref_block_param_is_non_null(func, cfg, defs, entry_params, dom_anchor, peeled, 0)
+            }
             Some(OpKind::BorrowView { root, .. }) => match *root {
                 Root::Cell(c) => cell_initialized_before(func, cfg, c, dom_anchor),
                 Root::Value(_) => true,
@@ -5641,6 +6512,1660 @@ mod tests {
             CellFieldLicmMode::WholeCellStore,
         ] {
             run_nested_vec_cell_case(&table, &fe, mode);
+        }
+    }
+
+    struct FreezeLicmIds {
+        u32_ty: TypeId,
+        bool_ty: TypeId,
+        unsafe_cell_u32: TypeId,
+        cell_u32: TypeId,
+        ref_cell_u32: TypeId,
+        freeze_struct: TypeId,
+        elem_struct: TypeId,
+        union_with_cell: TypeId,
+        rc_elem: TypeId,
+        ref_u32: TypeId,
+        ref_cell_val: TypeId,
+        ref_unsafe_cell: TypeId,
+        ref_freeze: TypeId,
+        mut_ref_freeze: TypeId,
+        raw_const_freeze: TypeId,
+        raw_const_u32: TypeId,
+        ref_elem: TypeId,
+        ref_union: TypeId,
+        ref_rc_elem: TypeId,
+        opaque_callee: RCallee,
+    }
+
+    fn intern_freeze_licm_cells(interns: &mut Interns, ids: &FreezeLicmIds) {
+        use crate::jir::types::{FieldIdx, StructCandidate, TransparentField};
+
+        let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+        let f_value = interns.intern_str("value");
+        let f_borrow = interns.intern_str("borrow");
+
+        let mut uc_js = base_js(ids.u32_ty);
+        uc_js.transparent = Some(TransparentField {
+            field: FieldIdx(0),
+            ty: ids.u32_ty,
+        });
+        uc_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        let uc_full = interns.intern_str("core::cell::UnsafeCell<u32>");
+        let uc_short = interns.intern_str("UnsafeCell");
+        interns.intern_type(TypeDescriptor {
+            id: ids.unsafe_cell_u32,
+            name: Some(uc_full),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 401,
+                },
+                args: vec![ids.u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: uc_short,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(f_value),
+                        ty: ids.u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: uc_js,
+        });
+
+        let mut cell_js = base_js(ids.u32_ty);
+        cell_js.transparent = Some(TransparentField {
+            field: FieldIdx(0),
+            ty: ids.unsafe_cell_u32,
+        });
+        cell_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        let cell_full = interns.intern_str("core::cell::Cell<u32>");
+        let cell_short = interns.intern_str("Cell");
+        interns.intern_type(TypeDescriptor {
+            id: ids.cell_u32,
+            name: Some(cell_full),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 402,
+                },
+                args: vec![ids.u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: cell_short,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(f_value),
+                        ty: ids.unsafe_cell_u32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: cell_js,
+        });
+
+        let mut refcell_js = base_js(ids.ref_cell_u32);
+        refcell_js.is_indirect = true;
+        refcell_js.needs_clone = true;
+        let refcell_meta = StructMeta {
+            candidate: StructCandidate::RefCell,
+            ..StructMeta::default()
+        };
+        let refcell_name = interns.intern_str("RefCell");
+        interns.intern_type(TypeDescriptor {
+            id: ids.ref_cell_u32,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 403,
+                },
+                args: vec![ids.u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: refcell_name,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_borrow),
+                            ty: ids.cell_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_value),
+                            ty: ids.unsafe_cell_u32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: refcell_meta,
+                },
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: refcell_js,
+        });
+    }
+
+    fn intern_freeze_licm_structs(interns: &mut Interns, ids: &FreezeLicmIds) {
+        use crate::jir::types::{HeapAllocator, StructCandidate};
+
+        let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+        let align8 = std::num::NonZeroU64::new(8).expect("non-zero");
+        let f_x = interns.intern_str("x");
+        let f_y = interns.intern_str("y");
+        let f_cache = interns.intern_str("cache");
+        let f_cell = interns.intern_str("cell");
+        let f_c = interns.intern_str("c");
+        let f_ptr = interns.intern_str("ptr");
+
+        let mut fs_js = base_js(ids.freeze_struct);
+        fs_js.is_indirect = true;
+        fs_js.needs_clone = true;
+        fs_js.is_freeze = true;
+        let fs_name = interns.intern_str("FreezeStruct");
+        interns.intern_type(TypeDescriptor {
+            id: ids.freeze_struct,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 404,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: fs_name,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_x),
+                            ty: ids.u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_y),
+                            ty: ids.u32_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: fs_js,
+        });
+
+        let mut elem_js = base_js(ids.elem_struct);
+        elem_js.is_indirect = true;
+        elem_js.needs_clone = true;
+        let elem_name = interns.intern_str("Element");
+        interns.intern_type(TypeDescriptor {
+            id: ids.elem_struct,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 405,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: elem_name,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_x),
+                            ty: ids.u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_cache),
+                            ty: ids.ref_cell_u32,
+                            offset: 4,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_cell),
+                            ty: ids.cell_u32,
+                            offset: 12,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, align4),
+            js: elem_js,
+        });
+
+        let mut union_js = base_js(ids.union_with_cell);
+        union_js.is_indirect = true;
+        union_js.needs_clone = true;
+        let union_name = interns.intern_str("CellUnion");
+        interns.intern_type(TypeDescriptor {
+            id: ids.union_with_cell,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 406,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Union {
+                    name: union_name,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_x),
+                            ty: ids.u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_c),
+                            ty: ids.unsafe_cell_u32,
+                            offset: 0,
+                        },
+                    ]),
+                    opaque: false,
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: union_js,
+        });
+
+        let mut rc_js = base_js(ids.rc_elem);
+        rc_js.is_indirect = true;
+        rc_js.is_freeze = true;
+        let rc_meta = StructMeta {
+            candidate: StructCandidate::Rc(HeapAllocator::Global),
+            ..StructMeta::default()
+        };
+        let rc_name = interns.intern_str("Rc");
+        interns.intern_type(TypeDescriptor {
+            id: ids.rc_elem,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 407,
+                },
+                args: vec![ids.elem_struct],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: rc_name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(f_ptr),
+                        ty: ids.ref_elem,
+                        offset: 0,
+                    }]),
+                    meta: rc_meta,
+                },
+            },
+            layout: LayoutFacts::sized(8, align8),
+            js: rc_js,
+        });
+    }
+
+    fn make_freeze_shared_licm_interns() -> (Interns, FreezeLicmIds) {
+        let mut interns = Interns::new();
+        let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+        let align8 = std::num::NonZeroU64::new(8).expect("non-zero");
+        let ids = FreezeLicmIds {
+            u32_ty: TypeId(401),
+            bool_ty: TypeId(402),
+            unsafe_cell_u32: TypeId(403),
+            cell_u32: TypeId(404),
+            ref_cell_u32: TypeId(405),
+            freeze_struct: TypeId(406),
+            elem_struct: TypeId(407),
+            union_with_cell: TypeId(408),
+            rc_elem: TypeId(409),
+            ref_u32: TypeId(410),
+            ref_cell_val: TypeId(411),
+            ref_unsafe_cell: TypeId(412),
+            ref_freeze: TypeId(413),
+            mut_ref_freeze: TypeId(414),
+            raw_const_freeze: TypeId(415),
+            raw_const_u32: TypeId(416),
+            ref_elem: TypeId(417),
+            ref_union: TypeId(418),
+            ref_rc_elem: TypeId(419),
+            opaque_callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 902,
+                    },
+                    instantiation: 0,
+                },
+                link_name: interns.intern_str("opaque_loop_call"),
+            },
+        };
+
+        let mut u32_js = base_js(ids.u32_ty);
+        u32_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        u32_js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id: ids.u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: u32_js,
+        });
+
+        let mut bool_js = base_js(ids.bool_ty);
+        bool_js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id: ids.bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: bool_js,
+        });
+
+        intern_freeze_licm_cells(&mut interns, &ids);
+        intern_freeze_licm_structs(&mut interns, &ids);
+
+        for (id, pointee, form, mutable) in [
+            (ids.ref_u32, ids.u32_ty, PointerForm::Slot, false),
+            (ids.ref_cell_val, ids.cell_u32, PointerForm::Slot, false),
+            (
+                ids.ref_unsafe_cell,
+                ids.unsafe_cell_u32,
+                PointerForm::Slot,
+                false,
+            ),
+            (ids.ref_freeze, ids.freeze_struct, PointerForm::Thin, false),
+            (
+                ids.mut_ref_freeze,
+                ids.freeze_struct,
+                PointerForm::Thin,
+                true,
+            ),
+            (ids.ref_elem, ids.elem_struct, PointerForm::Thin, false),
+            (ids.ref_union, ids.union_with_cell, PointerForm::Thin, false),
+            (ids.ref_rc_elem, ids.rc_elem, PointerForm::Thin, false),
+        ] {
+            let mut js = base_js(id);
+            js.shape = JsShape::Pointer(form);
+            js.is_freeze = true;
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference { pointee, mutable },
+                layout: LayoutFacts::sized(8, align8),
+                js,
+            });
+        }
+        for (id, pointee, form) in [
+            (ids.raw_const_freeze, ids.freeze_struct, PointerForm::Thin),
+            (ids.raw_const_u32, ids.u32_ty, PointerForm::Slot),
+        ] {
+            let mut js = base_js(id);
+            js.shape = JsShape::Pointer(form);
+            js.is_freeze = true;
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, align8),
+                js,
+            });
+        }
+        (interns, ids)
+    }
+
+    struct FreezeLicmLoop {
+        b: FuncBuilder,
+        p: ValueId,
+        header: RBlockId,
+        body: RBlockId,
+        i: ValueId,
+        acc: ValueId,
+        c1: ValueId,
+    }
+
+    impl FreezeLicmLoop {
+        fn new(t: &FreezeLicmIds, param_ty: TypeId) -> Self {
+            let mut b = builder(vec![param_ty, t.u32_ty], t.u32_ty);
+            let entry = FuncBuilder::ENTRY;
+            let p = b.param(param_ty, ORIGIN);
+            let n = b.param(t.u32_ty, ORIGIN);
+            let c0 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                t.u32_ty,
+                ORIGIN,
+            );
+            let c1 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                t.u32_ty,
+                ORIGIN,
+            );
+            let header = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let i = b.block_param(header, t.u32_ty, ORIGIN);
+            let acc = b.block_param(header, t.u32_ty, ORIGIN);
+            b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![c0, c0])));
+            let cond = b.op(
+                header,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: n,
+                    ty: t.u32_ty,
+                },
+                t.bool_ty,
+                ORIGIN,
+            );
+            b.terminate(
+                header,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: t.bool_ty,
+                    cases: vec![SwitchCase::bare(1, body)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+            b.terminate(exit, RTerm::Return(Some(acc)));
+            Self {
+                b,
+                p,
+                header,
+                body,
+                i,
+                acc,
+                c1,
+            }
+        }
+
+        fn finish(mut self, t: &FreezeLicmIds, val: ValueId) -> Func {
+            let next_acc = self.b.op(
+                self.body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: self.acc,
+                    r: val,
+                    ty: t.u32_ty,
+                },
+                t.u32_ty,
+                ORIGIN,
+            );
+            let next_i = self.b.op(
+                self.body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: self.i,
+                    r: self.c1,
+                    ty: t.u32_ty,
+                },
+                t.u32_ty,
+                ORIGIN,
+            );
+            self.b.terminate(
+                self.body,
+                RTerm::Goto(BlockTarget::new(self.header, vec![next_i, next_acc])),
+            );
+            self.b.finish()
+        }
+    }
+
+    #[test]
+    fn licm_hoists_freeze_shared_ref_sibling_field_and_native_rc_deref_across_opaque_call() {
+        use crate::jir::origin::CallerLocation;
+
+        let (interns, t) = make_freeze_shared_licm_interns();
+        let entry = FuncBuilder::ENTRY;
+
+        // 1. `&FreezeStruct`: `r.x` hoists across opaque `Call(r)`.
+        let mut lp = FreezeLicmLoop::new(&t, t.ref_freeze);
+        let px = lp.b.op(
+            lp.body,
+            OpKind::BorrowView {
+                root: Root::Value(lp.p),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t.u32_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            t.ref_u32,
+            ORIGIN,
+        );
+        let vx = lp.b.op(lp.body, OpKind::Deref(px), t.u32_ty, ORIGIN);
+        lp.b.effect(
+            lp.body,
+            OpKind::Call {
+                callee: t.opaque_callee,
+                args: vec![lp.p],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            ORIGIN,
+        );
+        let mut func = lp.finish(&t, vx);
+        func.verify(&interns.types).expect("pre-LICM verifies");
+        assert!(run(&mut func, &interns.types, Some(&interns), None));
+        func.verify(&interns.types).expect("post-LICM verifies");
+        assert!(
+            func.blocks[entry]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(vx)),
+            "r.x on &FreezeStruct must hoist across opaque call"
+        );
+
+        // 2. `&Element` (`!Freeze` struct with sibling `RefCell`/`Cell`): hoists `r.x` (`Freeze`)
+        //    across opaque `Call(r)` while keeping `r.cell` (`!Freeze`) inside `body`.
+        let mut lp = FreezeLicmLoop::new(&t, t.ref_elem);
+        let body = lp.body;
+        let px = lp.b.op(
+            body,
+            OpKind::BorrowView {
+                root: Root::Value(lp.p),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t.u32_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            t.ref_u32,
+            ORIGIN,
+        );
+        let vx = lp.b.op(body, OpKind::Deref(px), t.u32_ty, ORIGIN);
+        let pc = lp.b.op(
+            body,
+            OpKind::BorrowView {
+                root: Root::Value(lp.p),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 2,
+                        ty: t.cell_u32,
+                    },
+                ],
+                mutable: false,
+            },
+            t.ref_cell_val,
+            ORIGIN,
+        );
+        let vc = lp.b.op(body, OpKind::Deref(pc), t.cell_u32, ORIGIN);
+        lp.b.effect(
+            body,
+            OpKind::Call {
+                callee: t.opaque_callee,
+                args: vec![lp.p, vc],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            ORIGIN,
+        );
+        let mut func = lp.finish(&t, vx);
+        func.verify(&interns.types).expect("pre-LICM verifies");
+        assert!(run(&mut func, &interns.types, Some(&interns), None));
+        func.verify(&interns.types).expect("post-LICM verifies");
+        assert!(
+            func.blocks[entry]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(vx)),
+            "Freeze field r.x on &Element (with sibling RefCell) must hoist across opaque call"
+        );
+        assert!(
+            func.blocks[body]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(vc)),
+            "!Freeze field r.cell on &Element must stay inside loop"
+        );
+
+        // 3. `NativeRcDeref(&rc)` AND downstream `e.x` both cascade out across opaque `Call(e)`.
+        let mut lp = FreezeLicmLoop::new(&t, t.ref_rc_elem);
+        let elem = lp.b.op(
+            lp.body,
+            OpKind::Call {
+                callee: RCallee::Nop,
+                args: vec![lp.p],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeRcDeref),
+            },
+            t.ref_elem,
+            ORIGIN,
+        );
+        let px = lp.b.op(
+            lp.body,
+            OpKind::BorrowView {
+                root: Root::Value(elem),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t.u32_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            t.ref_u32,
+            ORIGIN,
+        );
+        let vx = lp.b.op(lp.body, OpKind::Deref(px), t.u32_ty, ORIGIN);
+        lp.b.effect(
+            lp.body,
+            OpKind::Call {
+                callee: t.opaque_callee,
+                args: vec![elem],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            ORIGIN,
+        );
+        let mut func = lp.finish(&t, vx);
+        func.verify(&interns.types).expect("pre-LICM verifies");
+        assert!(run(&mut func, &interns.types, Some(&interns), None));
+        func.verify(&interns.types).expect("post-LICM verifies");
+        assert!(
+            func.blocks[entry]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(elem))
+                && func.blocks[entry]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(vx)),
+            "NativeRcDeref(&rc) and downstream Freeze field load must both hoist across opaque call"
+        );
+    }
+
+    #[test]
+    fn licm_freeze_shared_ref_fails_closed_on_unsafe_cell_mut_ref_raw_union_and_local_cell() {
+        use crate::jir::origin::CallerLocation;
+
+        let (interns, t) = make_freeze_shared_licm_interns();
+        let entry = FuncBuilder::ENTRY;
+
+        #[derive(Clone, Copy)]
+        enum NegKind {
+            UnsafeCellField,
+            MutRef,
+            RawConstPtr,
+            UnionWithCell,
+            MutatedLocalCell,
+        }
+
+        for kind in [
+            NegKind::UnsafeCellField,
+            NegKind::MutRef,
+            NegKind::RawConstPtr,
+            NegKind::UnionWithCell,
+            NegKind::MutatedLocalCell,
+        ] {
+            let param_ty = match kind {
+                NegKind::UnsafeCellField => t.ref_unsafe_cell,
+                NegKind::MutRef => t.mut_ref_freeze,
+                NegKind::RawConstPtr => t.raw_const_freeze,
+                NegKind::UnionWithCell => t.ref_union,
+                NegKind::MutatedLocalCell => t.freeze_struct,
+            };
+            let mut lp = FreezeLicmLoop::new(&t, param_ty);
+            let body = lp.body;
+            let cell = matches!(kind, NegKind::MutatedLocalCell).then(|| {
+                let c = lp.b.cell(t.freeze_struct, false, ORIGIN);
+                lp.b.effect(entry, OpKind::CellAlloc(c), ORIGIN);
+                lp.b.effect(entry, OpKind::CellStore { cell: c, v: lp.p }, ORIGIN);
+                c
+            });
+            let ptr = match kind {
+                NegKind::RawConstPtr => lp.b.op(
+                    body,
+                    OpKind::RawView {
+                        root: Root::Value(lp.p),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 0,
+                                ty: t.u32_ty,
+                            },
+                        ],
+                        mutable: false,
+                    },
+                    t.raw_const_u32,
+                    ORIGIN,
+                ),
+                NegKind::MutatedLocalCell => lp.b.op(
+                    body,
+                    OpKind::BorrowView {
+                        root: Root::Cell(cell.expect("cell")),
+                        path: vec![Proj::Field {
+                            field: 0,
+                            ty: t.u32_ty,
+                        }],
+                        mutable: false,
+                    },
+                    t.ref_u32,
+                    ORIGIN,
+                ),
+                NegKind::UnsafeCellField | NegKind::MutRef | NegKind::UnionWithCell => lp.b.op(
+                    body,
+                    OpKind::BorrowView {
+                        root: Root::Value(lp.p),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 0,
+                                ty: t.u32_ty,
+                            },
+                        ],
+                        mutable: false,
+                    },
+                    t.ref_u32,
+                    ORIGIN,
+                ),
+            };
+            let val = lp.b.op(body, OpKind::Deref(ptr), t.u32_ty, ORIGIN);
+            if let Some(c) = cell {
+                let mut_c = lp.b.op(
+                    body,
+                    OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        path: Vec::new(),
+                        mutable: true,
+                    },
+                    t.mut_ref_freeze,
+                    ORIGIN,
+                );
+                lp.b.effect(
+                    body,
+                    OpKind::Call {
+                        callee: t.opaque_callee,
+                        args: vec![mut_c],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    ORIGIN,
+                );
+            } else {
+                lp.b.effect(
+                    body,
+                    OpKind::Call {
+                        callee: t.opaque_callee,
+                        args: vec![lp.p],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    ORIGIN,
+                );
+            }
+            let mut func = lp.finish(&t, val);
+            func.verify(&interns.types).expect("pre-LICM verifies");
+            assert!(
+                !run(&mut func, &interns.types, Some(&interns), None),
+                "negative LICM case must not hoist any op out of loop"
+            );
+            func.verify(&interns.types).expect("post-LICM verifies");
+            assert!(
+                func.blocks[body]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(val)),
+                "negative LICM case must keep Deref inside loop body"
+            );
+        }
+    }
+
+    #[test]
+    fn licm_hoists_chained_indirect_freeze_fields_and_fails_closed_on_mut_ref() {
+        use crate::jir::origin::CallerLocation;
+
+        let (mut interns, t) = make_freeze_shared_licm_interns();
+        let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+        let align8 = std::num::NonZeroU64::new(8).expect("non-zero");
+
+        // `StatesVec { buf: u32, len: u32 }` (indirect, Freeze)
+        // `Schema { states: StatesVec, cache: RefCell<u32> }` (indirect, !Freeze due to sibling RefCell)
+        const STATES_VEC: TypeId = TypeId(450);
+        const SCHEMA: TypeId = TypeId(451);
+        const REF_SCHEMA: TypeId = TypeId(452);
+        const MUT_REF_SCHEMA: TypeId = TypeId(453);
+
+        let f_buf = interns.intern_str("buf");
+        let f_len = interns.intern_str("len");
+        let f_states = interns.intern_str("states");
+        let f_cache = interns.intern_str("cache");
+        let states_name = interns.intern_str("StatesVec");
+        let schema_name = interns.intern_str("Schema");
+
+        let mut sv_js = base_js(STATES_VEC);
+        sv_js.is_indirect = true;
+        sv_js.needs_clone = true;
+        sv_js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id: STATES_VEC,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 450,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: states_name,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_buf),
+                            ty: t.u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_len),
+                            ty: t.u32_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: sv_js,
+        });
+
+        let mut schema_js = base_js(SCHEMA);
+        schema_js.is_indirect = true;
+        schema_js.needs_clone = true;
+        schema_js.is_freeze = false; // sibling RefCell field makes outer Schema !Freeze
+        interns.intern_type(TypeDescriptor {
+            id: SCHEMA,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 451,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: schema_name,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_states),
+                            ty: STATES_VEC,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_cache),
+                            ty: t.ref_cell_u32,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, align4),
+            js: schema_js,
+        });
+
+        for (id, mutable) in [(REF_SCHEMA, false), (MUT_REF_SCHEMA, true)] {
+            let mut js = base_js(id);
+            js.shape = JsShape::Pointer(PointerForm::Thin);
+            js.is_freeze = true;
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: SCHEMA,
+                    mutable,
+                },
+                layout: LayoutFacts::sized(8, align8),
+                js,
+            });
+        }
+
+        let entry = FuncBuilder::ENTRY;
+
+        // Positive: `&Schema` with chained `Deref -> Field(states: indirect Freeze) -> Field(len)`
+        // hoists ALL THREE ops across an opaque loop call.
+        {
+            let mut lp = FreezeLicmLoop::new(&t, REF_SCHEMA);
+            let d = lp.b.op(lp.body, OpKind::Deref(lp.p), SCHEMA, ORIGIN);
+            let states = lp.b.op(
+                lp.body,
+                OpKind::Field {
+                    base: d,
+                    variant: None,
+                    field: 0,
+                },
+                STATES_VEC,
+                ORIGIN,
+            );
+            let len = lp.b.op(
+                lp.body,
+                OpKind::Field {
+                    base: states,
+                    variant: None,
+                    field: 1,
+                },
+                t.u32_ty,
+                ORIGIN,
+            );
+            lp.b.effect(
+                lp.body,
+                OpKind::Call {
+                    callee: t.opaque_callee,
+                    args: vec![lp.p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                ORIGIN,
+            );
+            let mut func = lp.finish(&t, len);
+            func.verify(&interns.types).expect("pre-LICM verifies");
+            assert!(
+                run(&mut func, &interns.types, Some(&interns), None),
+                "chained Deref -> indirect Freeze Field -> scalar Field must hoist"
+            );
+            func.verify(&interns.types).expect("post-LICM verifies");
+            for v in [d, states, len] {
+                assert!(
+                    func.blocks[entry]
+                        .plain_ops
+                        .iter()
+                        .any(|op| op.result == Some(v)),
+                    "expected {v:?} to hoist into preheader"
+                );
+            }
+        }
+
+        // Negative: `&mut Schema` with `Deref` and `Field(states)` already in preheader must STILL
+        // refuse to hoist `Field(states, len)` across an opaque loop call!
+        {
+            let mut lp = FreezeLicmLoop::new(&t, MUT_REF_SCHEMA);
+            let body = lp.body;
+            let d = lp.b.op(entry, OpKind::Deref(lp.p), SCHEMA, ORIGIN);
+            let states = lp.b.op(
+                entry,
+                OpKind::Field {
+                    base: d,
+                    variant: None,
+                    field: 0,
+                },
+                STATES_VEC,
+                ORIGIN,
+            );
+            let len = lp.b.op(
+                body,
+                OpKind::Field {
+                    base: states,
+                    variant: None,
+                    field: 1,
+                },
+                t.u32_ty,
+                ORIGIN,
+            );
+            lp.b.effect(
+                body,
+                OpKind::Call {
+                    callee: t.opaque_callee,
+                    args: vec![lp.p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                ORIGIN,
+            );
+            let mut func = lp.finish(&t, len);
+            func.verify(&interns.types).expect("pre-LICM mut verifies");
+            assert!(
+                !run(&mut func, &interns.types, Some(&interns), None),
+                "multi-hop Field -> Deref(&mut) must fail closed across opaque call"
+            );
+            func.verify(&interns.types).expect("post-LICM mut verifies");
+            assert!(
+                func.blocks[body]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(len)),
+                "Field(states, len) from &mut Schema must remain inside loop"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "bundled Slot Freeze chain, exclusive &mut param Vec, NullNiche TypeofUnion, and dummy-ref guard tests"
+    )]
+    fn licm_hoists_slot_freeze_chain_exclusive_mut_param_vec_and_niche_typeof_and_fails_closed() {
+        use crate::jir::origin::CallerLocation;
+        use crate::jir::semantic::StandardOperation;
+        use crate::jir::types::{
+            EnumMeta, EnumTagLayout, FieldIdx, HeapAllocator, SpecializedEnumRepr, StructCandidate,
+            TypeofTag, TypeofUnionRepr, TypeofVariant, VariantDescriptor, VariantIdx, WireEnumRepr,
+        };
+
+        let (mut interns, t) = make_freeze_shared_licm_interns();
+        let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+        let align8 = std::num::NonZeroU64::new(8).expect("non-zero");
+
+        const STATES_VEC: TypeId = TypeId(460);
+        const SCHEMA: TypeId = TypeId(461);
+        const SLOT_REF_SCHEMA: TypeId = TypeId(462);
+        const VEC_U32: TypeId = TypeId(463);
+        const MUT_REF_VEC: TypeId = TypeId(464);
+        const SLICE_U32: TypeId = TypeId(465);
+        const MUT_SLICE_U32: TypeId = TypeId(466);
+        const LINE: TypeId = TypeId(467);
+        const MUT_REF_LINE: TypeId = TypeId(468);
+        const MUT_REF_U32_F: TypeId = TypeId(469);
+        const RAW_LINE: TypeId = TypeId(470);
+        const KEY_ENUM: TypeId = TypeId(471);
+        const OPT_KEY_ENUM: TypeId = TypeId(472);
+        const TAG_ENUM: TypeId = TypeId(473);
+        const OPT_TAG_ENUM: TypeId = TypeId(474);
+        const REF_U32_THIN: TypeId = TypeId(475);
+
+        let f_len = interns.intern_str("len");
+        let f_states = interns.intern_str("states");
+        let f_data = interns.intern_str("data");
+        let f_ext = interns.intern_str("extended");
+        let states_name = interns.intern_str("States");
+        let schema_name = interns.intern_str("Schema");
+        let vec_name = interns.intern_str("Vec");
+        let line_name = interns.intern_str("BufferLine");
+
+        let mut sv_js = base_js(STATES_VEC);
+        sv_js.is_indirect = true;
+        sv_js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id: STATES_VEC,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 460,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: states_name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(f_len),
+                        ty: t.u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: sv_js,
+        });
+        let mut sc_js = base_js(SCHEMA);
+        sc_js.is_indirect = true;
+        sc_js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id: SCHEMA,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 461,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: schema_name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(f_states),
+                        ty: STATES_VEC,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: sc_js,
+        });
+        let mut slot_ref_js = base_js(SLOT_REF_SCHEMA);
+        slot_ref_js.shape = JsShape::Pointer(PointerForm::Slot);
+        slot_ref_js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id: SLOT_REF_SCHEMA,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: SCHEMA,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, align8),
+            js: slot_ref_js,
+        });
+
+        // Vec<u32> + BufferLine { data: Vec<u32>, extended: u32 }
+        let mut vec_js = base_js(VEC_U32);
+        vec_js.is_indirect = true;
+        vec_js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id: VEC_U32,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 463,
+                },
+                args: vec![t.u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: vec_name,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(16, align8),
+            js: vec_js,
+        });
+        for (id, pointee, mutable, form, is_raw) in [
+            (MUT_REF_VEC, VEC_U32, true, PointerForm::Thin, false),
+            (MUT_REF_LINE, LINE, true, PointerForm::Thin, false),
+            (MUT_REF_U32_F, t.u32_ty, true, PointerForm::Slot, false),
+            (RAW_LINE, LINE, true, PointerForm::Thin, true),
+            (REF_U32_THIN, t.u32_ty, false, PointerForm::Thin, false),
+        ] {
+            let mut js = base_js(id);
+            js.shape = JsShape::Pointer(form);
+            js.is_freeze = true;
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: if is_raw {
+                    TypeKind::RawPointer { pointee, mutable }
+                } else {
+                    TypeKind::Reference { pointee, mutable }
+                },
+                layout: LayoutFacts::sized(8, align8),
+                js,
+            });
+        }
+        interns.intern_type(TypeDescriptor {
+            id: SLICE_U32,
+            name: None,
+            kind: TypeKind::Slice(t.u32_ty),
+            layout: LayoutFacts::default(),
+            js: base_js(SLICE_U32),
+        });
+        let mut ms_js = base_js(MUT_SLICE_U32);
+        ms_js.shape = JsShape::Pointer(PointerForm::FatSlice);
+        interns.intern_type(TypeDescriptor {
+            id: MUT_SLICE_U32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: SLICE_U32,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(16, align8),
+            js: ms_js,
+        });
+        let mut line_js = base_js(LINE);
+        line_js.is_indirect = true;
+        line_js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id: LINE,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 467,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: line_name,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_data),
+                            ty: VEC_U32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_ext),
+                            ty: t.u32_ty,
+                            offset: 16,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(24, align8),
+            js: line_js,
+        });
+
+        // TypeofUnion Key + NullNiche Option<Key>, vs Tag enum + NullNiche Option<TagEnum>
+        let mk_inner_enum = |id: TypeId, hash: u64, num_name, other_name| {
+            let mut js = base_js(id);
+            js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: num_name,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: t.u32_ty,
+                                    offset: 0,
+                                }]),
+                                logical_discr: 0,
+                            },
+                            VariantDescriptor {
+                                name: other_name,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: STATES_VEC,
+                                    offset: 0,
+                                }]),
+                                logical_discr: 1,
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(8, align4),
+                js,
+            }
+        };
+        let num_sym = interns.intern_str("Num");
+        let other_sym = interns.intern_str("Other");
+        let none_sym = interns.intern_str("None");
+        let some_sym = interns.intern_str("Some");
+        interns.intern_type(mk_inner_enum(KEY_ENUM, 471, num_sym, other_sym));
+        interns.types.set_specialized_enum_repr(
+            KEY_ENUM,
+            SpecializedEnumRepr::TypeofUnion(
+                TypeofUnionRepr::try_new(&[
+                    TypeofVariant::payload(TypeofTag::Number, FieldIdx(0)).unwrap(),
+                    TypeofVariant::payload(TypeofTag::Object, FieldIdx(0)).unwrap(),
+                ])
+                .unwrap(),
+            ),
+        );
+        interns.intern_type(mk_inner_enum(TAG_ENUM, 473, num_sym, other_sym));
+
+        for (opt_id, hash, payload_ty) in [
+            (OPT_KEY_ENUM, 472u64, KEY_ENUM),
+            (OPT_TAG_ENUM, 474u64, TAG_ENUM),
+        ] {
+            let mut js = base_js(opt_id);
+            js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+            interns.intern_type(TypeDescriptor {
+                id: opt_id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: none_sym,
+                                fields: IndexVec::new(),
+                                logical_discr: 0,
+                            },
+                            VariantDescriptor {
+                                name: some_sym,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: payload_ty,
+                                    offset: 0,
+                                }]),
+                                logical_discr: 1,
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(8, align4),
+                js,
+            });
+            interns.types.set_specialized_enum_repr(
+                opt_id,
+                SpecializedEnumRepr::NullNiche {
+                    none_variant: VariantIdx(0),
+                    some_variant: VariantIdx(1),
+                },
+            );
+        }
+
+        let entry = FuncBuilder::ENTRY;
+        let vec_len_callee = RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 490,
+                },
+                instantiation: 0,
+            },
+            link_name: interns.intern_str("vec_len"),
+        };
+        let vec_as_mut_callee = RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 491,
+                },
+                instantiation: 0,
+            },
+            link_name: interns.intern_str("vec_as_mut_slice"),
+        };
+
+        // 1. Positive: `PointerForm::Slot` `Deref` + `Freeze` `Field` chain hoists across opaque call.
+        {
+            let mut lp = FreezeLicmLoop::new(&t, SLOT_REF_SCHEMA);
+            let d = lp.b.op(lp.body, OpKind::Deref(lp.p), SCHEMA, ORIGIN);
+            let states = lp.b.op(
+                lp.body,
+                OpKind::Field {
+                    base: d,
+                    variant: None,
+                    field: 0,
+                },
+                STATES_VEC,
+                ORIGIN,
+            );
+            let len = lp.b.op(
+                lp.body,
+                OpKind::Field {
+                    base: states,
+                    variant: None,
+                    field: 0,
+                },
+                t.u32_ty,
+                ORIGIN,
+            );
+            lp.b.effect(
+                lp.body,
+                OpKind::Call {
+                    callee: t.opaque_callee,
+                    args: vec![lp.p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                ORIGIN,
+            );
+            let mut func = lp.finish(&t, len);
+            func.verify(&interns.types).expect("pre verify slot");
+            assert!(
+                run(&mut func, &interns.types, Some(&interns), None),
+                "Slot Deref -> Freeze Field chain must hoist across opaque call"
+            );
+            func.verify(&interns.types).expect("post verify slot");
+            for v in [d, states, len] {
+                assert!(
+                    func.blocks[entry]
+                        .plain_ops
+                        .iter()
+                        .any(|op| op.result == Some(v)),
+                    "expected {v:?} to hoist into entry"
+                );
+            }
+        }
+
+        // 2. Positive + Negative: exclusive `&mut BufferLine` hoists `BorrowView(&mut a.data)` +
+        //    `VecLen` + `VecAsMutSlice` across a disjoint `&mut a.extended` call, but fails closed
+        //    when the call receives `&mut a.data` or `&mut a`.
+        for (mode, should_hoist) in [(0u8, true), (1u8, false), (2u8, false)] {
+            let mut lp = FreezeLicmLoop::new(&t, MUT_REF_LINE);
+            let data_ref = lp.b.op(
+                lp.body,
+                OpKind::BorrowView {
+                    root: Root::Value(lp.p),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: VEC_U32,
+                        },
+                    ],
+                    mutable: true,
+                },
+                MUT_REF_VEC,
+                ORIGIN,
+            );
+            let vlen = lp.b.op(
+                lp.body,
+                OpKind::Call {
+                    callee: vec_len_callee,
+                    args: vec![data_ref],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::VecLen),
+                },
+                t.u32_ty,
+                ORIGIN,
+            );
+            let _slice = lp.b.op(
+                lp.body,
+                OpKind::Call {
+                    callee: vec_as_mut_callee,
+                    args: vec![data_ref],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::VecAsMutSlice),
+                },
+                MUT_SLICE_U32,
+                ORIGIN,
+            );
+            let call_arg = match mode {
+                0 => lp.b.op(
+                    lp.body,
+                    OpKind::BorrowView {
+                        root: Root::Value(lp.p),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 1,
+                                ty: t.u32_ty,
+                            },
+                        ],
+                        mutable: true,
+                    },
+                    MUT_REF_U32_F,
+                    ORIGIN,
+                ),
+                1 => data_ref,
+                _ => lp.p,
+            };
+            lp.b.effect(
+                lp.body,
+                OpKind::Call {
+                    callee: t.opaque_callee,
+                    args: vec![call_arg],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                ORIGIN,
+            );
+            let mut func = lp.finish(&t, vlen);
+            func.verify(&interns.types).expect("pre verify mut line");
+            let changed = run(&mut func, &interns.types, Some(&interns), None);
+            func.verify(&interns.types).expect("post verify mut line");
+            let vlen_hoisted = func.blocks[entry]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(vlen));
+            assert_eq!(
+                vlen_hoisted, should_hoist,
+                "mode={mode}: changed={changed}, vlen_hoisted={vlen_hoisted}"
+            );
+        }
+
+        // 3. Positive + Negative: NullNiche -> TypeofUnion Field + Discriminant hoists safely,
+        //    whereas NullNiche -> Tag enum MUST fail closed (could throw `.TAG` on `null`).
+        for (opt_ty, inner_ty, should_hoist) in [
+            (OPT_KEY_ENUM, KEY_ENUM, true),
+            (OPT_TAG_ENUM, TAG_ENUM, false),
+        ] {
+            let mut lp = FreezeLicmLoop::new(&t, opt_ty);
+            let inner = lp.b.op(
+                lp.body,
+                OpKind::Field {
+                    base: lp.p,
+                    variant: Some(1),
+                    field: 0,
+                },
+                inner_ty,
+                ORIGIN,
+            );
+            let tag =
+                lp.b.op(lp.body, OpKind::Discriminant(inner), t.u32_ty, ORIGIN);
+            let mut func = lp.finish(&t, tag);
+            func.verify(&interns.types)
+                .expect("pre verify niche typeof");
+            let changed = run(&mut func, &interns.types, Some(&interns), None);
+            func.verify(&interns.types)
+                .expect("post verify niche typeof");
+            let tag_hoisted = func.blocks[entry]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(tag));
+            assert_eq!(
+                tag_hoisted, should_hoist,
+                "should_hoist={should_hoist}: changed={changed}, tag_hoisted={tag_hoisted}"
+            );
+        }
+
+        // 4. Negative (PEA + LICM guard): a `&u32` `BlockParam` receiving `Const(Unit)` on one
+        //    edge MUST NOT speculatively hoist `Deref(param)` out of a guarded loop body!
+        {
+            let mut b = builder(vec![REF_U32_THIN, t.u32_ty], t.u32_ty);
+            let p_ref = b.param(REF_U32_THIN, ORIGIN);
+            let flag = b.param(t.u32_ty, ORIGIN);
+            let c0 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                t.u32_ty,
+                ORIGIN,
+            );
+            let c1 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                t.u32_ty,
+                ORIGIN,
+            );
+            let dummy = b.op(entry, OpKind::Const(ConstTree::Unit), REF_U32_THIN, ORIGIN);
+            let pre = b.block();
+            let merged_ref = b.block_param(pre, REF_U32_THIN, ORIGIN);
+            let hdr = b.block();
+            let i = b.block_param(hdr, t.u32_ty, ORIGIN);
+            let body = b.block();
+            let exit = b.block();
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: flag,
+                    scrut_ty: t.u32_ty,
+                    cases: vec![SwitchCase::new(0, BlockTarget::new(pre, vec![dummy]))],
+                    default: BlockTarget::new(pre, vec![p_ref]),
+                },
+            );
+            b.terminate(pre, RTerm::Goto(BlockTarget::new(hdr, vec![c0])));
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: flag,
+                    scrut_ty: t.u32_ty,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let loaded = b.op(body, OpKind::Deref(merged_ref), t.u32_ty, ORIGIN);
+            let next_i = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: c1,
+                    ty: t.u32_ty,
+                },
+                t.u32_ty,
+                ORIGIN,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![next_i])));
+            b.terminate(exit, RTerm::Return(Some(i)));
+
+            let mut func = b.finish();
+            func.verify(&interns.types).expect("pre verify dummy ref");
+            let _ = run(&mut func, &interns.types, Some(&interns), None);
+            func.verify(&interns.types).expect("post verify dummy ref");
+            assert!(
+                func.blocks[body]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(loaded)),
+                "Deref of BlockParam with ConstTree::Unit incoming edge must NOT hoist speculatively"
+            );
         }
     }
 }

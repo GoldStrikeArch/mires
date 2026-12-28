@@ -44,6 +44,7 @@ use super::analysis::ProgramReactFacts;
 
 pub(super) use discover::discover_standalone_registered_components;
 pub(super) use eligibility::{component_display_name, compute_post_inline_live};
+pub(super) use ir_util::is_object_is_call;
 
 pub(super) const DISPATCH_MARKER_PROP: &str = "__mires_dom_island_dispatch_v1";
 const BROWSER_ONLY_MARKER_PROP: &str = "__mires_dom_browser_only_v1";

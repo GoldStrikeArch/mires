@@ -193,9 +193,55 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
     let (key_stmt, key_arg) = expand_html_key(el.key.as_ref(), expander);
 
     if has_spread {
+        // Sole spread with no other attributes and no children (`<div {...rest} />`): pass the
+        // spread object straight to `react/jsx-runtime`'s `jsx` (which copies own properties into
+        // the element's fresh `props` object) without allocating `{}` + `Object.assign`.
+        if el.attrs.len() == 1 && el.children.is_empty() {
+            if let HtmlAttr::Spread(expr) = &el.attrs[0] {
+                let spread_tokens = expander.expand_expr(expr);
+                let spread_in = Ident::new("__mires_spread_in", Span::mixed_site());
+                let props_ident = Ident::new("__mires_props", Span::mixed_site());
+                let jsx_call = emit_html_jsx_call(
+                    &el.tag,
+                    quote! { #props_ident },
+                    false,
+                    HtmlRefMode::Runtime,
+                    key_arg,
+                );
+                return quote! {{
+                    #key_stmt
+                    let #spread_in = #spread_tokens;
+                    let #props_ident = ::mires_react::__private::single_spread_probe(&#spread_in)
+                        .into_single_spread(#spread_in);
+                    #jsx_call
+                }};
+            }
+        }
         let props_ident = Ident::new("__mires_props", Span::mixed_site());
-        let attr_stmts: Vec<TokenStream> = el
-            .attrs
+        // Batch leading unique static-key attributes before the first spread into a single
+        // `objN(...)` JS object literal, preserving exact source evaluation and override order.
+        let mut leading_entries: Vec<(&str, TokenStream)> = Vec::new();
+        let mut seen_leading_keys: std::collections::BTreeSet<&str> =
+            std::collections::BTreeSet::new();
+        let mut split_idx = 0usize;
+        for (idx, attr) in el.attrs.iter().enumerate() {
+            if leading_entries.len() >= MAX_INLINE_OBJ_ENTRIES {
+                break;
+            }
+            let js_name = match attr {
+                HtmlAttr::Prop { js_name, .. } | HtmlAttr::Event { js_name, .. } => {
+                    js_name.as_str()
+                }
+                HtmlAttr::Spread(_) => break,
+            };
+            if !seen_leading_keys.insert(js_name) {
+                break;
+            }
+            leading_entries.push(expand_non_spread_html_attr(attr, expander));
+            split_idx = idx + 1;
+        }
+        let init_props = build_obj_literal(&leading_entries);
+        let attr_stmts: Vec<TokenStream> = el.attrs[split_idx..]
             .iter()
             .map(|attr| match attr {
                 HtmlAttr::Spread(expr) => {
@@ -233,7 +279,7 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
         );
         return quote! {{
             #key_stmt
-            let #props_ident = ::mires_react::__private::obj0();
+            let #props_ident = #init_props;
             #(#attr_stmts)*
             #children_stmt
             #jsx_call

@@ -54,6 +54,7 @@ fn direct_view_interns() -> (Interns, StrId) {
                 } else {
                     mires_object::jir::types::JsShape::Plain
                 },
+                is_freeze: false,
             },
         }
     };

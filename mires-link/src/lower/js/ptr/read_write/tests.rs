@@ -56,6 +56,7 @@ fn mk_desc(
             } else {
                 mires_object::jir::types::JsShape::Plain
             },
+            is_freeze: false,
         },
     }
 }
@@ -102,6 +103,7 @@ fn mk_struct_desc(
             crosses_transparent_union: false,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     }
 }

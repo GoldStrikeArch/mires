@@ -69,6 +69,14 @@ pub struct CommittedReprBundle<'a> {
         Option<&'a BTreeMap<JsName, crate::lower::semantic_ops::map::MapInlineOp>>,
     /// Committed native map iterator/entry `TypeId`s cloned via `shallow_clone`.
     pub native_map_iters: Option<&'a BTreeSet<mires_object::jir::TypeId>>,
+    /// Whole-program committed native map/set `TypeId`s so `value::clone_struct_inline` emits
+    /// direct monomorphic clones (`value` vs `struct_clone(value)`) with zero runtime shape checks.
+    pub(crate) committed_collections: Option<
+        &'a BTreeMap<
+            mires_object::jir::TypeId,
+            crate::lower::semantic_ops::map::NativeCollectionKind,
+        >,
+    >,
     /// Whether any `HashMap`/`BTreeMap`/`HashSet`/`BTreeSet` type committed to a native carrier.
     pub has_native_map: bool,
     /// Whether any `Rc`/`Arc`/`RefCell` type committed to a native carrier.
@@ -81,6 +89,7 @@ impl<'a> CommittedReprBundle<'a> {
         rc_cell_ops: None,
         map_inline_ops: None,
         native_map_iters: None,
+        committed_collections: None,
         has_native_map: false,
         has_rc_cell: false,
     };
@@ -94,6 +103,7 @@ impl<'a> CommittedReprBundle<'a> {
             map_inline_ops: (!outcome.map_inline_ops.is_empty()).then_some(&outcome.map_inline_ops),
             native_map_iters: (!outcome.committed_iter_types.is_empty())
                 .then_some(&outcome.committed_iter_types),
+            committed_collections: Some(outcome.committed_collections()),
             has_native_map: outcome.has_native_map(),
             has_rc_cell: outcome.has_rc_cell(),
         }
