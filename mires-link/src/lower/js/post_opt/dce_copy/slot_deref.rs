@@ -335,72 +335,229 @@ fn collect_immutable_slot_bases(
 /// (finite non-`-0.0` numeric literal, bitwise/numeric op, immutable slice `$o`/`$l`, or
 /// add/sub/cond/copy over proven-number locals), so `0 + u` soundly simplifies to `u` and
 /// `num + x` is proven disjoint from named object properties.
+///
+/// Collects all direct local write RHSs in a single AST pass and iterates the 6-round fixpoint on
+/// the compact per-local map instead of re-walking the AST each round.
 fn collect_proven_number_locals(
     body: &[Stmt],
     local_names: &HashSet<String>,
     rw: &LocalRwSummary,
     immutable_slices: &HashSet<String>,
 ) -> HashSet<String> {
-    let mut proven: HashSet<String> = HashSet::new();
-    for _ in 0..6 {
-        let mut decl_count: HashMap<String, usize> = HashMap::new();
-        let mut all_ok: HashMap<String, bool> = HashMap::new();
-        let mut bad: HashSet<String> = HashSet::new();
-        visit_local_writes_stmts(body, |name, kind, ctx| {
-            if !ctx.scope.is_direct() {
-                return;
+    struct DirectWriteScan<'a> {
+        local_names: &'a HashSet<String>,
+        decl_count: HashMap<&'a str, usize>,
+        writes_by_local: HashMap<&'a str, Vec<&'a Expr>>,
+        bad: HashSet<&'a str>,
+    }
+
+    impl<'a> DirectWriteScan<'a> {
+        fn scan_stmts(&mut self, stmts: &'a [Stmt]) {
+            for stmt in stmts {
+                self.scan_stmt(stmt);
             }
-            match kind {
-                LocalWrite::LetUninit => {
-                    *decl_count.entry(name.to_owned()).or_default() += 1;
-                }
-                LocalWrite::LetInit(rhs) | LocalWrite::ConstInit(rhs) => {
-                    *decl_count.entry(name.to_owned()).or_default() += 1;
-                    if local_names.contains(name) && !proven.contains(name) {
-                        let rhs_ok = matches!(rhs, Expr::Ident(other) if other == name)
-                            || is_definitely_number_expr_with_slices(
-                                rhs,
-                                &proven,
-                                immutable_slices,
-                            );
-                        let entry = all_ok.entry(name.to_owned()).or_insert(true);
-                        *entry &= rhs_ok;
+        }
+
+        fn scan_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::Let(name, None) => {
+                    if let Some(key) = self.local_names.get(name.as_str()).map(String::as_str) {
+                        *self.decl_count.entry(key).or_default() += 1;
                     }
                 }
-                LocalWrite::Assign(rhs) => {
-                    if local_names.contains(name) && !proven.contains(name) {
-                        let rhs_ok = matches!(rhs, Expr::Ident(other) if other == name)
-                            || is_definitely_number_expr_with_slices(
-                                rhs,
-                                &proven,
-                                immutable_slices,
-                            );
-                        let entry = all_ok.entry(name.to_owned()).or_insert(true);
-                        *entry &= rhs_ok;
+                Stmt::Let(name, Some(rhs)) | Stmt::Const(name, rhs) => {
+                    if let Some(key) = self.local_names.get(name.as_str()).map(String::as_str) {
+                        *self.decl_count.entry(key).or_default() += 1;
+                        self.writes_by_local.entry(key).or_default().push(rhs);
+                    }
+                    self.scan_expr(rhs);
+                }
+                Stmt::Lets(decls) => {
+                    for (name, init) in decls {
+                        if let Some(key) = self.local_names.get(name.as_str()).map(String::as_str) {
+                            *self.decl_count.entry(key).or_default() += 1;
+                            if let Some(rhs) = init {
+                                self.writes_by_local.entry(key).or_default().push(rhs);
+                            }
+                        }
+                        if let Some(rhs) = init {
+                            self.scan_expr(rhs);
+                        }
                     }
                 }
-                _ => {
-                    bad.insert(name.to_owned());
+                Stmt::ExprStmt(e) | Stmt::Throw(e) => self.scan_expr(e),
+                Stmt::Return(Some(e)) => self.scan_expr(e),
+                Stmt::Return(None)
+                | Stmt::Break(_)
+                | Stmt::Continue(_)
+                | Stmt::Import { .. }
+                | Stmt::Comment(_)
+                | Stmt::Loc(_) => {}
+                Stmt::If(c, t, e) => {
+                    self.scan_expr(c);
+                    self.scan_stmts(t);
+                    if let Some(eb) = e {
+                        self.scan_stmts(eb);
+                    }
                 }
+                Stmt::While(c, b) => {
+                    self.scan_expr(c);
+                    self.scan_stmts(b);
+                }
+                Stmt::LoopForever(b) | Stmt::Block(b) => self.scan_stmts(b),
+                Stmt::Labeled(_, inner) => self.scan_stmt(inner),
+                Stmt::Switch(disc, cases) => {
+                    self.scan_expr(disc);
+                    for case in cases {
+                        for t in case.tests() {
+                            self.scan_expr(t);
+                        }
+                        self.scan_stmts(case.body());
+                    }
+                }
+                Stmt::TryCatch {
+                    body,
+                    binding,
+                    handler,
+                } => {
+                    if let Some(key) = self.local_names.get(binding.as_str()).map(String::as_str) {
+                        self.bad.insert(key);
+                    }
+                    self.scan_stmts(body);
+                    self.scan_stmts(handler);
+                }
+                Stmt::FunctionDecl { name, .. } => {
+                    if let Some(key) = self.local_names.get(name.as_str()).map(String::as_str) {
+                        self.bad.insert(key);
+                    }
+                }
+            }
+        }
+
+        fn scan_target(&mut self, lhs: &'a AssignTarget) {
+            match lhs {
+                AssignTarget::Ident(_) => {}
+                AssignTarget::Member { object: obj, .. } => self.scan_expr(obj),
+                AssignTarget::Index(arr, idx) => {
+                    self.scan_expr(arr);
+                    self.scan_expr(idx);
+                }
+            }
+        }
+
+        fn scan_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Arrow(..)
+                | Expr::Ident(_)
+                | Expr::Num(_)
+                | Expr::BigInt(_)
+                | Expr::Str(_)
+                | Expr::Bool(_)
+                | Expr::Null
+                | Expr::Undefined
+                | Expr::Raw(_) => {}
+                Expr::Member(obj, _) | Expr::Unary(_, obj) => self.scan_expr(obj),
+                Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+                    self.scan_expr(a);
+                    self.scan_expr(b);
+                }
+                Expr::Cond(c, t, e) => {
+                    self.scan_expr(c);
+                    self.scan_expr(t);
+                    self.scan_expr(e);
+                }
+                Expr::Call(callee, args) | Expr::New(callee, args) => {
+                    self.scan_expr(callee);
+                    for a in args {
+                        self.scan_expr(a.expr());
+                    }
+                }
+                Expr::Array(items) => {
+                    for it in items {
+                        self.scan_expr(it.expr());
+                    }
+                }
+                Expr::Object(entries) => {
+                    for (_, v) in entries {
+                        self.scan_expr(v);
+                    }
+                }
+                Expr::Seq(items) => {
+                    for it in items {
+                        self.scan_expr(it);
+                    }
+                }
+                Expr::Assign(lhs, rhs) => {
+                    if let AssignTarget::Ident(name) = lhs {
+                        if let Some(key) = self.local_names.get(name.as_str()).map(String::as_str) {
+                            self.writes_by_local.entry(key).or_default().push(rhs);
+                        }
+                    } else {
+                        self.scan_target(lhs);
+                    }
+                    self.scan_expr(rhs);
+                }
+                Expr::CompoundAssign(_, lhs, rhs) => {
+                    if let AssignTarget::Ident(name) = lhs {
+                        if let Some(key) = self.local_names.get(name.as_str()).map(String::as_str) {
+                            self.bad.insert(key);
+                        }
+                    } else {
+                        self.scan_target(lhs);
+                    }
+                    self.scan_expr(rhs);
+                }
+            }
+        }
+    }
+
+    let mut scan = DirectWriteScan {
+        local_names,
+        decl_count: HashMap::new(),
+        writes_by_local: HashMap::new(),
+        bad: HashSet::new(),
+    };
+    scan.scan_stmts(body);
+
+    let mut pending: Vec<(&str, Vec<&Expr>)> = scan
+        .writes_by_local
+        .into_iter()
+        .filter(|(name, _)| {
+            !scan.bad.contains(name)
+                && scan.decl_count.get(name).copied() == Some(1)
+                && rw
+                    .usage
+                    .get(*name)
+                    .is_some_and(|u| !u.in_closure && !u.shadowed && u.writes > 0)
+        })
+        .collect();
+
+    let mut proven: HashSet<String> = HashSet::new();
+    if pending.is_empty() {
+        return proven;
+    }
+
+    for _ in 0..6 {
+        let mut newly_proven: Vec<&str> = Vec::new();
+        pending.retain(|(name, writes)| {
+            let ok = writes.iter().all(|rhs| {
+                matches!(rhs, Expr::Ident(other) if other == name)
+                    || is_definitely_number_expr_with_slices(rhs, &proven, immutable_slices)
+            });
+            if ok {
+                newly_proven.push(*name);
+                false
+            } else {
+                true
             }
         });
-        let mut changed = false;
-        for (name, ok) in all_ok {
-            if !ok
-                || proven.contains(&name)
-                || bad.contains(&name)
-                || decl_count.get(&name).copied() != Some(1)
-                || rw
-                    .usage
-                    .get(&name)
-                    .is_none_or(|u| u.in_closure || u.shadowed || u.writes == 0)
-            {
-                continue;
-            }
-            proven.insert(name);
-            changed = true;
+        if newly_proven.is_empty() {
+            break;
         }
-        if !changed {
+        for name in newly_proven {
+            proven.insert(name.to_owned());
+        }
+        if pending.is_empty() {
             break;
         }
     }
@@ -2475,39 +2632,59 @@ fn stmts_write_slot_prop(stmts: &[Stmt]) -> bool {
     Finder.visit_stmts(stmts).is_break()
 }
 
-/// Scans `stmts` for whether `base` escapes (anything other than reading `base.$b`/`base.$o`/
-/// `base.$l` or appearing in `u === 0 ? base : { ... }`) or is written.
-fn stmts_escape_or_write_slot_base(stmts: &[Stmt], base: &str) -> bool {
+/// Marks any slot base in `watch_bases` that escapes (anything other than reading
+/// `base.$b`/`base.$o`/`base.$l` or appearing in `u === 0 ? base : { ... }`) or is written in
+/// `stmt`, recording `stmt_idx` as its last bad index when visited in reverse block order.
+fn mark_slot_base_escapes_or_writes_in_stmt(
+    stmt: &Stmt,
+    stmt_idx: usize,
+    watch_bases: &HashMap<&str, usize>,
+    last_bad: &mut [Option<usize>],
+    remaining: &mut usize,
+) {
     struct Scan<'a> {
-        base: &'a str,
-        bad: bool,
+        stmt_idx: usize,
+        watch_bases: &'a HashMap<&'a str, usize>,
+        last_bad: &'a mut [Option<usize>],
+        remaining: &'a mut usize,
+    }
+    impl Scan<'_> {
+        #[inline]
+        fn mark_bad(&mut self, id: &str) {
+            if let Some(&idx) = self.watch_bases.get(id) {
+                if self.last_bad[idx].is_none() {
+                    self.last_bad[idx] = Some(self.stmt_idx);
+                    *self.remaining -= 1;
+                }
+            }
+        }
     }
     impl Visit for Scan<'_> {
         fn visit_stmt(&mut self, stmt: &Stmt) {
-            if !self.bad && !matches!(stmt, Stmt::FunctionDecl { .. }) {
+            if *self.remaining != 0 && !matches!(stmt, Stmt::FunctionDecl { .. }) {
                 jsast::walk_stmt(self, stmt);
             }
         }
         fn visit_expr(&mut self, expr: &Expr) {
-            if self.bad {
+            if *self.remaining == 0 {
                 return;
             }
             match expr {
                 Expr::Arrow(..) => {}
                 Expr::Member(obj, prop)
                     if (prop == ptr::BUF || prop == ptr::OFF || prop == ptr::LEN)
-                        && matches!(obj.as_ref(), Expr::Ident(id) if id == self.base) => {}
+                        && matches!(obj.as_ref(), Expr::Ident(_)) => {}
                 Expr::Cond(c, t, e) => {
                     self.visit_expr(c);
                     match match_zero_cmp_expr(c) {
                         Some((_, true))
-                            if matches!(t.as_ref(), Expr::Ident(id) if id == self.base)
+                            if matches!(t.as_ref(), Expr::Ident(_))
                                 && matches!(e.as_ref(), Expr::Object(_)) =>
                         {
                             self.visit_expr(e);
                         }
                         Some((_, false))
-                            if matches!(e.as_ref(), Expr::Ident(id) if id == self.base)
+                            if matches!(e.as_ref(), Expr::Ident(_))
                                 && matches!(t.as_ref(), Expr::Object(_)) =>
                         {
                             self.visit_expr(t);
@@ -2518,30 +2695,280 @@ fn stmts_escape_or_write_slot_base(stmts: &[Stmt], base: &str) -> bool {
                         }
                     }
                 }
-                Expr::Assign(AssignTarget::Ident(id), rhs) => {
-                    if id == self.base {
-                        self.bad = true;
-                        return;
-                    }
+                Expr::Assign(AssignTarget::Ident(id), rhs)
+                | Expr::CompoundAssign(_, AssignTarget::Ident(id), rhs) => {
+                    self.mark_bad(id);
                     self.visit_expr(rhs);
                 }
-                Expr::CompoundAssign(_, AssignTarget::Ident(id), rhs) => {
-                    if id == self.base {
-                        self.bad = true;
-                        return;
-                    }
-                    self.visit_expr(rhs);
-                }
-                Expr::Ident(id) if id == self.base => {
-                    self.bad = true;
+                Expr::Ident(id) => {
+                    self.mark_bad(id);
                 }
                 _ => jsast::walk_expr(self, expr),
             }
         }
     }
-    let mut s = Scan { base, bad: false };
-    s.visit_stmts(stmts);
-    s.bad
+    Scan {
+        stmt_idx,
+        watch_bases,
+        last_bad,
+        remaining,
+    }
+    .visit_stmt(stmt);
+}
+
+struct BlockSlotFacts {
+    approved_non_null: Vec<(usize, String)>,
+    approved_aliases: Vec<(usize, String, String, &'static str)>,
+    approved_guarded_bufs: Vec<(usize, String, String)>,
+}
+
+/// Pre-scans candidate block-scoped hoisted aliases (`T = b.$b; U = b.$o;`), non-null base proofs,
+/// and guarded LICM hoisting proofs (`if (guard) { m = base.$b; ... }`) and resolves all tail
+/// write/escape checks in a single O(S) backward suffix scan over `stmts`.
+fn precompute_block_slot_facts(
+    stmts: &[Stmt],
+    ctx: &SlotFuseCtx<'_>,
+    in_loop: bool,
+) -> BlockSlotFacts {
+    let len = stmts.len();
+    let mut out = BlockSlotFacts {
+        approved_non_null: Vec::new(),
+        approved_aliases: Vec::new(),
+        approved_guarded_bufs: Vec::new(),
+    };
+    if len < 2 {
+        return out;
+    }
+
+    struct NonNullCand {
+        stmt_idx: usize,
+        base: String,
+    }
+    struct AliasCand {
+        stmt_idx: usize,
+        lhs: String,
+        base: String,
+        tag: &'static str,
+    }
+    struct GuardedBufCand {
+        stmt_idx: usize,
+        buf_lhs: String,
+        base: String,
+    }
+
+    let mut non_null_cands: Vec<NonNullCand> = Vec::new();
+    let mut alias_cands: Vec<AliasCand> = Vec::new();
+    let mut guarded_cands: Vec<GuardedBufCand> = Vec::new();
+
+    for (i, stmt) in stmts[..len - 1].iter().enumerate() {
+        let assign = match stmt {
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs)) => {
+                Some((lhs.as_str(), rhs.as_ref()))
+            }
+            Stmt::Let(lhs, Some(rhs)) | Stmt::Const(lhs, rhs) => Some((lhs.as_str(), rhs)),
+            _ => None,
+        };
+        if let Some((lhs, Expr::Member(obj, prop))) = assign {
+            let tag: Option<&'static str> = if prop == ptr::BUF {
+                Some(ptr::BUF)
+            } else if prop == ptr::OFF {
+                Some(ptr::OFF)
+            } else {
+                None
+            };
+            if let (Some(tag), Expr::Ident(base)) = (tag, obj.as_ref()) {
+                let base_ok = ctx
+                    .rw
+                    .usage
+                    .get(base)
+                    .is_none_or(|bu| !bu.in_closure && !bu.shadowed);
+                if base_ok && !ctx.proven_non_null_bases.contains(base) {
+                    non_null_cands.push(NonNullCand {
+                        stmt_idx: i,
+                        base: base.clone(),
+                    });
+                }
+                if ctx.local_names.contains(lhs)
+                    && !ctx.hoisted_aliases.contains_key(lhs)
+                    && ctx
+                        .rw
+                        .usage
+                        .get(lhs)
+                        .is_some_and(|u| !u.in_closure && !u.shadowed)
+                    && base_ok
+                {
+                    alias_cands.push(AliasCand {
+                        stmt_idx: i,
+                        lhs: lhs.to_owned(),
+                        base: base.clone(),
+                        tag,
+                    });
+                }
+            }
+        } else if let Stmt::If(_, then_b, None) = stmt {
+            // Guarded LICM hoisting (`if (guard) { m = base.$b; n = base.$o; }`): when `m` is
+            // a single-write uninitialized `let m;` local and cannot carry a value from a
+            // prior outer-loop iteration for a different `base` (`!in_loop || base.writes == 0`),
+            // any subsequent non-throwing `m[idx]` read proves `m !== undefined`, which proves
+            // `m = base.$b` executed and therefore `base` is non-nullish.
+            let mut guarded_base: Option<&str> = None;
+            let mut buf_lhs: Vec<&str> = Vec::new();
+            let mut all_slot_loads = true;
+            for s in then_b {
+                if matches!(s, Stmt::Loc(_) | Stmt::Comment(_)) {
+                    continue;
+                }
+                let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs)) = s else {
+                    all_slot_loads = false;
+                    break;
+                };
+                let Expr::Member(obj, prop) = rhs.as_ref() else {
+                    all_slot_loads = false;
+                    break;
+                };
+                let Expr::Ident(base) = obj.as_ref() else {
+                    all_slot_loads = false;
+                    break;
+                };
+                if lhs == base || (prop != ptr::BUF && prop != ptr::OFF) {
+                    all_slot_loads = false;
+                    break;
+                }
+                if let Some(prev_base) = guarded_base {
+                    if prev_base != base {
+                        all_slot_loads = false;
+                        break;
+                    }
+                } else {
+                    guarded_base = Some(base.as_str());
+                }
+                if prop == ptr::BUF {
+                    buf_lhs.push(lhs.as_str());
+                }
+            }
+            if all_slot_loads {
+                if let Some(base) = guarded_base {
+                    let base_usage = ctx.rw.usage.get(base);
+                    let base_ok = base_usage.is_none_or(|bu| !bu.in_closure && !bu.shadowed);
+                    let base_writes = base_usage.map_or(0, |bu| bu.writes);
+                    if base_ok && (!in_loop || base_writes == 0) {
+                        for m in buf_lhs {
+                            let m_ok =
+                                ctx.uninit_locals.contains(m)
+                                    && ctx.rw.usage.get(m).is_some_and(|u| {
+                                        u.writes == 1 && !u.in_closure && !u.shadowed
+                                    });
+                            if m_ok {
+                                guarded_cands.push(GuardedBufCand {
+                                    stmt_idx: i,
+                                    buf_lhs: m.to_owned(),
+                                    base: base.to_owned(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let min_i = [
+        non_null_cands.first().map(|c| c.stmt_idx),
+        alias_cands.first().map(|c| c.stmt_idx),
+        guarded_cands.first().map(|c| c.stmt_idx),
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    let Some(min_i) = min_i else {
+        return out;
+    };
+
+    let mut watch_writes: HashMap<&str, usize> = HashMap::new();
+    let mut watch_bases: HashMap<&str, usize> = HashMap::new();
+    for c in &non_null_cands {
+        let next = watch_writes.len();
+        watch_writes.entry(c.base.as_str()).or_insert(next);
+    }
+    for c in &alias_cands {
+        let next_w = watch_writes.len();
+        watch_writes.entry(c.lhs.as_str()).or_insert(next_w);
+        let next_b = watch_bases.len();
+        watch_bases.entry(c.base.as_str()).or_insert(next_b);
+    }
+    for c in &guarded_cands {
+        let next_b = watch_writes.len();
+        watch_writes.entry(c.base.as_str()).or_insert(next_b);
+        let next_m = watch_writes.len();
+        watch_writes.entry(c.buf_lhs.as_str()).or_insert(next_m);
+    }
+
+    let mut last_write: Vec<Option<usize>> = vec![None; watch_writes.len()];
+    let mut last_base_bad: Vec<Option<usize>> = vec![None; watch_bases.len()];
+    let mut rem_writes = last_write.len();
+    let mut rem_bases = last_base_bad.len();
+    let mut last_raw: Option<usize> = None;
+
+    for j in (min_i + 1..len).rev() {
+        if rem_writes > 0 || last_raw.is_none() {
+            let res = visit_local_writes_stmts(std::slice::from_ref(&stmts[j]), |name, _, _| {
+                if let Some(&idx) = watch_writes.get(name) {
+                    if last_write[idx].is_none() {
+                        last_write[idx] = Some(j);
+                        rem_writes -= 1;
+                    }
+                }
+            });
+            if res.has_raw && last_raw.is_none() {
+                last_raw = Some(j);
+                rem_writes = 0;
+            }
+        }
+        if rem_bases > 0 {
+            mark_slot_base_escapes_or_writes_in_stmt(
+                &stmts[j],
+                j,
+                &watch_bases,
+                &mut last_base_bad,
+                &mut rem_bases,
+            );
+        }
+        if rem_writes == 0 && rem_bases == 0 && last_raw.is_some() {
+            break;
+        }
+    }
+
+    for c in &non_null_cands {
+        let raw_after = last_raw.is_some_and(|r| r > c.stmt_idx);
+        let base_written_after =
+            last_write[watch_writes[c.base.as_str()]].is_some_and(|w| w > c.stmt_idx);
+        if !raw_after && !base_written_after {
+            out.approved_non_null.push((c.stmt_idx, c.base.clone()));
+        }
+    }
+    for c in &alias_cands {
+        let raw_after = last_raw.is_some_and(|r| r > c.stmt_idx);
+        let lhs_written_after =
+            last_write[watch_writes[c.lhs.as_str()]].is_some_and(|w| w > c.stmt_idx);
+        let base_bad_after =
+            last_base_bad[watch_bases[c.base.as_str()]].is_some_and(|b| b > c.stmt_idx);
+        if !raw_after && !lhs_written_after && !base_bad_after {
+            out.approved_aliases
+                .push((c.stmt_idx, c.lhs.clone(), c.base.clone(), c.tag));
+        }
+    }
+    for c in &guarded_cands {
+        let raw_after = last_raw.is_some_and(|r| r > c.stmt_idx);
+        let base_written_after =
+            last_write[watch_writes[c.base.as_str()]].is_some_and(|w| w > c.stmt_idx);
+        let m_written_after =
+            last_write[watch_writes[c.buf_lhs.as_str()]].is_some_and(|w| w > c.stmt_idx);
+        if !raw_after && !base_written_after && !m_written_after {
+            out.approved_guarded_bufs
+                .push((c.stmt_idx, c.buf_lhs.clone(), c.base.clone()));
+        }
+    }
+    out
 }
 
 fn walk_slot_fuse_blocks_mut(
@@ -2558,130 +2985,42 @@ fn walk_slot_fuse_blocks_mut(
         || frames
             .iter()
             .any(|f| matches!(f, ExitFrame::Loop { .. } | ExitFrame::Unknown));
+    let block_facts = precompute_block_slot_facts(stmts, ctx, in_loop);
+    let mut nn_cursor = 0usize;
+    let mut alias_cursor = 0usize;
+    let mut guarded_cursor = 0usize;
     let len = stmts.len();
     for i in 0..len {
-        // Record block-scoped hoisted aliases `T = b.$b; U = b.$o;` valid over `stmts[i + 1..]`
-        // when neither `T` nor `b` is written and `b` does not escape inside `stmts[i + 1..]`.
-        // Also record `b` as provably non-nullish across `stmts[i + 1..]` (since `b.$b`/`b.$o`
-        // throws `TypeError` on `null`/`undefined`) whenever `b` is never written in `stmts[i + 1..]`.
-        if i + 1 < len {
-            let assign = match &stmts[i] {
-                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs)) => {
-                    Some((lhs.as_str(), rhs.as_ref()))
-                }
-                Stmt::Let(lhs, Some(rhs)) | Stmt::Const(lhs, rhs) => Some((lhs.as_str(), rhs)),
-                _ => None,
-            };
-            if let Some((lhs, Expr::Member(obj, prop))) = assign {
-                let tag: Option<&'static str> = if prop == ptr::BUF {
-                    Some(ptr::BUF)
-                } else if prop == ptr::OFF {
-                    Some(ptr::OFF)
-                } else {
-                    None
-                };
-                if let (Some(tag), Expr::Ident(base)) = (tag, obj.as_ref()) {
-                    let base_ok = ctx
-                        .rw
-                        .usage
-                        .get(base)
-                        .is_none_or(|bu| !bu.in_closure && !bu.shadowed);
-                    let tail = &stmts[i + 1..];
-                    if base_ok && !ctx.proven_non_null_bases.contains(base) {
-                        let base_set = HashSet::from([base.clone()]);
-                        if !stmts_write_any(tail, &base_set) {
-                            ctx.proven_non_null_bases.insert(base.clone());
-                            added_non_null_bases.push(base.clone());
-                        }
-                    }
-                    if ctx.local_names.contains(lhs)
-                        && !ctx.hoisted_aliases.contains_key(lhs)
-                        && ctx
-                            .rw
-                            .usage
-                            .get(lhs)
-                            .is_some_and(|u| !u.in_closure && !u.shadowed)
-                        && base_ok
-                    {
-                        let mut lhs_set = HashSet::new();
-                        lhs_set.insert(lhs.to_owned());
-                        if !stmts_write_any(tail, &lhs_set)
-                            && !stmts_escape_or_write_slot_base(tail, base)
-                        {
-                            let prev = ctx
-                                .hoisted_aliases
-                                .insert(lhs.to_owned(), (base.clone(), tag));
-                            added_local_aliases.push((lhs.to_owned(), prev));
-                        }
-                    }
-                }
-            } else if let Stmt::If(_, then_b, None) = &stmts[i] {
-                // Guarded LICM hoisting (`if (guard) { m = base.$b; n = base.$o; }`): when `m` is
-                // a single-write uninitialized `let m;` local and cannot carry a value from a
-                // prior outer-loop iteration for a different `base` (`!in_loop || base.writes == 0`),
-                // any subsequent non-throwing `m[idx]` read proves `m !== undefined`, which proves
-                // `m = base.$b` executed and therefore `base` is non-nullish.
-                let mut guarded_base: Option<&str> = None;
-                let mut buf_lhs: Vec<&str> = Vec::new();
-                let mut all_slot_loads = true;
-                for s in then_b {
-                    if matches!(s, Stmt::Loc(_) | Stmt::Comment(_)) {
-                        continue;
-                    }
-                    let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs)) = s else {
-                        all_slot_loads = false;
-                        break;
-                    };
-                    let Expr::Member(obj, prop) = rhs.as_ref() else {
-                        all_slot_loads = false;
-                        break;
-                    };
-                    let Expr::Ident(base) = obj.as_ref() else {
-                        all_slot_loads = false;
-                        break;
-                    };
-                    if lhs == base || (prop != ptr::BUF && prop != ptr::OFF) {
-                        all_slot_loads = false;
-                        break;
-                    }
-                    if let Some(prev_base) = guarded_base {
-                        if prev_base != base {
-                            all_slot_loads = false;
-                            break;
-                        }
-                    } else {
-                        guarded_base = Some(base.as_str());
-                    }
-                    if prop == ptr::BUF {
-                        buf_lhs.push(lhs.as_str());
-                    }
-                }
-                if all_slot_loads {
-                    if let Some(base) = guarded_base {
-                        let base_usage = ctx.rw.usage.get(base);
-                        let base_ok = base_usage.is_none_or(|bu| !bu.in_closure && !bu.shadowed);
-                        let base_writes = base_usage.map_or(0, |bu| bu.writes);
-                        let tail = &stmts[i + 1..];
-                        if base_ok && (!in_loop || base_writes == 0) {
-                            for m in buf_lhs {
-                                let m_ok = ctx.uninit_locals.contains(m)
-                                    && ctx.rw.usage.get(m).is_some_and(|u| {
-                                        u.writes == 1 && !u.in_closure && !u.shadowed
-                                    });
-                                if m_ok {
-                                    let watch = HashSet::from([base.to_owned(), m.to_owned()]);
-                                    if !stmts_write_any(tail, &watch) {
-                                        let prev = ctx
-                                            .guarded_buf_proves_base_non_null
-                                            .insert(m.to_owned(), base.to_owned());
-                                        added_guarded_buf_proofs.push((m.to_owned(), prev));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+        while nn_cursor < block_facts.approved_non_null.len()
+            && block_facts.approved_non_null[nn_cursor].0 == i
+        {
+            let base = &block_facts.approved_non_null[nn_cursor].1;
+            nn_cursor += 1;
+            if ctx.proven_non_null_bases.insert(base.clone()) {
+                added_non_null_bases.push(base.clone());
             }
+        }
+        while alias_cursor < block_facts.approved_aliases.len()
+            && block_facts.approved_aliases[alias_cursor].0 == i
+        {
+            let (_, lhs, base, tag) = &block_facts.approved_aliases[alias_cursor];
+            alias_cursor += 1;
+            if !ctx.hoisted_aliases.contains_key(lhs.as_str()) {
+                let prev = ctx
+                    .hoisted_aliases
+                    .insert(lhs.clone(), (base.clone(), *tag));
+                added_local_aliases.push((lhs.clone(), prev));
+            }
+        }
+        while guarded_cursor < block_facts.approved_guarded_bufs.len()
+            && block_facts.approved_guarded_bufs[guarded_cursor].0 == i
+        {
+            let (_, m, base) = &block_facts.approved_guarded_bufs[guarded_cursor];
+            guarded_cursor += 1;
+            let prev = ctx
+                .guarded_buf_proves_base_non_null
+                .insert(m.clone(), base.clone());
+            added_guarded_buf_proofs.push((m.clone(), prev));
         }
         let (before_and_cur, tail) = stmts.split_at_mut(i + 1);
         let (before, cur_slice) = before_and_cur.split_at_mut(i);
@@ -9506,6 +9845,179 @@ for (const [z, h, arr, off] of [
             out.status.success(),
             "Node parity failed for cross-branch nullable elem slot:\n{}",
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn collect_proven_number_locals_single_pass_fixpoint_chain_and_bad_writes() {
+        // 6-hop dependency chain: `n0 = 0; n1 = n0 + 1; ... n5 = n4 + 1; n6 = n5 + 1;`
+        // 6 fixpoint iterations prove `n0..=n5`, while `n6` (7th hop), compound-assigned `bad_c`,
+        // and multi-decl `bad_d` stay unproven.
+        let body = vec![
+            Stmt::Let("n0".to_owned(), Some(jsast::num(0.0))),
+            Stmt::Let(
+                "n1".to_owned(),
+                Some(jsast::binary(BinOp::Add, jsast::id("n0"), jsast::num(1.0))),
+            ),
+            Stmt::Let(
+                "n2".to_owned(),
+                Some(jsast::binary(BinOp::Add, jsast::id("n1"), jsast::num(1.0))),
+            ),
+            Stmt::Let(
+                "n3".to_owned(),
+                Some(jsast::binary(BinOp::Add, jsast::id("n2"), jsast::num(1.0))),
+            ),
+            Stmt::Let(
+                "n4".to_owned(),
+                Some(jsast::binary(BinOp::Add, jsast::id("n3"), jsast::num(1.0))),
+            ),
+            Stmt::Let(
+                "n5".to_owned(),
+                Some(jsast::binary(BinOp::Add, jsast::id("n4"), jsast::num(1.0))),
+            ),
+            Stmt::Let(
+                "n6".to_owned(),
+                Some(jsast::binary(BinOp::Add, jsast::id("n5"), jsast::num(1.0))),
+            ),
+            Stmt::Let("bad_c".to_owned(), Some(jsast::num(1.0))),
+            Stmt::ExprStmt(Expr::CompoundAssign(
+                mires_jsast::jsast::CompoundOp::Add,
+                AssignTarget::ident("bad_c"),
+                Box::new(jsast::num(1.0)),
+            )),
+            Stmt::Let("bad_d".to_owned(), Some(jsast::num(1.0))),
+            Stmt::Let("bad_d".to_owned(), Some(jsast::num(2.0))),
+        ];
+        let locals: HashSet<String> = ["n0", "n1", "n2", "n3", "n4", "n5", "n6", "bad_c", "bad_d"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let rw = scan_local_rw_usage(&body, Some(&locals));
+        let proven = collect_proven_number_locals(&body, &locals, &rw, &HashSet::new());
+        for ok in ["n0", "n1", "n2", "n3", "n4", "n5"] {
+            assert!(proven.contains(ok), "{ok} must be proven within 6 rounds");
+        }
+        for bad in ["n6", "bad_c", "bad_d"] {
+            assert!(!proven.contains(bad), "{bad} must NOT be proven");
+        }
+    }
+
+    #[test]
+    fn walk_slot_fuse_blocks_mut_hoisted_aliases_and_reassignment_suffix_exactness() {
+        let slot_deref = |var: &str| {
+            jsast::index(
+                jsast::member(jsast::id(var), ptr::BUF),
+                jsast::member(jsast::id(var), ptr::OFF),
+            )
+        };
+        let zero_guard = |u: &str, base: &str, t: &str, off: &str| {
+            jsast::cond(
+                jsast::binary(BinOp::StrictEq, jsast::id(u), jsast::num(0.0)),
+                jsast::id(base),
+                jsast::object_of(vec![
+                    (ptr::BUF, jsast::id(t)),
+                    (
+                        ptr::OFF,
+                        jsast::binary(BinOp::Add, jsast::id(off), jsast::id(u)),
+                    ),
+                ]),
+            )
+        };
+
+        // 1. Positive: `b` escapes in sibling `if`, hoisted `T = b.$b; U = b.$o;` in `else` fuses
+        //    loop slot deref using O(S) backward suffix check.
+        let mut ok_body = vec![
+            jsast::lets(vec![
+                ("T".to_owned(), None),
+                ("U".to_owned(), None),
+                ("g".to_owned(), None),
+                ("r".to_owned(), None),
+            ]),
+            Stmt::If(
+                jsast::id("c"),
+                vec![Stmt::ExprStmt(jsast::call(
+                    jsast::id("escape"),
+                    vec![jsast::id("b")],
+                ))],
+                Some(vec![
+                    Stmt::ExprStmt(jsast::assign(
+                        AssignTarget::ident("T"),
+                        jsast::member(jsast::id("b"), ptr::BUF),
+                    )),
+                    Stmt::ExprStmt(jsast::assign(
+                        AssignTarget::ident("U"),
+                        jsast::member(jsast::id("b"), ptr::OFF),
+                    )),
+                    Stmt::While(
+                        jsast::id("cond"),
+                        vec![
+                            Stmt::ExprStmt(jsast::assign(
+                                AssignTarget::ident("g"),
+                                zero_guard("l", "b", "T", "U"),
+                            )),
+                            Stmt::ExprStmt(jsast::assign(
+                                AssignTarget::ident("r"),
+                                slot_deref("g"),
+                            )),
+                        ],
+                    ),
+                ]),
+            ),
+            Stmt::Return(Some(jsast::id("r"))),
+        ];
+        let locals: HashSet<String> = ["T", "U", "g", "r"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(fuse_local_slot_offset_derefs(&mut ok_body, &locals));
+        let printed_ok = jsast::stmt_to_string(&jsast::function(
+            "ok",
+            vec![
+                "c".to_owned(),
+                "cond".to_owned(),
+                "b".to_owned(),
+                "l".to_owned(),
+            ],
+            ok_body,
+        ));
+        assert!(
+            !printed_ok.contains("$b: T"),
+            "hoisted alias inside sibling else must fuse loop slot:\n{printed_ok}"
+        );
+
+        // 2. Negative: `b` escapes AFTER the loop inside the SAME `else` block -> hoisted alias
+        //    MUST NOT register (must fail closed).
+        let mut neg_body = vec![
+            jsast::lets(vec![
+                ("T".to_owned(), None),
+                ("U".to_owned(), None),
+                ("g".to_owned(), None),
+                ("r".to_owned(), None),
+            ]),
+            Stmt::ExprStmt(jsast::assign(
+                AssignTarget::ident("T"),
+                jsast::member(jsast::id("b"), ptr::BUF),
+            )),
+            Stmt::ExprStmt(jsast::assign(
+                AssignTarget::ident("U"),
+                jsast::member(jsast::id("b"), ptr::OFF),
+            )),
+            Stmt::While(
+                jsast::id("cond"),
+                vec![
+                    Stmt::ExprStmt(jsast::assign(
+                        AssignTarget::ident("g"),
+                        zero_guard("l", "b", "T", "U"),
+                    )),
+                    Stmt::ExprStmt(jsast::assign(AssignTarget::ident("r"), slot_deref("g"))),
+                ],
+            ),
+            Stmt::ExprStmt(jsast::call(jsast::id("escape"), vec![jsast::id("b")])),
+            Stmt::Return(Some(jsast::id("r"))),
+        ];
+        assert!(
+            !fuse_local_slot_offset_derefs(&mut neg_body, &locals),
+            "trailing escape of `b` must block hoisted alias fusion"
         );
     }
 }

@@ -1,6 +1,7 @@
 //! Dense S2 `ThinSummary` scanning, global flag solving, sole-caller detection, and CHA digests.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use mires_object::item::AllocatorProvider;
 use mires_object::jir::hash::{Hash128, Hasher128};
@@ -20,13 +21,9 @@ use crate::jir::summary::{
 };
 use crate::link::compile::StrProvState;
 use crate::link::partition;
-use crate::lower::js::ptr::cast_partition_facts as ecast_partition_facts;
 use crate::lower::js::ptr::ErasedCastFacts;
 use crate::opt::devirtualize::{ChaTargets, MAX_CHA_COLLECT_VTABLES};
 use crate::opts::{Opts, Profile};
-use crate::plan::enum_repr::partition_facts::{self, PartitionReprFacts};
-use crate::plan::enum_repr::EnumReprPlan;
-use crate::plan::pod_flat::PodFlatPlan;
 
 use super::buckets::FastStrMap;
 use super::keys::{hash_opt_hash, hash_str};
@@ -935,14 +932,14 @@ pub(super) fn build_sole_callers_map(
     out
 }
 
-pub(super) fn collect_cha_parts(
-    cha_targets: &BTreeMap<DefinitionId, ChaTargets>,
-    entries: &[(&JsName, &LinkItem)],
+pub(super) fn collect_cha_parts<'a>(
+    cha_targets: &'a BTreeMap<DefinitionId, ChaTargets>,
+    entries: &[(&'a JsName, &'a LinkItem)],
     reach_index: &FastStrMap<'_, u32>,
     item_part: &[u32],
-    drop_glue_from_summary: &BTreeMap<TypeId, JsName>,
-) -> BTreeSet<u32> {
-    let mut cha_parts: BTreeSet<u32> = BTreeSet::new();
+    drop_glue_from_summary: &'a BTreeMap<TypeId, JsName>,
+) -> BTreeMap<u32, BTreeSet<&'a str>> {
+    let mut cha_parts: BTreeMap<u32, BTreeSet<&'a str>> = BTreeMap::new();
     for target in cha_targets.values() {
         let Some((vtables, _)) = target.vtables() else {
             continue;
@@ -951,18 +948,27 @@ pub(super) fn collect_cha_parts(
             let Some(&vt_idx) = reach_index.get(vtable_name.as_str()) else {
                 continue;
             };
-            cha_parts.insert(item_part[vt_idx as usize]);
+            cha_parts
+                .entry(item_part[vt_idx as usize])
+                .or_default()
+                .insert(entries[vt_idx as usize].0.as_str());
             if let Some(vfact) =
                 valid_thin(entries[vt_idx as usize].1).and_then(ThinSummary::as_vtable)
             {
                 for method in vfact.methods.iter().flatten() {
                     if let Some(&m_idx) = reach_index.get(method.as_str()) {
-                        cha_parts.insert(item_part[m_idx as usize]);
+                        cha_parts
+                            .entry(item_part[m_idx as usize])
+                            .or_default()
+                            .insert(entries[m_idx as usize].0.as_str());
                     }
                 }
                 if let Some(dg) = drop_glue_from_summary.get(&vfact.concrete) {
                     if let Some(&dg_idx) = reach_index.get(dg.as_str()) {
-                        cha_parts.insert(item_part[dg_idx as usize]);
+                        cha_parts
+                            .entry(item_part[dg_idx as usize])
+                            .or_default()
+                            .insert(entries[dg_idx as usize].0.as_str());
                     }
                 }
             }
@@ -1005,37 +1011,31 @@ pub(super) fn compute_cha_digest(
 }
 
 pub(super) fn compute_cha_repr_digest(
-    cha_parts: &BTreeSet<u32>,
-    part_facts: &[PartitionReprFacts],
-    enum_repr: &EnumReprPlan,
-    pod_flat: &PodFlatPlan,
+    cha_parts: &BTreeMap<u32, BTreeSet<&str>>,
+    part_repr_slice_hashes: &[Hash128],
 ) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.thin_lto.cha_repr.v1\0");
+    hasher.write(b"mires.thin_lto.cha_repr.v2\0");
     hasher.write(&(cha_parts.len() as u64).to_le_bytes());
-    for &part_idx in cha_parts {
-        partition_facts::hash_partition_repr_slice(
-            &mut hasher,
-            &part_facts[part_idx as usize],
-            enum_repr,
-            pod_flat,
-        );
+    for &part_idx in cha_parts.keys() {
+        hasher.write(&part_repr_slice_hashes[part_idx as usize].to_bytes());
     }
     hasher.finish()
 }
 
 pub(super) fn compute_cha_heap_digest(
-    cha_parts: &BTreeSet<u32>,
-    part_heap_facts: &[PartitionHeapFacts],
+    cha_parts: &BTreeMap<u32, BTreeSet<&str>>,
+    part_heap_facts: &[Arc<PartitionHeapFacts>],
     globals: &GlobalDecisions,
 ) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.thin_lto.cha_heap.v1\0");
+    hasher.write(b"mires.thin_lto.cha_heap.v2\0");
     hasher.write(&(cha_parts.len() as u64).to_le_bytes());
-    for &part_idx in cha_parts {
-        heap_partition_facts::hash_partition_heap_slice(
+    for (&part_idx, cha_items) in cha_parts {
+        heap_partition_facts::hash_partition_heap_slice_filtered(
             &mut hasher,
             &part_heap_facts[part_idx as usize],
+            Some(cha_items),
             &globals.heap,
             globals.byte_views,
             globals.plain_box_only(),
@@ -1052,11 +1052,9 @@ pub(super) struct ChaDigestInput<'a> {
     pub(super) item_part: &'a [u32],
     pub(super) globals: &'a GlobalDecisions,
     pub(super) drop_glue_from_summary: &'a BTreeMap<TypeId, JsName>,
-    pub(super) enum_repr: &'a EnumReprPlan,
-    pub(super) pod_flat: &'a PodFlatPlan,
-    pub(super) erased_cast_facts: Option<&'a ErasedCastFacts>,
-    pub(super) part_facts: Option<&'a [PartitionReprFacts]>,
-    pub(super) part_heap_facts: Option<&'a [PartitionHeapFacts]>,
+    pub(super) part_repr_slice_hashes: Option<&'a [Hash128]>,
+    pub(super) part_ecast_slice_hashes: Option<&'a [Hash128]>,
+    pub(super) part_heap_facts: Option<&'a [Arc<PartitionHeapFacts>]>,
 }
 
 pub(super) fn compute_all_cha_digests(
@@ -1069,10 +1067,8 @@ pub(super) fn compute_all_cha_digests(
         item_part,
         globals,
         drop_glue_from_summary,
-        enum_repr,
-        pod_flat,
-        erased_cast_facts,
-        part_facts,
+        part_repr_slice_hashes,
+        part_ecast_slice_hashes,
         part_heap_facts,
     } = input;
     let cha_digest = compute_cha_digest(&globals.cha_targets, entries, reach_index, table);
@@ -1083,14 +1079,14 @@ pub(super) fn compute_all_cha_digests(
         item_part,
         drop_glue_from_summary,
     );
-    let cha_repr_digest = part_facts
-        .map(|facts| compute_cha_repr_digest(&cha_parts, facts, enum_repr, pod_flat))
+    let cha_repr_digest = part_repr_slice_hashes
+        .map(|hashes| compute_cha_repr_digest(&cha_parts, hashes))
         .unwrap_or_else(|| Hash128::of(b"mires.thin_lto.cha_repr.empty\0"));
     let cha_heap_digest = part_heap_facts
         .map(|facts| compute_cha_heap_digest(&cha_parts, facts, globals))
         .unwrap_or_else(|| Hash128::of(b"mires.thin_lto.cha_heap.empty\0"));
-    let cha_erased_cast_digest = part_facts
-        .map(|facts| compute_cha_erased_cast_digest(&cha_parts, facts, erased_cast_facts))
+    let cha_erased_cast_digest = part_ecast_slice_hashes
+        .map(|hashes| compute_cha_erased_cast_digest(&cha_parts, hashes))
         .unwrap_or_else(|| Hash128::of(b"mires.thin_lto.cha_ecast.empty\0"));
     (
         cha_digest,
@@ -1101,19 +1097,14 @@ pub(super) fn compute_all_cha_digests(
 }
 
 pub(super) fn compute_cha_erased_cast_digest(
-    cha_parts: &BTreeSet<u32>,
-    part_facts: &[PartitionReprFacts],
-    erased_cast_facts: Option<&ErasedCastFacts>,
+    cha_parts: &BTreeMap<u32, BTreeSet<&str>>,
+    part_ecast_slice_hashes: &[Hash128],
 ) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.thin_lto.cha_ecast.v1\0");
+    hasher.write(b"mires.thin_lto.cha_ecast.v2\0");
     hasher.write(&(cha_parts.len() as u64).to_le_bytes());
-    for &part_idx in cha_parts {
-        ecast_partition_facts::hash_partition_erased_cast_slice(
-            &mut hasher,
-            &part_facts[part_idx as usize],
-            erased_cast_facts,
-        );
+    for &part_idx in cha_parts.keys() {
+        hasher.write(&part_ecast_slice_hashes[part_idx as usize].to_bytes());
     }
     hasher.finish()
 }
@@ -1163,21 +1154,13 @@ pub(super) fn hash_slice_erased_cast_facts(
     imp_parts: &[u32],
     has_relevant_cha: bool,
 ) {
-    match ctx.part_facts {
-        Some(all_facts) => {
+    match ctx.part_ecast_slice_hashes {
+        Some(ecast_hashes) => {
             hasher.write(&[1]);
-            ecast_partition_facts::hash_partition_erased_cast_slice(
-                hasher,
-                &all_facts[part_idx as usize],
-                ctx.erased_cast_facts,
-            );
+            hasher.write(&ecast_hashes[part_idx as usize].to_bytes());
             hasher.write(&(imp_parts.len() as u64).to_le_bytes());
             for &imp_part in imp_parts {
-                ecast_partition_facts::hash_partition_erased_cast_slice(
-                    hasher,
-                    &all_facts[imp_part as usize],
-                    ctx.erased_cast_facts,
-                );
+                hasher.write(&ecast_hashes[imp_part as usize].to_bytes());
             }
             if has_relevant_cha {
                 hasher.write(&[1]);

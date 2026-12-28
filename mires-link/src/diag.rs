@@ -6,9 +6,7 @@
 //! rendering is deliberately plain — `error: …` / `warning: …`, one indented `= note:` per note —
 //! because every test that reads these messages greps for a substring of the message itself.
 
-use std::cell::Cell;
-#[cfg(test)]
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::io::Write;
 
@@ -34,11 +32,25 @@ pub struct Sink {
     errors: Cell<u32>,
     #[cfg(test)]
     warnings: RefCell<Vec<String>>,
+    /// When `Some`, captures formatted diagnostics and raw report output in-memory instead of
+    /// writing directly to process stderr (used by `mires-link --daemon` to forward diagnostics
+    /// back in `DaemonResponse::LinkResult.stderr`).
+    captured: Option<RefCell<String>>,
 }
 
 impl Sink {
     pub fn new() -> Sink {
         Sink::default()
+    }
+
+    /// Creates a sink that buffers diagnostics and report output in-memory for daemon forwarding.
+    pub(crate) fn new_capturing() -> Sink {
+        Sink {
+            errors: Cell::new(0),
+            #[cfg(test)]
+            warnings: RefCell::new(Vec::new()),
+            captured: Some(RefCell::new(String::new())),
+        }
     }
 
     /// How many errors have been reported. A non-zero count fails the link.
@@ -59,7 +71,42 @@ impl Sink {
         let msg = message.into();
         #[cfg(test)]
         self.warnings.borrow_mut().push(msg.clone());
-        emit("warning", &msg, &[]);
+        self.emit_formatted("warning", &msg, &[]);
+    }
+
+    /// Writes raw diagnostic/report text directly to stderr (or the daemon capture buffer).
+    pub(crate) fn write_stderr(&self, text: &str) {
+        if let Some(buf) = &self.captured {
+            buf.borrow_mut().push_str(text);
+        } else {
+            let _ = std::io::stderr().write_all(text.as_bytes());
+        }
+    }
+
+    /// Writes a single diagnostic/report line directly to stderr (or the daemon capture buffer).
+    pub(crate) fn write_stderr_line(&self, line: &str) {
+        if let Some(buf) = &self.captured {
+            let mut out = buf.borrow_mut();
+            out.push_str(line);
+            out.push('\n');
+        } else {
+            let mut stderr = std::io::stderr().lock();
+            let _ = stderr.write_all(line.as_bytes());
+            let _ = stderr.write_all(b"\n");
+        }
+    }
+
+    /// Drains all captured diagnostic/report text (empty when not capturing).
+    pub(crate) fn take_captured(&self) -> String {
+        self.captured
+            .as_ref()
+            .map(|buf| std::mem::take(&mut *buf.borrow_mut()))
+            .unwrap_or_default()
+    }
+
+    fn emit_formatted(&self, level: &str, message: &str, notes: &[String]) {
+        let out = format_diag(DiagFormat::from_env(), level, message, notes);
+        self.write_stderr(&out);
     }
 
     /// An error a caller attaches notes to before emitting, so that the note lines stay with their
@@ -100,7 +147,8 @@ impl Diag<'_> {
 
     pub fn emit(self) {
         self.sink.errors.set(self.sink.errors.get() + 1);
-        emit("error", &self.message, &self.notes);
+        self.sink
+            .emit_formatted("error", &self.message, &self.notes);
     }
 }
 
@@ -150,11 +198,6 @@ pub fn format_diag(format: DiagFormat, level: &str, message: &str, notes: &[Stri
             out
         }
     }
-}
-
-fn emit(level: &str, message: &str, notes: &[String]) {
-    let out = format_diag(DiagFormat::from_env(), level, message, notes);
-    let _ = std::io::stderr().write_all(out.as_bytes());
 }
 
 #[cfg(test)]

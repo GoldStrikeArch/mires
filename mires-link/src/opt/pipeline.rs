@@ -509,7 +509,7 @@ pub fn optimize_with_facts_and_effects(
         mode: PipelineMode::Full {
             inject_fault: true,
             dynamic_witness: super::dynamic_witness::enabled(),
-            max_pea_rounds: 3,
+            max_pea_rounds: PassConfig::from_opts(opts).max_pea_rounds(),
         },
     };
     let (_, _) = run(RawTarget::new(func), &cx, stats)?;
@@ -557,7 +557,7 @@ pub fn optimize_verified_with_all_facts<S: FuncStage>(
         mode: PipelineMode::Full {
             inject_fault: true,
             dynamic_witness: super::dynamic_witness::enabled(),
-            max_pea_rounds: 3,
+            max_pea_rounds: PassConfig::from_opts(opts).max_pea_rounds(),
         },
     };
     let (target, _) = run(VerifiedTarget(func), &cx, stats)?;
@@ -681,7 +681,7 @@ pub fn optimize_for_probe(
         mode: PipelineMode::Full {
             inject_fault: false,
             dynamic_witness: false,
-            max_pea_rounds: 3,
+            max_pea_rounds: PassConfig::from_opts(opts).max_pea_rounds(),
         },
     };
     let (_, _) = run(RawTarget::new(func), &cx, stats)?;

@@ -956,6 +956,7 @@ pub(crate) fn forward_slice_views_post_range_tracked(
         return false;
     }
     let cfg = Cfg::of(func);
+    let mut du_cache = slice_sink::DefUseCache::new();
     slice_sink::forward_slice_views_with_presence(
         func,
         table,
@@ -964,6 +965,7 @@ pub(crate) fn forward_slice_views_post_range_tracked(
         slice_sink::SliceForwardPhase::PrePea,
         presence,
         false,
+        &mut du_cache,
     )
 }
 
@@ -985,6 +987,73 @@ pub(crate) fn run_with_options(
         run_with_options_tracked(fm, table, interns, sink_pure)
     });
     stats
+}
+
+/// Runs up to 3 rounds of partial escape analysis & scalarization, invalidating `du_cache` and
+/// rebuilding `Cfg` after each rewriting round.
+fn run_pea_scalarize_rounds(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    base_cfg: &Cfg,
+    presence: PeaPresence,
+    stats: &mut PeaStats,
+    du_cache: &mut slice_sink::DefUseCache,
+) -> (PeaPresence, Option<Cfg>) {
+    let mut rebuilt_cfg: Option<Cfg> = None;
+    let mut last_post_scan = presence;
+    for pea_round in 0..3 {
+        let round_cfg = rebuilt_cfg.as_ref().unwrap_or(base_cfg);
+        let analysis = Analysis::of(func, table, round_cfg);
+        let objects = analysis.nodes.len() as u32;
+        let escaped = analysis.escaped_count as u32;
+        let round_scalarized = objects - escaped;
+        last_post_scan = analysis.post_scan;
+        if pea_round == 0 {
+            stats.objects = objects;
+            stats.escaped = escaped;
+        }
+        if round_scalarized == 0 {
+            break;
+        }
+        let had_multi_enum_or_nested = analysis.nodes.iter().enumerate().any(|(i, n)| {
+            !analysis.is_escaped(i)
+                && (n.enum_info().is_some()
+                    || table
+                        .get(n.shape.ty)
+                        .is_some_and(|d| d.js.transparent.is_some()))
+        });
+        match rewrite(func, table, &analysis, round_cfg) {
+            Some((built, params_added)) => {
+                *func.raw_mut() = built;
+                stats.scalarized += round_scalarized;
+                stats.params_added += params_added;
+                if pea_round > 0 {
+                    stats.objects += round_scalarized;
+                }
+                if !func.cells.is_empty() {
+                    if promote_cell_borrows_tracked(func, table) {
+                        sweep_dead_cell_views(func, table);
+                    }
+                    unbox_cells_tracked(func, table);
+                }
+                du_cache.invalidate();
+                rebuilt_cfg = Some(Cfg::of(func));
+                if !had_multi_enum_or_nested {
+                    break;
+                }
+            }
+            // The rewrite found the function in a shape it does not model. Doing nothing is
+            // always correct here, so the function is left exactly as the builder made it.
+            None => {
+                if pea_round == 0 {
+                    stats.scalarized = 0;
+                    stats.escaped = objects;
+                }
+                break;
+            }
+        }
+    }
+    (last_post_scan, rebuilt_cfg)
 }
 
 /// Dirty-tracking [`FuncMut`] entry point for partial escape analysis.
@@ -1015,9 +1084,10 @@ pub(crate) fn run_with_options_tracked(
     let mut ref_cache = RefTypeCache::default();
     let cfg = Cfg::of(func);
     let mut reach_cache: Option<CfgReach<'_>> = None;
+    let mut du_cache = slice_sink::DefUseCache::new();
     let mut copy_cache = copy_elide::CopyElideCache::new();
     let pre_slice_changed = if presence.needs_pre_slice_views() {
-        slice_sink::forward_slice_views_with_presence(
+        let changed = slice_sink::forward_slice_views_with_presence(
             func,
             table,
             interns,
@@ -1025,20 +1095,30 @@ pub(crate) fn run_with_options_tracked(
             slice_sink::SliceForwardPhase::PrePea,
             presence,
             false,
-        )
+            &mut du_cache,
+        );
+        if changed {
+            du_cache.invalidate();
+        }
+        changed
     } else {
         false
     };
     let pre_copy_outcome = if pre_slice_changed || presence.needs_copy_elide() {
-        copy_elide::elide_non_scalarizable_copies(
+        let outcome = copy_elide::elide_non_scalarizable_copies(
             func,
             table,
             &cfg,
             &mut reach_cache,
             &mut ref_cache,
             &mut copy_cache,
+            &mut du_cache,
             (!pre_slice_changed).then_some(presence),
-        )
+        );
+        if outcome.changed {
+            du_cache.invalidate();
+        }
+        outcome
     } else {
         copy_elide::CopyElideOutcome::default()
     };
@@ -1046,74 +1126,28 @@ pub(crate) fn run_with_options_tracked(
     let promoted_agg_cells = if !func.cells.is_empty()
         && (pre_slice_changed || pre_copy_changed || presence.needs_analysis())
     {
-        promote_single_store_aggregate_cells(func, table, &cfg)
+        let promoted = promote_single_store_aggregate_cells(func, table, &cfg);
+        if promoted {
+            du_cache.invalidate();
+            copy_cache = copy_elide::CopyElideCache::new();
+        }
+        promoted
     } else {
         false
     };
     let mut aux_changed = pre_slice_changed || pre_copy_changed || promoted_agg_cells;
 
     let mut stats = PeaStats::default();
-    let mut rebuilt_cfg: Option<Cfg> = None;
-    let post_scan =
+    let (post_scan, rebuilt_cfg) =
         if pre_slice_changed || pre_copy_changed || promoted_agg_cells || presence.needs_analysis()
         {
-            let mut last_post_scan = presence;
-            for pea_round in 0..3 {
-                let round_cfg = rebuilt_cfg.as_ref().unwrap_or(&cfg);
-                let analysis = Analysis::of(func, table, round_cfg);
-                let objects = analysis.nodes.len() as u32;
-                let escaped = analysis.escaped_count as u32;
-                let round_scalarized = objects - escaped;
-                last_post_scan = analysis.post_scan;
-                if pea_round == 0 {
-                    stats.objects = objects;
-                    stats.escaped = escaped;
-                }
-                if round_scalarized == 0 {
-                    break;
-                }
-                let had_multi_enum_or_nested = analysis.nodes.iter().enumerate().any(|(i, n)| {
-                    !analysis.is_escaped(i)
-                        && (n.enum_info().is_some()
-                            || table
-                                .get(n.shape.ty)
-                                .is_some_and(|d| d.js.transparent.is_some()))
-                });
-                match rewrite(func, table, &analysis, round_cfg) {
-                    Some((built, params_added)) => {
-                        *func.raw_mut() = built;
-                        stats.scalarized += round_scalarized;
-                        stats.params_added += params_added;
-                        if pea_round > 0 {
-                            stats.objects += round_scalarized;
-                        }
-                        if !func.cells.is_empty() {
-                            if promote_cell_borrows_tracked(func, table) {
-                                sweep_dead_cell_views(func, table);
-                            }
-                            unbox_cells_tracked(func, table);
-                        }
-                        reach_cache = None;
-                        rebuilt_cfg = Some(Cfg::of(func));
-                        if !had_multi_enum_or_nested {
-                            break;
-                        }
-                    }
-                    // The rewrite found the function in a shape it does not model. Doing nothing is
-                    // always correct here, so the function is left exactly as the builder made it.
-                    None => {
-                        if pea_round == 0 {
-                            stats.scalarized = 0;
-                            stats.escaped = objects;
-                        }
-                        break;
-                    }
-                }
-            }
-            last_post_scan
+            run_pea_scalarize_rounds(func, table, &cfg, presence, &mut stats, &mut du_cache)
         } else {
-            presence
+            (presence, None)
         };
+    if rebuilt_cfg.is_some() {
+        reach_cache = None;
+    }
     let (final_cfg, post_copy_changed) = match &rebuilt_cfg {
         Some(new_cfg) => {
             let mut new_reach: Option<CfgReach<'_>> = None;
@@ -1125,18 +1159,22 @@ pub(crate) fn run_with_options_tracked(
                 &mut new_reach,
                 &mut ref_cache,
                 &mut new_copy_cache,
+                &mut du_cache,
                 copy_elide::CopyElideOpts {
                     presence: None,
                     post_clean_only_dead_copies: false,
                 },
             );
+            if changed {
+                du_cache.invalidate();
+            }
             (new_cfg, changed)
         }
         None => {
             // When PEA made no scalarization and `elide_non_scalarizable_copies` made no changes,
             // every sub-pass except scalarizable `Copy` -> `Move` promotion already reached
             // fixpoint on this exact IR. Skip completely if no scalarizable `Copy` was deferred.
-            let changed = if pre_copy_changed {
+            let changed = if pre_copy_changed || promoted_agg_cells {
                 copy_elide::elide_cross_block_copies(
                     func,
                     table,
@@ -1144,6 +1182,7 @@ pub(crate) fn run_with_options_tracked(
                     &mut reach_cache,
                     &mut ref_cache,
                     &mut copy_cache,
+                    &mut du_cache,
                     copy_elide::CopyElideOpts {
                         presence: None,
                         post_clean_only_dead_copies: false,
@@ -1160,6 +1199,7 @@ pub(crate) fn run_with_options_tracked(
                     &mut reach_cache,
                     &mut ref_cache,
                     &mut copy_cache,
+                    &mut du_cache,
                     copy_elide::CopyElideOpts {
                         presence: post_presence,
                         post_clean_only_dead_copies: true,
@@ -1168,24 +1208,38 @@ pub(crate) fn run_with_options_tracked(
             } else {
                 false
             };
+            if changed {
+                du_cache.invalidate();
+            }
             (&cfg, changed)
         }
     };
     aux_changed |= post_copy_changed;
-    if !func.cells.is_empty() && func.cells.iter().any(|c| c.boxed) {
-        aux_changed |= unbox_cells_tracked(func, table);
-    }
+    let unboxed_post = if !func.cells.is_empty() && func.cells.iter().any(|c| c.boxed) {
+        let unboxed = unbox_cells_tracked(func, table);
+        if unboxed {
+            du_cache.invalidate();
+        }
+        unboxed
+    } else {
+        false
+    };
+    aux_changed |= unboxed_post;
     let forwarded_cells = if !func.cells.is_empty() {
         forward_unboxed_cell_loads(func, table, final_cfg)
     } else {
         false
     };
+    if forwarded_cells {
+        du_cache.invalidate();
+    }
     aux_changed |= forwarded_cells;
     let pre_slice_clean = rebuilt_cfg.is_none()
         && !pre_slice_changed
         && !pre_copy_changed
         && !promoted_agg_cells
         && !post_copy_changed
+        && !unboxed_post
         && !forwarded_cells;
     // Skip the second `forward_slice_views` pass when nothing changed since the first call
     // returned false and `fold_immutable_aggregate_fields` cannot match (missing `Field` or
@@ -1199,7 +1253,7 @@ pub(crate) fn run_with_options_tracked(
             presence
         };
         if post_presence.needs_post_slice_views() {
-            aux_changed |= slice_sink::forward_slice_views_with_presence(
+            let post_slice_changed = slice_sink::forward_slice_views_with_presence(
                 func,
                 table,
                 interns,
@@ -1207,7 +1261,12 @@ pub(crate) fn run_with_options_tracked(
                 slice_sink::SliceForwardPhase::PostPea,
                 post_presence,
                 pre_slice_clean,
+                &mut du_cache,
             );
+            if post_slice_changed {
+                du_cache.invalidate();
+            }
+            aux_changed |= post_slice_changed;
         }
     }
     let array_sroa_changed = array_sroa::run(func, table, interns);

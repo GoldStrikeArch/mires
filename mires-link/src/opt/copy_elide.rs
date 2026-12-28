@@ -7,7 +7,8 @@ use mires_jir_ssa::bitset::BitSet;
 use mires_object::jir::interns::Interns;
 
 use crate::jir::repr::{
-    BlockTarget, Carrier, CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+    BlockTarget, Carrier, CellId, Func, FuncMut, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root,
+    ValueId,
 };
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, StandardOperation, TypeId, UnaryOp,
@@ -1342,7 +1343,7 @@ fn same_ptr_in_func(
     reason = "audits same-block slot, field, and cell take-and-replace patterns with fail-closed aliasing checks"
 )]
 fn elide_same_block_slot_take_copies(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     cfg: &Cfg,
     real_uses: &[usize],
@@ -1444,7 +1445,7 @@ fn elide_same_block_slot_take_copies(
                     if table.pointer_form(ptr_ty) != Some(PointerForm::Slot) {
                         continue;
                     }
-                    let peeled_root = peel_ptr_in_func(func, table, &def_site, *ptr);
+                    let peeled_root = peel_ptr_in_func(func.as_func(), table, &def_site, *ptr);
                     let root_is_mut_ref = matches!(
                         table.get(table.peeled(func.values[peeled_root].ty)).map(|d| &d.kind),
                         Some(TypeKind::Reference {
@@ -1581,7 +1582,7 @@ fn elide_same_block_slot_take_copies(
                         if *repl != old
                             && *repl != cp
                             && ptr2_is_mut_slot
-                            && same_ptr_in_func(func, table, &def_site, *ptr, *ptr2)
+                            && same_ptr_in_func(func.as_func(), table, &def_site, *ptr, *ptr2)
                         {
                             matched = true;
                         }
@@ -1634,17 +1635,18 @@ fn elide_same_block_slot_take_copies(
         return false;
     }
     for (bb, copy_idx, old) in rewrites {
-        func.blocks[bb].plain_ops[copy_idx].kind = OpKind::Move(old);
+        func.plain_ops_mut(bb)[copy_idx].kind = OpKind::Move(old);
         moved_srcs.insert(old);
     }
     true
 }
 
 /// Variant of [`elide_same_block_fresh_and_readonly_copies`] reusing a caller-supplied
-/// [`FreshOwnedTypeCache`] across optimizer rounds.
+/// [`FreshOwnedTypeCache`] across optimizer rounds, tracking mutations through [`FuncMut`] so
+/// read-only no-op runs never mark the function dirty.
 #[cfg(test)]
 pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     cfg: &mut CfgCache,
     fresh_types: &mut FreshOwnedTypeCache,
@@ -1665,17 +1667,17 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache(
     reason = "same-block fresh-owned propagation plus deferred path-sensitive dead-source move pass"
 )]
 pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache_and_interns(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     interns: Option<&Interns>,
     cfg: &mut CfgCache,
     fresh_types: &mut FreshOwnedTypeCache,
 ) -> bool {
-    if !has_any_clone_copy(func, table) {
+    if !has_any_clone_copy(func.as_func(), table) {
         return false;
     }
 
-    let cfg_ref = cfg.get(func);
+    let cfg_ref = cfg.get(func.as_func());
     let n_values = func.values.len();
     let n_blocks = func.blocks.len();
     let mut total_uses = vec![0usize; n_values];
@@ -1729,7 +1731,7 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache_and_interns(
         }
     }
 
-    let disjoint_field_ok = compute_disjoint_field_ok(func, table, &total_uses);
+    let disjoint_field_ok = compute_disjoint_field_ok(func.as_func(), table, &total_uses);
 
     let mut fresh_owned = vec![false; n_values];
     // Immutable primitive/niche-`None` constants (`null`/`$sn`/`0` or `!needs_clone`), safe to
@@ -1866,16 +1868,16 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache_and_interns(
                 }
             }
         }
-        let block = &mut func.blocks[bb];
-        for (op_idx, op) in block.plain_ops.iter_mut().enumerate() {
-            let Some(res) = op.result else {
+        let n_ops = func.blocks[bb].plain_ops.len();
+        for op_idx in 0..n_ops {
+            let Some(res) = func.blocks[bb].plain_ops[op_idx].result else {
                 continue;
             };
             let res_def = func.values[res];
             if res_def.carrier != Carrier::Baseline {
                 continue;
             }
-            match &op.kind {
+            match &func.blocks[bb].plain_ops[op_idx].kind {
                 OpKind::Const(tree) => {
                     if !table.needs_clone(res_def.ty)
                         || is_primitive_none_variant_const(table, res_def.ty, tree)
@@ -1891,7 +1893,7 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache_and_interns(
                         && v1_def.carrier == Carrier::Baseline
                         && is_unique_fresh_at(v1_val, bb, &real_uses, &fresh_owned, &origin_block);
                     if can_elide {
-                        op.kind = OpKind::Move(v1_val);
+                        func.plain_ops_mut(bb)[op_idx].kind = OpKind::Move(v1_val);
                         moved_srcs.insert(v1_val);
                         changed = true;
                         fresh_owned[res.0 as usize] = true;
@@ -2016,9 +2018,9 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache_and_interns(
                         }
                     }
                 }
-                OpKind::Call { .. }
+                kind @ OpKind::Call { .. }
                     if fresh_types
-                        .is_fresh_owned_call_kind_with_containers(&op.kind, res_def.ty, table) =>
+                        .is_fresh_owned_call_kind_with_containers(kind, res_def.ty, table) =>
                 {
                     owned_origin[res.0 as usize] = Some(bb);
                     if real_uses.get(res.0 as usize).copied() == Some(1)
@@ -2042,7 +2044,7 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache_and_interns(
     // only pure non-aliasing scalar/tag observations (recursively up to depth 4) or non-escaping
     // in-place field mutations before `(copy_bb, copy_idx)`.
     if !path_sensitive_candidates.is_empty() {
-        let use_idx = PathSensitiveUseIndex::build(func, &incoming_edges);
+        let use_idx = PathSensitiveUseIndex::build(func.as_func(), &incoming_edges);
         let mut ref_cache = RefTypeCache::default();
         let cell_ctx = CellOwnershipContext {
             fresh_owned: &fresh_owned,
@@ -2054,7 +2056,7 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache_and_interns(
                 continue;
             };
             if can_elide_path_sensitive_dead_source_move(
-                func,
+                func.as_func(),
                 table,
                 interns,
                 cfg_ref,
@@ -2068,7 +2070,7 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache_and_interns(
             )
             .is_some()
             {
-                func.blocks[copy_bb].plain_ops[copy_idx].kind = OpKind::Move(src);
+                func.plain_ops_mut(copy_bb)[copy_idx].kind = OpKind::Move(src);
                 moved_srcs.insert(src);
                 changed = true;
             }
@@ -2078,8 +2080,28 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache_and_interns(
     // Strip any empty-path no-op `DropGlue::None` on values we converted from `Copy` to `Move` so
     // the JIR move verifier never sees a dead `DropGlue::None` use after `OpKind::Move`.
     if !moved_srcs.is_empty() {
-        for block in &mut func.blocks {
-            block.plain_ops.retain(|op| {
+        let blocks_to_strip: Vec<RBlockId> = func
+            .blocks
+            .iter_enumerated()
+            .filter_map(|(bb, block)| {
+                block
+                    .plain_ops
+                    .iter()
+                    .any(|op| {
+                        matches!(
+                            &op.kind,
+                            OpKind::Drop {
+                                root: Root::Value(r),
+                                path,
+                                glue: DropGlue::None,
+                            } if path.is_empty() && moved_srcs.contains(r)
+                        )
+                    })
+                    .then_some(bb)
+            })
+            .collect();
+        for bb in blocks_to_strip {
+            func.plain_ops_mut(bb).retain(|op| {
                 !matches!(
                     &op.kind,
                     OpKind::Drop {
@@ -4061,7 +4083,7 @@ fn rewrite_branch_edge_arg(
 /// non-mutated `Copy(src)` forwarding across basic blocks, `Goto`/`Switch` CFG merges, and
 /// read-only `BorrowView -> Deref` / `PtrMetadata` / `SliceView` chains.
 fn forward_readonly_copies(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     cfg: &Cfg,
     total_uses: &mut [usize],
@@ -4155,7 +4177,7 @@ fn forward_readonly_copies(
             }
 
             let Some(plan) = analyze_copy_forward(
-                func,
+                func.as_func(),
                 table,
                 cfg,
                 CopyForwardSite {
@@ -4173,7 +4195,26 @@ fn forward_readonly_copies(
 
             let direct_plain = plain_uses[res.0 as usize].clone();
             for &(ub, ui) in &direct_plain {
-                let op = &mut func.blocks[ub].plain_ops[ui];
+                let will_rewrite = match &func.blocks[ub].plain_ops[ui].kind {
+                    OpKind::Discriminant(v) | OpKind::Copy(v) => *v == res,
+                    OpKind::Field { base, .. } => *base == res,
+                    OpKind::BorrowView {
+                        root: Root::Value(v),
+                        mutable: false,
+                        ..
+                    }
+                    | OpKind::Drop {
+                        root: Root::Value(v),
+                        glue: DropGlue::None,
+                        ..
+                    } => *v == res,
+                    OpKind::Move(v) => *v == res && plan.rewrite_move,
+                    _ => false,
+                };
+                if !will_rewrite {
+                    continue;
+                }
+                let op = &mut func.plain_ops_mut(ub)[ui];
                 match &mut op.kind {
                     OpKind::Discriminant(v) if *v == res => *v = src,
                     OpKind::Field { base, .. } if *base == res => *base = src,
@@ -4196,13 +4237,29 @@ fn forward_readonly_copies(
             }
             let direct_edges = edge_uses[res.0 as usize].clone();
             for &edge in &direct_edges {
-                rewrite_branch_edge_arg(
-                    &mut func.blocks[edge.edge_bb].term,
-                    edge.edge_idx,
-                    edge.arg_idx,
-                    res,
-                    src,
-                );
+                let will_rewrite = match &func.blocks[edge.edge_bb].term {
+                    RTerm::Goto(t) if edge.edge_idx == 0 => t.args.get(edge.arg_idx) == Some(&res),
+                    RTerm::Switch { cases, default, .. } => {
+                        let target = if edge.edge_idx < cases.len() {
+                            Some(&cases[edge.edge_idx].target)
+                        } else if edge.edge_idx == cases.len() {
+                            Some(default)
+                        } else {
+                            None
+                        };
+                        target.is_some_and(|t| t.args.get(edge.arg_idx) == Some(&res))
+                    }
+                    _ => false,
+                };
+                if will_rewrite {
+                    rewrite_branch_edge_arg(
+                        func.term_mut(edge.edge_bb),
+                        edge.edge_idx,
+                        edge.arg_idx,
+                        res,
+                        src,
+                    );
+                }
             }
             plain_uses[res.0 as usize].clear();
             plain_uses[src.0 as usize].extend(direct_plain);
@@ -4476,6 +4533,41 @@ mod tests {
         EnumMeta, EnumTagLayout, FieldDescriptor, FieldIdx, FieldKey, IntWidth, JsFacts, JsShape,
         LayoutFacts, NominalAbi, StructMeta, TransparentField, TypeDescriptor, VariantDescriptor,
     };
+
+    fn run_elide_same_block(
+        func: &mut Func,
+        table: &TypeTable,
+        cfg: &mut CfgCache,
+        cache: &mut FreshOwnedTypeCache,
+    ) -> bool {
+        let (changed, dirty) = FuncMut::track(func, |fm| {
+            elide_same_block_fresh_and_readonly_copies_with_cache(fm, table, cfg, cache)
+        });
+        assert_eq!(
+            dirty, changed,
+            "FuncMut dirty flag must match changed (no spurious dirty marks on no-op)"
+        );
+        changed
+    }
+
+    fn run_elide_same_block_with_interns(
+        func: &mut Func,
+        table: &TypeTable,
+        interns: Option<&Interns>,
+        cfg: &mut CfgCache,
+        cache: &mut FreshOwnedTypeCache,
+    ) -> bool {
+        let (changed, dirty) = FuncMut::track(func, |fm| {
+            elide_same_block_fresh_and_readonly_copies_with_cache_and_interns(
+                fm, table, interns, cfg, cache,
+            )
+        });
+        assert_eq!(
+            dirty, changed,
+            "FuncMut dirty flag must match changed (no spurious dirty marks on no-op)"
+        );
+        changed
+    }
 
     fn ref_unmemoized_dfs(
         table: &TypeTable,
@@ -4978,9 +5070,7 @@ mod tests {
             let mut cfg = CfgCache::new();
             let mut cache = FreshOwnedTypeCache::default();
             assert!(
-                elide_same_block_fresh_and_readonly_copies_with_cache(
-                    &mut func, &table, &mut cfg, &mut cache
-                ),
+                run_elide_same_block(&mut func, &table, &mut cfg, &mut cache),
                 "readonly Copy with scalar Field(copy, 0) returned must forward to src"
             );
             assert!(
@@ -5039,9 +5129,7 @@ mod tests {
             let mut cfg = CfgCache::new();
             let mut cache = FreshOwnedTypeCache::default();
             assert!(
-                elide_same_block_fresh_and_readonly_copies_with_cache(
-                    &mut func, &table, &mut cfg, &mut cache
-                ),
+                run_elide_same_block(&mut func, &table, &mut cfg, &mut cache),
                 "readonly Copy with nested cloning Field -> scalar Field returned must forward"
             );
             assert!(
@@ -5176,7 +5264,7 @@ mod tests {
             func.verify(&table).expect("pre verify");
             let mut cfg = CfgCache::new();
             let mut cache = FreshOwnedTypeCache::default();
-            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             func.verify(&table).expect("post verify");
@@ -5231,7 +5319,7 @@ mod tests {
             func.verify(&table).expect("pre verify");
             let mut cfg = CfgCache::new();
             let mut cache = FreshOwnedTypeCache::default();
-            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(!run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             assert!(matches!(func.blocks[lp].plain_ops[0].kind, OpKind::Copy(v) if v == agg));
@@ -5305,7 +5393,7 @@ mod tests {
             func.verify(&table).expect("pre verify");
             let mut cfg = CfgCache::new();
             let mut cache = FreshOwnedTypeCache::default();
-            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             func.verify(&table).expect("post verify");
@@ -5368,7 +5456,7 @@ mod tests {
             func.verify(&table).expect("pre verify");
             let mut cfg = CfgCache::new();
             let mut cache = FreshOwnedTypeCache::default();
-            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(!run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             assert_eq!(func.blocks[left].term.edges()[0].1, &[c1]);
@@ -5429,7 +5517,7 @@ mod tests {
             func.verify(&table).expect("pre verify");
             let mut cfg = CfgCache::new();
             let mut cache = FreshOwnedTypeCache::default();
-            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(!run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             assert_eq!(func.blocks[entry].term.edges()[0].1, &[c1]);
@@ -5475,7 +5563,7 @@ mod tests {
             func.verify(&table).expect("pre verify");
             let mut cfg = CfgCache::new();
             let mut cache = FreshOwnedTypeCache::default();
-            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             func.verify(&table).expect("post verify");
@@ -5613,7 +5701,7 @@ mod tests {
             func.verify(&table).expect("pre verify");
             let mut cfg = CfgCache::new();
             let mut cache = FreshOwnedTypeCache::default();
-            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             func.verify(&table).expect("post verify");
@@ -5657,7 +5745,7 @@ mod tests {
             func.verify(&table).expect("pre verify");
             let mut cfg = CfgCache::new();
             let mut cache = FreshOwnedTypeCache::default();
-            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             func.verify(&table).expect("post verify");
@@ -5688,7 +5776,7 @@ mod tests {
             let mut func = b.finish();
             let mut cfg = CfgCache::new();
             let mut cache = FreshOwnedTypeCache::default();
-            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(!run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             assert!(matches!(func.blocks[e].plain_ops[0].kind, OpKind::Copy(v) if v == p));
@@ -5940,7 +6028,7 @@ mod tests {
             let mut func = b.finish();
             func.verify(&table).expect("pre verify");
             let mut cfg = CfgCache::new();
-            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             func.verify(&table).expect("post verify");
@@ -5990,7 +6078,7 @@ mod tests {
             b.terminate(arm1, RTerm::Return(Some(c1)));
             let mut func = b.finish();
             let mut cfg = CfgCache::new();
-            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(!run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             assert!(matches!(func.blocks[arm0].plain_ops[0].kind, OpKind::Copy(v) if v == p));
@@ -6030,7 +6118,7 @@ mod tests {
             b.terminate(after, RTerm::Return(Some(c)));
             let mut func = b.finish();
             let mut cfg = CfgCache::new();
-            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(!run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             assert!(matches!(func.blocks[e].plain_ops[0].kind, OpKind::Copy(v) if v == p));
@@ -6165,9 +6253,7 @@ mod tests {
             func.verify(&table).expect("pre verify");
             let mut cfg = CfgCache::new();
             assert!(
-                elide_same_block_fresh_and_readonly_copies_with_cache(
-                    &mut func, &table, &mut cfg, &mut cache
-                ),
+                run_elide_same_block(&mut func, &table, &mut cfg, &mut cache),
                 "recursive pure scalar obs on needs_clone field must elide dead-source Copy(k)"
             );
             func.verify(&table).expect("post verify");
@@ -6236,7 +6322,7 @@ mod tests {
 
             let mut func = b.finish();
             let mut cfg = CfgCache::new();
-            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(!run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             assert!(matches!(
@@ -6291,7 +6377,7 @@ mod tests {
 
             let mut func = b.finish();
             let mut cfg = CfgCache::new();
-            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(!run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             assert!(matches!(
@@ -6483,9 +6569,7 @@ mod tests {
             func.verify(&table).expect("pre verify post-mut");
             let mut cfg = CfgCache::new();
             assert!(
-                elide_same_block_fresh_and_readonly_copies_with_cache(
-                    &mut func, &table, &mut cfg, &mut cache
-                ),
+                run_elide_same_block(&mut func, &table, &mut cfg, &mut cache),
                 "post-field-mutation dead-source Copy(g) must elide to Move(g)"
             );
             func.verify(&table).expect("post verify post-mut");
@@ -6550,7 +6634,7 @@ mod tests {
 
             let mut func = b.finish();
             let mut cfg = CfgCache::new();
-            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(!run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             assert!(matches!(
@@ -6594,7 +6678,7 @@ mod tests {
 
             let mut func = b.finish();
             let mut cfg = CfgCache::new();
-            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(!run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             assert!(matches!(
@@ -6831,7 +6915,7 @@ mod tests {
             let mut func = b.finish();
             func.verify(&table).expect("pre verify cell whole");
             let mut cfg = CfgCache::new();
-            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             func.verify(&table).expect("post verify cell whole");
@@ -6917,7 +7001,7 @@ mod tests {
             let mut func = b.finish();
             func.verify(&table).expect("pre verify cell field");
             let mut cfg = CfgCache::new();
-            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             func.verify(&table).expect("post verify cell field");
@@ -7013,7 +7097,7 @@ mod tests {
             let mut func = b.finish();
             func.verify(&table).expect("pre verify loop cell");
             let mut cfg = CfgCache::new();
-            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             func.verify(&table).expect("post verify loop cell");
@@ -7067,7 +7151,7 @@ mod tests {
             b.terminate(e, RTerm::Return(Some(copied)));
             let mut func = b.finish();
             let mut cfg = CfgCache::new();
-            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(!run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
         }
@@ -7109,7 +7193,7 @@ mod tests {
             b.terminate(e, RTerm::Return(Some(copied)));
             let mut func = b.finish();
             let mut cfg = CfgCache::new();
-            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(!run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
         }
@@ -7150,7 +7234,7 @@ mod tests {
             b.terminate(e, RTerm::Return(Some(copied)));
             let mut func = b.finish();
             let mut cfg = CfgCache::new();
-            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(!run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
         }
@@ -7196,7 +7280,7 @@ mod tests {
             b.terminate(e, RTerm::Return(Some(copied)));
             let mut func = b.finish();
             let mut cfg = CfgCache::new();
-            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(!run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
         }
@@ -7265,7 +7349,7 @@ mod tests {
             b.terminate(e, RTerm::Return(Some(copied)));
             let mut func = b.finish();
             let mut cfg = CfgCache::new();
-            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(!run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
         }
@@ -7331,7 +7415,7 @@ mod tests {
             b.terminate(exit, RTerm::Return(Some(u)));
             let mut func = b.finish();
             let mut cfg = CfgCache::new();
-            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(!run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
         }
@@ -7452,9 +7536,7 @@ mod tests {
                 .expect("pre verify unboxed bare-borrowed loop cell");
             let mut cfg = CfgCache::new();
             assert!(
-                !elide_same_block_fresh_and_readonly_copies_with_cache(
-                    &mut func, &table, &mut cfg, &mut cache
-                ),
+                !run_elide_same_block(&mut func, &table, &mut cfg, &mut cache),
                 "unboxed bare-borrowed cell overwritten in loop must keep Copy"
             );
             assert!(func.blocks[hdr]
@@ -7515,9 +7597,7 @@ mod tests {
             func.verify(&table).expect("pre verify indirect const cell");
             let mut cfg = CfgCache::new();
             assert!(
-                !elide_same_block_fresh_and_readonly_copies_with_cache(
-                    &mut func, &table, &mut cfg, &mut cache
-                ),
+                !run_elide_same_block(&mut func, &table, &mut cfg, &mut cache),
                 "indirect OpKind::Const stored into a cell must not be treated as uniquely owned"
             );
             assert!(func.blocks[e]
@@ -7788,7 +7868,7 @@ mod tests {
             let mut func = b.finish();
             func.verify(&table).expect("pre verify A1");
             let mut cfg = CfgCache::new();
-            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             func.verify(&table).expect("post verify A1");
@@ -7824,7 +7904,7 @@ mod tests {
             let mut func = b.finish();
             func.verify(&table).expect("pre verify A2");
             let mut cfg = CfgCache::new();
-            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(!run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
         }
@@ -7879,7 +7959,7 @@ mod tests {
             let mut func = b.finish();
             func.verify(&table).expect("pre verify A3");
             let mut cfg = CfgCache::new();
-            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(!run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
         }
@@ -7938,7 +8018,7 @@ mod tests {
             let mut func = b.finish();
             func.verify(&table).expect("pre verify B1");
             let mut cfg = CfgCache::new();
-            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             func.verify(&table).expect("post verify B1");
@@ -8002,7 +8082,7 @@ mod tests {
             let mut func = b.finish();
             func.verify(&table).expect("pre verify B2");
             let mut cfg = CfgCache::new();
-            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(!run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
         }
@@ -8042,7 +8122,7 @@ mod tests {
             let mut func = b.finish();
             func.verify(&table).expect("pre verify C1");
             let mut cfg = CfgCache::new();
-            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             func.verify(&table).expect("post verify C1");
@@ -8086,7 +8166,7 @@ mod tests {
             let mut func = b.finish();
             func.verify(&table).expect("pre verify C2");
             let mut cfg = CfgCache::new();
-            assert!(!elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(!run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
         }
@@ -8406,15 +8486,13 @@ mod tests {
             let mut func = b.finish();
             func.verify(&table).expect("pre verify D1");
             let mut cfg = CfgCache::new();
-            assert!(
-                elide_same_block_fresh_and_readonly_copies_with_cache_and_interns(
-                    &mut func,
-                    &table,
-                    Some(&interns),
-                    &mut cfg,
-                    &mut cache,
-                )
-            );
+            assert!(run_elide_same_block_with_interns(
+                &mut func,
+                &table,
+                Some(&interns),
+                &mut cfg,
+                &mut cache,
+            ));
             func.verify(&table).expect("post verify D1");
             assert!(func.blocks[e].plain_ops.iter().any(
                 |op| op.result == Some(out) && matches!(op.kind, OpKind::Move(v) if v == issue)
@@ -8496,15 +8574,13 @@ mod tests {
             let mut func = b.finish();
             func.verify(&table).expect("pre verify D2");
             let mut cfg = CfgCache::new();
-            assert!(
-                !elide_same_block_fresh_and_readonly_copies_with_cache_and_interns(
-                    &mut func,
-                    &table,
-                    Some(&interns),
-                    &mut cfg,
-                    &mut cache,
-                )
-            );
+            assert!(!run_elide_same_block_with_interns(
+                &mut func,
+                &table,
+                Some(&interns),
+                &mut cfg,
+                &mut cache,
+            ));
         }
 
         // E1. Positive: non-loop merge param combining `NullNiche` `Const(None)` and fresh
@@ -8576,7 +8652,7 @@ mod tests {
             let mut func = b.finish();
             func.verify(&table).expect("pre verify E1");
             let mut cfg = CfgCache::new();
-            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             func.verify(&table).expect("post verify E1");
@@ -8633,7 +8709,7 @@ mod tests {
             let mut func = b.finish();
             func.verify(&table).expect("pre verify E2");
             let mut cfg = CfgCache::new();
-            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             func.verify(&table).expect("post verify E2");
@@ -8933,7 +9009,7 @@ mod tests {
             let mut func = b.finish();
             func.verify(&table).expect("pre verify option take");
             let mut cfg = CfgCache::new();
-            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             func.verify(&table).expect("post verify option take");
@@ -8982,7 +9058,7 @@ mod tests {
             let mut func = b.finish();
             func.verify(&table).expect("pre verify cell replace");
             let mut cfg = CfgCache::new();
-            assert!(elide_same_block_fresh_and_readonly_copies_with_cache(
+            assert!(run_elide_same_block(
                 &mut func, &table, &mut cfg, &mut cache
             ));
             func.verify(&table).expect("post verify cell replace");
@@ -9040,9 +9116,7 @@ mod tests {
             func.verify(&table)
                 .expect("pre verify indirect fail closed");
             let mut cfg = CfgCache::new();
-            let _ = elide_same_block_fresh_and_readonly_copies_with_cache(
-                &mut func, &table, &mut cfg, &mut cache,
-            );
+            let _ = run_elide_same_block(&mut func, &table, &mut cfg, &mut cache);
             assert!(
                 func.blocks[e]
                     .plain_ops
@@ -9113,9 +9187,7 @@ mod tests {
             let mut func = b.finish();
             func.verify(&table).expect("pre verify borrowed cell neg");
             let mut cfg = CfgCache::new();
-            let _ = elide_same_block_fresh_and_readonly_copies_with_cache(
-                &mut func, &table, &mut cfg, &mut cache,
-            );
+            let _ = run_elide_same_block(&mut func, &table, &mut cfg, &mut cache);
             assert!(
                 func.blocks[e]
                     .plain_ops
@@ -9192,9 +9264,7 @@ mod tests {
             func.verify(&table)
                 .expect("pre verify intervening call neg");
             let mut cfg = CfgCache::new();
-            let _ = elide_same_block_fresh_and_readonly_copies_with_cache(
-                &mut func, &table, &mut cfg, &mut cache,
-            );
+            let _ = run_elide_same_block(&mut func, &table, &mut cfg, &mut cache);
             assert!(
                 func.blocks[e]
                     .plain_ops

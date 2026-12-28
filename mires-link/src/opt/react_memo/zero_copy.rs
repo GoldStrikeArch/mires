@@ -3081,6 +3081,10 @@ impl<'a> ElisionProgramFacts<'a> {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "zero-copy pass context builder threads tables, callgraph, heap/rcfree plans, and optional daemon cache"
+    )]
     fn build(
         table: &'a BTreeMap<JsName, LinkItem>,
         funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
@@ -3088,14 +3092,24 @@ impl<'a> ElisionProgramFacts<'a> {
         items: &'a ItemIndex,
         heap: &'a HeapPlan,
         committed_rcfree: &'a BTreeSet<TypeId>,
+        shared_graph: Option<&callgraph::Callgraph>,
+        ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+        digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
     ) -> Self {
         let interns_map: BTreeMap<JsName, &Interns> = live
             .iter()
             .filter_map(|name| Some((name.clone(), table.get(name)?.jir.interns()?)))
             .collect();
-        let graph = callgraph::build(funcs, &interns_map);
+        let owned_graph;
+        let graph = match shared_graph {
+            Some(g) => g,
+            None => {
+                owned_graph = callgraph::build(funcs, &interns_map);
+                &owned_graph
+            }
+        };
         let (render_pure, identity_clone_fns) =
-            compute_purity_sets(table, funcs, live, items, heap, &graph);
+            compute_purity_sets_cached(table, funcs, live, items, heap, graph, ram_cache, digests);
 
         // Compute exact post-inlining reachability from roots/exports/vtables/statics/opaque items
         // so dead uncalled `Linkage::Internal` wrappers (e.g. already-inlined `FnOnce::call_once`)
@@ -5123,6 +5137,15 @@ pub(super) fn plan_inlined_slot_candidates(
         ) else {
             continue;
         };
+        let has_slot_set = func.blocks.iter().any(|blk| {
+            blk.all_ops().any(|op| {
+                matches!(&op.kind, OpKind::Call { args, .. } if args.len() == 3)
+                    && call_host_intrinsic(op, interns) == Some(HostIntrinsic::SlotSet)
+            })
+        });
+        if !has_slot_set {
+            continue;
+        }
         let Some(du) = facts.du(&fname).cloned() else {
             continue;
         };
@@ -5706,10 +5729,67 @@ pub(super) fn elide_memo_host_box_clones_with_count_and_rcfree(
     heap: &HeapPlan,
     committed_rcfree: &BTreeSet<TypeId>,
 ) -> (BTreeSet<JsName>, u32) {
+    elide_memo_host_box_clones_with_count_and_rcfree_and_graph(
+        table,
+        funcs,
+        live,
+        items,
+        heap,
+        committed_rcfree,
+        None,
+    )
+}
+
+pub(super) fn elide_memo_host_box_clones_with_count_and_rcfree_and_graph(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+    heap: &HeapPlan,
+    committed_rcfree: &BTreeSet<TypeId>,
+    shared_graph: Option<&callgraph::Callgraph>,
+) -> (BTreeSet<JsName>, u32) {
+    elide_memo_host_box_clones_with_count_rcfree_graph_and_cache(
+        table,
+        funcs,
+        live,
+        items,
+        heap,
+        committed_rcfree,
+        shared_graph,
+        None,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "zero-copy memo clone elision threads tables, rcfree set, callgraph, and optional daemon cache"
+)]
+pub(super) fn elide_memo_host_box_clones_with_count_rcfree_graph_and_cache(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+    heap: &HeapPlan,
+    committed_rcfree: &BTreeSet<TypeId>,
+    shared_graph: Option<&callgraph::Callgraph>,
+    ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
+) -> (BTreeSet<JsName>, u32) {
     let mut planned: BTreeMap<JsName, ZeroCopyFnEdits> = BTreeMap::new();
     {
-        let mut facts =
-            ElisionProgramFacts::build(table, funcs, live, items, heap, committed_rcfree);
+        let mut facts = ElisionProgramFacts::build(
+            table,
+            funcs,
+            live,
+            items,
+            heap,
+            committed_rcfree,
+            shared_graph,
+            ram_cache,
+            digests,
+        );
         plan_standalone_helper_candidates(&mut facts, &mut planned);
         plan_inlined_slot_candidates(&mut facts, &mut planned);
     }

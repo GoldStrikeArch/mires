@@ -624,7 +624,11 @@ pub fn extract_single_item_ptr_world<F: Borrow<Func>>(
     skip: &PtrSkipContext<'_>,
 ) -> PtrWorldPartitionSummary {
     let mut summary = PtrWorldPartitionSummary::default();
-    extract_one_item_into(name, items, funcs, roots, skip, &mut summary);
+    let func_opt = funcs
+        .get(name)
+        .and_then(|r| r.as_ref().ok())
+        .map(Borrow::borrow);
+    extract_one_item_resolved_into(name, items, func_opt, roots, skip, &mut summary);
     summary
 }
 
@@ -638,17 +642,61 @@ pub fn extract_partition_ptr_world<F: Borrow<Func>>(
     roots: &BTreeSet<JsName>,
     skip: &PtrSkipContext<'_>,
 ) -> PtrWorldPartitionSummary {
+    let workers = crate::par::num_threads();
+    if workers <= 1 || reachable.len() <= 1 {
+        let mut summary = PtrWorldPartitionSummary::default();
+        for name in reachable {
+            let func_opt = funcs
+                .get(name)
+                .and_then(|r| r.as_ref().ok())
+                .map(Borrow::borrow);
+            extract_one_item_resolved_into(name, items, func_opt, roots, skip, &mut summary);
+        }
+        return summary;
+    }
+
+    let mut work: Vec<(&JsName, Option<&Func>)> = reachable
+        .iter()
+        .map(|name| {
+            let func_opt = funcs
+                .get(name)
+                .and_then(|r| r.as_ref().ok())
+                .map(Borrow::borrow);
+            (name, func_opt)
+        })
+        .collect();
+    work.sort_by(|a, b| {
+        let weight = |f: Option<&Func>| -> usize {
+            f.map_or(0, |func| {
+                func.blocks.iter().map(|blk| blk.plain_ops.len() + 2).sum()
+            })
+        };
+        weight(b.1).cmp(&weight(a.1)).then_with(|| a.0.cmp(b.0))
+    });
+    let n_chunks = (workers * 4).clamp(1, work.len());
+    let mut chunks: Vec<Vec<(&JsName, Option<&Func>)>> =
+        (0..n_chunks).map(|_| Vec::new()).collect();
+    for (i, entry) in work.into_iter().enumerate() {
+        chunks[i % n_chunks].push(entry);
+    }
+    let partials = crate::par::map(&chunks, |chunk| {
+        let mut local = PtrWorldPartitionSummary::default();
+        for &(name, func_opt) in chunk {
+            extract_one_item_resolved_into(name, items, func_opt, roots, skip, &mut local);
+        }
+        local
+    });
     let mut summary = PtrWorldPartitionSummary::default();
-    for name in reachable {
-        extract_one_item_into(name, items, funcs, roots, skip, &mut summary);
+    for partial in &partials {
+        summary.merge(partial);
     }
     summary
 }
 
-fn extract_one_item_into<F: Borrow<Func>>(
+fn extract_one_item_resolved_into(
     name: &JsName,
     items: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    func_opt: Option<&Func>,
     roots: &BTreeSet<JsName>,
     skip: &PtrSkipContext<'_>,
     summary: &mut PtrWorldPartitionSummary,
@@ -664,7 +712,7 @@ fn extract_one_item_into<F: Borrow<Func>>(
     match item.kind {
         ItemKind::Vtable => extract_vtable_into(item, summary),
         ItemKind::Static => extract_static_into(name, item, summary),
-        ItemKind::Fn => extract_fn_into(name, item, items, funcs, roots, skip, summary),
+        ItemKind::Fn => extract_fn_into(name, item, items, func_opt, roots, skip, summary),
         ItemKind::Alloc | ItemKind::Const | ItemKind::Import => {}
     }
 }
@@ -744,19 +792,15 @@ fn extract_static_into(name: &JsName, item: &LinkItem, summary: &mut PtrWorldPar
     });
 }
 
-fn extract_fn_into<F: Borrow<Func>>(
+fn extract_fn_into(
     name: &JsName,
     item: &LinkItem,
     items: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    func_opt: Option<&Func>,
     roots: &BTreeSet<JsName>,
     skip: &PtrSkipContext<'_>,
     summary: &mut PtrWorldPartitionSummary,
 ) {
-    let func_opt = funcs
-        .get(name)
-        .and_then(|r| r.as_ref().ok())
-        .map(Borrow::borrow);
     let (Some(func), Some(interns)) = (func_opt, item.jir.interns()) else {
         // Non-JIR JS fallback body or declined function: mark opaque fallback if live.
         if !item.js.is_empty() || item.synthesized.is_some() {

@@ -3,7 +3,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Instant;
 
 use mires_config::{BuildJsonOutput, JsonChunkInfo, ReactArtifactReport, IPC_JSON_SCHEMA};
@@ -17,10 +17,11 @@ use crate::metadata::{
     self, BuildMode, CheckContext, ChunkPlan, PackageContext, ResolvedBuildConfig, SelectedTarget,
 };
 use crate::sysroot::{self, SysrootRequest, ToolchainInfo};
-use crate::util::{print_artifact_summary, target_rustflags_env_name, TempFileGuard};
+use crate::toolchain;
+use crate::util::{print_artifact_summary, target_rustflags_env_name};
 use crate::wrapper::{self, WrapperConfig, WrapperMode};
 
-use super::compile::{append_common_cargo_flags, run_cargo_rustc, temp_record_path};
+use super::compile::{append_common_cargo_flags, run_cargo_rustc};
 use super::fingerprint::{build_target_rustflags, effective_cfgs};
 use super::manifest::merge_dep_files;
 use super::publish::{same_existing_file, ArtifactPublisher, EmittedFile, PublishedArtifacts};
@@ -58,12 +59,83 @@ pub(crate) struct BuildPlan {
     pub(super) ctx: PackageContext,
 }
 
+const PUBLISH_LOCK_FILE_NAME: &str = ".mires-publish-lock";
+
+/// RAII exclusive advisory lock on `<target_dir>/<target_name>/<profile_dir>/.mires-publish-lock`
+/// held across `cargo rustc` through [`ArtifactPublisher::publish`].
+///
+/// Cargo releases its own `.cargo-lock` when `cargo rustc` exits, leaving a race window where a
+/// concurrent `cargo-mires` build with different `--features` sharing the same `target_dir` can
+/// uplift its artifact over the shared top-level `target/<triple>/<profile>/<crate>.wasm` path
+/// before the first build reads it during publish. Locking this sibling file (never `.cargo-lock`
+/// itself) serializes `compile + publish` without conflicting with child `cargo rustc`.
+pub(super) struct BuildPublishLock {
+    file: fs::File,
+}
+
+impl BuildPublishLock {
+    pub(super) fn acquire_for_build(
+        target_dir: &Path,
+        target_name: &str,
+        cargo_release: bool,
+    ) -> Result<Option<Self>> {
+        let mut comps = Path::new(target_name).components();
+        if target_name.is_empty()
+            || !matches!(comps.next(), Some(std::path::Component::Normal(_)))
+            || comps.next().is_some()
+        {
+            return Ok(None);
+        }
+        let profile_dir = if cargo_release { "release" } else { "debug" };
+        let lock_dir = target_dir.join(target_name).join(profile_dir);
+        Self::acquire(&lock_dir).map(Some)
+    }
+
+    pub(super) fn acquire(lock_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(lock_dir).map_err(|err| {
+            io_err(
+                format!("failed to create build lock dir `{}`", lock_dir.display()),
+                err,
+            )
+        })?;
+        let lock_path = lock_dir.join(PUBLISH_LOCK_FILE_NAME);
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|err| {
+                io_err(
+                    format!("failed to open build lock `{}`", lock_path.display()),
+                    err,
+                )
+            })?;
+        file.lock().map_err(|err| {
+            io_err(
+                format!("failed to acquire build lock `{}`", lock_path.display()),
+                err,
+            )
+        })?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for BuildPublishLock {
+    fn drop(&mut self) {
+        if self.file.unlock().is_err() {
+            // Closing the file handle also releases the lock on Unix and Windows.
+        }
+    }
+}
+
 /// Output of a completed `cargo rustc` invocation, ready to be published into `out_dir`.
 pub(crate) struct CompiledBuild {
     pub(super) plan: BuildPlan,
     pub(super) toolchain: ToolchainInfo,
     pub(super) artifact_path: PathBuf,
     pub(super) recorded_raw: Option<PathBuf>,
+    pub(super) publish_lock: Option<BuildPublishLock>,
 }
 
 /// Published build outputs paired with their resolved [`BuildPlan`] for reporting or downstream
@@ -85,6 +157,12 @@ impl BuildPlan {
     /// Load Cargo metadata and resolve layered CLI + `[package.metadata.mires]` build settings.
     pub(crate) fn resolve(opts: &BuildCliOptions) -> Result<Self> {
         let ctx = metadata::load_package_context(opts)?;
+        Self::from_context(opts, ctx)
+    }
+
+    /// Construct a [`BuildPlan`] from a preloaded [`PackageContext`] (used by `watch` to reuse
+    /// metadata across warm source-only edits).
+    pub(crate) fn from_context(opts: &BuildCliOptions, ctx: PackageContext) -> Result<Self> {
         if opts.emit.verify && ctx.config.npm.is_none() {
             return Err(MiresError::Cli(
                 "`--verify` requires `--npm` (or `[package.metadata.mires.npm]` enabled in `Cargo.toml`)"
@@ -113,44 +191,51 @@ impl BuildPlan {
         &self.ctx
     }
 
-    /// Ensure the matching Mires sysroot and invoke `cargo rustc`, advancing this plan to a
-    /// [`CompiledBuild`].
+    /// Ensure the matching Mires sysroot and invoke `cargo rustc` (or direct leaf replay),
+    /// advancing this plan to a [`CompiledBuild`].
     pub(crate) fn compile(self) -> Result<CompiledBuild> {
-        let toolchain = sysroot::ensure_sysroot(&SysrootRequest {
-            mires_root_override: self.mires_root.as_deref(),
-            profile: self.ctx.config.profile(),
-            panic: self.ctx.config.panic,
-            panic_fmt: self.ctx.config.panic_fmt,
-            rust_opt_level: None,
-            clean: false,
-            verbose: self.verbose,
-        })?;
+        let toolchain = ensure_toolchain_for_plan(&self)?;
+        self.compile_with_toolchain(toolchain)
+    }
 
+    /// Compile using a pre-validated [`ToolchainInfo`] (retained across `cargo mires watch`
+    /// rebuilds to avoid re-hashing `mires-link` and the backend dylib on every edit).
+    pub(crate) fn compile_with_toolchain(self, toolchain: ToolchainInfo) -> Result<CompiledBuild> {
+        let target_dir = self
+            .cargo
+            .target_dir
+            .as_deref()
+            .unwrap_or(&self.ctx.target_directory);
+        let publish_lock = BuildPublishLock::acquire_for_build(
+            target_dir,
+            toolchain.target.name(),
+            self.ctx.config.cargo_release(),
+        )?;
         let emit_args = build_emit_args(&self.ctx.config);
         let link_args = build_link_args(&self.ctx);
-
-        let record_file = TempFileGuard::new(temp_record_path(&self.ctx.package.name));
-        let artifact_path = run_cargo_rustc(
-            &self,
-            &toolchain,
-            &emit_args,
-            &link_args,
-            record_file.path(),
-        )?;
-
-        let recorded_raw = fs::read_to_string(record_file.path())
-            .ok()
-            .map(|s| PathBuf::from(s.trim()))
-            .filter(|p| !p.as_os_str().is_empty());
-        drop(record_file);
+        let compiled = run_cargo_rustc(&self, &toolchain, &emit_args, &link_args)?;
 
         Ok(CompiledBuild {
             plan: self,
             toolchain,
-            artifact_path,
-            recorded_raw,
+            artifact_path: compiled.artifact_path,
+            recorded_raw: compiled.recorded_raw,
+            publish_lock,
         })
     }
+}
+
+/// Resolve and verify the matching [`ToolchainInfo`] / sysroot for a [`BuildPlan`].
+pub(crate) fn ensure_toolchain_for_plan(plan: &BuildPlan) -> Result<ToolchainInfo> {
+    sysroot::ensure_sysroot(&SysrootRequest {
+        mires_root_override: plan.mires_root.as_deref(),
+        profile: plan.ctx.config.profile(),
+        panic: plan.ctx.config.panic,
+        panic_fmt: plan.ctx.config.panic_fmt,
+        rust_opt_level: None,
+        clean: false,
+        verbose: plan.verbose,
+    })
 }
 
 impl PublishedBuild {
@@ -270,11 +355,12 @@ impl CheckPlan {
             panic: self.ctx.config.panic,
             cfgs: effective,
             verbose: self.verbose,
+            parent_env: None,
         }
         .to_env_json()?;
 
-        let mut cmd = Command::new("cargo");
-        cmd.arg(format!("+{}", toolchain.channel)).arg("check");
+        let mut cmd = toolchain::cargo_command_for_channel(&toolchain.channel);
+        cmd.arg("check");
         if toolchain.target.is_json() {
             cmd.arg("-Z").arg("json-target-spec");
         }
@@ -295,8 +381,7 @@ impl CheckPlan {
         }
 
         append_common_cargo_flags(&mut cmd, &self.cargo, self.ctx.config.cargo_release);
-        cmd.env_remove("RUSTUP_TOOLCHAIN")
-            .env("RUSTC_WRAPPER", &wrapper_exe)
+        cmd.env("RUSTC_WRAPPER", &wrapper_exe)
             .env(&rustflags_env, &target_rustflags)
             .env(wrapper::ENV_WRAPPER_ACTIVE, "1")
             .env(wrapper::ENV_WRAPPER_CONFIG, &wrapper_config_json)
@@ -400,15 +485,21 @@ pub(crate) fn build_artifacts_for_doctor(opts: &BuildCliOptions) -> Result<Docto
 /// Run `cargo mires build`: resolve plan, ensure sysroot & compile, publish artifacts, optionally
 /// run full `--verify`, and report.
 pub fn run_build(opts: &BuildCliOptions) -> Result<()> {
-    let _local_assets = run_build_returning_local_assets(opts)?;
+    let started = Instant::now();
+    let plan = BuildPlan::resolve(opts)?;
+    let toolchain = ensure_toolchain_for_plan(&plan)?;
+    let _local_assets = run_build_with_plan(plan, toolchain, started)?;
     Ok(())
 }
 
-/// Internal build entry point used by `cargo mires watch` to capture published local JS/TS/TSX
-/// asset dependencies for hot watching.
-pub(crate) fn run_build_returning_local_assets(opts: &BuildCliOptions) -> Result<Vec<PathBuf>> {
-    let started = Instant::now();
-    let plan = BuildPlan::resolve(opts)?;
+/// Run a resolved [`BuildPlan`] with a pre-validated [`ToolchainInfo`], publish artifacts,
+/// optionally run full `--verify`, emit the build report, and return published local JS/TS/TSX
+/// asset dependencies for `cargo mires watch`.
+pub(crate) fn run_build_with_plan(
+    plan: BuildPlan,
+    toolchain: ToolchainInfo,
+    started: Instant,
+) -> Result<Vec<PathBuf>> {
     let verify_full = plan.verify;
     let require_declared_deps = plan
         .context()
@@ -418,7 +509,7 @@ pub(crate) fn run_build_returning_local_assets(opts: &BuildCliOptions) -> Result
         .is_none_or(|cfg| cfg.infer_peer_dependencies);
     let out_dir = plan.context().config.out_dir.clone();
     let message_format = plan.context().config.message_format;
-    let compiled = plan.compile()?;
+    let compiled = plan.compile_with_toolchain(toolchain)?;
     let published = ArtifactPublisher::publish(compiled)?;
     let local_assets = published.artifacts.local_assets.clone();
     let verify_report = if verify_full {

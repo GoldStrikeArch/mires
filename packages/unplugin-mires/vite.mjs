@@ -18,23 +18,26 @@ import {
 } from "./core.mjs";
 import {
   buildReactRefreshPreambleScript,
-  computeNonComponentExportFingerprints,
   DEFAULT_REFRESH_RUNTIME_ID,
   extractMiresComponentFactories,
   extractModuleExports,
   extractReactComponentExports,
-  isDevEsmPartsSpecifier,
+  inspectReactRefreshTargets,
   nonComponentFingerprintsEqual,
   normalizeReactRefreshOption,
   normalizeRefreshRuntimeId,
   REACT_JSX_RUNTIMES,
-  tokenizeJs,
   wrapWithReactRefresh,
 } from "./react-refresh.mjs";
 
-const DEFAULT_DEBOUNCE_MS = 100;
-const MAX_REFRESH_META_CACHE_ENTRIES = 512;
+export const DEFAULT_DEBOUNCE_MS = 15;
 const VIRTUAL_BUILTIN_REFRESH_ID = "\0mires:react-refresh-runtime";
+const DEV_HASH_HEADER_LEN = 51; // "// mires-dev-hash:" (18) + 32 hex chars + "\n" (1)
+const DEV_HASH_HEADER_RE = /^\/\/ mires-dev-hash:([0-9a-fA-F]{32})\r?\n/;
+const DEV_HASH_PROBE_BUF = Buffer.allocUnsafe(52);
+const DEFAULT_REFRESH_CACHE_MAX_ENTRIES = 512;
+const DEFAULT_REFRESH_CACHE_MAX_RAW_BYTES = 16 * 1024 * 1024;
+const DEFAULT_REFRESH_CACHE_MAX_SINGLE_RAW_BYTES = 1024 * 1024;
 
 function toGlobPrefix(dirPath) {
   return dirPath.split(path.sep).join("/").replace(/\/+$/, "");
@@ -90,64 +93,271 @@ function sha256Text(text) {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-function normalizeCodeForRefreshCache(code) {
-  let text = stripSourceMappingUrl(code);
-  if (text.startsWith('"use client";\n')) {
-    text = text.slice('"use client";\n'.length);
-  }
-  return text;
-}
-
 function isPartsModulePath(filePath) {
   const parentName = path.basename(path.dirname(filePath));
   return parentName === ".parts" || parentName.endsWith(".parts");
 }
 
-function inspectReactRefreshTargets(code, filePath = null) {
-  const tokens = typeof code === "string" && code.length > 0 ? tokenizeJs(code) : [];
-  const {
-    components,
-    nonComponentExports,
-    hasOpaqueNonComponentExports,
-    hasNonComponentExports,
-  } = extractModuleExports(code, tokens);
-  const componentFactories = extractMiresComponentFactories(code, tokens);
-  const hasTargets =
-    components.length > 0 ||
-    componentFactories.length > 0 ||
-    (typeof code === "string" && code.includes("__miresRefreshRegister"));
-  const nonComponentParts = new Set();
-  let hasLocalNonComponentExports = hasOpaqueNonComponentExports;
-  const baseDir = filePath ? path.dirname(path.resolve(filePath)) : null;
-  for (const exp of nonComponentExports) {
-    if (typeof exp.from === "string" && isDevEsmPartsSpecifier(exp.from)) {
-      if (baseDir) {
-        nonComponentParts.add(path.resolve(baseDir, exp.from));
+function fingerprintPartFile(filePath, sourceMapPath) {
+  let st;
+  try {
+    st = fs.statSync(filePath);
+  } catch {
+    return null;
+  }
+  if (!st.isFile()) {
+    return null;
+  }
+
+  let devHash = null;
+  if (st.size >= DEV_HASH_HEADER_LEN) {
+    let fd = null;
+    try {
+      fd = fs.openSync(filePath, "r");
+      const bytesRead = fs.readSync(fd, DEV_HASH_PROBE_BUF, 0, DEV_HASH_PROBE_BUF.length, 0);
+      if (bytesRead >= DEV_HASH_HEADER_LEN) {
+        const head = DEV_HASH_PROBE_BUF.toString("ascii", 0, bytesRead);
+        const match = DEV_HASH_HEADER_RE.exec(head);
+        if (match) {
+          devHash = match[1].toLowerCase();
+        }
       }
-    } else {
-      hasLocalNonComponentExports = true;
+    } catch {
+      return null;
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore close error
+        }
+      }
     }
   }
-  const nonComponentFingerprints = computeNonComponentExportFingerprints(
-    code,
-    {
-      components,
-      nonComponentExports,
-      hasOpaqueNonComponentExports,
-    },
-    tokens,
-    componentFactories
-  );
+
+  const hasSourceMap = Boolean(sourceMapPath);
+  if (devHash !== null) {
+    return {
+      devHash,
+      sha256: null,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      hasSourceMap,
+      mapKey: null,
+    };
+  }
+
+  const sha256 = hashFileIfExists(filePath);
+  if (sha256 === null) {
+    return null;
+  }
+  let mapKey = null;
+  if (sourceMapPath) {
+    try {
+      const mapSt = fs.statSync(sourceMapPath);
+      if (mapSt.isFile()) {
+        mapKey = `${mapSt.mtimeMs}:${mapSt.size}`;
+      }
+    } catch {
+      mapKey = null;
+    }
+  }
   return {
-    components,
-    nonComponentExports,
-    hasOpaqueNonComponentExports,
-    hasNonComponentExports,
-    nonComponentParts,
-    hasLocalNonComponentExports,
-    nonComponentFingerprints,
-    componentFactories,
-    hasTargets,
+    devHash: null,
+    sha256,
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    hasSourceMap,
+    mapKey,
+  };
+}
+
+function partFingerprintsEqual(prev, next) {
+  if (!prev || !next) {
+    return false;
+  }
+  if (prev.size !== next.size || prev.hasSourceMap !== next.hasSourceMap) {
+    return false;
+  }
+  if (prev.devHash !== null || next.devHash !== null) {
+    return prev.devHash !== null && prev.devHash === next.devHash;
+  }
+  return prev.sha256 !== null && prev.sha256 === next.sha256 && prev.mapKey === next.mapKey;
+}
+
+/**
+ * Creates a bounded LRU cache of React Fast Refresh target inspections (and optionally raw file
+ * text + SHA-256) keyed by canonical `(filePath, mtimeMs, size)` so rebuild boundary checks and
+ * Vite `load()` do not read or tokenize unchanged emitted modules twice.
+ */
+export function createReactRefreshTargetCache(options = {}) {
+  const maxEntries =
+    typeof options.maxEntries === "number" && options.maxEntries > 0
+      ? Math.floor(options.maxEntries)
+      : DEFAULT_REFRESH_CACHE_MAX_ENTRIES;
+  const maxRawBytes =
+    typeof options.maxRawBytes === "number" && options.maxRawBytes >= 0
+      ? Math.floor(options.maxRawBytes)
+      : DEFAULT_REFRESH_CACHE_MAX_RAW_BYTES;
+  const maxSingleRawBytes =
+    typeof options.maxSingleRawBytes === "number" && options.maxSingleRawBytes >= 0
+      ? Math.floor(options.maxSingleRawBytes)
+      : DEFAULT_REFRESH_CACHE_MAX_SINGLE_RAW_BYTES;
+  const inspect =
+    typeof options.inspect === "function" ? options.inspect : inspectReactRefreshTargets;
+
+  const entries = new Map();
+  let cachedRawBytes = 0;
+
+  function dropRawCode(entry) {
+    if (entry && entry.rawCode !== null) {
+      cachedRawBytes = Math.max(0, cachedRawBytes - entry.rawByteLength);
+      entry.rawCode = null;
+      entry.rawByteLength = 0;
+    }
+  }
+
+  function deleteKey(key) {
+    const existing = entries.get(key);
+    if (!existing) {
+      return;
+    }
+    dropRawCode(existing);
+    entries.delete(key);
+  }
+
+  function touch(key, entry) {
+    entries.delete(key);
+    entries.set(key, entry);
+  }
+
+  function evictRawIfNeeded() {
+    if (cachedRawBytes <= maxRawBytes) {
+      return;
+    }
+    for (const entry of entries.values()) {
+      if (cachedRawBytes <= maxRawBytes) {
+        break;
+      }
+      dropRawCode(entry);
+    }
+  }
+
+  function statFile(filePath) {
+    try {
+      const st = fs.statSync(filePath);
+      if (!st.isFile()) {
+        return null;
+      }
+      return { mtimeMs: st.mtimeMs, size: st.size };
+    } catch {
+      return null;
+    }
+  }
+
+  function getMatching(filePath, stat = undefined) {
+    const resolved = path.resolve(filePath);
+    const st = stat === undefined ? statFile(resolved) : stat;
+    if (!st) {
+      deleteKey(resolved);
+      return null;
+    }
+    const existing = entries.get(resolved);
+    if (existing && existing.mtimeMs === st.mtimeMs && existing.size === st.size) {
+      touch(resolved, existing);
+      return existing;
+    }
+    if (existing) {
+      deleteKey(resolved);
+    }
+    return null;
+  }
+
+  function store(filePath, stat, rawCode, targets, rawSha256 = null) {
+    const resolved = path.resolve(filePath);
+    deleteKey(resolved);
+    while (entries.size >= maxEntries) {
+      const oldestKey = entries.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      deleteKey(oldestKey);
+    }
+    const canCacheRaw =
+      typeof rawCode === "string" &&
+      stat.size <= maxSingleRawBytes &&
+      maxRawBytes > 0;
+    const rawByteLength = canCacheRaw ? stat.size : 0;
+    const entry = {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      targets,
+      rawCode: canCacheRaw ? rawCode : null,
+      rawByteLength,
+      rawSha256,
+    };
+    entries.set(resolved, entry);
+    cachedRawBytes += rawByteLength;
+    evictRawIfNeeded();
+    return entry;
+  }
+
+  function inspectFile(filePath) {
+    const resolved = path.resolve(filePath);
+    const st = statFile(resolved);
+    if (!st) {
+      deleteKey(resolved);
+      return null;
+    }
+    const hit = getMatching(resolved, st);
+    if (hit) {
+      return hit;
+    }
+    let rawCode;
+    try {
+      rawCode = fs.readFileSync(resolved, "utf8");
+    } catch {
+      deleteKey(resolved);
+      return null;
+    }
+    const rawSha256 = sha256Text(rawCode);
+    const targets = inspect(rawCode, resolved);
+    return store(resolved, st, rawCode, targets, rawSha256);
+  }
+
+  function inspectLoaded(filePath, code, stat = undefined) {
+    const resolved = path.resolve(filePath);
+    const st = stat === undefined ? statFile(resolved) : stat;
+    if (st) {
+      const hit = getMatching(resolved, st);
+      if (hit) {
+        return hit.targets;
+      }
+    }
+    const targets = inspect(code, resolved);
+    if (st) {
+      store(resolved, st, null, targets, null);
+    }
+    return targets;
+  }
+
+  return {
+    statFile,
+    getMatching,
+    inspectFile,
+    inspectLoaded,
+    invalidate(filePath) {
+      if (typeof filePath === "string" && filePath.length > 0) {
+        deleteKey(path.resolve(filePath));
+      }
+    },
+    clear() {
+      entries.clear();
+      cachedRawBytes = 0;
+    },
+    get size() {
+      return entries.size;
+    },
   };
 }
 
@@ -370,6 +580,7 @@ export function miresPlugin(options = {}) {
   const session = createMiresBuildSession(options, {
     label: "vite-plugin-mires",
     defaultProfile: "dev",
+    trackDepSnapshots: false,
   });
   const reactRefreshMode = normalizeReactRefreshOption(options.reactRefresh, "vite-plugin-mires");
   const refreshRuntimeId = normalizeRefreshRuntimeId(options.refreshRuntimeId, "vite-plugin-mires");
@@ -377,6 +588,7 @@ export function miresPlugin(options = {}) {
     typeof options.debounceMs === "number" && options.debounceMs >= 0
       ? options.debounceMs
       : DEFAULT_DEBOUNCE_MS;
+  const refreshTargetCache = createReactRefreshTargetCache();
 
   let isServe = false;
   let commandResolved = false;
@@ -385,60 +597,18 @@ export function miresPlugin(options = {}) {
   let warnedMissingRefreshProvider = false;
   let addedToWatcher = new Set();
   let clientModuleMeta = new Map();
-  let fileRefreshMetaCache = new Map();
   let ssrLoadedPaths = new Set();
-  let emittedDigests = null;
+  let runtimeDigests = null;
+  let partFingerprints = null;
+  let nonPartDigests = null;
   let devServer = null;
   let debounceTimer = null;
   let rebuildPending = false;
   let activeRebuild = false;
 
-  function setCachedRefreshMeta(filePath, entry) {
-    if (fileRefreshMetaCache.size >= MAX_REFRESH_META_CACHE_ENTRIES && !fileRefreshMetaCache.has(filePath)) {
-      const oldestKey = fileRefreshMetaCache.keys().next().value;
-      if (oldestKey !== undefined) {
-        fileRefreshMetaCache.delete(oldestKey);
-      }
-    }
-    fileRefreshMetaCache.set(filePath, entry);
-  }
-
   function inspectFileRefreshMeta(filePath) {
-    const knownHash = emittedDigests?.get(filePath)?.hash ?? null;
-    const cached = fileRefreshMetaCache.get(filePath);
-    if (cached && knownHash !== null && cached.rawHash === knownHash) {
-      return cached.meta;
-    }
-    let raw;
-    try {
-      raw = fs.readFileSync(filePath, "utf8");
-    } catch {
-      fileRefreshMetaCache.delete(filePath);
-      return null;
-    }
-    const rawHash = knownHash ?? sha256Text(raw);
-    if (cached && cached.rawHash === rawHash) {
-      return cached.meta;
-    }
-    const normalizedHash = sha256Text(normalizeCodeForRefreshCache(raw));
-    if (cached && cached.normalizedHash === normalizedHash) {
-      cached.rawHash = rawHash;
-      return cached.meta;
-    }
-    const meta = inspectReactRefreshTargets(raw, filePath);
-    setCachedRefreshMeta(filePath, { rawHash, normalizedHash, meta });
-    return meta;
-  }
-
-  function inspectLoadedCodeRefreshMeta(filePath, code) {
-    const normalizedHash = sha256Text(normalizeCodeForRefreshCache(code));
-    const cached = fileRefreshMetaCache.get(filePath);
-    if (cached && cached.normalizedHash === normalizedHash) {
-      return cached.meta;
-    }
-    const meta = inspectReactRefreshTargets(code, filePath);
-    setCachedRefreshMeta(filePath, { rawHash: null, normalizedHash, meta });
-    return meta;
+    const entry = refreshTargetCache.inspectFile(filePath);
+    return entry ? entry.targets : null;
   }
 
   function isReactRefreshActive() {
@@ -490,62 +660,85 @@ export function miresPlugin(options = {}) {
     }
   }
 
-  function snapshotEmittedDigests() {
+  function snapshotRuntimeDigests() {
     const digests = new Map();
     for (const [filePath, entry] of session.getEmittedFiles().entries()) {
-      digests.set(filePath, {
-        hash: hashFileIfExists(filePath),
-        kind: entry.kind,
-      });
+      if (entry.kind === "runtime") {
+        digests.set(filePath, hashFileIfExists(filePath));
+      }
     }
     return digests;
   }
 
-  function diffEmittedDigests(prevDigests, nextDigests) {
+  function diffDigestMaps(prevDigests, nextDigests) {
     const changedPaths = new Set();
-    const runtimeChangedPaths = new Set();
     if (prevDigests === null) {
-      for (const [filePath, info] of nextDigests.entries()) {
+      for (const filePath of nextDigests.keys()) {
         changedPaths.add(filePath);
-        if (info.kind === "runtime") {
-          runtimeChangedPaths.add(filePath);
-        }
       }
-      return {
-        changed: changedPaths.size > 0,
-        changedPaths,
-        runtimeDiff: {
-          changed: runtimeChangedPaths.size > 0,
-          changedPaths: runtimeChangedPaths,
-        },
-      };
+      return { changed: changedPaths.size > 0, changedPaths };
     }
-    for (const [filePath, prevInfo] of prevDigests.entries()) {
-      const nextInfo = nextDigests.get(filePath);
-      if (!nextInfo || nextInfo.hash !== prevInfo.hash) {
+    for (const [filePath, prevHash] of prevDigests.entries()) {
+      if (!nextDigests.has(filePath) || nextDigests.get(filePath) !== prevHash) {
         changedPaths.add(filePath);
-        if (prevInfo.kind === "runtime" || nextInfo?.kind === "runtime") {
-          runtimeChangedPaths.add(filePath);
-        }
       }
     }
-    for (const [filePath, nextInfo] of nextDigests.entries()) {
-      const prevInfo = prevDigests.get(filePath);
-      if (!prevInfo || prevInfo.hash !== nextInfo.hash) {
+    for (const [filePath, nextHash] of nextDigests.entries()) {
+      if (!prevDigests.has(filePath) || prevDigests.get(filePath) !== nextHash) {
         changedPaths.add(filePath);
-        if (nextInfo.kind === "runtime" || prevInfo?.kind === "runtime") {
-          runtimeChangedPaths.add(filePath);
-        }
       }
     }
-    return {
-      changed: changedPaths.size > 0,
-      changedPaths,
-      runtimeDiff: {
-        changed: runtimeChangedPaths.size > 0,
-        changedPaths: runtimeChangedPaths,
-      },
-    };
+    return { changed: changedPaths.size > 0, changedPaths };
+  }
+
+  function snapshotNonPartDigests() {
+    const digests = new Map();
+    for (const [filePath, entry] of session.getEmittedFiles().entries()) {
+      if (entry.kind !== "runtime" && !isPartsModulePath(filePath)) {
+        // Inspect through `refreshTargetCache` so rebuild digest checks, boundary checks, and
+        // Vite `load()` share a single disk read and single tokenization pass per rebuilt module.
+        const inspected = refreshTargetCache.inspectFile(filePath);
+        digests.set(filePath, inspected ? inspected.rawSha256 : null);
+      }
+    }
+    return digests;
+  }
+
+  function snapshotPartFingerprints() {
+    const fingerprints = new Map();
+    for (const [filePath, entry] of session.getEmittedFiles().entries()) {
+      if (entry.kind !== "runtime" && isPartsModulePath(filePath)) {
+        fingerprints.set(filePath, fingerprintPartFile(filePath, entry.sourceMap));
+      }
+    }
+    return fingerprints;
+  }
+
+  function diffPartFingerprints(prevFingerprints, nextFingerprints) {
+    const changedPaths = new Set();
+    if (prevFingerprints === null) {
+      for (const filePath of nextFingerprints.keys()) {
+        changedPaths.add(filePath);
+      }
+      return { changed: changedPaths.size > 0, changedPaths };
+    }
+    for (const [filePath, prevFp] of prevFingerprints.entries()) {
+      if (
+        !nextFingerprints.has(filePath) ||
+        !partFingerprintsEqual(prevFp, nextFingerprints.get(filePath))
+      ) {
+        changedPaths.add(filePath);
+      }
+    }
+    for (const [filePath, nextFp] of nextFingerprints.entries()) {
+      if (
+        !prevFingerprints.has(filePath) ||
+        !partFingerprintsEqual(prevFingerprints.get(filePath), nextFp)
+      ) {
+        changedPaths.add(filePath);
+      }
+    }
+    return { changed: changedPaths.size > 0, changedPaths };
   }
 
   function isEmittedOutputFile(filePath) {
@@ -579,21 +772,50 @@ export function miresPlugin(options = {}) {
   }
 
   async function executeBuild() {
-    const prevEmittedDigests = emittedDigests;
+    const prevRuntimeDigests = runtimeDigests;
+    const prevPartFingerprints = partFingerprints;
+    const prevNonPartDigests = nonPartDigests;
     const res = await session.build();
-    const nextEmittedDigests = snapshotEmittedDigests();
-    emittedDigests = nextEmittedDigests;
-    // Prune stale refresh metadata entries from prior rebuild cycles while retaining entries
-    // whose on-disk SHA-256 digest is unchanged.
-    for (const [cachedPath, cachedEntry] of fileRefreshMetaCache.entries()) {
-      const nextInfo = nextEmittedDigests.get(cachedPath);
-      if (!nextInfo || nextInfo.hash === null || cachedEntry.rawHash !== nextInfo.hash) {
-        fileRefreshMetaCache.delete(cachedPath);
+    const nextRuntimeDigests = snapshotRuntimeDigests();
+    runtimeDigests = nextRuntimeDigests;
+    const runtimeDiff = diffDigestMaps(prevRuntimeDigests, nextRuntimeDigests);
+    const nextPartFingerprints = snapshotPartFingerprints();
+    partFingerprints = nextPartFingerprints;
+    const partDiff = diffPartFingerprints(prevPartFingerprints, nextPartFingerprints);
+
+    // Evict cached Refresh target inspections for any non-.parts emitted file, changed/removed
+    // .parts/*.mjs file, or changed runtime file BEFORE snapshotting non-part digests so
+    // same-ms/same-size rewrites never hit stale data while keeping a single disk read per module.
+    const shouldEvictRefreshCache = (filePath, entry) => {
+      if (!entry) {
+        return true;
+      }
+      if (entry.kind === "runtime") {
+        return runtimeDiff.changedPaths.has(filePath);
+      }
+      if (isPartsModulePath(filePath)) {
+        return partDiff.changedPaths.has(filePath);
+      }
+      return true;
+    };
+    const currentEmitted = session.getEmittedFiles();
+    for (const filePath of res.prevEmitted) {
+      if (shouldEvictRefreshCache(filePath, currentEmitted.get(filePath))) {
+        refreshTargetCache.invalidate(filePath);
       }
     }
-    const emittedDiff = diffEmittedDigests(prevEmittedDigests, nextEmittedDigests);
+    for (const [filePath, entry] of currentEmitted.entries()) {
+      if (shouldEvictRefreshCache(filePath, entry)) {
+        refreshTargetCache.invalidate(filePath);
+      }
+    }
+
+    const nextNonPartDigests = snapshotNonPartDigests();
+    nonPartDigests = nextNonPartDigests;
+    const nonPartDiff = diffDigestMaps(prevNonPartDigests, nextNonPartDigests);
+
     syncServerWatcher();
-    return { ...res, emittedDiff, runtimeDiff: emittedDiff.runtimeDiff };
+    return { ...res, runtimeDiff, partDiff, nonPartDiff };
   }
 
   function clearDebounceTimer() {
@@ -1021,37 +1243,81 @@ export function miresPlugin(options = {}) {
       do {
         rebuildPending = false;
         try {
-          const { prevEmitted, emittedDiff, runtimeDiff } = await executeBuild();
+          const { prevEmitted, runtimeDiff, partDiff, nonPartDiff } = await executeBuild();
           if (devServer !== owner) {
             return;
           }
           const currentEmitted = session.getEmittedFiles();
-          const changedPaths = emittedDiff.changedPaths;
+          const changedPaths = new Set([
+            ...runtimeDiff.changedPaths,
+            ...partDiff.changedPaths,
+            ...nonPartDiff.changedPaths,
+          ]);
           const allChangedAreParts =
             changedPaths.size > 0 &&
             !runtimeDiff.changed &&
-            Array.from(changedPaths).every((filePath) => isPartsModulePath(filePath));
+            nonPartDiff.changedPaths.size === 0 &&
+            partDiff.changedPaths.size > 0;
           const onlyPureComponentPartsChanged =
             allChangedAreParts &&
-            Array.from(changedPaths).every((filePath) => {
+            Array.from(partDiff.changedPaths).every((filePath) => {
               const meta = inspectFileRefreshMeta(filePath);
               return Boolean(meta && meta.hasTargets && !meta.hasNonComponentExports);
             });
 
-          const buildFullInvalidateSet = () => {
-            const ids = new Set([session.virtualId]);
+          const isUnchangedMixedPartsBarrel = (filePath) => {
+            if (nonPartDiff.changedPaths.has(filePath)) {
+              return false;
+            }
+            const meta = clientModuleMeta.get(filePath) ?? inspectFileRefreshMeta(filePath);
+            return Boolean(
+              meta &&
+                meta.hasNonComponentExports &&
+                meta.nonComponentParts instanceof Set &&
+                meta.nonComponentParts.size > 0 &&
+                !meta.hasLocalNonComponentExports
+            );
+          };
+
+          const buildInvalidateSet = (skipUnchangedMixedBarrels) => {
+            const primaryProgram = session.getReport()?.program
+              ? path.resolve(session.getReport().program)
+              : null;
+            const ids = new Set();
+            if (
+              !(
+                skipUnchangedMixedBarrels &&
+                primaryProgram &&
+                isUnchangedMixedPartsBarrel(primaryProgram)
+              )
+            ) {
+              ids.add(session.virtualId);
+            }
             // Keep byte-identical runtime modules (`shared.runtime.mjs`, `runtime_file`,
-            // `.parts/runtime.mjs`) cached so browser Fast Refresh keeps a single live runtime
-            // heap and symbol table; invalidate and full-reload whenever any runtime file changes.
+            // `.parts/runtime.mjs`) and unchanged `.parts/*.mjs` partition modules cached so Vite
+            // and the browser only re-fetch and re-evaluate dirty partitions; invalidate and
+            // full-reload whenever any runtime file changes. When only pure-component `.parts/`
+            // changed, also keep unchanged mixed `.parts/` barrels cached so non-component exports
+            // (e.g. route loaders) are not needlessly invalidated.
             for (const filePath of prevEmitted) {
               const entry = currentEmitted.get(filePath);
               if (entry && entry.kind === "runtime" && !runtimeDiff.changedPaths.has(filePath)) {
                 continue;
               }
               if (
-                allChangedAreParts &&
+                entry &&
+                entry.kind !== "runtime" &&
                 isPartsModulePath(filePath) &&
-                !changedPaths.has(filePath)
+                !partDiff.changedPaths.has(filePath)
+              ) {
+                continue;
+              }
+              if (
+                skipUnchangedMixedBarrels &&
+                entry &&
+                entry.kind !== "runtime" &&
+                !isPartsModulePath(filePath) &&
+                isUnchangedMixedPartsBarrel(filePath)
               ) {
                 continue;
               }
@@ -1062,9 +1328,17 @@ export function miresPlugin(options = {}) {
                 continue;
               }
               if (
-                allChangedAreParts &&
+                entry.kind !== "runtime" &&
                 isPartsModulePath(filePath) &&
-                !changedPaths.has(filePath)
+                !partDiff.changedPaths.has(filePath)
+              ) {
+                continue;
+              }
+              if (
+                skipUnchangedMixedBarrels &&
+                entry.kind !== "runtime" &&
+                !isPartsModulePath(filePath) &&
+                isUnchangedMixedPartsBarrel(filePath)
               ) {
                 continue;
               }
@@ -1074,21 +1348,89 @@ export function miresPlugin(options = {}) {
               ids.add(runtimePath);
             }
             for (const [chunkName, chunk] of session.getChunksByName().entries()) {
-              if (chunk.kind !== "shared") {
-                ids.add(`${session.virtualChunkPrefix}${chunkName}`);
+              if (chunk.kind === "shared") {
+                continue;
               }
+              if (
+                skipUnchangedMixedBarrels &&
+                chunk.path &&
+                isUnchangedMixedPartsBarrel(path.resolve(chunk.path))
+              ) {
+                continue;
+              }
+              ids.add(`${session.virtualChunkPrefix}${chunkName}`);
             }
             return ids;
           };
 
           const timestamp = Date.now();
-          let invalidation = onlyPureComponentPartsChanged
-            ? invalidateViteModules(owner, changedPaths, timestamp)
-            : invalidateViteModules(owner, buildFullInvalidateSet(), timestamp);
+          let invalidation = invalidateViteModules(
+            owner,
+            buildInvalidateSet(onlyPureComponentPartsChanged),
+            timestamp
+          );
           if (onlyPureComponentPartsChanged && invalidation.invalidated.size === 0) {
-            invalidation = invalidateViteModules(owner, buildFullInvalidateSet(), timestamp);
+            invalidation = invalidateViteModules(owner, buildInvalidateSet(false), timestamp);
           }
           const { invalidated: invalidatedNodes, serverEnvNodes, nodeToGraph } = invalidation;
+
+          const reactRefreshEnabled = isReactRefreshActive() && !runtimeDiff.changed;
+          const boundaryDecisions = new Map();
+          const isBoundaryCached = (mod) => {
+            if (boundaryDecisions.has(mod)) {
+              return boundaryDecisions.get(mod);
+            }
+            const res = isRefreshBoundaryModuleNode(mod, changedPaths, serverEnvNodes);
+            boundaryDecisions.set(mod, res);
+            return res;
+          };
+
+          // Propagate invalidation upward from any dirty non-boundary `.parts/*.mjs` module
+          // through emitted `.parts/*.mjs` importers, stopping at the first Refresh boundary (or
+          // leaving propagation to fail closed when reaching a non-Mires importer).
+          const propQueue = [];
+          for (const mod of invalidatedNodes) {
+            const entry = getEmittedEntryForModuleNode(mod);
+            const paths = getCanonicalModulePaths(mod);
+            const isPartMod =
+              (entry && isPartsModulePath(entry.path)) ||
+              (paths.length > 0 && paths.every((p) => isPartsModulePath(p)));
+            if (!isPartMod) {
+              continue;
+            }
+            if (reactRefreshEnabled && isBoundaryCached(mod)) {
+              continue;
+            }
+            propQueue.push(mod);
+          }
+          while (propQueue.length > 0) {
+            const current = propQueue.pop();
+            if (
+              !current ||
+              !current.importers ||
+              typeof current.importers[Symbol.iterator] !== "function"
+            ) {
+              continue;
+            }
+            const ownerGraph = nodeToGraph.get(current) ?? null;
+            for (const imp of current.importers) {
+              if (!imp || invalidatedNodes.has(imp)) {
+                continue;
+              }
+              const impEntry = getEmittedEntryForModuleNode(imp);
+              if (!impEntry || impEntry.kind === "runtime" || !isPartsModulePath(impEntry.path)) {
+                continue;
+              }
+              invalidatedNodes.add(imp);
+              if (ownerGraph) {
+                nodeToGraph.set(imp, ownerGraph);
+              }
+              invalidateModuleNodes(owner, [imp], timestamp, nodeToGraph);
+              if (!(reactRefreshEnabled && isBoundaryCached(imp))) {
+                propQueue.push(imp);
+              }
+            }
+          }
 
           const sendWs =
             typeof owner.ws?.send === "function"
@@ -1098,12 +1440,12 @@ export function miresPlugin(options = {}) {
                 : null;
           if (devServer === owner && sendWs) {
             let hmrUpdates = [];
-            if (isReactRefreshActive() && !runtimeDiff.changed && invalidatedNodes.size > 0) {
+            if (reactRefreshEnabled && invalidatedNodes.size > 0) {
               const boundaryNodes = new Set();
               const externalBoundaryNodes = new Set();
               const externalIntermediateNodes = new Set();
               for (const mod of invalidatedNodes) {
-                if (isRefreshBoundaryModuleNode(mod, changedPaths, serverEnvNodes)) {
+                if (isBoundaryCached(mod)) {
                   boundaryNodes.add(mod);
                 }
               }
@@ -1362,7 +1704,9 @@ export function miresPlugin(options = {}) {
       const hadReport = Boolean(session.getReport());
       const resolved = await session.resolveId(source, importer);
       if (!hadReport && session.getReport()) {
-        emittedDigests = snapshotEmittedDigests();
+        runtimeDigests = snapshotRuntimeDigests();
+        partFingerprints = snapshotPartFingerprints();
+        nonPartDigests = snapshotNonPartDigests();
         syncServerWatcher();
       }
       if (resolved) {
@@ -1401,7 +1745,18 @@ export function miresPlugin(options = {}) {
           "",
         ].join("\n");
       }
-      const loaded = await session.loadModule(id);
+      const cleanId = path.resolve(stripQuery(id));
+      const emittedEntry = session.getEmittedFiles().get(cleanId);
+      if (!emittedEntry) {
+        return null;
+      }
+
+      const fileStat = refreshTargetCache.statFile(emittedEntry.path);
+      const cached = fileStat ? refreshTargetCache.getMatching(emittedEntry.path, fileStat) : null;
+      const loaded = await session.loadModule(
+        id,
+        cached && typeof cached.rawCode === "string" ? { rawCode: cached.rawCode } : undefined
+      );
       if (!loaded) {
         return null;
       }
@@ -1412,7 +1767,9 @@ export function miresPlugin(options = {}) {
       if (isSsr) {
         ssrLoadedPaths.add(loaded.entry.path);
       } else if (isReactRefreshActive() && loaded.entry.refreshEligible === true) {
-        const meta = inspectLoadedCodeRefreshMeta(loaded.entry.path, code);
+        const meta = cached
+          ? cached.targets
+          : refreshTargetCache.inspectLoaded(loaded.entry.path, code, fileStat);
         if (meta.hasTargets) {
           code = wrapWithReactRefresh(code, loaded.entry.path, {
             refreshRuntimeId,
@@ -1471,8 +1828,8 @@ export function miresPlugin(options = {}) {
       rebuildPending = false;
       addedToWatcher = new Set();
       clientModuleMeta = new Map();
-      fileRefreshMetaCache = new Map();
       ssrLoadedPaths = new Set();
+      refreshTargetCache.clear();
       session.seedFallbackWatchPaths();
       session.startDevDaemon();
       syncServerWatcher();
@@ -1497,6 +1854,7 @@ export function miresPlugin(options = {}) {
 
     closeWatcher() {
       clearDebounceTimer();
+      refreshTargetCache.clear();
       session.stopDevDaemon();
       devServer = null;
       rebuildPending = false;

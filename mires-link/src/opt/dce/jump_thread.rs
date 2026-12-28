@@ -2136,18 +2136,20 @@ pub(super) fn remove_unreachable_blocks_tracked(
     } else {
         let mut seen: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n_blocks);
         seen[RBlockId(0)] = true;
+        let mut seen_count = 1usize;
         let mut stack = vec![RBlockId(0)];
         while let Some(block) = stack.pop() {
             func.blocks[block].term.for_each_succ(|successor| {
                 if let Some(slot) = seen.get_mut(successor) {
                     if !*slot {
                         *slot = true;
+                        seen_count += 1;
                         stack.push(successor);
                     }
                 }
             });
         }
-        if seen.iter().all(|&reached| reached) {
+        if seen_count == n_blocks {
             return CfgMutation::Unchanged;
         }
         seen

@@ -805,7 +805,7 @@ fn run_both_ex(
             optimization: Default::default(),
             allocator_provider: Default::default(),
             jir: LinkJir::SummaryOnly {
-                summary: Box::new(summary.clone()),
+                summary: std::sync::Arc::new(summary.clone()),
                 linked_interns: None,
             },
         },
@@ -7321,25 +7321,29 @@ check({ $b: new Uint8Array([1, 2, 3]), $o: 1, $l: 2 });
 "#,
     );
 
-    let empty_items = ItemIndex::new();
-    let empty_dg = DropGlueIndex::new();
-    let empty_lt = BTreeMap::new();
-    let bstr_std_str = try_lower_fn(&FastDevInput {
-        name: &JsName::new("bstr_std_str_fallback".to_owned()),
-        body: &call_std_str,
-        interns: &interns,
-        origins: None,
-        table: &interns.types,
-        items: &empty_items,
-        drop_glue: &empty_dg,
-        opts: &opts,
-        str_repr: StrWireRepr::Bytes,
-        track_panic_unwind: false,
-        link_table: &empty_lt,
-    });
+    let (fast_bstr, ref_bstr) = run_both(
+        "bstr_std_str_len",
+        &call_std_str,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
     assert!(
-        matches!(bstr_std_str, FastDevOutcome::Fallback),
-        "StandardOperation::StrLen must still fall back when fat_str = false"
+        !fast_bstr.refs.contains("core$str$len_fat"),
+        "bstr StrLen lowering should emit `.length` without referencing core::str::len"
+    );
+    run_node_diff(
+        "bstr_std_str_len",
+        &fast_bstr.js,
+        &ref_bstr,
+        "",
+        r#"
+check("");
+check("abcdef");
+check(__rt.bstr_in("héllo 🦀"));
+"#,
     );
 }
 
@@ -8280,4 +8284,1254 @@ fn fast_dev_typing_tokens_and_display_wrappers() {
     let screened =
         ScreenedBody::screen(&input).expect("eligible dev function must produce ScreenedBody");
     assert_eq!(screened.bigint_lits(), BigIntLits::Native);
+}
+
+#[test]
+fn bstr_standard_ops_match_ssa_under_bytes_repr() {
+    use mires_object::jir::semantic::BlockId;
+
+    let mut interns = build_world();
+    let opts = dev_opts();
+
+    // Build Option<usize>, Option<&str>, Option<Ordering>, Option<(&str, &str)>, and Range types.
+    let none_name = interns.intern_str("None");
+    let some_name = interns.intern_str("Some");
+    let f0_key = FieldKey::Name(interns.intern_str("$0"));
+    let start_key = FieldKey::Name(interns.intern_str("start"));
+    let end_key = FieldKey::Name(interns.intern_str("end"));
+
+    let make_opt = |interns: &mut Interns, id: TypeId, payload: TypeId, enum_name: &str| {
+        let ename = interns.intern_str(enum_name);
+        let mut d = desc(
+            id,
+            TypeKind::Adt {
+                def: dummy_def(id.0 as u64),
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        vd(none_name, Vec::new(), 0),
+                        vd(some_name, vec![fd(f0_key, payload)], 1),
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            16,
+        );
+        d.name = Some(ename);
+        d.js.is_indirect = true;
+        d.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        interns.types.insert(d);
+    };
+
+    let opt_usize = TypeId(400);
+    make_opt(&mut interns, opt_usize, USIZE, "OptionUsize");
+    let opt_str = TypeId(401);
+    make_opt(&mut interns, opt_str, REF_STR, "OptionStr");
+    let opt_ord = TypeId(402);
+    make_opt(&mut interns, opt_ord, ORDERING, "OptionOrdering");
+    let str_pair = TypeId(403);
+    let mut sp_d = desc(str_pair, TypeKind::Tuple(vec![REF_STR, REF_STR]), 16);
+    sp_d.js.is_indirect = true;
+    interns.types.insert(sp_d);
+    let opt_str_pair = TypeId(404);
+    make_opt(&mut interns, opt_str_pair, str_pair, "OptionStrPair");
+
+    let range_full = TypeId(405);
+    let rf_name = interns.intern_str("RangeFull");
+    let mut rf_d = desc(
+        range_full,
+        TypeKind::Adt {
+            def: dummy_def(405),
+            args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: rf_name,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        0,
+    );
+    rf_d.layout = LayoutFacts::sized(0, NonZeroU64::new(1).unwrap());
+    interns.types.insert(rf_d);
+
+    let range_bounds = TypeId(406);
+    let rb_name = interns.intern_str("Range");
+    let mut rb_d = desc(
+        range_bounds,
+        TypeKind::Adt {
+            def: dummy_def(406),
+            args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: rb_name,
+                fields: IndexVec::from(vec![fd(start_key, USIZE), fd(end_key, USIZE)]),
+                meta: StructMeta::default(),
+            },
+        },
+        8,
+    );
+    rb_d.js.is_indirect = true;
+    interns.types.insert(rb_d);
+
+    let range_from = TypeId(407);
+    let rfr_name = interns.intern_str("RangeFrom");
+    let mut rfr_d = desc(
+        range_from,
+        TypeKind::Adt {
+            def: dummy_def(407),
+            args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: rfr_name,
+                fields: IndexVec::from(vec![fd(start_key, USIZE)]),
+                meta: StructMeta::default(),
+            },
+        },
+        4,
+    );
+    rfr_d.js.is_indirect = true;
+    interns.types.insert(rfr_d);
+
+    let range_to = TypeId(408);
+    let rto_name = interns.intern_str("RangeTo");
+    let mut rto_d = desc(
+        range_to,
+        TypeKind::Adt {
+            def: dummy_def(408),
+            args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: rto_name,
+                fields: IndexVec::from(vec![fd(end_key, USIZE)]),
+                meta: StructMeta::default(),
+            },
+        },
+        4,
+    );
+    rto_d.js.is_indirect = true;
+    interns.types.insert(rto_d);
+
+    let make_bstr_fn = |interns: &mut Interns,
+                        sym_name: &str,
+                        op: StandardOperation,
+                        params: Vec<TypeId>,
+                        ret: TypeId|
+     -> FnBody {
+        let sym = interns.intern_str(sym_name);
+        let args = params
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| op_copy((i + 1) as u32, ty))
+            .collect();
+        make_fn(
+            params,
+            ret,
+            vec![],
+            vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![],
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Direct(DirectItemRef {
+                            item: dummy_item(4000 + op as u64),
+                            link_name: sym,
+                        }),
+                        semantic: CallSemantic::Standard(op),
+                        arguments: args,
+                        destination: pl(0, ret),
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Continue,
+                        track_caller: CallerLocation::NotTracked,
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![],
+                    terminator: Terminator::Return,
+                },
+            ],
+        )
+    };
+
+    // 1. StrStartsWith / StrEndsWith / StrContains / StrFind / StrRFind (both &str and char)
+    let f_starts_char = make_bstr_fn(
+        &mut interns,
+        "core$str$starts_with_char",
+        StandardOperation::StrStartsWith,
+        vec![REF_STR, CHAR],
+        BOOL,
+    );
+    let (fast, ref_js) = run_both(
+        "bstr_starts_char",
+        &f_starts_char,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "bstr_starts_char",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+check(__rt.bstr_in("héllo"), "h".codePointAt(0));
+check(__rt.bstr_in("éllo"), "é".codePointAt(0));
+check(__rt.bstr_in("🦀abc"), "🦀".codePointAt(0));
+check(__rt.bstr_in("abc"), "🦀".codePointAt(0));
+"#,
+    );
+
+    let f_find_str = make_bstr_fn(
+        &mut interns,
+        "core$str$find_str",
+        StandardOperation::StrFind,
+        vec![REF_STR, REF_STR],
+        opt_usize,
+    );
+    let (fast, ref_js) = run_both(
+        "bstr_find_str",
+        &f_find_str,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "bstr_find_str",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+check(__rt.bstr_in("héllo é"), __rt.bstr_in("é"));
+check(__rt.bstr_in("abc"), __rt.bstr_in("z"));
+check(__rt.bstr_in("abc"), "");
+"#,
+    );
+
+    let f_rfind_char = make_bstr_fn(
+        &mut interns,
+        "core$str$rfind_char",
+        StandardOperation::StrRFind,
+        vec![REF_STR, CHAR],
+        opt_usize,
+    );
+    let (fast, ref_js) = run_both(
+        "bstr_rfind_char",
+        &f_rfind_char,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "bstr_rfind_char",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+check(__rt.bstr_in("a🦀b🦀c"), "🦀".codePointAt(0));
+check(__rt.bstr_in("abc"), "🦀".codePointAt(0));
+"#,
+    );
+
+    // 2. StrTrim / StrTrimAscii / StrIsAscii / SliceIsAscii / StrIsCharBoundary / StrEqIgnoreAsciiCase
+    let f_trim = make_bstr_fn(
+        &mut interns,
+        "core$str$trim",
+        StandardOperation::StrTrim,
+        vec![REF_STR],
+        REF_STR,
+    );
+    let (fast, ref_js) = run_both("bstr_trim", &f_trim, &interns, None, &opts, false, vec![]);
+    run_node_diff(
+        "bstr_trim",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+check(__rt.bstr_in("  \t hello \u{3000} "));
+check("");
+"#,
+    );
+
+    let f_slice_ascii = make_bstr_fn(
+        &mut interns,
+        "core$slice$is_ascii",
+        StandardOperation::SliceIsAscii,
+        vec![REF_SLICE_U8],
+        BOOL,
+    );
+    let (fast, ref_js) = run_both(
+        "slice_is_ascii",
+        &f_slice_ascii,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "slice_is_ascii",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+check({ $b: new Uint8Array([65, 66, 67]), $o: 0, $l: 3 });
+check({ $b: new Uint8Array([65, 200, 67]), $o: 0, $l: 3 });
+"#,
+    );
+
+    let f_boundary = make_bstr_fn(
+        &mut interns,
+        "core$str$is_char_boundary",
+        StandardOperation::StrIsCharBoundary,
+        vec![REF_STR, USIZE],
+        BOOL,
+    );
+    let (fast, ref_js) = run_both(
+        "bstr_boundary",
+        &f_boundary,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "bstr_boundary",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+const s = __rt.bstr_in("aé🦀");
+for (let i = 0; i <= 8; i++) check(s, i);
+"#,
+    );
+
+    // 3. StrCmp / StrPartialCmp / StrStripPrefix / StrStripSuffix / StrSplitOnce / StrRsplitOnce
+    let f_pcmp = make_bstr_fn(
+        &mut interns,
+        "core$str$partial_cmp",
+        StandardOperation::StrPartialCmp,
+        vec![REF_STR, REF_STR],
+        opt_ord,
+    );
+    let (fast, ref_js) = run_both("bstr_pcmp", &f_pcmp, &interns, None, &opts, false, vec![]);
+    run_node_diff(
+        "bstr_pcmp",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+check("abc", "abd");
+check("abc", "abc");
+check(__rt.bstr_in("🦀"), __rt.bstr_in("é"));
+"#,
+    );
+
+    let f_strip_sfx = make_bstr_fn(
+        &mut interns,
+        "core$str$strip_suffix",
+        StandardOperation::StrStripSuffix,
+        vec![REF_STR, CHAR],
+        opt_str,
+    );
+    let (fast, ref_js) = run_both(
+        "bstr_strip_sfx",
+        &f_strip_sfx,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "bstr_strip_sfx",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+check(__rt.bstr_in("hi🦀"), "🦀".codePointAt(0));
+check(__rt.bstr_in("hi!"), "🦀".codePointAt(0));
+"#,
+    );
+
+    let f_split_once = make_bstr_fn(
+        &mut interns,
+        "core$str$split_once",
+        StandardOperation::StrSplitOnce,
+        vec![REF_STR, REF_STR],
+        opt_str_pair,
+    );
+    let (fast, ref_js) = run_both(
+        "bstr_split_once",
+        &f_split_once,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "bstr_split_once",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+check("a::b::c", "::");
+check("abc", "::");
+check("abc", "");
+"#,
+    );
+
+    // 4. StrGet (Bounds/From/To/Full) and StrIndex (Bounds + panic fallback)
+    let f_get_bounds = make_bstr_fn(
+        &mut interns,
+        "core$str$get_bounds",
+        StandardOperation::StrGet,
+        vec![REF_STR, range_bounds],
+        opt_str,
+    );
+    let (fast, ref_js) = run_both(
+        "bstr_get_bounds",
+        &f_get_bounds,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "bstr_get_bounds",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+const s = __rt.bstr_in("aé🦀");
+check(s, { start: 0, end: 3 });
+check(s, { start: 1, end: 2 }); // mid-UTF-8 char -> None
+check(s, { start: 3, end: 7 });
+check(s, { start: 4, end: 2 }); // inverted -> None
+check(s, { start: 0, end: 99 }); // OOB -> None
+"#,
+    );
+
+    let f_get_full = make_bstr_fn(
+        &mut interns,
+        "core$str$get_full",
+        StandardOperation::StrGet,
+        vec![REF_STR, range_full],
+        opt_str,
+    );
+    let (fast, ref_js) = run_both(
+        "bstr_get_full",
+        &f_get_full,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "bstr_get_full",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"check("hello", undefined);"#,
+    );
+
+    let f_index_from = make_bstr_fn(
+        &mut interns,
+        "core$str$index_from_fallback",
+        StandardOperation::StrIndex,
+        vec![REF_STR, range_from],
+        REF_STR,
+    );
+    let (fast, ref_js) = run_both(
+        "bstr_index_from",
+        &f_index_from,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    assert!(fast.refs.contains("core$str$index_from_fallback"));
+    run_node_diff(
+        "bstr_index_from",
+        &fast.js,
+        &ref_js,
+        "function core$str$index_from_fallback(s, r) { return 'FALLBACK:' + r.start; }",
+        r#"
+const s = __rt.bstr_in("aé🦀");
+check(s, { start: 1 });
+check(s, { start: 2 }); // invalid UTF-8 boundary invokes fallback!
+check(s, { start: 99 }); // out of bounds invokes fallback!
+"#,
+    );
+}
+
+#[test]
+fn drop_glue_dynamic_and_ptr_metadata_match_ssa() {
+    use mires_object::jir::semantic::BlockId;
+
+    let mut interns = build_world();
+    let opts = dev_opts();
+
+    let dyn_ty = TypeId(420);
+    let mut dyn_d = desc(
+        dyn_ty,
+        TypeKind::Dynamic {
+            principal: Some(dummy_def(420)),
+            auto: Vec::new(),
+        },
+        0,
+    );
+    dyn_d.layout = LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap());
+    interns.types.insert(dyn_d);
+
+    let ref_mut_dyn = TypeId(421);
+    interns
+        .types
+        .insert(ref_desc(ref_mut_dyn, dyn_ty, true, PointerForm::FatDyn));
+
+    // DropGlue::Dynamic on `*mut_dyn` with null and non-null drop slot 0.
+    let drop_dyn_fn = make_fn(
+        vec![ref_mut_dyn],
+        UNIT,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Drop {
+                    place: Place {
+                        local: LocalId(1),
+                        projection: vec![Projection::Deref],
+                        ty: dyn_ty,
+                    },
+                    target: BlockId(1),
+                    unwind: Unwind::Continue,
+                    replace: false,
+                    async_drop: None,
+                    glue: DropGlue::Dynamic,
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both(
+        "drop_dyn_val",
+        &drop_dyn_fn,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "drop_dyn_val",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+let log1 = [], log2 = [];
+const mk = (log, withDrop) => ({
+    $p: { id: 7 },
+    $m: [withDrop ? (p => log.push(p.id)) : null],
+});
+fast_fn(mk(log1, true)); ref_fn(mk(log2, true));
+if (JSON.stringify(log1) !== JSON.stringify(log2)) throw new Error("non-null drop mismatch");
+fast_fn(mk(log1, false)); ref_fn(mk(log2, false));
+if (JSON.stringify(log1) !== JSON.stringify(log2)) throw new Error("null drop mismatch");
+"#,
+    );
+
+    // `ptr_metadata` intrinsic on `&mut dyn Trait` returns `.$m`.
+    let pm_sym = interns.intern_str("ptr_metadata");
+    let vtable_ptr = TypeId(422);
+    let mut vp_d = desc(
+        vtable_ptr,
+        TypeKind::RawPointer {
+            pointee: UNIT,
+            mutable: false,
+        },
+        4,
+    );
+    vp_d.js.shape = JsShape::Pointer(PointerForm::Thin);
+    interns.types.insert(vp_d);
+
+    let ptr_meta_fn = make_fn(
+        vec![ref_mut_dyn],
+        vtable_ptr,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Intrinsic {
+                        name: pm_sym,
+                        types: vec![dyn_ty],
+                        fallback: None,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(1, ref_mut_dyn)],
+                    destination: pl(0, vtable_ptr),
+                    target: Some(BlockId(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both(
+        "ptr_meta_dyn",
+        &ptr_meta_fn,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "ptr_meta_dyn",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"check({ $p: {}, $m: [null, 42] });"#,
+    );
+}
+
+#[test]
+fn shallow_large_enum_clone_handles_over_eight_variants_and_deep_still_bails() {
+    let mut interns = build_world();
+    let opts = dev_opts();
+
+    let key_v = FieldKey::Name(interns.intern_str("v"));
+    let make_big_enum = |interns: &mut Interns, id: TypeId, payload: TypeId, name: &str| {
+        let ename = interns.intern_str(name);
+        let variants: Vec<_> = (0..10u32)
+            .map(|i| {
+                let vname = interns.intern_str(&format!("V{i}"));
+                let fields = if i == 0 {
+                    Vec::new()
+                } else {
+                    vec![fd(key_v, payload)]
+                };
+                vd(vname, fields, i128::from(i))
+            })
+            .collect();
+        let mut d = desc(
+            id,
+            TypeKind::Adt {
+                def: dummy_def(id.0 as u64),
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(variants),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            16,
+        );
+        d.name = Some(ename);
+        d.js.is_indirect = true;
+        d.js.needs_clone = true;
+        d.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        interns.types.insert(d);
+    };
+
+    let shallow_big = TypeId(430);
+    make_big_enum(&mut interns, shallow_big, I32, "ShallowBig");
+    let deep_big = TypeId(431);
+    make_big_enum(&mut interns, deep_big, POINT, "DeepBig");
+
+    let shallow_fn = make_fn(
+        vec![shallow_big],
+        shallow_big,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(
+                pl(0, shallow_big),
+                Rvalue::Use(op_copy(1, shallow_big)),
+            )],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both(
+        "clone_shallow_big_enum",
+        &shallow_fn,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    assert!(
+        fast.js.contains("Object.assign({}, "),
+        "expected shallow Object.assign clone, got:\n{}",
+        fast.js
+    );
+    run_node_diff(
+        "clone_shallow_big_enum",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+const orig = { $tag: "V9", v: 123 };
+const a = fast_fn(orig), b = ref_fn(orig);
+if (a === orig || JSON.stringify(a) !== JSON.stringify(b)) {
+    throw new Error("shallow enum clone mismatch");
+}
+"#,
+    );
+
+    let deep_fn = make_fn(
+        vec![deep_big],
+        deep_big,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(
+                pl(0, deep_big),
+                Rvalue::Use(op_copy(1, deep_big)),
+            )],
+            terminator: Terminator::Return,
+        }],
+    );
+    let empty_items = ItemIndex::new();
+    let empty_dg = DropGlueIndex::new();
+    let empty_lt = BTreeMap::new();
+    let deep_outcome = try_lower_fn(&FastDevInput {
+        name: &JsName::new("clone_deep_big_enum".to_owned()),
+        body: &deep_fn,
+        interns: &interns,
+        origins: None,
+        table: &interns.types,
+        items: &empty_items,
+        drop_glue: &empty_dg,
+        opts: &opts,
+        str_repr: StrWireRepr::Bytes,
+        track_panic_unwind: false,
+        link_table: &empty_lt,
+    });
+    assert!(
+        matches!(deep_outcome, FastDevOutcome::Fallback),
+        "deep >8-variant enum clone must still fall back to synthesized helper"
+    );
+}
+
+#[test]
+fn pure_integer_bit_float_math_and_pointer_intrinsics_match_ssa() {
+    use mires_object::jir::semantic::BlockId;
+
+    let mut interns = build_world();
+    let opts = dev_opts();
+
+    // Give `POINT` a `TypeDescriptor::name` so `type_name::<Point>()` can lower.
+    let point_type_name = interns.intern_str("demo::Point");
+    if let Some(d) = interns.types.get_mut(POINT) {
+        d.name = Some(point_type_name);
+    }
+
+    let raw_i32 = TypeId(440);
+    let mut ri_d = desc(
+        raw_i32,
+        TypeKind::RawPointer {
+            pointee: I32,
+            mutable: false,
+        },
+        4,
+    );
+    ri_d.js.shape = JsShape::Pointer(PointerForm::Slot);
+    interns.types.insert(ri_d);
+
+    let make_intrin_fn = |interns: &mut Interns,
+                          iname: &str,
+                          types: Vec<TypeId>,
+                          params: Vec<TypeId>,
+                          ret: TypeId|
+     -> FnBody {
+        let sym = interns.intern_str(iname);
+        let args = params
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| op_copy((i + 1) as u32, ty))
+            .collect();
+        make_fn(
+            params,
+            ret,
+            vec![],
+            vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![],
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Intrinsic {
+                            name: sym,
+                            types,
+                            fallback: None,
+                        },
+                        semantic: CallSemantic::Ordinary,
+                        arguments: args,
+                        destination: pl(0, ret),
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Continue,
+                        track_caller: CallerLocation::NotTracked,
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![],
+                    terminator: Terminator::Return,
+                },
+            ],
+        )
+    };
+
+    // 1. __mires_math_atan2 runtime call
+    let atan2_sym = interns.intern_str("__mires_math_atan2");
+    let math_rt_fn = make_fn(
+        vec![F64, F64],
+        F64,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Runtime {
+                        member: atan2_sym,
+                        sysroot: true,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(1, F64), op_copy(2, F64)],
+                    destination: pl(0, F64),
+                    target: Some(BlockId(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both(
+        "rt_math_atan2",
+        &math_rt_fn,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    assert!(fast.refs.contains("Math"));
+    run_node_diff(
+        "rt_math_atan2",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"check(1.0, 1.0); check(-0.5, 2.0);"#,
+    );
+
+    // 2. Bit intrinsics on signed i8 & unsigned u32 (ctlz, cttz, ctpop, bswap, bitreverse)
+    for (iname, ty, ret, cases) in [
+        (
+            "ctlz",
+            I8,
+            U32,
+            "check(0); check(1); check(127); check(-1); check(-128);",
+        ),
+        (
+            "cttz",
+            I8,
+            U32,
+            "check(0); check(1); check(4); check(-128); check(-1);",
+        ),
+        (
+            "ctpop",
+            I8,
+            U32,
+            "check(0); check(1); check(85); check(-1); check(-128);",
+        ),
+        (
+            "bswap",
+            U32,
+            U32,
+            "check(0); check(0x12345678); check(0xdeadbeef);",
+        ),
+        (
+            "bswap",
+            I16,
+            I16,
+            "check(0); check(0x1234); check(-256); check(-1);",
+        ),
+        (
+            "bitreverse",
+            I8,
+            I8,
+            "check(0); check(1); check(-128); check(-1); check(0x55);",
+        ),
+        (
+            "bitreverse",
+            U32,
+            U32,
+            "check(0); check(1); check(0x80000000); check(0x12345678);",
+        ),
+    ] {
+        let f = make_intrin_fn(&mut interns, iname, vec![ty], vec![ty], ret);
+        let label = format!("bit_{iname}_{}", ty.0);
+        let (fast, ref_js) = run_both(&label, &f, &interns, None, &opts, false, vec![]);
+        run_node_diff(&label, &fast.js, &ref_js, "", cases);
+    }
+
+    // 3. Rotate left/right on i8, u32, and i64 (including 0 and >= bits)
+    for (iname, ty, cases) in [
+        (
+            "rotate_left",
+            I8,
+            "for (const x of [-128, -5, 0, 1, 127]) for (const k of [0, 1, 3, 7, 8, 11]) check(x, k);",
+        ),
+        (
+            "rotate_right",
+            U32,
+            "for (const x of [0, 1, 0x80000001, 0x12345678]) for (const k of [0, 1, 7, 31, 32, 35]) check(x, k);",
+        ),
+        (
+            "rotate_left",
+            I64,
+            "for (const x of [-1n, -9223372036854775808n, 0n, 1n, 0x0123456789abcdefn]) for (const k of [0, 1, 13, 63, 64, 67]) check(x, k);",
+        ),
+        (
+            "rotate_right",
+            I64,
+            "for (const x of [-1n, -9223372036854775808n, 0n, 1n, 0x0123456789abcdefn]) for (const k of [0, 1, 13, 63, 64, 67]) check(x, k);",
+        ),
+    ] {
+        let f = make_intrin_fn(&mut interns, iname, vec![ty], vec![ty, U32], ty);
+        let label = format!("rot_{iname}_{}", ty.0);
+        let (fast, ref_js) = run_both(&label, &f, &interns, None, &opts, false, vec![]);
+        run_node_diff(&label, &fast.js, &ref_js, "", cases);
+    }
+
+    // 4. Saturating, overflow, three_way_compare, disjoint_bitor
+    let f_sat_i8 = make_intrin_fn(&mut interns, "saturating_add", vec![I8], vec![I8, I8], I8);
+    let (fast, ref_js) = run_both(
+        "sat_add_i8",
+        &f_sat_i8,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "sat_add_i8",
+        &fast.js,
+        &ref_js,
+        "",
+        "check(100, 50); check(-100, -50); check(10, -20);",
+    );
+
+    let f_sat_u64 = make_intrin_fn(
+        &mut interns,
+        "saturating_sub",
+        vec![U64],
+        vec![U64, U64],
+        U64,
+    );
+    let (fast, ref_js) = run_both(
+        "sat_sub_u64",
+        &f_sat_u64,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "sat_sub_u64",
+        &fast.js,
+        &ref_js,
+        "",
+        "check(5n, 10n); check(10n, 3n); check(0n, 0n);",
+    );
+
+    // 64-bit signed/unsigned saturating ops (BigInt bounds) and 128-bit fail-closed fallback.
+    let f_sat_i64 = make_intrin_fn(
+        &mut interns,
+        "saturating_add",
+        vec![I64],
+        vec![I64, I64],
+        I64,
+    );
+    let (fast, ref_js) = run_both(
+        "sat_add_i64",
+        &f_sat_i64,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "sat_add_i64",
+        &fast.js,
+        &ref_js,
+        "",
+        "check(9223372036854775800n, 100n); check(-9223372036854775800n, -100n); check(10n, -3n);",
+    );
+
+    let f_sat_u64_add = make_intrin_fn(
+        &mut interns,
+        "saturating_add",
+        vec![U64],
+        vec![U64, U64],
+        U64,
+    );
+    let (fast, ref_js) = run_both(
+        "sat_add_u64",
+        &f_sat_u64_add,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "sat_add_u64",
+        &fast.js,
+        &ref_js,
+        "",
+        "check(18446744073709551610n, 100n); check(10n, 20n); check(0n, 0n);",
+    );
+
+    let u128_ty = TypeId(900);
+    let i128_ty = TypeId(901);
+    interns
+        .types
+        .insert(int_desc(u128_ty, false, IntWidth::W128));
+    interns
+        .types
+        .insert(int_desc(i128_ty, true, IntWidth::W128));
+    let f_sat_u128 = make_intrin_fn(
+        &mut interns,
+        "saturating_add",
+        vec![u128_ty],
+        vec![u128_ty, u128_ty],
+        u128_ty,
+    );
+    let f_sat_i128 = make_intrin_fn(
+        &mut interns,
+        "saturating_sub",
+        vec![i128_ty],
+        vec![i128_ty, i128_ty],
+        i128_ty,
+    );
+    let items = ItemIndex::new();
+    let drop_glue = DropGlueIndex::new();
+    let link_table = BTreeMap::new();
+    for (label, body) in [("sat_add_u128", &f_sat_u128), ("sat_sub_i128", &f_sat_i128)] {
+        let out = try_lower_fn(&FastDevInput {
+            name: &JsName::new(label.to_owned()),
+            body,
+            interns: &interns,
+            origins: None,
+            table: &interns.types,
+            items: &items,
+            drop_glue: &drop_glue,
+            opts: &opts,
+            str_repr: StrWireRepr::from_fat(false),
+            track_panic_unwind: false,
+            link_table: &link_table,
+        });
+        assert!(
+            matches!(out, FastDevOutcome::Fallback),
+            "expected Fallback for `{label}`"
+        );
+    }
+
+    let f_mul_ovf = make_intrin_fn(
+        &mut interns,
+        "mul_with_overflow",
+        vec![I32],
+        vec![I32, I32],
+        OVF_I32,
+    );
+    let (fast, ref_js) = run_both(
+        "mul_ovf_i32",
+        &f_mul_ovf,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "mul_ovf_i32",
+        &fast.js,
+        &ref_js,
+        "",
+        "check(100000, 100000); check(-2147483648, -1); check(7, -6);",
+    );
+
+    let f_3way = make_intrin_fn(
+        &mut interns,
+        "three_way_compare",
+        vec![I32],
+        vec![I32, I32],
+        ORDERING,
+    );
+    let (fast, ref_js) = run_both(
+        "three_way_i32",
+        &f_3way,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "three_way_i32",
+        &fast.js,
+        &ref_js,
+        "",
+        "check(-1, 2); check(5, 5); check(9, 3);",
+    );
+
+    let f_dbor = make_intrin_fn(
+        &mut interns,
+        "disjoint_bitor",
+        vec![BOOL],
+        vec![BOOL, BOOL],
+        BOOL,
+    );
+    let (fast, ref_js) = run_both(
+        "disjoint_bitor_bool",
+        &f_dbor,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "disjoint_bitor_bool",
+        &fast.js,
+        &ref_js,
+        "",
+        "check(false, false); check(false, true); check(true, false);",
+    );
+
+    // 5. Float intrinsics (`roundf64`, `sqrtf32`, `minimum_number_nsz_f64`, `fmaf64`, `fadd_fast`)
+    let f_round = make_intrin_fn(&mut interns, "roundf64", vec![], vec![F64], F64);
+    let (fast, ref_js) = run_both("roundf64", &f_round, &interns, None, &opts, false, vec![]);
+    run_node_diff(
+        "roundf64",
+        &fast.js,
+        &ref_js,
+        "",
+        "check(0.5); check(-0.5); check(1.5); check(-1.5); check(2.3); check(-2.7);",
+    );
+
+    let f_sqrt32 = make_intrin_fn(&mut interns, "sqrtf32", vec![], vec![F32], F32);
+    let (fast, ref_js) = run_both("sqrtf32", &f_sqrt32, &interns, None, &opts, false, vec![]);
+    run_node_diff("sqrtf32", &fast.js, &ref_js, "", "check(2.0); check(9.0);");
+
+    let f_min_nsz = make_intrin_fn(
+        &mut interns,
+        "minimum_number_nsz_f64",
+        vec![],
+        vec![F64, F64],
+        F64,
+    );
+    let (fast, ref_js) = run_both(
+        "min_nsz_f64",
+        &f_min_nsz,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "min_nsz_f64",
+        &fast.js,
+        &ref_js,
+        "",
+        "check(NaN, 3.0); check(3.0, NaN); check(2.0, 5.0); check(5.0, 2.0);",
+    );
+
+    let f_fma = make_intrin_fn(&mut interns, "fmaf64", vec![], vec![F64, F64, F64], F64);
+    let (fast, ref_js) = run_both("fmaf64", &f_fma, &interns, None, &opts, false, vec![]);
+    run_node_diff("fmaf64", &fast.js, &ref_js, "", "check(1.5, 2.5, 3.25);");
+
+    // 6. `type_name` and `arith_offset`
+    let f_tname = make_intrin_fn(&mut interns, "type_name", vec![POINT], vec![], REF_STR);
+    let (fast, ref_js) = run_both(
+        "type_name_point",
+        &f_tname,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff("type_name_point", &fast.js, &ref_js, "", "check();");
+
+    let f_aoff = make_intrin_fn(
+        &mut interns,
+        "arith_offset",
+        vec![I32],
+        vec![raw_i32, ISIZE],
+        raw_i32,
+    );
+    let (fast, ref_js) = run_both(
+        "arith_offset_i32",
+        &f_aoff,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "arith_offset_i32",
+        &fast.js,
+        &ref_js,
+        "",
+        "check({ $b: [10, 20, 30], $o: 0 }, 2); check({ $b: [10, 20, 30], $o: 2 }, -1);",
+    );
 }

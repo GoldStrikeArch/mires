@@ -699,8 +699,24 @@ pub(super) fn fold_constants_and_switches_with_slices(
     local_names: &HashSet<String>,
     immutable_slices: &HashSet<String>,
 ) -> bool {
+    fold_constants_and_switches_with_slices_bounded(
+        body,
+        uninit_locals,
+        local_names,
+        immutable_slices,
+        3,
+    )
+}
+
+fn fold_constants_and_switches_with_slices_bounded(
+    body: &mut Vec<Stmt>,
+    uninit_locals: &HashSet<String>,
+    local_names: &HashSet<String>,
+    immutable_slices: &HashSet<String>,
+    max_rounds: usize,
+) -> bool {
     let mut any_changed = false;
-    for _ in 0..3 {
+    for _ in 0..max_rounds {
         let pre = prescan_fold_targets(body, local_names, uninit_locals);
         let strip_changed =
             if pre.has(FoldPreScan::ANY_ZERO_ARG_SLICE) || pre.has(FoldPreScan::ARROW_IIFE) {

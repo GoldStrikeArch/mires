@@ -36,8 +36,8 @@ use super::slice::{
     op_is_keyed_absorbable, try_absorb_fresh_objlit_with_propsets, SliceFuncCtx, SliceWindowChecks,
 };
 use super::{
-    FuncMutInfo, KeyedDep, KeyedProgramEnv, KeyedSubScope, KeyedSubScopeKind, NestedListPlan,
-    NestedListTarget, MAX_KEYED_DEPS,
+    FuncMutInfo, KeyedDep, KeyedProgramEnv, KeyedSubScope, KeyedSubScopeKind, NestedListKind,
+    NestedListPlan, MAX_KEYED_DEPS,
 };
 
 pub(super) struct RegionPurityInput<'a> {
@@ -732,11 +732,11 @@ pub(super) fn discover_callee_sub_scopes(
     let mut claimed_ops: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
     let mut claimed_blocks: BTreeSet<RBlockId> = BTreeSet::new();
     if let Some(np) = nested_plan {
-        match &np.target {
-            NestedListTarget::CalleeCall { block, op_idx, .. } => {
+        match &np.kind {
+            NestedListKind::CalleeCall { block, op_idx, .. } => {
                 claimed_ops.insert((*block, *op_idx));
             }
-            NestedListTarget::InlineLoop { loop_blocks, .. } => {
+            NestedListKind::InlineLoop { loop_blocks, .. } => {
                 claimed_blocks.extend(loop_blocks.iter().copied());
             }
         }
@@ -785,15 +785,15 @@ fn discover_form1_scopes(
     let precedes_nested_loc = |b: RBlockId, oi: usize| -> bool {
         match nested_plan {
             None => true,
-            Some(np) => match &np.target {
-                NestedListTarget::CalleeCall { block, op_idx, .. } => {
+            Some(np) => match &np.kind {
+                NestedListKind::CalleeCall { block, op_idx, .. } => {
                     doms.dominates(b, *block) && (b != *block || oi < *op_idx)
                 }
-                NestedListTarget::InlineLoop {
+                NestedListKind::InlineLoop {
                     header,
                     loop_blocks,
                     ..
-                } => doms.dominates(b, *header) && b != *header && !loop_blocks.contains(&b),
+                } => b != *header && !loop_blocks.contains(&b) && doms.dominates(b, *header),
             },
         }
     };
@@ -955,7 +955,19 @@ fn discover_form2_scopes(
                 continue;
             }
             if let Some(np) = nested_plan {
-                if !doms.dominates(exit_bb, np.anchor_block()) {
+                let precedes = match &np.kind {
+                    NestedListKind::CalleeCall { block, .. } => doms.dominates(exit_bb, *block),
+                    NestedListKind::InlineLoop {
+                        header,
+                        loop_blocks,
+                        ..
+                    } => {
+                        exit_bb != *header
+                            && !loop_blocks.contains(&exit_bb)
+                            && doms.dominates(exit_bb, *header)
+                    }
+                };
+                if !precedes {
                     continue;
                 }
             }
@@ -1820,21 +1832,16 @@ impl<'a> Form2SesePlanner<'a> {
                 return false;
             }
             if let Some(np) = self.nested_plan {
-                match &np.target {
-                    NestedListTarget::CalleeCall { block, .. } => {
-                        if b == *block {
-                            return false;
-                        }
-                    }
-                    NestedListTarget::InlineLoop {
+                let overlaps_nested = match &np.kind {
+                    NestedListKind::CalleeCall { block, .. } => b == *block,
+                    NestedListKind::InlineLoop {
                         header,
                         loop_blocks,
                         ..
-                    } => {
-                        if b == *header || loop_blocks.contains(&b) {
-                            return false;
-                        }
-                    }
+                    } => b == *header || loop_blocks.contains(&b),
+                };
+                if overlaps_nested {
+                    return false;
                 }
             }
             if b != self.entry_bb

@@ -45,6 +45,7 @@ use crate::jir::types::{TypeId, TypeTable};
 use crate::opts::Opts;
 use crate::ptr_key::TypeTableKey;
 
+pub(crate) use audit::SoaFuncAuditOutcome;
 use discover::{
     assign_soa_layouts, audit_live_items_with_pod_flat, discover_candidates,
     discover_candidates_with_pod_flat, refine_live_for_soa, SoaAuditInputs,
@@ -639,6 +640,62 @@ impl SoaPlan {
             .keys()
             .any(|ty| interns.types.get(*ty).is_some())
     }
+
+    /// Whether post-SSA `func` (plus optional `body_ref` header metadata) may mention any
+    /// selected SoA element type. Identical across [`crate::item::LinkJir::Decoded`] and
+    /// [`crate::item::LinkJir::EvictedFn`] and accurate after inlining.
+    pub fn func_may_touch_soa(
+        &self,
+        name: &JsName,
+        func: &Func,
+        body_ref: Option<mires_object::item::BodyRef<'_>>,
+        interns: &mires_object::jir::interns::Interns,
+    ) -> bool {
+        if self.layouts.is_empty() {
+            return false;
+        }
+        if self.is_noop_drop_fn(name) {
+            return true;
+        }
+        let check_ty = |ty: TypeId| -> bool {
+            let mut touched = false;
+            interns.types.visit_types(
+                ty,
+                mires_object::jir::types::TypeWalk::WithAdtArgs,
+                &mut |current| {
+                    if !touched && self.layouts.contains_key(&interns.types.peeled(current)) {
+                        touched = true;
+                    }
+                },
+            );
+            touched
+        };
+        for ty in func_referenced_types(func) {
+            if check_ty(ty) {
+                return true;
+            }
+        }
+        if let Some(body) = body_ref {
+            if let Some(mires_object::jir::semantic::BodySemantic::DropGlue { ty, .. }) =
+                body.semantic()
+            {
+                if check_ty(ty) {
+                    return true;
+                }
+            }
+            if let Some(sig) = body.fn_signature() {
+                for &arg in &sig.arguments {
+                    if check_ty(arg) {
+                        return true;
+                    }
+                }
+                if check_ty(sig.result) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Structural shape extracted from one `TypeTable` before helper-name assignment.
@@ -732,6 +789,36 @@ pub fn plan_with_pod_flat<F: std::borrow::Borrow<Func>, V: ReprBodyAudit>(
     heap: &HeapPlan,
     pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> SoaPlan {
+    plan_with_pod_flat_cached(
+        table,
+        funcs,
+        repr_bodies,
+        live,
+        opts,
+        heap,
+        pod_flat,
+        None,
+        None,
+    )
+}
+
+/// Like [`plan_with_pod_flat`], reusing per-function audit outcomes from `ram_cache` on warm
+/// incremental builds.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "whole-program SoA planner threads tables, repr bodies, live set, opts, heap, pod_flat, and optional daemon cache"
+)]
+pub(crate) fn plan_with_pod_flat_cached<F: std::borrow::Borrow<Func>, V: ReprBodyAudit>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    repr_bodies: &BTreeMap<JsName, V>,
+    live: &BTreeSet<JsName>,
+    opts: &Opts,
+    heap: &HeapPlan,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+    ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
+) -> SoaPlan {
     let debug = soa_debug();
     if !opts.is_optimized() || !heap.native_vec_enabled() {
         if debug {
@@ -806,6 +893,8 @@ pub fn plan_with_pod_flat<F: std::borrow::Borrow<Func>, V: ReprBodyAudit>(
             opts,
             heap,
             pod_flat,
+            ram_cache,
+            digests,
         },
         &mut state,
     );

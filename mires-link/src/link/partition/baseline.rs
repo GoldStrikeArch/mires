@@ -7,7 +7,7 @@ use std::sync::Arc;
 use mires_jir_ssa::repr::{PreAbi, VerifiedFunc};
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::hash::{Hash128, Hasher128};
-use mires_object::jir::semantic::Body;
+use mires_object::jir::semantic::{Body, BodySemantic};
 use mires_object::jir::summary::{ItemClass, ItemSummary, ThinFlags};
 use mires_object::object::ItemKind;
 
@@ -19,8 +19,8 @@ use crate::lower::bigint::BigIntNames;
 use crate::opts::Opts;
 
 use super::cache::{
-    CachedItem, CachedPartition, CachedSynthesizedItem, ContentKey, FullKey, PartitionCache,
-    PartitionMeta, ProgramStrProvHint, StrProvProgramKey, StrProvWitnessKey,
+    CachedItem, CachedPartition, CachedSynthesizedItem, ContentKey, FullKey, ItemLexFacts,
+    PartitionCache, PartitionMeta, ProgramStrProvHint, StrProvProgramKey, StrProvWitnessKey,
     PARTITION_CACHE_SCHEMA,
 };
 use super::decode::{
@@ -30,7 +30,7 @@ use super::decode::{
 use super::keys::{
     build_zero_arg_fn_index, collect_zero_arg_callees, collect_zero_arg_callees_with_index,
     compute_content_key, compute_full_key, compute_opts_hash, compute_program_strprov_key,
-    compute_strprov_witness_context_key, hash_item_summary_and_sections, hash_str,
+    compute_strprov_witness_context_key, hash_item_summary_and_sections, hash_str, OriginHashMode,
 };
 use super::lane::{
     collect_extra_hit_misses, install_global_bigints_on_all_hit, install_needed_i64_pair_helpers,
@@ -39,10 +39,10 @@ use super::lane::{
 use super::meta::{compute_item_meta_facts, func_has_local_str_prov_op};
 use super::probe;
 use super::{
-    discover_core_and_alloc_crate_ids, is_core_or_alloc_item, is_offered_item,
-    partition_id_for_with_cgu, partition_items_with_cgu, BaselineItemOutcome, BaselineLowerer,
-    BaselinePlan, BaselineRunResult, CguPartitionMap, GlobalPlan, GlobalPlanSlice, MissBatchInput,
-    MissBatchOutput, PartIdx, PartitionId, MAX_WITNESS_PARTITIONS,
+    discover_core_and_alloc_crate_ids, is_core_or_alloc_item, is_offered_item, partition_id_for,
+    partition_items, BaselineItemOutcome, BaselineLowerer, BaselinePlan, BaselineRunResult,
+    CguPartitionMap, GlobalPlan, GlobalPlanSlice, MissBatchInput, MissBatchOutput, PartIdx,
+    PartitionId, MAX_WITNESS_PARTITIONS,
 };
 
 /// Inputs to [`run_baseline_with_cgu`].
@@ -94,6 +94,10 @@ pub(super) struct PartitionRecord {
     /// `PartitionMeta::uses_type_id`.
     thin_uses_type_id: Option<bool>,
     type_id_epoch: PartitionTypeIdEpoch,
+    /// Exact S2 transitive drop-glue TCO dependency epoch (`1..=MAX_DROP_WRAPPER_HOPS` wrapper
+    /// drop glues, their direct callees, and `has_custom_allocator`) for any partition containing
+    /// a drop-glue item. `None` for partitions containing no drop glues.
+    drop_glue_epoch: Option<Hash128>,
 }
 
 pub(super) struct PartitionedSession<'a> {
@@ -102,7 +106,6 @@ pub(super) struct PartitionedSession<'a> {
     reachable: Vec<JsName>,
     opts: &'a Opts,
     cache: PartitionCache,
-    cgu_map: &'a CguPartitionMap,
 }
 
 pub(super) struct Stage1Planned<'a> {
@@ -127,6 +130,8 @@ pub(super) struct Stage2Executed<'a> {
     bigint_names: Option<BigIntNames>,
     all_bigints: BTreeSet<String>,
     outcomes: BTreeMap<JsName, BaselineItemOutcome>,
+    lex_facts: BTreeMap<JsName, ItemLexFacts>,
+    root_item_ids: BTreeMap<JsName, crate::jir::ItemId>,
     added_items: bool,
     had_misses: bool,
 }
@@ -150,7 +155,7 @@ impl<'a> PartitionedSession<'a> {
         reachable: &[JsName],
         opts: &'a Opts,
         cache_dir: &Path,
-        cgu_map: &'a CguPartitionMap,
+        _cgu_map: &'a CguPartitionMap,
         mem_cache: Option<Arc<crate::daemon::PartitionMemCache>>,
     ) -> Self {
         Self {
@@ -159,7 +164,6 @@ impl<'a> PartitionedSession<'a> {
             reachable: reachable.to_vec(),
             opts,
             cache: PartitionCache::with_mem_cache(cache_dir.to_path_buf(), mem_cache),
-            cgu_map,
         }
     }
 
@@ -179,7 +183,7 @@ impl<'a> PartitionedSession<'a> {
 
         let core_and_alloc_ids = discover_core_and_alloc_crate_ids(self.table);
         let mut raw_partitions: IndexVec<PartIdx, (PartitionId, Vec<JsName>)> =
-            partition_items_with_cgu(self.table, &self.reachable, self.cgu_map)
+            partition_items(self.table, &self.reachable)
                 .into_iter()
                 .collect();
         let mut content_keys: IndexVec<PartIdx, ContentKey> =
@@ -636,6 +640,7 @@ fn build_stage1_partition_records(
     metas: IndexVec<PartIdx, Option<PartitionMeta>>,
 ) -> (IndexVec<PartIdx, PartitionRecord>, bool) {
     let global_plan = GlobalPlan::Baseline(baseline_plan.clone());
+    let has_custom_allocator = crate::opt::tail_call::table_has_custom_allocator(table);
     let all_have_meta = metas.iter().all(Option::is_some);
     let use_exact_s2_type_id =
         thin_scan.all_have_abi() && (thin_scan.all_valid_thin() || all_have_meta);
@@ -689,7 +694,13 @@ fn build_stage1_partition_records(
                 } else {
                     None
                 };
-                let full_key = compute_full_key(content_key, &global_plan, epoch);
+                let drop_glue_epoch =
+                    compute_partition_drop_glue_epoch(table, &offered_items, has_custom_allocator);
+                let full_key = compute_full_key(
+                    content_key,
+                    &global_plan,
+                    combine_partition_epochs(epoch, drop_glue_epoch),
+                );
                 PartitionRecord {
                     slice: GlobalPlanSlice {
                         partition: pid,
@@ -700,6 +711,7 @@ fn build_stage1_partition_records(
                     meta,
                     thin_uses_type_id,
                     type_id_epoch: PartitionTypeIdEpoch::Exact(epoch),
+                    drop_glue_epoch,
                 }
             },
         ));
@@ -742,7 +754,13 @@ fn build_stage1_partition_records(
             let part_uses_type_id =
                 thin_uses_type_id.unwrap_or_else(|| meta.is_none_or(|m| m.uses_type_id));
             let part_epoch = part_uses_type_id.then_some(type_id_epoch).flatten();
-            let full_key = compute_full_key(content_key, &global_plan, part_epoch);
+            let drop_glue_epoch =
+                compute_partition_drop_glue_epoch(table, &offered_items, has_custom_allocator);
+            let full_key = compute_full_key(
+                content_key,
+                &global_plan,
+                combine_partition_epochs(part_epoch, drop_glue_epoch),
+            );
             PartitionRecord {
                 slice: GlobalPlanSlice {
                     partition: pid,
@@ -753,10 +771,135 @@ fn build_stage1_partition_records(
                 meta,
                 thin_uses_type_id,
                 type_id_epoch: PartitionTypeIdEpoch::LegacyGlobal,
+                drop_glue_epoch,
             }
         })
         .collect();
     (records, need_type_id_fold)
+}
+
+fn is_potential_drop_glue_item(item: &LinkItem) -> bool {
+    if item.kind != ItemKind::Fn {
+        return false;
+    }
+    if let Some(sem) = item.jir.semantic() {
+        return matches!(sem, BodySemantic::DropGlue { .. });
+    }
+    if let Some(thin) = item.jir.summary().and_then(ItemSummary::thin) {
+        return thin.drop_glue_ty().is_some();
+    }
+    false
+}
+
+fn combine_partition_epochs(
+    type_id_epoch: Option<Hash128>,
+    drop_glue_epoch: Option<Hash128>,
+) -> Option<Hash128> {
+    match (type_id_epoch, drop_glue_epoch) {
+        (None, None) => None,
+        (Some(tid), None) => Some(tid),
+        (tid_opt, Some(dg)) => {
+            let mut hasher = Hasher128::new();
+            hasher.write(b"mires.partition.combined_epoch.v1\0");
+            match tid_opt {
+                Some(tid) => {
+                    hasher.write(&[1]);
+                    hasher.write(&tid.to_bytes());
+                }
+                None => hasher.write(&[0]),
+            }
+            hasher.write(&dg.to_bytes());
+            Some(hasher.finish())
+        }
+    }
+}
+
+/// Computes an exact S2-only dependency epoch covering `has_custom_allocator` and every
+/// `1..=MAX_DROP_WRAPPER_HOPS` transitive drop-glue wrapper (plus its direct callees) reachable
+/// from any drop-glue item in `offered_items`.
+///
+/// Because `eliminate_recursive_drop_glue` splices up to `MAX_DROP_WRAPPER_HOPS` wrapper drop
+/// glues across partition/CGU/crate boundaries into `DropGlue(Box<T, Global>)`, any edit to a
+/// partner drop glue or to the global allocator must invalidate the `DropGlue(Box<T>)` partition.
+fn compute_partition_drop_glue_epoch(
+    table: &BTreeMap<JsName, LinkItem>,
+    offered_items: &[JsName],
+    has_custom_allocator: bool,
+) -> Option<Hash128> {
+    let mut frontier: VecDeque<(&JsName, usize)> = VecDeque::new();
+    let mut seen: BTreeSet<&JsName> = BTreeSet::new();
+    let mut wrapper_glues: BTreeSet<&JsName> = BTreeSet::new();
+
+    for name in offered_items {
+        let Some((key, item)) = table.get_key_value(name) else {
+            continue;
+        };
+        if is_potential_drop_glue_item(item) && seen.insert(key) {
+            frontier.push_back((key, 0));
+        }
+    }
+    if frontier.is_empty() {
+        return None;
+    }
+
+    while let Some((cur, depth)) = frontier.pop_front() {
+        if depth >= crate::opt::tail_call::MAX_DROP_WRAPPER_HOPS {
+            continue;
+        }
+        let Some(item) = table.get(cur) else {
+            continue;
+        };
+        for dep in &item.refs {
+            let Some((dep_key, dep_item)) = table.get_key_value(dep) else {
+                continue;
+            };
+            if !is_potential_drop_glue_item(dep_item) {
+                continue;
+            }
+            if seen.insert(dep_key) {
+                wrapper_glues.insert(dep_key);
+                if depth + 1 < crate::opt::tail_call::MAX_DROP_WRAPPER_HOPS {
+                    frontier.push_back((dep_key, depth + 1));
+                }
+            }
+        }
+    }
+
+    let mut spliced_callees: BTreeSet<&JsName> = BTreeSet::new();
+    for &w in &wrapper_glues {
+        if let Some(w_item) = table.get(w) {
+            for r in &w_item.refs {
+                if let Some((rk, _)) = table.get_key_value(r) {
+                    if !wrapper_glues.contains(rk) {
+                        spliced_callees.insert(rk);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut hasher = Hasher128::new();
+    hasher.write(b"mires.partition.drop_glue_tco.v1\0");
+    hasher.write(&[u8::from(has_custom_allocator)]);
+    hasher.write(&(wrapper_glues.len() as u64).to_le_bytes());
+    for dep_name in &wrapper_glues {
+        hash_str(&mut hasher, dep_name.as_str());
+        if let Some(dep) = table.get(*dep_name) {
+            hash_item_summary_and_sections(&mut hasher, dep, OriginHashMode::Skip, true);
+            hasher.write(&(dep.refs.len() as u64).to_le_bytes());
+            for r in &dep.refs {
+                hash_str(&mut hasher, r.as_str());
+            }
+        }
+    }
+    hasher.write(&(spliced_callees.len() as u64).to_le_bytes());
+    for dep_name in spliced_callees {
+        hash_str(&mut hasher, dep_name.as_str());
+        if let Some(dep) = table.get(dep_name) {
+            hash_item_summary_and_sections(&mut hasher, dep, OriginHashMode::Skip, false);
+        }
+    }
+    Some(hasher.finish())
 }
 
 fn compute_partition_type_id_deps_epoch(
@@ -775,7 +918,7 @@ fn compute_partition_type_id_deps_epoch(
     for dep_name in callees {
         hash_str(&mut hasher, dep_name.as_str());
         if let Some(dep) = table.get(dep_name) {
-            hash_item_summary_and_sections(&mut hasher, dep, false, false);
+            hash_item_summary_and_sections(&mut hasher, dep, OriginHashMode::Skip, false);
         }
     }
     Some(hasher.finish())
@@ -802,7 +945,6 @@ fn witness_funcs_to_partitions(
     table: &BTreeMap<JsName, LinkItem>,
     part_key_map: &BTreeMap<(&str, u32), ContentKey>,
     has_type_id: bool,
-    cgu_map: &CguPartitionMap,
 ) -> Option<Vec<(String, u32, ContentKey)>> {
     if witness_funcs.is_empty() {
         return None;
@@ -815,7 +957,7 @@ fn witness_funcs_to_partitions(
     let mut parts: BTreeMap<(String, u32), ContentKey> = BTreeMap::new();
     for name in &expanded_funcs {
         let item = table.get(name)?;
-        let pid = partition_id_for_with_cgu(item, cgu_map);
+        let pid = partition_id_for(item);
         let &content_key = part_key_map.get(&(pid.crate_name.as_str(), pid.bucket))?;
         parts.insert((pid.crate_name, pid.bucket), content_key);
     }
@@ -855,7 +997,6 @@ fn try_stage1_fat_str_probe(
     runner: &dyn BaselineLowerer,
 ) -> bool {
     let _scope = crate::profile::scope("partition.stage1_probe");
-    let cgu_map = session.cgu_map;
     let Some(witness_func_sets) = probe::run_stage1_fat_str_probe(
         session.dcx,
         session.table,
@@ -863,7 +1004,7 @@ fn try_stage1_fat_str_probe(
         session.opts,
         thin_scan,
         runner,
-        |item| partition_id_for_with_cgu(item, cgu_map),
+        partition_id_for,
     ) else {
         return false;
     };
@@ -871,13 +1012,7 @@ fn try_stage1_fat_str_probe(
     let witness_entries: Vec<Vec<(String, u32, ContentKey)>> = witness_func_sets
         .iter()
         .filter_map(|w| {
-            witness_funcs_to_partitions(
-                w,
-                session.table,
-                part_key_map,
-                thin_scan.any_type_id(),
-                session.cgu_map,
-            )
+            witness_funcs_to_partitions(w, session.table, part_key_map, thin_scan.any_type_id())
         })
         .collect();
     let ctx_key = compute_strprov_witness_context_key(
@@ -1054,10 +1189,9 @@ fn run_stage1_full_analysis(
         session.opts,
     );
     if session.reachable.len() != prev_len {
-        *raw_partitions =
-            partition_items_with_cgu(session.table, &session.reachable, session.cgu_map)
-                .into_iter()
-                .collect();
+        *raw_partitions = partition_items(session.table, &session.reachable)
+            .into_iter()
+            .collect();
         let table: &BTreeMap<JsName, LinkItem> = session.table;
         let opts = session.opts;
         *content_keys = IndexVec::from(crate::par::map(
@@ -1155,7 +1289,6 @@ fn run_stage1_full_analysis(
                             session.table,
                             &final_part_key_map,
                             witness_has_type_id,
-                            session.cgu_map,
                         )
                     })
                     .collect();
@@ -1346,6 +1479,8 @@ impl<'a> Stage1Planned<'a> {
                 bigint_names: self.bigint_names,
                 all_bigints: spliced.all_bigints,
                 outcomes: spliced.outcomes,
+                lex_facts: spliced.lex_facts,
+                root_item_ids: spliced.root_item_ids,
                 added_items: spliced.added_items,
                 had_misses: false,
             };
@@ -1405,6 +1540,11 @@ impl<'a> Stage1Planned<'a> {
         );
 
         spliced.added_items |= miss_out.added_items;
+        for (name, cached) in &miss_out.cached_items {
+            spliced
+                .lex_facts
+                .insert(name.clone(), cached.lex_facts.clone());
+        }
         spliced.outcomes.extend(miss_out.outcomes);
 
         Stage2Executed {
@@ -1416,6 +1556,8 @@ impl<'a> Stage1Planned<'a> {
             bigint_names: self.bigint_names,
             all_bigints: spliced.all_bigints,
             outcomes: spliced.outcomes,
+            lex_facts: spliced.lex_facts,
+            root_item_ids: spliced.root_item_ids,
             added_items: spliced.added_items,
             had_misses: true,
         }
@@ -1514,6 +1656,8 @@ fn persist_clean_miss_partitions(
                     synth_seeds.push_back(r.clone());
                 }
             }
+            let lex_facts =
+                ItemLexFacts::compute(synth_name.as_str(), &synth_item.js, &synth_item.refs);
             part_synth.insert(
                 synth_name.clone(),
                 CachedSynthesizedItem {
@@ -1523,6 +1667,8 @@ fn persist_clean_miss_partitions(
                     refs: synth_item.refs.iter().cloned().collect(),
                     map: synth_item.map.clone(),
                     debug_path: synth_item.debug_path.clone(),
+                    root_item_id: synth_item.jir.summary().and_then(|s| s.key.item),
+                    lex_facts,
                 },
             );
         }
@@ -1534,7 +1680,11 @@ fn persist_clean_miss_partitions(
                 part_uses_type_id.then_some(final_type_id_epoch).flatten()
             }
         };
-        let full_key = compute_full_key(record.slice.content_key, &global_plan, part_epoch);
+        let full_key = compute_full_key(
+            record.slice.content_key,
+            &global_plan,
+            combine_partition_epochs(part_epoch, record.drop_glue_epoch),
+        );
         let cached_part = CachedPartition {
             schema: PARTITION_CACHE_SCHEMA,
             key: full_key,
@@ -1588,8 +1738,128 @@ impl Stage2Executed<'_> {
 
         BaselineRunResult {
             outcomes: self.outcomes,
+            lex_facts: self.lex_facts,
+            root_item_ids: self.root_item_ids,
             added_items: self.added_items,
             fat_str: self.plan.fat_str,
         }
+    }
+}
+
+#[cfg(test)]
+mod drop_glue_epoch_tests {
+    use super::*;
+    use crate::item::{ItemMap, LinkJir, Linkage};
+    use mires_object::item::AllocatorProvider;
+    use mires_object::jir::semantic::{InlineHint, TypeId};
+    use mires_object::jir::summary::{
+        ItemSummary, ThinFlags, ThinFnSummary, ThinSummary, ThinSummaryKind,
+    };
+
+    fn mk_item(
+        name: &str,
+        refs: &[&str],
+        hash_tag: &[u8],
+        drop_glue_ty: Option<TypeId>,
+    ) -> LinkItem {
+        let js_name = JsName::new(name.to_owned());
+        let h = Hash128::of(hash_tag);
+        let thin = ThinSummary::new(
+            ThinFlags::empty(),
+            16,
+            ThinSummaryKind::Function(ThinFnSummary {
+                inline_hint: InlineHint::None,
+                block_count: 1,
+                op_count: 1,
+                param_count: 1,
+                call_edges: Vec::new(),
+                dyn_disqualified_traits: Vec::new(),
+                enum_escape_types: Vec::new(),
+                drop_glue_ty,
+            }),
+        );
+        let summary = ItemSummary::synthetic_available(js_name.clone(), None)
+            .with_hashes(h, h)
+            .with_thin(Some(thin));
+        LinkItem {
+            name: js_name,
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: refs.iter().map(|r| JsName::new((*r).to_owned())).collect(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: name.to_owned(),
+            crate_name: "app".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: AllocatorProvider::Default,
+            jir: LinkJir::from_summary(summary),
+        }
+    }
+
+    #[test]
+    fn drop_glue_epoch_invalidates_box_drop_partition_on_transitive_wrapper_edit_and_custom_allocator(
+    ) {
+        let d_box = JsName::new("core$ptr$drop_glue$box_n".to_owned());
+        let d_n = JsName::new("core$ptr$drop_glue$n".to_owned());
+        let d_inner = JsName::new("core$ptr$drop_glue$inner".to_owned());
+        let plain = JsName::new("app$ordinary_fn".to_owned());
+
+        let mut table = BTreeMap::new();
+        table.insert(
+            d_box.clone(),
+            mk_item(d_box.as_str(), &[d_n.as_str()], b"box_v1", Some(TypeId(1))),
+        );
+        table.insert(
+            d_n.clone(),
+            mk_item(d_n.as_str(), &[d_inner.as_str()], b"n_v1", Some(TypeId(2))),
+        );
+        table.insert(
+            d_inner.clone(),
+            mk_item(
+                d_inner.as_str(),
+                &[d_box.as_str()],
+                b"inner_v1",
+                Some(TypeId(3)),
+            ),
+        );
+        table.insert(
+            plain.clone(),
+            mk_item(plain.as_str(), &[], b"plain_v1", None),
+        );
+
+        // Non-drop-glue partitions incur zero drop-glue epoch overhead.
+        assert_eq!(
+            compute_partition_drop_glue_epoch(&table, std::slice::from_ref(&plain), false),
+            None
+        );
+
+        let e_v1 = compute_partition_drop_glue_epoch(&table, std::slice::from_ref(&d_box), false)
+            .expect("drop-glue partition must produce a drop_glue_epoch");
+
+        // Flipping `has_custom_allocator` MUST invalidate the drop-glue partition's epoch.
+        let e_custom_alloc =
+            compute_partition_drop_glue_epoch(&table, std::slice::from_ref(&d_box), true)
+                .expect("custom allocator epoch");
+        assert_ne!(e_v1, e_custom_alloc);
+
+        // Editing the 2-hop wrapper `d_inner` (not a direct ref of `d_box`) MUST invalidate `d_box`!
+        table.insert(
+            d_inner.clone(),
+            mk_item(
+                d_inner.as_str(),
+                &[d_box.as_str()],
+                b"inner_v2",
+                Some(TypeId(3)),
+            ),
+        );
+        let e_v2 = compute_partition_drop_glue_epoch(&table, std::slice::from_ref(&d_box), false)
+            .expect("2-hop edit epoch");
+        assert_ne!(
+            e_v1, e_v2,
+            "2-hop wrapper drop-glue change must invalidate DropGlue(Box<T>) partition epoch"
+        );
     }
 }

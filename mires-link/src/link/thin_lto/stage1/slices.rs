@@ -10,20 +10,17 @@ use mires_object::jir::semantic::{
 use mires_object::jir::types::TypeId;
 use mires_object::object::ItemKind;
 
-use crate::analysis::heap::partition_facts::PartitionHeapFacts;
 use crate::descriptor::{Descriptor, Root as DescriptorRoot};
+use crate::fast_hash::LookupMap;
 use crate::item::{JsName, LinkItem};
 use crate::jir::summary::{ItemSummary, ThinFlags, ThinSummary};
 use crate::link::partition::PartitionId;
 use crate::lower::js::ptr::ErasedCastFacts;
 use crate::opt::devirtualize::MAX_PIC_TARGETS;
 use crate::opts::{Opts, Profile};
-use crate::plan::enum_repr::partition_facts::PartitionReprFacts;
-use crate::plan::enum_repr::EnumReprPlan;
-use crate::plan::pod_flat::PodFlatPlan;
 
 use super::buckets::FastStrMap;
-use super::keys::compute_slice_full_key;
+use super::keys::compute_slice_keys;
 use super::summary::{
     is_externally_pinned, item_has_virtual_call, valid_thin, CalleeRefInfo, GlobalDecisions,
     NO_SOLE_CALLER,
@@ -52,11 +49,11 @@ pub(super) struct SliceBuildCtx<'a> {
     pub(super) has_missing_table_item: bool,
     pub(super) globals: &'a GlobalDecisions,
     pub(super) drop_glue_from_summary: &'a BTreeMap<TypeId, JsName>,
-    pub(super) enum_repr: &'a EnumReprPlan,
-    pub(super) pod_flat: &'a PodFlatPlan,
     pub(super) erased_cast_facts: Option<&'a ErasedCastFacts>,
-    pub(super) part_facts: Option<&'a [PartitionReprFacts]>,
-    pub(super) part_heap_facts: Option<&'a [PartitionHeapFacts]>,
+    pub(super) part_repr_slice_hashes: Option<&'a [Hash128]>,
+    pub(super) part_ecast_slice_hashes: Option<&'a [Hash128]>,
+    pub(super) part_heap_slice_hashes: Option<&'a [Hash128]>,
+    pub(super) filtered_heap_slice_hashes: Option<&'a LookupMap<(u32, Vec<u32>), Hash128>>,
     pub(super) cha_digest: Hash128,
     pub(super) cha_repr_digest: Hash128,
     pub(super) cha_heap_digest: Hash128,
@@ -64,7 +61,6 @@ pub(super) struct SliceBuildCtx<'a> {
     pub(super) program_b1_key: Option<Hash128>,
     pub(super) all_custom_panic_hook_names: &'a BTreeSet<JsName>,
     pub(super) hook_install_reachable: bool,
-    pub(super) load_origins: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -77,6 +73,12 @@ impl ImportFlags {
     pub(super) const INLINE_HINT: u8 = 1 << 3;
     pub(super) const IS_PURE_LEAF: u8 = 1 << 4;
     pub(super) const DEEP_HOP: u8 = 1 << 5;
+    pub(super) const SAME_CRATE: u8 = 1 << 6;
+
+    #[cfg(test)]
+    pub(super) const fn from_bits(bits: u8) -> Self {
+        Self(bits)
+    }
 
     pub(super) const fn has(self, bit: u8) -> bool {
         (self.0 & bit) != 0
@@ -179,6 +181,10 @@ pub(super) fn collect_partition_pre_slice<'a>(
     part_items: &[u32],
 ) -> PartitionPreSlice<'a> {
     let thresholds = ImportThresholds::for_profile(ctx.opts.profile());
+    let max_imports = thresholds.effective_max_imports(part_items.len());
+    let part_crate_name = part_items
+        .first()
+        .map_or("", |&idx| ctx.entries[idx as usize].1.crate_name.as_str());
     let mut ext_reach: Vec<u32> = Vec::new();
     let mut ext_non_reach: Vec<&'a JsName> = Vec::new();
     let mut hop0_candidates: Vec<ImportCandidateIdx> = Vec::new();
@@ -197,6 +203,7 @@ pub(super) fn collect_partition_pre_slice<'a>(
                         consider_drop_glue_ref_import(
                             ctx,
                             thresholds,
+                            part_crate_name,
                             dep_idx,
                             false,
                             false,
@@ -253,6 +260,7 @@ pub(super) fn collect_partition_pre_slice<'a>(
                     consider_import_edge(
                         ctx,
                         thresholds,
+                        part_crate_name,
                         ImportEdgeQuery {
                             callee_idx,
                             flags: edge_flags,
@@ -280,10 +288,10 @@ pub(super) fn collect_partition_pre_slice<'a>(
         ext_non_reach.dedup();
     }
 
-    // Explore up to a generous multiple of `max_imports_per_partition` across all hops before
+    // Explore up to a generous multiple of `max_imports` across all hops before
     // applying the final global priority cap, so cold top-level hop-0/1 imports never starve
     // deeper in-loop / closure / `#[inline]` adapter chains.
-    let explore_cap = thresholds.max_imports_per_partition.saturating_mul(4);
+    let explore_cap = max_imports.saturating_mul(4);
     let mut discovered: BTreeMap<u32, ImportCandidateIdx> = BTreeMap::new();
     let mut unused_upgrades: Vec<FrontierNode> = Vec::new();
     if !local_hop0_seeds.is_empty() {
@@ -292,6 +300,7 @@ pub(super) fn collect_partition_pre_slice<'a>(
             ctx,
             thresholds,
             part_idx,
+            part_crate_name,
             false,
             local_hop0_seeds,
             &mut local_in_loop_expanded,
@@ -401,6 +410,7 @@ pub(super) fn collect_partition_pre_slice<'a>(
                 consider_import_edge(
                     ctx,
                     thresholds,
+                    part_crate_name,
                     ImportEdgeQuery {
                         callee_idx,
                         flags: edge_flags,
@@ -424,6 +434,7 @@ pub(super) fn collect_partition_pre_slice<'a>(
                         consider_drop_glue_ref_import(
                             ctx,
                             thresholds,
+                            part_crate_name,
                             callee_idx,
                             parent.in_loop,
                             deep_hop,
@@ -440,6 +451,7 @@ pub(super) fn collect_partition_pre_slice<'a>(
                 ctx,
                 thresholds,
                 part_idx,
+                part_crate_name,
                 deep_hop,
                 local_seeds,
                 &mut local_in_loop_expanded,
@@ -469,7 +481,7 @@ pub(super) fn collect_partition_pre_slice<'a>(
 
     let mut accepted = select_final_imports(
         discovered,
-        thresholds.max_imports_per_partition,
+        max_imports,
         thresholds.max_deep_hop_imports_per_partition,
     );
 
@@ -502,9 +514,7 @@ pub(super) fn collect_partition_pre_slice<'a>(
     if (has_virtual_calls && (ssa_pic || mono_cha_import))
         || (mono_cha_import && part_has_virtual_call)
     {
-        let remaining = thresholds
-            .max_imports_per_partition
-            .saturating_sub(accepted.len());
+        let remaining = max_imports.saturating_sub(accepted.len());
         if remaining > 0 {
             let mut pic_candidates: Vec<ImportCandidateIdx> = Vec::new();
             let vtable_thresholds = if mono_cha_import {
@@ -564,6 +574,7 @@ pub(super) fn collect_partition_pre_slice<'a>(
                             consider_import_edge(
                                 ctx,
                                 vtable_thresholds,
+                                part_crate_name,
                                 ImportEdgeQuery {
                                     callee_idx: m_idx,
                                     flags: ImportEdgeFlags::default(),
@@ -583,6 +594,7 @@ pub(super) fn collect_partition_pre_slice<'a>(
                             consider_import_edge(
                                 ctx,
                                 thresholds,
+                                part_crate_name,
                                 ImportEdgeQuery {
                                     callee_idx: dg_idx,
                                     flags: ImportEdgeFlags::default(),
@@ -692,18 +704,44 @@ pub(super) fn compute_externally_exposed_by_inline(
     cha_method_indices.sort_unstable();
     cha_method_indices.dedup();
 
+    // Track each imported item's distinct importing partitions (`0` = unseen, `p + 1` = seen by
+    // one partition `p`, `u32::MAX` = seen by >= 2 distinct partitions -> every target is already
+    // exposed regardless of its home partition). Eliminates O(partitions * |imports|) re-walks on
+    // high-partition builds (`release-fast`).
+    let mut seen_imp_part = vec![0u32; ctx.entries.len()];
+    let mut virt_part_count = 0usize;
+    let mut first_virt_part = 0u32;
+
     for (p_idx, pre_opt) in pre_slices.iter().enumerate() {
         let Some(pre) = pre_opt.as_ref() else {
             continue;
         };
         let importing_part = p_idx as u32;
+        let encoded_part = importing_part + 1;
         for &imp_idx in &pre.import_indices {
-            mark_imported_refs_externally_exposed(ctx, imp_idx, importing_part, &mut exposed);
+            let slot = &mut seen_imp_part[imp_idx as usize];
+            if *slot == 0 {
+                *slot = encoded_part;
+                mark_imported_refs_externally_exposed(ctx, imp_idx, importing_part, &mut exposed);
+            } else if *slot != u32::MAX && *slot != encoded_part {
+                *slot = u32::MAX;
+                mark_imported_refs_externally_exposed(ctx, imp_idx, u32::MAX, &mut exposed);
+            }
         }
         if pre.has_virtual_calls {
-            for &m_idx in &cha_method_indices {
-                mark_imported_refs_externally_exposed(ctx, m_idx, importing_part, &mut exposed);
+            if virt_part_count == 0 {
+                first_virt_part = importing_part;
             }
+            virt_part_count += 1;
+        }
+    }
+    if virt_part_count == 1 {
+        for &m_idx in &cha_method_indices {
+            mark_imported_refs_externally_exposed(ctx, m_idx, first_virt_part, &mut exposed);
+        }
+    } else if virt_part_count >= 2 {
+        for &m_idx in &cha_method_indices {
+            mark_imported_refs_externally_exposed(ctx, m_idx, u32::MAX, &mut exposed);
         }
     }
     exposed
@@ -738,7 +776,7 @@ pub(super) fn finish_partition_slice(
         BTreeMap::new()
     };
 
-    let full_key = compute_slice_full_key(
+    let (narrow_key, full_key) = compute_slice_keys(
         ctx,
         &SliceKeyParts {
             part_idx,
@@ -791,6 +829,7 @@ pub(super) fn finish_partition_slice(
         external_deps,
         relevant_cha,
         local_only_callees,
+        narrow_key,
         full_key,
     }
 }
@@ -989,6 +1028,7 @@ fn expand_local_in_loop_bridges(
     ctx: &SliceBuildCtx<'_>,
     thresholds: ImportThresholds,
     part_idx: u32,
+    part_crate_name: &str,
     deep_hop: bool,
     mut worklist: Vec<(u32, Option<u32>)>,
     local_in_loop_expanded: &mut BTreeSet<u32>,
@@ -1056,6 +1096,7 @@ fn expand_local_in_loop_bridges(
             consider_import_edge(
                 ctx,
                 thresholds,
+                part_crate_name,
                 ImportEdgeQuery {
                     callee_idx,
                     flags: edge_flags,
@@ -1070,9 +1111,14 @@ fn expand_local_in_loop_bridges(
 
 /// Considers a cross-partition `drop_glue` target referenced via `item.refs`
 /// (`ThinSummary::call_edges` omits `Terminator::Drop { glue: DropGlue::Direct }`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "drop-glue import helper threads slice context, thresholds, crate name, edge flags, and candidate buffer"
+)]
 pub(super) fn consider_drop_glue_ref_import(
     ctx: &SliceBuildCtx<'_>,
     thresholds: ImportThresholds,
+    part_crate_name: &str,
     callee_idx: u32,
     in_loop: bool,
     deep_hop: bool,
@@ -1091,6 +1137,7 @@ pub(super) fn consider_drop_glue_ref_import(
         consider_import_edge(
             ctx,
             thresholds,
+            part_crate_name,
             ImportEdgeQuery {
                 callee_idx,
                 flags: edge_flags,
@@ -1105,6 +1152,7 @@ pub(super) fn consider_drop_glue_ref_import(
 pub(super) fn consider_import_edge(
     ctx: &SliceBuildCtx<'_>,
     thresholds: ImportThresholds,
+    part_crate_name: &str,
     query: ImportEdgeQuery,
     candidates: &mut Vec<ImportCandidateIdx>,
 ) {
@@ -1211,6 +1259,9 @@ pub(super) fn consider_import_edge(
     if deep_hop {
         cand_flags.set(ImportFlags::DEEP_HOP);
     }
+    if !part_crate_name.is_empty() && callee_item.crate_name == part_crate_name {
+        cand_flags.set(ImportFlags::SAME_CRATE);
+    }
     candidates.push(ImportCandidateIdx {
         callee_idx: query.callee_idx,
         flags: cand_flags,
@@ -1246,6 +1297,11 @@ fn import_priority_cmp(a: &ImportCandidateIdx, b: &ImportCandidateIdx) -> std::c
             a.flags
                 .has(ImportFlags::DEEP_HOP)
                 .cmp(&b.flags.has(ImportFlags::DEEP_HOP))
+        })
+        .then_with(|| {
+            b.flags
+                .has(ImportFlags::SAME_CRATE)
+                .cmp(&a.flags.has(ImportFlags::SAME_CRATE))
         })
         .then_with(|| a.est_bytes.cmp(&b.est_bytes))
         .then_with(|| a.callee_idx.cmp(&b.callee_idx))
@@ -1336,8 +1392,8 @@ mod tests {
     use mires_object::jir::types::TypeId;
     use mires_object::object::ItemKind;
 
+    use super::super::buckets::stage1_partition_id_for;
     use crate::item::{ItemMap, LinkItem, LinkJir, Linkage};
-    use crate::link::partition::partition_id_for;
     use crate::link::thin_lto::stage1::{solve_stage1_with_str_prov_mode, StrProvenanceMode};
     use crate::opts::{Opts, Profile};
 
@@ -1877,12 +1933,16 @@ mod tests {
             Vec::new(),
             &callee_names,
         );
-        let pid_a = partition_id_for(&caller);
+        let speed_opts = Opts::for_profile(Profile::ReleaseSpeed);
+        let size_opts = Opts::for_profile(Profile::ReleaseSize);
+        let fast_opts = Opts::for_profile(Profile::ReleaseFast);
+        let pid_a_speed = stage1_partition_id_for(&caller, &speed_opts);
+        let pid_a_size = stage1_partition_id_for(&caller, &size_opts);
+        let pid_a_fast = stage1_partition_id_for(&caller, &fast_opts);
         table.insert(caller.name.clone(), caller);
         let reachable: Vec<JsName> = table.keys().cloned().collect();
 
-        // ReleaseSpeed imports ONLY the two valid compact independent-host wrappers.
-        let speed_opts = Opts::for_profile(Profile::ReleaseSpeed);
+        // ReleaseSpeed imports ONLY the valid compact independent-host wrappers.
         let speed_plan = solve_stage1_with_str_prov_mode(
             &table,
             &reachable,
@@ -1895,7 +1955,7 @@ mod tests {
                 .into_iter()
                 .map(|s| JsName::new(s.to_owned()))
                 .collect();
-        assert_eq!(speed_plan.slices[&pid_a].inline_imports, expected);
+        assert_eq!(speed_plan.slices[&pid_a_speed].inline_imports, expected);
 
         // Determinism: identical inputs produce identical slice full_key.
         let speed_plan_2 = solve_stage1_with_str_prov_mode(
@@ -1906,14 +1966,13 @@ mod tests {
             StrProvenanceMode::Auto,
         );
         assert_eq!(
-            speed_plan.slices[&pid_a].full_key,
-            speed_plan_2.slices[&pid_a].full_key
+            speed_plan.slices[&pid_a_speed].full_key,
+            speed_plan_2.slices[&pid_a_speed].full_key
         );
 
         // ReleaseSize also imports the 3 valid compact independent-host wrappers (so SizeFirst
         // can collapse shrinking host wrappers when `net <= 0`), while still failing closed on
         // zombies, `HAS_HOST_BLOCK`, `IS_DIVERGING`, `Root::Module` externs, and `SummaryOnly`.
-        let size_opts = Opts::for_profile(Profile::ReleaseSize);
         let size_plan = solve_stage1_with_str_prov_mode(
             &table,
             &reachable,
@@ -1921,10 +1980,9 @@ mod tests {
             None,
             StrProvenanceMode::Auto,
         );
-        assert_eq!(size_plan.slices[&pid_a].inline_imports, expected);
+        assert_eq!(size_plan.slices[&pid_a_size].inline_imports, expected);
 
         // ReleaseFast fails closed and imports none of the HAS_HOST_OR_ZOMBIE wrappers.
-        let fast_opts = Opts::for_profile(Profile::ReleaseFast);
         let fast_plan = solve_stage1_with_str_prov_mode(
             &table,
             &reachable,
@@ -1932,7 +1990,7 @@ mod tests {
             None,
             StrProvenanceMode::Auto,
         );
-        assert!(fast_plan.slices[&pid_a].inline_imports.is_empty());
+        assert!(fast_plan.slices[&pid_a_fast].inline_imports.is_empty());
     }
 
     #[test]
@@ -2074,7 +2132,10 @@ mod tests {
             &["vt_buf"],
             vec![trait_def],
         );
-        let pid_a = partition_id_for(&caller_virt);
+        let size_opts = Opts::for_profile(Profile::ReleaseSize);
+        let fast_opts = Opts::for_profile(Profile::ReleaseFast);
+        let pid_a_size = stage1_partition_id_for(&caller_virt, &size_opts);
+        let pid_a_fast = stage1_partition_id_for(&caller_virt, &fast_opts);
         table.insert(caller_virt.name.clone(), caller_virt);
 
         let caller_div = mk_fn(
@@ -2086,24 +2147,25 @@ mod tests {
             &[],
             Vec::new(),
         );
-        let pid_c = partition_id_for(&caller_div);
+        let pid_c_size = stage1_partition_id_for(&caller_div, &size_opts);
+        let pid_c_fast = stage1_partition_id_for(&caller_div, &fast_opts);
         table.insert(caller_div.name.clone(), caller_div);
 
         let reachable: Vec<JsName> = table.keys().cloned().collect();
         let size_plan = solve_stage1_with_str_prov_mode(
             &table,
             &reachable,
-            &Opts::for_profile(Profile::ReleaseSize),
+            &size_opts,
             None,
             StrProvenanceMode::Auto,
         );
         assert_eq!(
-            size_plan.slices[&pid_a].inline_imports,
+            size_plan.slices[&pid_a_size].inline_imports,
             BTreeSet::from([JsName::new("buf_extend".to_owned())]),
             "ReleaseSize must import compact direct-vtable method `buf_extend`, skipping oversized `buf_huge` and normal->diverging `panic_leaf_tiny`"
         );
         assert_eq!(
-            size_plan.slices[&pid_c].inline_imports,
+            size_plan.slices[&pid_c_size].inline_imports,
             BTreeSet::from([JsName::new("panic_leaf_tiny".to_owned())]),
             "ReleaseSize must import tiny non-host diverging leaf into diverging wrapper"
         );
@@ -2111,13 +2173,13 @@ mod tests {
         let fast_plan = solve_stage1_with_str_prov_mode(
             &table,
             &reachable,
-            &Opts::for_profile(Profile::ReleaseFast),
+            &fast_opts,
             None,
             StrProvenanceMode::Auto,
         );
         assert!(
-            fast_plan.slices[&pid_a].inline_imports.is_empty()
-                && fast_plan.slices[&pid_c].inline_imports.is_empty(),
+            fast_plan.slices[&pid_a_fast].inline_imports.is_empty()
+                && fast_plan.slices[&pid_c_fast].inline_imports.is_empty(),
             "ReleaseFast must fail closed on both direct-vtable and diverging imports"
         );
     }

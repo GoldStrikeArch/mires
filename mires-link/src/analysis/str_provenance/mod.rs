@@ -17,17 +17,18 @@ use mires_object::jir::types::{AdtKind, RepresentationCandidate, TypeId, TypeKin
 use mires_object::object::ItemKind;
 
 use crate::analysis::byte_views::{
-    collect_reachable_items, collect_unsize_vtables_with, intrinsic_never_uses_fallback,
-    reachable_blocks,
+    collect_reachable_items, collect_unsize_vtable_keys, collect_unsize_vtables_with,
+    intrinsic_never_uses_fallback, reachable_blocks,
 };
 use crate::analysis::reach;
 use crate::analysis::std_index::{
-    adt_short_name, visit_const_tree_refs, ConstTreeRef, StdCrateIndex,
+    adt_short_name, visit_const_fn_names, visit_const_tree_refs, ConstTreeRef, StdCrateIndex,
 };
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 use crate::plan::native_types::NativeBody;
 use crate::ptr_key::InternsKey;
+use mires_object::jir::hash::Hash128;
 
 mod demand;
 mod region;
@@ -37,16 +38,19 @@ mod taint;
 mod tests;
 
 pub use region::compute_fat_region;
+pub(crate) use region::{compute_fat_region_with_cached_analysis, CachedFatRegionInput};
 #[cfg(test)]
 pub use region::{compute_fat_region_with_mode, FatRegionConfig};
 
 use demand::{
     check_multi_leaf_string_provenance, detect_func_demands, detect_func_monotone_demands,
-    DemandHit,
+    propagate_from_string, DemandHit,
 };
 use summary::{
-    collect_func_summary_deps, compute_all_summaries, ActiveFunc, FuncFacts, SummaryTable,
+    collect_func_summary_deps, compute_all_summaries, ActiveFunc, FuncFacts, FuncSummary,
+    SummaryTable,
 };
+use taint::{collect_summary_obs, propagate_summary_taint};
 
 const MAX_WITNESSES: usize = 4;
 const MAX_WITNESS_FUNCS: usize = 256;
@@ -245,6 +249,645 @@ pub fn analyze_plan<F: std::borrow::Borrow<Func>>(
     analyze_plan_with_mode(table, funcs, native_bodies, extra_roots, env_mode())
 }
 
+/// Owned post-O `&str` provenance analysis snapshot so Stage 2's `b1_fat_region_plan` can reuse
+/// converged summaries and reachability computed by `b1_post_o_heap` when no functions changed in
+/// between, avoiding a redundant whole-program `str_provenance` run.
+#[derive(Clone, Debug)]
+pub(crate) struct CachedPostOStrProv {
+    pub(crate) plan: StrProvenancePlan,
+    pub(crate) std_crate_ids: BTreeSet<u64>,
+    pub(crate) reachable_items: BTreeSet<JsName>,
+    pub(crate) summaries: BTreeMap<JsName, FuncSummary>,
+}
+
+/// Computes the whole-program `&str` provenance plan together with an owned [`CachedPostOStrProv`]
+/// snapshot for reuse by [`compute_fat_region_with_cached_analysis`].
+pub(crate) fn analyze_plan_cached_for_region<F: std::borrow::Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    native_bodies: &BTreeMap<JsName, NativeBody>,
+    extra_roots: &[String],
+) -> CachedPostOStrProv {
+    let mode = env_mode();
+    let (state, _, _) =
+        analyze_plan_internal(table, funcs, native_bodies, extra_roots, mode, false, false);
+    let mut summaries = BTreeMap::new();
+    for (idx, af) in state.active_funcs.iter().enumerate() {
+        summaries.insert(af.name.clone(), state.summaries.get_idx(idx).clone());
+    }
+    CachedPostOStrProv {
+        plan: state.plan,
+        std_crate_ids: state.std_crate_ids,
+        reachable_items: state.reachable_items,
+        summaries,
+    }
+}
+
+/// Exact outgoing reachability signature of one JIR function matching `ByteViewReachPolicy::expand`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct FuncReachSignature {
+    pub(crate) direct_refs: Vec<JsName>,
+    pub(crate) unsize_queries: Vec<(TypeId, Option<DefinitionId>)>,
+    pub(crate) has_host: bool,
+    pub(crate) has_closure_coercion: bool,
+    pub(crate) item_refs: Vec<JsName>,
+}
+
+/// Compact bitflags for one [`StrProvItemRecord`] entry.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct StrProvItemFlags(u8);
+
+impl StrProvItemFlags {
+    const ACTIVE_FN: u8 = 1 << 0;
+    const IS_STD: u8 = 1 << 1;
+    const DEMAND_TRIGGER: u8 = 1 << 2;
+    const DEMAND_OBS_STRING: u8 = 1 << 3;
+    const IN_MULTI_LEAF_CONE: u8 = 1 << 4;
+
+    #[inline]
+    const fn empty() -> Self {
+        Self(0)
+    }
+
+    #[inline]
+    const fn with(mut self, mask: u8, enabled: bool) -> Self {
+        if enabled {
+            self.0 |= mask;
+        }
+        self
+    }
+
+    #[inline]
+    const fn has(self, mask: u8) -> bool {
+        (self.0 & mask) != 0
+    }
+}
+
+/// Per-item incremental verification record stored inside [`StrProvSnapshot`].
+#[derive(Clone, Debug)]
+pub(crate) struct StrProvItemRecord {
+    pub(crate) flags: StrProvItemFlags,
+    pub(crate) summary: FuncSummary,
+    pub(crate) summary_callees: Vec<JsName>,
+    pub(crate) reach_sig: FuncReachSignature,
+    pub(crate) fn_ptrs: Vec<JsName>,
+}
+
+impl StrProvItemRecord {
+    #[inline]
+    pub(crate) const fn is_active_fn(&self) -> bool {
+        self.flags.has(StrProvItemFlags::ACTIVE_FN)
+    }
+}
+
+/// Whole-program daemon-RAM `&str` provenance snapshot for sound incremental Stage 1b verification.
+///
+/// On small edits (e.g., 1-line leaf changes inside `FatDecoupled` or `Primitive` crates),
+/// [`try_verify_incremental_snapshot`] decodes and verifies ONLY the changed functions against
+/// this snapshot instead of decoding and analyzing the entire program. Any structural change,
+/// cycle, summary change, edge change, or multi-leaf cone hazard fails closed (`None`).
+#[derive(Clone, Debug)]
+pub(crate) struct StrProvSnapshot {
+    pub(crate) plan: StrProvenancePlan,
+    pub(crate) std_crate_ids: BTreeSet<u64>,
+    pub(crate) s2_item_keys: BTreeMap<JsName, Hash128>,
+    pub(crate) reachable_records: BTreeMap<JsName, StrProvItemRecord>,
+}
+
+impl StrProvSnapshot {
+    /// Approximate heap memory footprint for bounded daemon RAM LRU accounting.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>()
+            .saturating_add(self.s2_item_keys.len().saturating_mul(64))
+            .saturating_add(
+                self.reachable_records
+                    .len()
+                    .saturating_mul(std::mem::size_of::<StrProvItemRecord>() + 128),
+            );
+        for rec in self.reachable_records.values() {
+            total = total
+                .saturating_add(rec.summary_callees.len().saturating_mul(32))
+                .saturating_add(rec.reach_sig.direct_refs.len().saturating_mul(32))
+                .saturating_add(rec.reach_sig.item_refs.len().saturating_mul(32))
+                .saturating_add(rec.fn_ptrs.len().saturating_mul(32));
+        }
+        total.max(1)
+    }
+}
+
+/// Result of [`analyze_plan_with_witnesses_and_snapshot`].
+pub(crate) struct StrProvWithSnapshot {
+    pub(crate) plan: StrProvenancePlan,
+    pub(crate) witnesses: Vec<BTreeSet<JsName>>,
+    pub(crate) snapshot: StrProvSnapshot,
+}
+
+fn collect_func_reach_sig_and_fn_ptrs(
+    item: &LinkItem,
+    func: &Func,
+    interns: &Interns,
+    reached: &BTreeSet<mires_jir_ssa::repr::RBlockId>,
+) -> (FuncReachSignature, Vec<JsName>) {
+    let ty_table = &interns.types;
+    let mut direct_refs: BTreeSet<&str> = BTreeSet::new();
+    let mut unsize_queries: BTreeSet<(TypeId, Option<DefinitionId>)> = BTreeSet::new();
+    let mut fn_ptrs: BTreeSet<&str> = BTreeSet::new();
+    let mut has_closure_coercion = false;
+    let mut has_host = false;
+
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if !reached.contains(&block_id) {
+            continue;
+        }
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Call {
+                    callee, semantic, ..
+                } => {
+                    if semantic.is_host() {
+                        has_host = true;
+                    }
+                    match callee {
+                        RCallee::Direct { link_name, .. } => {
+                            if let Some(s) = interns.str(*link_name) {
+                                direct_refs.insert(s);
+                            }
+                        }
+                        RCallee::Foreign { symbol, .. } => {
+                            if let Some(s) = interns.str(*symbol) {
+                                direct_refs.insert(s);
+                            }
+                        }
+                        RCallee::Indirect { .. }
+                        | RCallee::Virtual { .. }
+                        | RCallee::Runtime { .. }
+                        | RCallee::Nop => {}
+                    }
+                }
+                OpKind::Intrinsic {
+                    name,
+                    fallback,
+                    args,
+                    ..
+                } => {
+                    let intr_name = interns.str(*name);
+                    if intr_name == Some("const_eval_select") {
+                        if let Some(rt_arg) = args.get(2) {
+                            let ty = func.values[*rt_arg].ty;
+                            if let Some(TypeKind::FnDef {
+                                instance: Some(d), ..
+                            }) = value::kind(ty_table, ty_table.peeled(ty))
+                            {
+                                if let Some(s) = interns.str(d.link_name) {
+                                    direct_refs.insert(s);
+                                }
+                            }
+                        }
+                    }
+                    if !intr_name.is_some_and(intrinsic_never_uses_fallback) {
+                        if let Some(d) = fallback {
+                            if let Some(s) = interns.str(d.link_name) {
+                                if item.refs.contains(s) {
+                                    direct_refs.insert(s);
+                                }
+                            }
+                        }
+                    }
+                }
+                OpKind::Drop {
+                    glue: DropGlue::Direct(target),
+                    ..
+                } => {
+                    if let Some(s) = interns.str(target.link_name) {
+                        direct_refs.insert(s);
+                    }
+                }
+                OpKind::Const(c) => {
+                    let _ = visit_const_tree_refs(c, &mut |r| {
+                        let str_id = match r {
+                            ConstTreeRef::Global(target) => target.link_name(),
+                            ConstTreeRef::StaticAccess(stat) => Some(stat.link_name),
+                            ConstTreeRef::Vtable(vtable) => Some(vtable),
+                        };
+                        if let Some(s) = str_id.and_then(|id| interns.str(id)) {
+                            direct_refs.insert(s);
+                        }
+                        ControlFlow::<()>::Continue(())
+                    });
+                    visit_const_fn_names(c, interns, &mut |name| {
+                        fn_ptrs.insert(name);
+                    });
+                }
+                OpKind::VtableEq { vtable, .. } => {
+                    if let Some(s) = interns.str(*vtable) {
+                        direct_refs.insert(s);
+                    }
+                }
+                OpKind::Cast {
+                    kind, v, from, to, ..
+                } => {
+                    if let Some(from_kind) = value::kind(ty_table, ty_table.peeled(*from)) {
+                        if let TypeKind::FnDef {
+                            instance: Some(d), ..
+                        } = from_kind
+                        {
+                            if let Some(s) = interns.str(d.link_name) {
+                                direct_refs.insert(s);
+                            }
+                        } else if matches!(from_kind, TypeKind::Closure { .. }) {
+                            has_closure_coercion = true;
+                        }
+                    }
+                    if *kind == CastKind::PointerCoercion {
+                        collect_unsize_vtable_keys(ty_table, *from, *to, &mut unsize_queries);
+                        let v_ty = ty_table.peeled(func.values[*v].ty);
+                        if let Some(TypeKind::FnDef {
+                            instance: Some(d), ..
+                        }) = ty_table.get(v_ty).map(|d| &d.kind)
+                        {
+                            if let Some(name) = interns.str(d.link_name) {
+                                fn_ptrs.insert(name);
+                            }
+                        }
+                    }
+                }
+                OpKind::Host { .. } => {
+                    has_host = true;
+                }
+                OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Drop {
+                    glue: DropGlue::None | DropGlue::Dynamic,
+                    ..
+                }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_) => {}
+            }
+        }
+    }
+
+    let sig = FuncReachSignature {
+        direct_refs: direct_refs
+            .into_iter()
+            .map(|s| JsName::new(s.to_owned()))
+            .collect(),
+        unsize_queries: unsize_queries.into_iter().collect(),
+        has_host,
+        has_closure_coercion,
+        item_refs: item.refs.iter().cloned().collect(),
+    };
+    let fps = fn_ptrs
+        .into_iter()
+        .map(|s| JsName::new(s.to_owned()))
+        .collect();
+    (sig, fps)
+}
+
+/// Computes the whole-program `&str` provenance plan, minimal witnesses, and a reusable
+/// [`StrProvSnapshot`] for sound incremental Stage 1b verification.
+pub(crate) fn analyze_plan_with_witnesses_and_snapshot<F: std::borrow::Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    native_bodies: &BTreeMap<JsName, NativeBody>,
+    extra_roots: &[String],
+    s2_item_keys: BTreeMap<JsName, Hash128>,
+) -> StrProvWithSnapshot {
+    let mode = env_mode();
+    let (state, trigger_hits, multi_leaf_cone) =
+        analyze_plan_internal(table, funcs, native_bodies, extra_roots, mode, false, true);
+    let witnesses = if mode == StrProvenanceMode::Auto && !trigger_hits.is_empty() {
+        extract_minimal_witnesses(
+            table,
+            &state.active_funcs,
+            &state.summaries,
+            &state.std_crate_ids,
+            &trigger_hits,
+        )
+    } else {
+        Vec::new()
+    };
+
+    let trigger_obs_map: HashMap<usize, bool> = trigger_hits
+        .iter()
+        .map(|(idx, hits)| (*idx, hits.iter().any(|h| h.may_observe_string)))
+        .collect();
+
+    let active_records = crate::par::map(&state.active_funcs, |af| {
+        let idx = state
+            .summaries
+            .idx_of(af.name.as_str())
+            .expect("invariant: active func present in summary table");
+        let summary = state.summaries.get_idx(idx).clone();
+        let (direct_callees, coerced_fns) = collect_func_summary_deps(af);
+        let mut summary_callees: BTreeSet<JsName> = BTreeSet::new();
+        for s in direct_callees.into_iter().chain(coerced_fns) {
+            summary_callees.insert(JsName::new(s.to_owned()));
+        }
+        let item = table
+            .get(af.name)
+            .expect("invariant: active func present in table");
+        let reached: BTreeSet<mires_jir_ssa::repr::RBlockId> =
+            af.facts.flow.reached_blocks().iter().copied().collect();
+        let (reach_sig, fn_ptrs) =
+            collect_func_reach_sig_and_fn_ptrs(item, af.func, af.interns, &reached);
+        let flags = StrProvItemFlags::empty()
+            .with(StrProvItemFlags::ACTIVE_FN, true)
+            .with(StrProvItemFlags::IS_STD, af.is_std)
+            .with(
+                StrProvItemFlags::DEMAND_TRIGGER,
+                trigger_obs_map.contains_key(&idx),
+            )
+            .with(
+                StrProvItemFlags::DEMAND_OBS_STRING,
+                trigger_obs_map.get(&idx).copied().unwrap_or(false),
+            )
+            .with(
+                StrProvItemFlags::IN_MULTI_LEAF_CONE,
+                multi_leaf_cone.contains(af.name),
+            );
+        (
+            af.name.clone(),
+            StrProvItemRecord {
+                flags,
+                summary,
+                summary_callees: summary_callees.into_iter().collect(),
+                reach_sig,
+                fn_ptrs,
+            },
+        )
+    });
+
+    let mut reachable_records: BTreeMap<JsName, StrProvItemRecord> = BTreeMap::new();
+    for (name, rec) in active_records {
+        reachable_records.insert(name, rec);
+    }
+    for name in &state.reachable_items {
+        reachable_records
+            .entry(name.clone())
+            .or_insert_with(|| StrProvItemRecord {
+                flags: StrProvItemFlags::empty(),
+                summary: FuncSummary::default(),
+                summary_callees: Vec::new(),
+                reach_sig: FuncReachSignature::default(),
+                fn_ptrs: Vec::new(),
+            });
+    }
+
+    let snapshot = StrProvSnapshot {
+        plan: state.plan.clone(),
+        std_crate_ids: state.std_crate_ids,
+        s2_item_keys,
+        reachable_records,
+    };
+    StrProvWithSnapshot {
+        plan: state.plan,
+        witnesses,
+        snapshot,
+    }
+}
+
+/// Returns `true` iff `target` is reachable from `seeds` in the snapshot's summary dependency graph.
+fn is_summary_cycle_member(
+    target: &str,
+    seeds: &[JsName],
+    records: &BTreeMap<JsName, StrProvItemRecord>,
+) -> bool {
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut queue: VecDeque<&str> = VecDeque::new();
+    for seed in seeds {
+        if seed.as_str() == target {
+            return true;
+        }
+        if visited.insert(seed.as_str()) {
+            queue.push_back(seed.as_str());
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        let Some(rec) = records.get(cur) else {
+            continue;
+        };
+        for callee in &rec.summary_callees {
+            let s = callee.as_str();
+            if s == target {
+                return true;
+            }
+            if visited.insert(s) {
+                queue.push_back(s);
+            }
+        }
+    }
+    false
+}
+
+/// Fail-closed incremental verifier for Stage 1b `&str` provenance.
+///
+/// Given a prior [`StrProvSnapshot`], updated `cur_s2_item_keys`, and the decoded/built functions
+/// for ONLY the `changed_reachable_fns` subset, proves whether the whole-program
+/// [`StrProvenancePlan`] and witnesses are mathematically guaranteed to remain bit-identical.
+/// Returns `Some(updated_snapshot)` ONLY when every soundness invariant holds, or `None` to fall
+/// back cleanly to full analysis.
+pub(crate) fn try_verify_incremental_snapshot<F: std::borrow::Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    changed_funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    changed_reachable_fns: &[JsName],
+    snapshot: &StrProvSnapshot,
+    cur_s2_item_keys: BTreeMap<JsName, Hash128>,
+) -> Option<StrProvSnapshot> {
+    if env_mode() != StrProvenanceMode::Auto {
+        return None;
+    }
+    let changed_set: BTreeSet<&str> = changed_reachable_fns.iter().map(JsName::as_str).collect();
+
+    // Build lookup `SummaryTable` from the snapshot's converged summaries, zeroing out the changed
+    // functions themselves (each changed function is proven acyclic below, so its callees cannot
+    // depend on any changed function).
+    let summaries =
+        SummaryTable::from_subset(snapshot.reachable_records.iter().filter_map(|(name, rec)| {
+            if !rec.flags.has(StrProvItemFlags::ACTIVE_FN) {
+                return None;
+            }
+            let sum = if changed_set.contains(name.as_str()) {
+                FuncSummary::default()
+            } else {
+                rec.summary.clone()
+            };
+            Some((name.as_str(), sum))
+        }));
+
+    let is_fat_decoupled = matches!(snapshot.plan, StrProvenancePlan::FatDecoupled { .. });
+    let mut updated_records: Vec<(JsName, StrProvItemRecord)> =
+        Vec::with_capacity(changed_reachable_fns.len());
+
+    for name in changed_reachable_fns {
+        let old_rec = snapshot.reachable_records.get(name)?;
+        if !old_rec.flags.has(StrProvItemFlags::ACTIVE_FN) {
+            return None;
+        }
+        let (item_key, item) = table.get_key_value(name)?;
+        if reach::is_host_delegated_body(item, true) {
+            return None;
+        }
+        let func: &Func = changed_funcs.get(name)?.as_ref().ok()?.borrow();
+        let interns = item.jir.interns()?;
+        let is_std = is_std_item(item, &snapshot.std_crate_ids);
+        if is_std != old_rec.flags.has(StrProvItemFlags::IS_STD) {
+            return None;
+        }
+
+        let reached = reachable_blocks(func, &interns.types);
+        let (new_reach_sig, new_fn_ptrs) =
+            collect_func_reach_sig_and_fn_ptrs(item, func, interns, &reached);
+        if new_reach_sig != old_rec.reach_sig {
+            return None;
+        }
+
+        let facts = FuncFacts::build(func, &reached);
+        let af = ActiveFunc {
+            name: item_key,
+            func,
+            interns,
+            facts,
+            is_std,
+        };
+
+        // Extract new summary callees and fail closed if this changed function participates in any
+        // summary dependency cycle (or calls another simultaneously-changed function).
+        let (direct_callees, coerced_fns) = collect_func_summary_deps(&af);
+        let mut new_summary_callees: BTreeSet<JsName> = BTreeSet::new();
+        for s in direct_callees.into_iter().chain(coerced_fns) {
+            if changed_set.contains(s) {
+                return None;
+            }
+            new_summary_callees.insert(JsName::new(s.to_owned()));
+        }
+        let new_callees_vec: Vec<JsName> = new_summary_callees.into_iter().collect();
+        if is_summary_cycle_member(
+            name.as_str(),
+            &old_rec.summary_callees,
+            &snapshot.reachable_records,
+        ) || is_summary_cycle_member(
+            name.as_str(),
+            &new_callees_vec,
+            &snapshot.reachable_records,
+        ) {
+            return None;
+        }
+
+        // Evaluate `af`'s local summary against the converged callees' summaries.
+        let (val_taint, addr_taint) =
+            propagate_summary_taint(&af, &af.facts, &snapshot.std_crate_ids, Some(&summaries));
+        let keep_obs = !af.func.params().is_empty() && !is_std_alignment_helper(af.name, af.is_std);
+        let (new_summary, _) = collect_summary_obs(
+            &af,
+            &af.facts,
+            &val_taint,
+            &addr_taint,
+            &snapshot.std_crate_ids,
+            Some(&summaries),
+            keep_obs,
+        );
+        if new_summary != old_rec.summary {
+            return None;
+        }
+
+        // Verify local demand result for non-stdlib functions.
+        if !is_std {
+            let (hits, _) = detect_func_demands(&af, &snapshot.std_crate_ids, &summaries);
+            let new_trigger = !hits.is_empty();
+            let new_obs_string = hits.iter().any(|h| h.may_observe_string);
+            if new_trigger != old_rec.flags.has(StrProvItemFlags::DEMAND_TRIGGER)
+                || new_obs_string != old_rec.flags.has(StrProvItemFlags::DEMAND_OBS_STRING)
+            {
+                return None;
+            }
+        }
+
+        // For `FatDecoupled`, verify `check_multi_leaf_string_provenance` cannot flip to `true`
+        // AND `multi_leaf_cone` membership cannot grow (which would leave `IN_MULTI_LEAF_CONE`
+        // stale or miss `address_taken` / caller-chain provenance propagation).
+        if is_fat_decoupled {
+            if old_rec.flags.has(StrProvItemFlags::IN_MULTI_LEAF_CONE)
+                || new_fn_ptrs != old_rec.fn_ptrs
+            {
+                return None;
+            }
+            let mut leaf_cache = demand::StrLeafCache::default();
+            let needs_caller = demand::func_param_str_leaves_cached(&af, &mut leaf_cache).is_many()
+                || new_summary.param_solo_obs != 0
+                || !new_summary.param_pair_obs.is_empty();
+            if old_rec.flags.has(StrProvItemFlags::DEMAND_TRIGGER) && needs_caller {
+                return None;
+            }
+            let mut direct_cone_calls: Vec<&[mires_jir_ssa::repr::ValueId]> = Vec::new();
+            for &b_idx in af.facts.flow.reached_blocks() {
+                for op in af.func.blocks[b_idx].all_ops() {
+                    if let OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        args,
+                        ..
+                    } = &op.kind
+                    {
+                        if let Some(cname) = af.interns.str(*link_name) {
+                            if snapshot
+                                .reachable_records
+                                .get(cname)
+                                .is_some_and(|r| r.flags.has(StrProvItemFlags::IN_MULTI_LEAF_CONE))
+                            {
+                                // If `af` newly calls a cone member and `needs_caller` holds,
+                                // `af` itself enters `multi_leaf_cone` (and may be address-taken
+                                // or expose callers passing `from_string` values): fail closed to
+                                // full analysis instead of keeping stale cone membership.
+                                if needs_caller {
+                                    return None;
+                                }
+                                direct_cone_calls.push(args.as_slice());
+                            }
+                        }
+                    }
+                }
+            }
+            if !direct_cone_calls.is_empty() {
+                let fs = propagate_from_string(&af, &af.facts, &summaries);
+                if direct_cone_calls
+                    .into_iter()
+                    .any(|args| args.iter().any(|&a| fs[a]))
+                {
+                    return None;
+                }
+            }
+        }
+
+        let mut next_rec = old_rec.clone();
+        next_rec.summary_callees = new_callees_vec;
+        updated_records.push((name.clone(), next_rec));
+    }
+
+    let mut next_snapshot = snapshot.clone();
+    next_snapshot.s2_item_keys = cur_s2_item_keys;
+    for (name, rec) in updated_records {
+        next_snapshot.reachable_records.insert(name, rec);
+    }
+    Some(next_snapshot)
+}
+
 /// Computes the whole-program `&str` provenance plan together with up to `MAX_WITNESSES`
 /// self-verified minimal function witness sets sufficient to re-prove `fat_str = true` across
 /// unrelated incremental edits.
@@ -255,7 +898,7 @@ pub fn analyze_plan_with_witnesses<F: std::borrow::Borrow<Func>>(
     extra_roots: &[String],
 ) -> StrProvenanceWithWitnesses {
     let mode = env_mode();
-    let (state, trigger_hits) =
+    let (state, trigger_hits, _) =
         analyze_plan_internal(table, funcs, native_bodies, extra_roots, mode, false, true);
     let witnesses = if mode == StrProvenanceMode::Auto && !trigger_hits.is_empty() {
         extract_minimal_witnesses(
@@ -291,6 +934,7 @@ pub fn analyze_plan_with_mode<F: std::borrow::Borrow<Func>>(
 struct AnalysisState<'a> {
     plan: StrProvenancePlan,
     std_crate_ids: BTreeSet<u64>,
+    reachable_items: BTreeSet<JsName>,
     active_funcs: Vec<ActiveFunc<'a>>,
     host_delegated_funcs: Vec<ActiveFunc<'a>>,
     summaries: SummaryTable<'a>,
@@ -316,6 +960,12 @@ fn analyze_plan_with_state<'a, F: std::borrow::Borrow<Func>>(
     .0
 }
 
+type InternalAnalysisResult<'a> = (
+    AnalysisState<'a>,
+    Vec<(usize, Vec<DemandHit>)>,
+    BTreeSet<JsName>,
+);
+
 fn analyze_plan_internal<'a, F: std::borrow::Borrow<Func>>(
     table: &'a BTreeMap<JsName, LinkItem>,
     funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
@@ -324,7 +974,7 @@ fn analyze_plan_internal<'a, F: std::borrow::Borrow<Func>>(
     mode: StrProvenanceMode,
     include_host_delegated: bool,
     collect_trigger_hits: bool,
-) -> (AnalysisState<'a>, Vec<(usize, Vec<DemandHit>)>) {
+) -> InternalAnalysisResult<'a> {
     let debug = str_prov_debug_enabled();
     match mode {
         StrProvenanceMode::Fat => {
@@ -337,11 +987,13 @@ fn analyze_plan_internal<'a, F: std::borrow::Borrow<Func>>(
                         trigger_funcs: BTreeSet::new(),
                     },
                     std_crate_ids: BTreeSet::new(),
+                    reachable_items: BTreeSet::new(),
                     active_funcs: Vec::new(),
                     host_delegated_funcs: Vec::new(),
                     summaries: SummaryTable::empty(),
                 },
                 Vec::new(),
+                BTreeSet::new(),
             );
         }
         StrProvenanceMode::Off => {
@@ -352,11 +1004,13 @@ fn analyze_plan_internal<'a, F: std::borrow::Borrow<Func>>(
                 AnalysisState {
                     plan: StrProvenancePlan::Primitive,
                     std_crate_ids: BTreeSet::new(),
+                    reachable_items: BTreeSet::new(),
                     active_funcs: Vec::new(),
                     host_delegated_funcs: Vec::new(),
                     summaries: SummaryTable::empty(),
                 },
                 Vec::new(),
+                BTreeSet::new(),
             );
         }
         StrProvenanceMode::Auto => {}
@@ -421,14 +1075,17 @@ fn analyze_plan_internal<'a, F: std::borrow::Borrow<Func>>(
     }
 
     let triggered = !trigger_funcs.is_empty();
+    let mut multi_leaf_cone = BTreeSet::new();
     if triggered && !string_provenance_observed {
-        string_provenance_observed = check_multi_leaf_string_provenance(
+        let (obs, cone) = check_multi_leaf_string_provenance(
             table,
             &active_funcs,
             &summaries,
             &trigger_funcs,
             &func_from_string,
         );
+        string_provenance_observed = obs;
+        multi_leaf_cone = cone;
     }
 
     if debug {
@@ -449,11 +1106,13 @@ fn analyze_plan_internal<'a, F: std::borrow::Borrow<Func>>(
         AnalysisState {
             plan,
             std_crate_ids,
+            reachable_items,
             active_funcs,
             host_delegated_funcs,
             summaries,
         },
         trigger_hits,
+        multi_leaf_cone,
     )
 }
 
@@ -2560,6 +3219,334 @@ mod probe_tests {
             probe_fat_str_witness(&table, &probe_funcs, &complete_candidates, &[], &s2_std_ids,),
             None,
             "undecoded non-diverging callee must fail closed"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "pins P0-6 multi_leaf_cone expansion under FatDecoupled incremental snapshot verification"
+    )]
+    fn incremental_snapshot_fails_closed_when_changed_fn_newly_enters_multi_leaf_cone() {
+        use super::{
+            analyze_plan_with_witnesses_and_snapshot, try_verify_incremental_snapshot,
+            StrProvItemFlags,
+        };
+        use mires_jir_ssa::repr::Root;
+        use mires_object::jir::semantic::{DirectItemRef, DropGlue, StandardOperation};
+        use mires_object::jir::types::AdtKind;
+
+        let mut fb = ProbeFixture::new();
+        let string_ty = TypeId(700);
+        let ref_string_ty = TypeId(701);
+        let align4 = NonZeroU64::new(4).expect("align 4");
+        let s_string = fb.interns.intern_str("String");
+        fb.interns.types.insert(TypeDescriptor {
+            id: string_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: CORE_CRATE_ID,
+                    local_hash: 700,
+                },
+                args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_string,
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta {
+                        candidate: mires_object::jir::types::StructCandidate::String,
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, align4),
+            js: JsFacts::plain(string_ty),
+        });
+        fb.interns.types.insert(make_desc(
+            ref_string_ty.0,
+            TypeKind::Reference {
+                pointee: string_ty,
+                mutable: false,
+            },
+            Some(4),
+            None,
+            Some(PointerForm::Thin),
+        ));
+
+        let mid_sym = fb.interns.intern_str("mid_fn");
+        let cone_sym = fb.interns.intern_str("cone_trigger");
+        let as_bytes_sym = fb.interns.intern_str("core_str_as_bytes");
+        let str_as_str_sym = fb.interns.intern_str("alloc_string_as_str");
+        let lit_sym = fb.interns.intern_str("static_lit");
+
+        // `cone_trigger(a: &str, b: &str) -> usize`: 2 `&str` params + relative pointer offset
+        // (`as usize` difference between `a` and `b`) so it triggers `FatDecoupled` and enters
+        // `multi_leaf_cone` (`IN_MULTI_LEAF_CONE = true`) without observing owned `String` when
+        // called only with static literals.
+        let cone_fn = make_func(
+            USER_CRATE_ID,
+            3,
+            vec![fb.ref_str_ty, fb.ref_str_ty],
+            fb.usize_ty,
+            vec![
+                fb.ref_slice_u8_ty,
+                fb.ref_slice_u8_ty,
+                fb.ptr_u8_ty,
+                fb.ptr_u8_ty,
+                fb.usize_ty,
+                fb.usize_ty,
+                fb.usize_ty,
+            ],
+            vec![
+                direct_call(Some(2), CORE_CRATE_ID, 4, as_bytes_sym, vec![ValueId(0)]),
+                direct_call(Some(3), CORE_CRATE_ID, 4, as_bytes_sym, vec![ValueId(1)]),
+                op(
+                    Some(4),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(2),
+                        from: fb.ref_slice_u8_ty,
+                        to: fb.ptr_u8_ty,
+                    },
+                ),
+                op(
+                    Some(5),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(3),
+                        from: fb.ref_slice_u8_ty,
+                        to: fb.ptr_u8_ty,
+                    },
+                ),
+                op(
+                    Some(6),
+                    OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: ValueId(4),
+                        from: fb.ptr_u8_ty,
+                        to: fb.usize_ty,
+                    },
+                ),
+                op(
+                    Some(7),
+                    OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: ValueId(5),
+                        from: fb.ptr_u8_ty,
+                        to: fb.usize_ty,
+                    },
+                ),
+                op(
+                    Some(8),
+                    OpKind::Binary {
+                        op: mires_object::jir::semantic::BinaryOp::Sub,
+                        l: ValueId(6),
+                        r: ValueId(7),
+                        ty: fb.usize_ty,
+                    },
+                ),
+            ],
+            RTerm::Return(Some(ValueId(8))),
+        );
+        let as_bytes_fn = fb.make_as_bytes_fn(4);
+
+        // `mid_fn` BEFORE edit: takes two `&str` params, references `cone_trigger` via a
+        // non-`Call` `DropGlue::Direct` ref (so `reach_sig` already contains `cone_trigger` and
+        // `fn_ptrs` is empty), and does NOT call `cone_trigger` -> NOT in `multi_leaf_cone`!
+        let mid_before_fn = make_func(
+            USER_CRATE_ID,
+            2,
+            vec![fb.ref_str_ty, fb.ref_str_ty],
+            fb.usize_ty,
+            vec![fb.usize_ty],
+            vec![
+                op(
+                    None,
+                    OpKind::Drop {
+                        root: Root::Value(ValueId(0)),
+                        path: Vec::new(),
+                        glue: DropGlue::Direct(DirectItemRef {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: USER_CRATE_ID,
+                                    local_hash: 3,
+                                },
+                                instantiation: 0,
+                            },
+                            link_name: cone_sym,
+                        }),
+                    },
+                ),
+                op(
+                    Some(2),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: IntWidth::W32,
+                    }),
+                ),
+            ],
+            RTerm::Return(Some(ValueId(2))),
+        );
+
+        // `mid_fn` AFTER edit: replaces the non-`Call` ref with a direct call to `cone_trigger`
+        // passing its own `&str` params (`fs[a] == false`, `fs[b] == false`), keeping `reach_sig`
+        // and `fn_ptrs` identical while newly entering `multi_leaf_cone`!
+        let mid_after_fn = make_func(
+            USER_CRATE_ID,
+            2,
+            vec![fb.ref_str_ty, fb.ref_str_ty],
+            fb.usize_ty,
+            vec![fb.usize_ty],
+            vec![direct_call(
+                Some(2),
+                USER_CRATE_ID,
+                3,
+                cone_sym,
+                vec![ValueId(0), ValueId(1)],
+            )],
+            RTerm::Return(Some(ValueId(2))),
+        );
+
+        // `main(s: &String) -> usize`: passes a `from_string` `&str` into `mid_fn` and also
+        // calls `cone_trigger` with static string literals so `cone_trigger` is reachable and the
+        // initial plan is `FatDecoupled`.
+        let main_fn = make_func(
+            USER_CRATE_ID,
+            1,
+            vec![ref_string_ty],
+            fb.usize_ty,
+            vec![fb.ref_str_ty, fb.ref_str_ty, fb.usize_ty, fb.usize_ty],
+            vec![
+                op(
+                    Some(1),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: CORE_CRATE_ID,
+                                    local_hash: 5,
+                                },
+                                instantiation: 0,
+                            },
+                            link_name: str_as_str_sym,
+                        },
+                        args: vec![ValueId(0)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::StringAsStr),
+                    },
+                ),
+                op(Some(2), OpKind::Const(ConstTree::Str(lit_sym))),
+                direct_call(
+                    Some(3),
+                    USER_CRATE_ID,
+                    2,
+                    mid_sym,
+                    vec![ValueId(1), ValueId(2)],
+                ),
+                direct_call(
+                    Some(4),
+                    USER_CRATE_ID,
+                    3,
+                    cone_sym,
+                    vec![ValueId(2), ValueId(2)],
+                ),
+            ],
+            RTerm::Return(Some(ValueId(4))),
+        );
+
+        let (main_k, main_it, main_f) = fb.make_item(
+            ItemSpec::user("main", 1)
+                .exported()
+                .refs(&["mid_fn", "cone_trigger"]),
+            main_fn,
+        );
+        let (mid_k, mid_it, mid_f_before) = fb.make_item(
+            ItemSpec::user("mid_fn", 2).refs(&["cone_trigger"]),
+            mid_before_fn,
+        );
+        let (cone_k, cone_it, cone_f) = fb.make_item(
+            ItemSpec::user("cone_trigger", 3).refs(&["core_str_as_bytes"]),
+            cone_fn,
+        );
+        let (as_bytes_k, as_bytes_it, as_bytes_f) =
+            fb.make_item(ItemSpec::core("core_str_as_bytes", 4), as_bytes_fn);
+
+        let table = BTreeMap::from([
+            (main_k.clone(), main_it),
+            (mid_k.clone(), mid_it),
+            (cone_k.clone(), cone_it),
+            (as_bytes_k.clone(), as_bytes_it),
+        ]);
+        let funcs_before: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::from([
+            (main_k.clone(), Ok(main_f.clone())),
+            (mid_k.clone(), Ok(mid_f_before)),
+            (cone_k.clone(), Ok(cone_f.clone())),
+            (as_bytes_k.clone(), Ok(as_bytes_f.clone())),
+        ]);
+
+        let initial = analyze_plan_with_witnesses_and_snapshot(
+            &table,
+            &funcs_before,
+            &BTreeMap::new(),
+            &[],
+            BTreeMap::new(),
+        );
+        assert!(
+            matches!(initial.plan, StrProvenancePlan::FatDecoupled { .. }),
+            "before edit, plan must be FatDecoupled: {:?}",
+            initial.plan
+        );
+        assert!(
+            initial.snapshot.reachable_records[&cone_k]
+                .flags
+                .has(StrProvItemFlags::IN_MULTI_LEAF_CONE),
+            "cone_trigger must be in multi_leaf_cone"
+        );
+        assert!(
+            !initial.snapshot.reachable_records[&mid_k]
+                .flags
+                .has(StrProvItemFlags::IN_MULTI_LEAF_CONE),
+            "mid_fn must NOT yet be in multi_leaf_cone before edit"
+        );
+
+        // Full analysis after editing `mid_fn` flips to `FatCoupled` because `mid_fn` enters
+        // `multi_leaf_cone` and `main` passes a `from_string` `&str` into `mid_fn`.
+        let funcs_after: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::from([
+            (main_k, Ok(main_f)),
+            (mid_k.clone(), Ok(mid_after_fn.clone())),
+            (cone_k, Ok(cone_f)),
+            (as_bytes_k, Ok(as_bytes_f)),
+        ]);
+        assert!(
+            matches!(
+                analyze_plan_with_mode(
+                    &table,
+                    &funcs_after,
+                    &BTreeMap::new(),
+                    &[],
+                    StrProvenanceMode::Auto,
+                ),
+                StrProvenancePlan::FatObserved { .. }
+            ),
+            "full analysis after edit must flip to FatObserved"
+        );
+
+        // Incremental snapshot verification MUST fail closed (`None`) instead of keeping stale
+        // `FatDecoupled` + stale `IN_MULTI_LEAF_CONE = false`.
+        let changed_only: BTreeMap<JsName, Result<Func, Decline>> =
+            BTreeMap::from([(mid_k.clone(), Ok(mid_after_fn))]);
+        assert!(
+            try_verify_incremental_snapshot(
+                &table,
+                &changed_only,
+                &[mid_k],
+                &initial.snapshot,
+                BTreeMap::new(),
+            )
+            .is_none(),
+            "try_verify_incremental_snapshot must fail closed when a changed fn newly enters multi_leaf_cone"
         );
     }
 }

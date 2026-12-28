@@ -5376,7 +5376,7 @@ fn compact_const_tables_promotes_small_release_speed_u8_slice_consts_to_typed_ar
             exclusions: &exclusions,
             mutated_idents: &mutated,
         };
-        let _ = super::tables::compact_const_tables(&mut lowered, &state, &opts, None);
+        let _ = super::tables::compact_const_tables(&mut lowered, &state, &opts, None, None);
         let find_js = |target: &str| {
             jsast::stmt_to_string(
                 &lowered
@@ -6462,7 +6462,7 @@ fn folds_known_immutable_typed_array_guards_and_fails_closed() {
         exclusions: &exclusions,
         mutated_idents: &mutated,
     };
-    super::tables::fold_known_typed_array_guards(&mut lowered, &state);
+    super::tables::fold_known_typed_array_guards(&mut lowered, &state, None);
 
     let js_of = |name: &str| {
         let row = lowered
@@ -6654,5 +6654,886 @@ fn hoists_and_deduplicates_const_empty_slices_and_fails_closed_on_mutated_slice(
         js_of("fn_nonzero").contains("__rt.sfp(4, 2)"),
         "non-zero length slice MUST NOT hoist:\n{}",
         js_of("fn_nonzero")
+    );
+}
+
+#[test]
+fn hoist_consts_fast_skip_with_cached_ast_handles_shadowing_and_slice_pool_mutated_rows() {
+    use std::sync::Arc;
+
+    use crate::link::compile::phase_c_cache::CachedRetainedAst;
+    use crate::link::compile::{Decl, LoweredBody, LoweredRow, PhaseCRow};
+    use crate::opt::OptStats;
+
+    let u8_prefix = crate::lower::js::constant::U8_MEMORY_SLOT_PREFIX;
+    let slice_clean = format!("{u8_prefix}00000000000000b1");
+    let slice_shadowed = format!("{u8_prefix}00000000000000b2");
+    let arr_clean = "STATIC_CLEAN_ARR$h1";
+    let arr_shadowed = "STATIC_SHADOW_ARR$h2";
+
+    let build_decls = || {
+        let d_slice_clean = jsast::const_(
+            &slice_clean,
+            jsast::array((1..=8).map(|n| Expr::Num(f64::from(n))).collect()),
+        );
+        let d_slice_shadowed = jsast::const_(
+            &slice_shadowed,
+            jsast::array((10..=17).map(|n| Expr::Num(f64::from(n))).collect()),
+        );
+        let d_arr_clean = jsast::const_(
+            arr_clean,
+            jsast::array((0..12).map(|n| Expr::Num(f64::from(n))).collect()),
+        );
+        let d_arr_shadowed = jsast::const_(
+            arr_shadowed,
+            jsast::array((20..32).map(|n| Expr::Num(f64::from(n))).collect()),
+        );
+        // Consumer uses both slice consts in slice-object form and reads both static arrays.
+        let d_consumer = jsast::function(
+            "consumer$h1",
+            vec!["i".to_owned()],
+            vec![Stmt::Return(Some(jsast::array(vec![
+                jsast::object(vec![
+                    ("$b".to_owned(), jsast::id(&slice_clean)),
+                    ("$o".to_owned(), Expr::Num(0.0)),
+                    ("$l".to_owned(), Expr::Num(8.0)),
+                ]),
+                jsast::object(vec![
+                    ("$b".to_owned(), jsast::id(&slice_shadowed)),
+                    ("$o".to_owned(), Expr::Num(0.0)),
+                    ("$l".to_owned(), Expr::Num(8.0)),
+                ]),
+                Expr::Index(Box::new(jsast::id(arr_clean)), Box::new(jsast::id("i"))),
+                Expr::Index(Box::new(jsast::id(arr_shadowed)), Box::new(jsast::id("i"))),
+            ])))],
+        );
+        // Shadower has ZERO free references to `slice_shadowed` or `arr_shadowed` (so `item.refs`
+        // does NOT contain either!), yet lexically binds `let $msb$h...` and a param matching
+        // `arr_shadowed` — the cached `bound_idents` check MUST catch both and fail closed!
+        let d_shadower = jsast::function(
+            "shadower$h2",
+            vec![arr_shadowed.to_owned()],
+            vec![
+                Stmt::Let(slice_shadowed.clone(), Some(Expr::Num(0.0))),
+                Stmt::Return(Some(Expr::Binary(
+                    jsast::BinOp::Add,
+                    Box::new(jsast::id(&slice_shadowed)),
+                    Box::new(jsast::id(arr_shadowed)),
+                ))),
+            ],
+        );
+        // Untouched unrelated function with no refs and no matching bound idents: stays CoW-shared!
+        let d_untouched = jsast::function(
+            "untouched$h3",
+            vec!["x".to_owned()],
+            vec![Stmt::Return(Some(Expr::Binary(
+                jsast::BinOp::Add,
+                Box::new(jsast::id("x")),
+                Box::new(Expr::Num(1.0)),
+            )))],
+        );
+        vec![
+            (slice_clean.clone(), ItemKind::Const, d_slice_clean),
+            (slice_shadowed.clone(), ItemKind::Const, d_slice_shadowed),
+            (arr_clean.to_owned(), ItemKind::Static, d_arr_clean),
+            (arr_shadowed.to_owned(), ItemKind::Static, d_arr_shadowed),
+            ("consumer$h1".to_owned(), ItemKind::Fn, d_consumer),
+            ("shadower$h2".to_owned(), ItemKind::Fn, d_shadower),
+            ("untouched$h3".to_owned(), ItemKind::Fn, d_untouched),
+        ]
+    };
+
+    let run = |use_cached_ast: bool| {
+        let decls = build_decls();
+        let mut table = BTreeMap::new();
+        let mut defined = BTreeSet::new();
+        let mut live = BTreeSet::new();
+        let mut rows: Vec<PhaseCRow<()>> = Vec::new();
+        let mut untouched_arc: Option<Arc<Stmt>> = None;
+        for (name, kind, stmt) in decls {
+            let js_name = JsName::new(name.clone());
+            let refs = crate::link::compile::refs_of(&stmt, &js_name);
+            table.insert(js_name.clone(), make_link_item(&name, kind, ""));
+            defined.insert(js_name.clone());
+            live.insert(js_name.clone());
+            let decl = if use_cached_ast {
+                let arc = Arc::new(stmt);
+                if name == "untouched$h3" {
+                    untouched_arc = Some(Arc::clone(&arc));
+                }
+                let cached = Arc::new(CachedRetainedAst::build(arc, true, true, true));
+                Decl::from_cached_arc(cached, true)
+            } else {
+                Decl::from_stmt(stmt, true)
+            };
+            rows.push(PhaseCRow::Retained(Box::new(LoweredRow {
+                name: js_name,
+                result: Ok(LoweredBody {
+                    decl,
+                    refs,
+                    names: Vec::new(),
+                    loc: None,
+                    dts: None,
+                    zombies: Vec::new(),
+                    js_alloc_origins: Vec::new(),
+                    bigints: BTreeSet::new(),
+                    hoisted_consts: BTreeMap::new(),
+                }),
+                stats: OptStats::default(),
+                alloc: None,
+            })));
+        }
+        let opts = Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let skipped = super::HoistSkippedSummary::default();
+        let changed = super::run_sparse(
+            &mut table,
+            &mut rows,
+            &skipped,
+            &mut defined,
+            &mut live,
+            &opts,
+            false,
+        );
+        let rendered: BTreeMap<String, (String, BTreeSet<JsName>)> = rows
+            .iter()
+            .filter_map(|r| match r {
+                PhaseCRow::Retained(row) => {
+                    let b = row.result.as_ref().ok()?;
+                    Some((
+                        row.name.as_str().to_owned(),
+                        (jsast::stmt_to_string(b.decl.as_stmt()), b.refs.clone()),
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        let untouched_cow_preserved = untouched_arc.is_some_and(|orig| {
+            rows.iter().any(|r| match r {
+                PhaseCRow::Retained(row) if row.name.as_str() == "untouched$h3" => row
+                    .result
+                    .as_ref()
+                    .ok()
+                    .is_some_and(|b| Arc::ptr_eq(b.decl.as_stmt_arc(), &orig)),
+                _ => false,
+            })
+        });
+        (
+            changed,
+            table,
+            defined,
+            live,
+            rendered,
+            untouched_cow_preserved,
+        )
+    };
+
+    let (ch_plain, tbl_plain, def_plain, live_plain, js_plain, _) = run(false);
+    let (ch_cached, tbl_cached, def_cached, live_cached, js_cached, cow_preserved) = run(true);
+
+    assert_eq!(ch_plain, ch_cached);
+    assert_eq!(def_plain, def_cached);
+    assert_eq!(live_plain, live_cached);
+    assert_eq!(js_plain, js_cached);
+    assert_eq!(
+        tbl_plain.keys().collect::<Vec<_>>(),
+        tbl_cached.keys().collect::<Vec<_>>()
+    );
+    for (k, v) in &tbl_plain {
+        assert_eq!(v.js, tbl_cached[k].js, "table mismatch for {k}");
+    }
+    assert!(
+        cow_preserved,
+        "untouched row with zero candidate refs/bindings must stay zero-clone CoW Arc"
+    );
+    // Clean candidates upgraded, while lexically-shadowed candidates were blocked!
+    assert!(
+        js_cached[&slice_clean].0.contains("Uint8Array"),
+        "clean slice const must upgrade: {}",
+        js_cached[&slice_clean].0
+    );
+    assert!(
+        !js_cached[&slice_shadowed].0.contains("Uint8Array"),
+        "lexically shadowed slice const must NOT upgrade even when shadower has empty free refs: {}",
+        js_cached[&slice_shadowed].0
+    );
+    assert!(
+        js_cached[arr_clean].0.contains("Uint8Array"),
+        "clean static array must upgrade: {}",
+        js_cached[arr_clean].0
+    );
+    assert!(
+        !js_cached[arr_shadowed].0.contains("Uint8Array"),
+        "lexically shadowed static array must NOT upgrade even when shadower has empty free refs: {}",
+        js_cached[arr_shadowed].0
+    );
+}
+
+#[test]
+fn hoist_consts_cached_scan_bit_exact_with_tag_encode_pass2_and_ta_guards() {
+    use crate::link::compile::phase_c_cache::CachedRetainedAst;
+    use crate::link::compile::{Decl, LoweredBody, LoweredRow, PhaseCRow};
+    use std::sync::Arc;
+
+    let loc_expr = || {
+        jsast::object(vec![
+            ("filename".to_owned(), Expr::Str("src/parser.rs".to_owned())),
+            ("line".to_owned(), Expr::Num(99.0)),
+            ("col".to_owned(), Expr::Num(3.0)),
+        ])
+    };
+    let unreachable_throw = || {
+        Stmt::Throw(jsast::call(
+            jsast::member(jsast::id("__rt"), "abort_error"),
+            vec![jsast::new(
+                jsast::id("Error"),
+                vec![Expr::Str("mires: entered unreachable code".to_owned())],
+            )],
+        ))
+    };
+
+    let build_decls = || {
+        // 1. Enum-tag-encoded function WITHOUT PureFactory (tests reusing initial_asts.hoist_scan
+        //    in collect_pass2_counts even after encode_internal_tags clears Decl::cached!), plus
+        //    an unhoisted 2-elem numeric array `[10, 20][i]` and Location + unreachable throw.
+        let fn_tag_and_loc = jsast::function(
+            "tag_and_loc$h1",
+            vec!["s".to_owned(), "i".to_owned()],
+            vec![
+                Stmt::Let(
+                    "v".to_owned(),
+                    Some(jsast::object(vec![(
+                        "TAG".to_owned(),
+                        Expr::Str("TokIdent".to_owned()),
+                    )])),
+                ),
+                Stmt::Switch(
+                    Expr::Member(Box::new(jsast::id("s")), "TAG".to_owned()),
+                    vec![
+                        SwitchCase::single(
+                            Expr::Str("TokIdent".to_owned()),
+                            vec![Stmt::Return(Some(jsast::call(
+                                jsast::id("report"),
+                                vec![
+                                    loc_expr(),
+                                    Expr::Index(
+                                        Box::new(jsast::array(vec![
+                                            Expr::Num(10.0),
+                                            Expr::Num(20.0),
+                                        ])),
+                                        Box::new(jsast::id("i")),
+                                    ),
+                                ],
+                            )))],
+                        ),
+                        SwitchCase::single(
+                            Expr::Str("TokNum".to_owned()),
+                            vec![unreachable_throw()],
+                        ),
+                    ],
+                ),
+                Stmt::Return(Some(jsast::id("v"))),
+            ],
+        );
+
+        // 2. Enum-tag-encoded function WITH PureFactory `() => ({ TAG: "TokNum" })` (must
+        //    invalidate pass2_scan after encode_internal_tags so hoisted factory gets integer TAG!).
+        let fn_tag_factory = jsast::function(
+            "tag_factory$h2",
+            vec!["c".to_owned()],
+            vec![
+                Stmt::If(jsast::id("c"), vec![unreachable_throw()], None),
+                Stmt::Return(Some(jsast::call(
+                    jsast::id("make_with"),
+                    vec![
+                        loc_expr(),
+                        Expr::Arrow(
+                            Vec::new(),
+                            ArrowBody::Expr(Box::new(jsast::object(vec![(
+                                "TAG".to_owned(),
+                                Expr::Str("TokNum".to_owned()),
+                            )]))),
+                        ),
+                    ],
+                ))),
+            ],
+        );
+
+        // 3. Readonly TypedArray LUT + guarded reader + unguarded reader.
+        let lut_const = jsast::const_(
+            "LUT_TA$h3",
+            jsast::new(
+                jsast::id("Uint8Array"),
+                vec![jsast::array(
+                    (0..16).map(|n| Expr::Num(f64::from(n))).collect(),
+                )],
+            ),
+        );
+        let ta_guard_expr = {
+            let b = || jsast::id("LUT_TA$h3");
+            let cond = jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(
+                        BinOp::And,
+                        jsast::method_call(jsast::id("ArrayBuffer"), "isView", vec![b()]),
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::member(b(), "constructor"),
+                            jsast::id("Uint8Array"),
+                        ),
+                    ),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        Expr::Unary(UnOp::TypeOf, Box::new(Expr::Num(0.0))),
+                        Expr::Str("number".to_owned()),
+                    ),
+                ),
+                jsast::binary(BinOp::Le, Expr::Num(16.0), jsast::member(b(), "length")),
+            );
+            let then_e = Expr::Cond(
+                Box::new(jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(b(), "length"),
+                    Expr::Num(16.0),
+                )),
+                Box::new(b()),
+                Box::new(jsast::call(
+                    jsast::member(b(), "subarray"),
+                    vec![Expr::Num(0.0), Expr::Num(16.0)],
+                )),
+            );
+            let fb = jsast::call(
+                jsast::member(jsast::id("__rt"), "array_ref"),
+                vec![
+                    jsast::object(vec![
+                        ("$b".to_owned(), b()),
+                        ("$o".to_owned(), Expr::Num(0.0)),
+                        ("$w".to_owned(), Expr::Num(16.0)),
+                    ]),
+                    Expr::Num(16.0),
+                    Expr::Num(1.0),
+                ],
+            );
+            Expr::Cond(Box::new(cond), Box::new(then_e), Box::new(fb))
+        };
+        let fn_ta_guarded = jsast::function(
+            "ta_guarded$h4",
+            vec!["i".to_owned()],
+            vec![Stmt::Return(Some(Expr::Index(
+                Box::new(ta_guard_expr),
+                Box::new(jsast::id("i")),
+            )))],
+        );
+        let fn_ta_plain = jsast::function(
+            "ta_plain$h5",
+            vec!["i".to_owned()],
+            vec![Stmt::Return(Some(Expr::Index(
+                Box::new(jsast::id("LUT_TA$h3")),
+                Box::new(jsast::id("i")),
+            )))],
+        );
+
+        vec![
+            ("tag_and_loc$h1".to_owned(), ItemKind::Fn, fn_tag_and_loc),
+            ("tag_factory$h2".to_owned(), ItemKind::Fn, fn_tag_factory),
+            ("LUT_TA$h3".to_owned(), ItemKind::Const, lut_const),
+            ("ta_guarded$h4".to_owned(), ItemKind::Fn, fn_ta_guarded),
+            ("ta_plain$h5".to_owned(), ItemKind::Fn, fn_ta_plain),
+        ]
+    };
+
+    let run = |use_cached_ast: bool| {
+        let decls = build_decls();
+        let mut table = BTreeMap::new();
+        let mut defined = BTreeSet::new();
+        let mut live = BTreeSet::new();
+        let mut rows: Vec<PhaseCRow<()>> = Vec::new();
+        let mut ta_plain_arc: Option<Arc<Stmt>> = None;
+        for (name, kind, stmt) in decls {
+            let js_name = JsName::new(name.clone());
+            let refs = crate::link::compile::refs_of(&stmt, &js_name);
+            table.insert(js_name.clone(), make_link_item(&name, kind, ""));
+            defined.insert(js_name.clone());
+            live.insert(js_name.clone());
+            let decl = if use_cached_ast {
+                let arc = Arc::new(stmt);
+                if name == "ta_plain$h5" {
+                    ta_plain_arc = Some(Arc::clone(&arc));
+                }
+                let cached = Arc::new(CachedRetainedAst::build(arc, true, true, true));
+                Decl::from_cached_arc(cached, true)
+            } else {
+                Decl::from_stmt(stmt, true)
+            };
+            rows.push(PhaseCRow::Retained(Box::new(LoweredRow {
+                name: js_name,
+                result: Ok(LoweredBody {
+                    decl,
+                    refs,
+                    names: Vec::new(),
+                    loc: None,
+                    dts: None,
+                    zombies: Vec::new(),
+                    js_alloc_origins: Vec::new(),
+                    bigints: BTreeSet::new(),
+                    hoisted_consts: BTreeMap::new(),
+                }),
+                stats: OptStats::default(),
+                alloc: None,
+            })));
+        }
+        let opts = Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let skipped = super::HoistSkippedSummary::default();
+        let changed = super::run_sparse(
+            &mut table,
+            &mut rows,
+            &skipped,
+            &mut defined,
+            &mut live,
+            &opts,
+            false,
+        );
+        let rendered: BTreeMap<String, (String, BTreeSet<JsName>)> = rows
+            .iter()
+            .filter_map(|r| match r {
+                PhaseCRow::Retained(row) => {
+                    let b = row.result.as_ref().ok()?;
+                    Some((
+                        row.name.as_str().to_owned(),
+                        (jsast::stmt_to_string(b.decl.as_stmt()), b.refs.clone()),
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        let plain_cow_preserved = ta_plain_arc.is_some_and(|orig| {
+            rows.iter().any(|r| match r {
+                PhaseCRow::Retained(row) if row.name.as_str() == "ta_plain$h5" => row
+                    .result
+                    .as_ref()
+                    .ok()
+                    .is_some_and(|b| Arc::ptr_eq(b.decl.as_stmt_arc(), &orig)),
+                _ => false,
+            })
+        });
+        (changed, table, defined, live, rendered, plain_cow_preserved)
+    };
+
+    let (ch_plain, tbl_plain, def_plain, live_plain, js_plain, _) = run(false);
+    let (ch_cached, tbl_cached, def_cached, live_cached, js_cached, plain_cow_preserved) =
+        run(true);
+
+    assert_eq!(ch_plain, ch_cached);
+    assert_eq!(def_plain, def_cached);
+    assert_eq!(live_plain, live_cached);
+    assert_eq!(js_plain, js_cached);
+    assert_eq!(
+        tbl_plain.keys().collect::<Vec<_>>(),
+        tbl_cached.keys().collect::<Vec<_>>()
+    );
+    for (k, v) in &tbl_plain {
+        assert_eq!(v.js, tbl_cached[k].js, "table mismatch for {k}");
+    }
+    assert!(
+        plain_cow_preserved,
+        "ta_plain$h5 with no TA guards must stay zero-clone CoW Arc"
+    );
+    // Verify the hoisted PureFactory received integer-encoded TAG (not stale string "TokNum")!
+    let all_tbl_js: Vec<&str> = tbl_cached.values().map(|it| it.js.as_str()).collect();
+    assert!(
+        tbl_cached
+            .values()
+            .any(|it| it.js.contains("TAG: 1") || it.js.contains("TAG:1")),
+        "hoisted PureFactory must reflect integer-encoded TAG after pass2 invalidation; table={all_tbl_js:?}"
+    );
+    assert!(
+        !tbl_cached.values().any(|it| it.js.contains("TokNum")),
+        "stale string tag TokNum must not remain in hoisted consts; table={all_tbl_js:?}"
+    );
+    // Verify ArrayBuffer.isView guard was folded in ta_guarded$h4!
+    assert!(
+        !js_cached["ta_guarded$h4"].0.contains("ArrayBuffer.isView"),
+        "known TypedArray guard must fold cleanly: {}",
+        js_cached["ta_guarded$h4"].0
+    );
+}
+
+#[test]
+fn collect_boundary_exclusions_cached_hits_and_matches_uncached() {
+    use crate::fast_hash::LookupSet;
+    use crate::item::{ItemMap, LinkJir};
+    use crate::jir::origin::OriginTable;
+    use crate::jir::semantic::{
+        AbiSignature, BasicBlock, BodySemantic, Local, LocalRole, Signature, Terminator,
+    };
+    use crate::jir::types::{
+        AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, JsFacts,
+        LayoutFacts, NominalAbi, PinnedBoundary, StructMeta, TypeDescriptor, TypeId, TypeKind,
+        VariantDescriptor,
+    };
+    use crate::jir::{Body, DefinitionId, FnBody, Interns, ItemId};
+    use crate::link::compile::phase_c_cache::PhaseCAnalysesMemCache;
+    use mires_object::index_vec::IndexVec;
+    use std::sync::Arc;
+
+    let build_interns = |extra_field: Option<&str>| -> Arc<Interns> {
+        let mut interns = Interns::default();
+        let u32_ty = TypeId(1);
+        let st_ty = TypeId(2);
+        let en_ty = TypeId(3);
+        interns.intern_type(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(u32_ty),
+        });
+        let f_main = interns.intern_str("pinned_field");
+        let mut st_fields = vec![FieldDescriptor {
+            key: FieldKey::Name(f_main),
+            ty: u32_ty,
+            offset: 0,
+        }];
+        if let Some(extra) = extra_field {
+            let f_extra = interns.intern_str(extra);
+            st_fields.push(FieldDescriptor {
+                key: FieldKey::Name(f_extra),
+                ty: u32_ty,
+                offset: 4,
+            });
+        }
+        let st_name = interns.intern_str("PinnedStruct");
+        interns.intern_type(TypeDescriptor {
+            id: st_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::C,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: st_name,
+                    fields: IndexVec::from(st_fields),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(st_ty),
+        });
+        let v_ok = interns.intern_str("ExportedVar");
+        interns.intern_type(TypeDescriptor {
+            id: en_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 11,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![VariantDescriptor {
+                        name: v_ok,
+                        fields: IndexVec::new(),
+                        logical_discr: 0,
+                    }]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(en_ty),
+        });
+        let _ = interns.intern_str("demo::exp_fn");
+        Arc::new(interns)
+    };
+
+    let make_table = |interns: Arc<Interns>| -> (BTreeMap<JsName, LinkItem>, BTreeSet<JsName>) {
+        let fn_name = JsName::new("exp_fn".to_owned());
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 1,
+            },
+            instantiation: 1,
+        };
+        let body = Body::Function(FnBody {
+            item: item_id,
+            locals: IndexVec::from(vec![Local {
+                role: LocalRole::Return,
+                ty: TypeId(3),
+            }]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: Vec::new(),
+                result: TypeId(3),
+                abi: AbiSignature::default(),
+            },
+        });
+        let item = LinkItem {
+            name: fn_name.clone(),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::exported(fn_name.clone()),
+            debug_path: "demo::exp_fn".to_owned(),
+            crate_name: "demo".to_owned(),
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: mires_object::item::AllocatorProvider::Unknown,
+            synthesized: None,
+            jir: LinkJir::from_decoded(
+                mires_object::jir::summary::ItemSummary::synthetic_available(
+                    fn_name.clone(),
+                    Some(item_id),
+                ),
+                body,
+                OriginTable::empty(mires_object::jir::StrId(0)),
+                interns,
+            ),
+        };
+        let mut table = BTreeMap::new();
+        table.insert(fn_name.clone(), item);
+        (table, BTreeSet::from([fn_name]))
+    };
+
+    let cache = PhaseCAnalysesMemCache::new();
+    let lowered_ok = LookupSet::from_iter(["exp_fn"]);
+    let lowered_dts = LookupSet::new();
+
+    let interns_v1 = build_interns(None);
+    let (table_v1, live) = make_table(Arc::clone(&interns_v1));
+    let uncached_v1 =
+        super::tag_encode::collect_boundary_exclusions(&table_v1, &lowered_ok, &lowered_dts, &live);
+    let cached_miss_v1 = super::tag_encode::collect_boundary_exclusions_cached(
+        &table_v1,
+        &lowered_ok,
+        &lowered_dts,
+        &live,
+        Some(&cache),
+    );
+    assert_eq!(uncached_v1, cached_miss_v1);
+    assert_eq!(cache.boundary_exclusions_stats().hits, 0);
+    assert!(uncached_v1.0.contains("pinned_field"));
+    assert!(uncached_v1.1.contains("ExportedVar"));
+
+    let cached_hit_v1 = super::tag_encode::collect_boundary_exclusions_cached(
+        &table_v1,
+        &lowered_ok,
+        &lowered_dts,
+        &live,
+        Some(&cache),
+    );
+    assert_eq!(uncached_v1, cached_hit_v1);
+    assert_eq!(cache.boundary_exclusions_stats().hits, 1);
+
+    // Replacing `Interns` with a new `Arc<Interns>` must invalidate (ABA-safe via snapshot).
+    let interns_v2 = build_interns(Some("extra_pinned"));
+    let (table_v2, _) = make_table(interns_v2);
+    let cached_v2 = super::tag_encode::collect_boundary_exclusions_cached(
+        &table_v2,
+        &lowered_ok,
+        &lowered_dts,
+        &live,
+        Some(&cache),
+    );
+    assert!(cached_v2.0.contains("extra_pinned"));
+    assert_eq!(cache.boundary_exclusions_stats().hits, 1);
+}
+
+#[test]
+fn hoist_rewrites_cache_hits_bit_exact_and_demotes_verified_decl() {
+    use crate::link::compile::phase_c_cache::{CachedRetainedAst, PhaseCAnalysesMemCache};
+    use crate::link::compile::{Decl, LoweredBody, LoweredRow, PhaseCRow};
+    use crate::opt::OptStats;
+    use std::sync::Arc;
+
+    let unreachable_throw = || {
+        Stmt::Throw(jsast::call(
+            jsast::member(jsast::id("__rt"), "abort_error"),
+            vec![jsast::new(
+                jsast::id("Error"),
+                vec![Expr::Str("mires: entered unreachable code".to_owned())],
+            )],
+        ))
+    };
+    let loc_expr = || {
+        jsast::object(vec![
+            ("filename".to_owned(), Expr::Str("src/demo.rs".to_owned())),
+            ("line".to_owned(), Expr::Num(10.0)),
+            ("col".to_owned(), Expr::Num(3.0)),
+        ])
+    };
+
+    let build_decls = |edited_num: f64| -> Vec<(String, ItemKind, Stmt)> {
+        // Function 1: rewritten by BOTH `encode_internal_tags` AND `rewrite_pass2_items` (loc +
+        // unreachable throw). Unchanged between run 1 and run 2 -> MUST hit `hoist_rewrites`!
+        let fn_unchanged = jsast::function(
+            "unchanged_hoist$h1",
+            vec!["x".to_owned()],
+            vec![
+                Stmt::If(jsast::id("x"), vec![unreachable_throw()], None),
+                Stmt::Return(Some(jsast::object(vec![
+                    ("TAG".to_owned(), Expr::Str("TokA".to_owned())),
+                    ("loc".to_owned(), loc_expr()),
+                ]))),
+            ],
+        );
+        // Function 2: edited between run 1 and run 2 (`edited_num` changes), also triggers
+        // `unreachable_throw` and `TokB` so shared hoisted consts remain live.
+        let fn_edited = jsast::function(
+            "edited_hoist$h2",
+            vec!["y".to_owned()],
+            vec![
+                Stmt::If(jsast::id("y"), vec![unreachable_throw()], None),
+                Stmt::Return(Some(jsast::object(vec![
+                    ("TAG".to_owned(), Expr::Str("TokB".to_owned())),
+                    ("loc".to_owned(), loc_expr()),
+                    ("v".to_owned(), Expr::Num(edited_num)),
+                ]))),
+            ],
+        );
+        vec![
+            ("unchanged_hoist$h1".to_owned(), ItemKind::Fn, fn_unchanged),
+            ("edited_hoist$h2".to_owned(), ItemKind::Fn, fn_edited),
+        ]
+    };
+
+    let run_once = |edited_num: f64, cache: Option<&PhaseCAnalysesMemCache>| {
+        let decls = build_decls(edited_num);
+        let mut table = BTreeMap::new();
+        let mut defined = BTreeSet::new();
+        let mut live = BTreeSet::new();
+        let mut rows: Vec<PhaseCRow<()>> = Vec::new();
+        for (name, kind, stmt) in decls {
+            let js_name = JsName::new(name.clone());
+            let refs = crate::link::compile::refs_of(&stmt, &js_name);
+            table.insert(js_name.clone(), make_link_item(&name, kind, ""));
+            defined.insert(js_name.clone());
+            live.insert(js_name.clone());
+            let cached = Arc::new(CachedRetainedAst::build(Arc::new(stmt), true, true, true));
+            let decl = Decl::from_cached_arc(cached, true);
+            rows.push(PhaseCRow::Retained(Box::new(LoweredRow {
+                name: js_name,
+                result: Ok(LoweredBody {
+                    decl,
+                    refs,
+                    names: Vec::new(),
+                    loc: None,
+                    dts: None,
+                    zombies: Vec::new(),
+                    js_alloc_origins: Vec::new(),
+                    bigints: BTreeSet::new(),
+                    hoisted_consts: BTreeMap::new(),
+                }),
+                stats: OptStats::default(),
+                alloc: None,
+            })));
+        }
+        let opts = Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let skipped = super::HoistSkippedSummary::default();
+        let changed = super::run_sparse_cached(
+            &mut table,
+            &mut rows,
+            &skipped,
+            &mut defined,
+            &mut live,
+            &opts,
+            false,
+            cache,
+        );
+        let mut out_js = BTreeMap::new();
+        let mut out_demoted = BTreeMap::new();
+        let mut out_has_cached_hash = BTreeMap::new();
+        for row in &rows {
+            if let PhaseCRow::Retained(r) = row {
+                let b = r.result.as_ref().expect("ok row");
+                out_js.insert(
+                    r.name.as_str().to_owned(),
+                    (jsast::stmt_to_string(b.decl.as_stmt()), b.refs.clone()),
+                );
+                out_demoted.insert(
+                    r.name.as_str().to_owned(),
+                    matches!(b.decl, Decl::Unverified(_)),
+                );
+                out_has_cached_hash.insert(
+                    r.name.as_str().to_owned(),
+                    b.decl.cached_stmt_hash().is_some(),
+                );
+            }
+        }
+        (
+            changed,
+            table,
+            defined,
+            live,
+            out_js,
+            out_demoted,
+            out_has_cached_hash,
+        )
+    };
+
+    let cache = PhaseCAnalysesMemCache::new();
+    // Run 1 (v1): cold cache populates `hoist_rewrites` for both `encode_internal_tags` and
+    // `rewrite_pass2_items`.
+    let (ch1, tbl1, def1, live1, js1, dem1, hash1) = run_once(1.0, Some(&cache));
+    let (ch1_u, tbl1_u, def1_u, live1_u, js1_u, _, _) = run_once(1.0, None);
+    assert_eq!(ch1, ch1_u);
+    assert_eq!(def1, def1_u);
+    assert_eq!(live1, live1_u);
+    assert_eq!(js1, js1_u);
+    assert_eq!(
+        tbl1.keys().collect::<Vec<_>>(),
+        tbl1_u.keys().collect::<Vec<_>>()
+    );
+    for (k, v) in &tbl1 {
+        assert_eq!(v.js, tbl1_u[k].js, "table mismatch on v1 for {k}");
+    }
+    assert!(dem1["unchanged_hoist$h1"]);
+    assert!(hash1["unchanged_hoist$h1"]);
+    let hits_after_cold = cache.hoist_rewrites_stats().hits;
+    assert_eq!(hits_after_cold, 0);
+
+    // Run 2 (v2, 1-fn edit to `edited_hoist$h2`): `unchanged_hoist$h1` MUST hit `hoist_rewrites`
+    // in both tag-encoding and pass2 rewriting, produce bit-exact output vs uncached v2, keep
+    // `cached_stmt_hash()`, and demote `Decl::Verified -> Unverified` cleanly!
+    let (ch2, tbl2, def2, live2, js2, dem2, hash2) = run_once(2.0, Some(&cache));
+    let (ch2_u, tbl2_u, def2_u, live2_u, js2_u, _, _) = run_once(2.0, None);
+    assert_eq!(ch2, ch2_u);
+    assert_eq!(def2, def2_u);
+    assert_eq!(live2, live2_u);
+    assert_eq!(js2, js2_u);
+    for (k, v) in &tbl2 {
+        assert_eq!(v.js, tbl2_u[k].js, "table mismatch on v2 for {k}");
+    }
+    assert!(
+        cache.hoist_rewrites_stats().hits >= 2,
+        "unchanged row must hit hoist_rewrites across tag_encode + pass2 (hits={})",
+        cache.hoist_rewrites_stats().hits
+    );
+    assert!(
+        dem2["unchanged_hoist$h1"],
+        "cached hoist rewrite hit MUST demote Decl::Verified -> Unverified"
+    );
+    assert!(
+        hash2["unchanged_hoist$h1"],
+        "cached hoist rewrite hit MUST preserve CachedRetainedAst stmt_hash for downstream Stage 6"
     );
 }

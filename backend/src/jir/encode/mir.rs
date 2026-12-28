@@ -3,7 +3,7 @@
 
 use mires_marker_abi::export::ExportFieldFlags;
 use rustc_attr_ir::LangItem;
-use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+use rustc_data_structures::fx::FxHashSet;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir;
 use rustc_middle::ty::adjustment::PointerCoercion;
@@ -25,7 +25,9 @@ use mires_object::jir::types::{BoundaryKind, FieldIdx, VariantIdx};
 use super::call::MarkerSection;
 use super::origins::{local_names, resolve_caller_location_span};
 use super::{item_id, FnEncoder};
+use crate::cgu::BoundaryCache;
 use crate::jir::types::definition_id;
+use crate::naming::Namer;
 use crate::value::typing_env;
 
 /// How a function body's CFG and semantics are produced during MIR -> JIR-S encoding.
@@ -81,8 +83,11 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         };
         let local_names = local_names(mir);
         let mut locals = Vec::with_capacity(local_count);
+        self.local_tys.clear();
+        self.local_tys.reserve(local_count);
         for (local, declaration) in mir.local_decls.iter_enumerated().take(local_count) {
             let ty = self.type_id(declaration.ty)?;
+            self.local_tys.push(ty);
             let role = if local == mir::RETURN_PLACE {
                 LocalRole::Return
             } else if local.as_usize() <= mir.arg_count {
@@ -654,18 +659,52 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         operand: &mir::Operand<'tcx>,
     ) -> Result<Operand, EncodeDecline> {
         let tcx = self.tcx();
-        let ty = self.type_id(operand.ty(&self.mir.local_decls, tcx))?;
-        let kind = match operand {
-            mir::Operand::Copy(place) => OperandKind::Copy(self.place(*place)?),
-            mir::Operand::Move(place) => OperandKind::Move(self.place(*place)?),
-            mir::Operand::Constant(constant) => OperandKind::Constant(self.constant(constant)?),
-            mir::Operand::RuntimeChecks(check) => OperandKind::RuntimeCheck(check.value(tcx.sess)),
-        };
-        Ok(Operand { ty, kind })
+        match operand {
+            mir::Operand::Copy(place) => {
+                let place = self.place(*place)?;
+                Ok(Operand {
+                    ty: place.ty,
+                    kind: OperandKind::Copy(place),
+                })
+            }
+            mir::Operand::Move(place) => {
+                let place = self.place(*place)?;
+                Ok(Operand {
+                    ty: place.ty,
+                    kind: OperandKind::Move(place),
+                })
+            }
+            mir::Operand::Constant(constant) => {
+                let ty = self.type_id(operand.ty(&self.mir.local_decls, tcx))?;
+                let constant = self.constant(constant)?;
+                Ok(Operand {
+                    ty,
+                    kind: OperandKind::Constant(constant),
+                })
+            }
+            mir::Operand::RuntimeChecks(check) => {
+                let ty = self.type_id(operand.ty(&self.mir.local_decls, tcx))?;
+                Ok(Operand {
+                    ty,
+                    kind: OperandKind::RuntimeCheck(check.value(tcx.sess)),
+                })
+            }
+        }
     }
 
     pub(super) fn place(&mut self, place: mir::Place<'tcx>) -> Result<Place, EncodeDecline> {
         let tcx = self.tcx();
+        if place.projection.is_empty() {
+            let ty = match self.local_tys.get(place.local.as_usize()).copied() {
+                Some(ty) => ty,
+                None => self.type_id(place.ty(&self.mir.local_decls, tcx).ty)?,
+            };
+            return Ok(Place {
+                local: LocalId(place.local.as_usize() as u32),
+                projection: Vec::new(),
+                ty,
+            });
+        }
         let mut projection = Vec::with_capacity(place.projection.len());
         for (base_ref, element) in place.iter_projections() {
             projection.push(match element {
@@ -918,7 +957,9 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             tcx.type_of(tcx.parent(def_id))
                 .instantiate(tcx, self.instance.args),
         );
-        if is_marshal_codec_eligible(tcx, self_ty, dir, self.core.types.boundary_kinds) {
+        let namer = self.core.types.namer;
+        let mut boundary_cache = self.core.types.boundary_cache();
+        if is_marshal_codec_eligible(tcx, namer, self_ty, dir, &mut boundary_cache) {
             Some((semantic, self_ty))
         } else {
             None
@@ -943,9 +984,10 @@ fn has_derived_codec(tcx: TyCtxt<'_>, def_id: DefId, dir: CodecDir) -> bool {
 /// field graph is supported by link-time `MarshalPool` codec lowering.
 fn is_marshal_codec_eligible<'tcx>(
     tcx: TyCtxt<'tcx>,
+    namer: &Namer<'tcx>,
     self_ty: Ty<'tcx>,
     dir: CodecDir,
-    boundary_cache: &mut FxHashMap<DefId, BoundaryKind>,
+    boundary_cache: &mut BoundaryCache<'_>,
 ) -> bool {
     let self_ty = tcx.normalize_erasing_regions(typing_env(), ty::Unnormalized::new_wip(self_ty));
     let ty::Adt(def, _) = self_ty.kind() else {
@@ -959,14 +1001,15 @@ fn is_marshal_codec_eligible<'tcx>(
         return false;
     }
     let mut visited = FxHashSet::default();
-    is_codec_ty_eligible(tcx, self_ty, dir, boundary_cache, &mut visited)
+    is_codec_ty_eligible(tcx, namer, self_ty, dir, boundary_cache, &mut visited)
 }
 
 fn is_codec_ty_eligible<'tcx>(
     tcx: TyCtxt<'tcx>,
+    namer: &Namer<'tcx>,
     ty: Ty<'tcx>,
     dir: CodecDir,
-    boundary_cache: &mut FxHashMap<DefId, BoundaryKind>,
+    boundary_cache: &mut BoundaryCache<'_>,
     visited: &mut FxHashSet<Ty<'tcx>>,
 ) -> bool {
     let ty = crate::value::peel_pattern(
@@ -981,19 +1024,22 @@ fn is_codec_ty_eligible<'tcx>(
         ty::Uint(uint_ty) => !matches!(uint_ty, ty::UintTy::U128),
         ty::Tuple(elems) => elems
             .iter()
-            .all(|elem| is_codec_ty_eligible(tcx, elem, dir, boundary_cache, visited)),
-        ty::Array(elem, _) => is_codec_ty_eligible(tcx, elem, dir, boundary_cache, visited),
-        ty::Adt(def, args) => is_codec_adt_eligible(tcx, def, args, dir, boundary_cache, visited),
+            .all(|elem| is_codec_ty_eligible(tcx, namer, elem, dir, boundary_cache, visited)),
+        ty::Array(elem, _) => is_codec_ty_eligible(tcx, namer, elem, dir, boundary_cache, visited),
+        ty::Adt(def, args) => {
+            is_codec_adt_eligible(tcx, namer, def, args, dir, boundary_cache, visited)
+        }
         _ => false,
     }
 }
 
 fn is_codec_adt_eligible<'tcx>(
     tcx: TyCtxt<'tcx>,
+    namer: &Namer<'tcx>,
     def: ty::AdtDef<'tcx>,
     args: ty::GenericArgs<'tcx>,
     dir: CodecDir,
-    boundary_cache: &mut FxHashMap<DefId, BoundaryKind>,
+    boundary_cache: &mut BoundaryCache<'_>,
     visited: &mut FxHashSet<Ty<'tcx>>,
 ) -> bool {
     let boundary = crate::jir::classify::classify_boundary_cached(tcx, def.did(), boundary_cache);
@@ -1008,18 +1054,17 @@ fn is_codec_adt_eligible<'tcx>(
         BoundaryKind::Vec => {
             crate::jir::classify::allocator_matches_global(tcx, args, 1) == Some(true)
                 && args.types().next().is_some_and(|elem| {
-                    is_codec_ty_eligible(tcx, elem, dir, boundary_cache, visited)
+                    is_codec_ty_eligible(tcx, namer, elem, dir, boundary_cache, visited)
                 })
         }
-        BoundaryKind::Option => args
-            .types()
-            .next()
-            .is_some_and(|inner| is_codec_ty_eligible(tcx, inner, dir, boundary_cache, visited)),
+        BoundaryKind::Option => args.types().next().is_some_and(|inner| {
+            is_codec_ty_eligible(tcx, namer, inner, dir, boundary_cache, visited)
+        }),
         BoundaryKind::Box => {
             crate::jir::classify::allocator_matches_global(tcx, args, 1) == Some(true)
                 && args.types().next().is_some_and(|inner| {
                     inner.is_sized(tcx, typing_env())
-                        && is_codec_ty_eligible(tcx, inner, dir, boundary_cache, visited)
+                        && is_codec_ty_eligible(tcx, namer, inner, dir, boundary_cache, visited)
                 })
         }
         BoundaryKind::Result => {
@@ -1027,8 +1072,8 @@ fn is_codec_adt_eligible<'tcx>(
             let (Some(ok_ty), Some(err_ty)) = (type_args.next(), type_args.next()) else {
                 return false;
             };
-            is_codec_ty_eligible(tcx, ok_ty, dir, boundary_cache, visited)
-                && is_codec_ty_eligible(tcx, err_ty, dir, boundary_cache, visited)
+            is_codec_ty_eligible(tcx, namer, ok_ty, dir, boundary_cache, visited)
+                && is_codec_ty_eligible(tcx, namer, err_ty, dir, boundary_cache, visited)
         }
         BoundaryKind::HostHashMap => {
             let mut type_args = args.types();
@@ -1044,7 +1089,7 @@ fn is_codec_adt_eligible<'tcx>(
                         boundary_cache
                     ) == BoundaryKind::String
             );
-            key_is_string && is_codec_ty_eligible(tcx, val_ty, dir, boundary_cache, visited)
+            key_is_string && is_codec_ty_eligible(tcx, namer, val_ty, dir, boundary_cache, visited)
         }
         BoundaryKind::BTreeMap
         | BoundaryKind::StdHashMap
@@ -1068,13 +1113,13 @@ fn is_codec_adt_eligible<'tcx>(
             {
                 return false;
             }
-            let schema = crate::naming::export_schema(tcx, def.did());
+            let loaded_schema = namer.export_schema_loaded(def.did());
             let is_enum = def.is_enum();
             for variant in def.variants() {
                 let variant_opt = is_enum.then(|| variant.name.as_str());
                 for field in &variant.fields {
-                    let flags = schema.as_ref().map_or(ExportFieldFlags::NONE, |s| {
-                        s.field_flags(variant_opt, field.name.as_str())
+                    let flags = loaded_schema.as_ref().map_or(ExportFieldFlags::NONE, |s| {
+                        s.schema.field_flags(variant_opt, field.name.as_str())
                     });
                     let field_ty = tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, args));
                     if dir == CodecDir::FromJs
@@ -1099,7 +1144,7 @@ fn is_codec_adt_eligible<'tcx>(
                     {
                         return false;
                     }
-                    if !is_codec_ty_eligible(tcx, field_ty, dir, boundary_cache, visited) {
+                    if !is_codec_ty_eligible(tcx, namer, field_ty, dir, boundary_cache, visited) {
                         return false;
                     }
                 }

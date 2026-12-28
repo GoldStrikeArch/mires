@@ -561,45 +561,96 @@ fn forward_pure_aggregate_cells(func: &mut Func, table: &TypeTable) -> bool {
 /// of the aggregate value is a matching `OpKind::Field` or a no-op `OpKind::Drop { glue: None }`),
 /// each `needs_clone` field is projected at most once, and the field result's exact `(ty, carrier)`
 /// matches the aggregate operand's `(ty, carrier)`.
+#[cfg(test)]
 pub(super) fn fold_pure_aggregate_fields(func: &mut Func, table: &TypeTable) -> bool {
+    let mut scratch = crate::opt::dce::AggFoldScratch::default();
+    fold_pure_aggregate_fields_inner(func, table, &mut scratch, true).0
+}
+
+/// Dense scratch-backed implementation of [`fold_pure_aggregate_fields`].
+///
+/// Returns `(changed, any_empty_param_goto)`: when `compact` is `false`, dead `ValueDef`s are left
+/// uncompacted for the immediately following `dce` run (whose `compact_values_with_scratch`
+/// preserves identical relative value numbering), and `any_empty_param_goto` tells
+/// [`clean_candidate_scoped`] whether a subsequent `collapse_forwarders` iteration can make
+/// progress.
+fn fold_pure_aggregate_fields_inner(
+    func: &mut Func,
+    table: &TypeTable,
+    scratch: &mut crate::opt::dce::AggFoldScratch,
+    compact: bool,
+) -> (bool, bool) {
     use crate::jir::repr::{Carrier, Root};
 
-    let mut aggs: BTreeMap<ValueId, (u32, Vec<ValueId>)> = BTreeMap::new();
-    for block in &func.blocks {
-        for op in &block.plain_ops {
-            let Some(res) = op.result else {
-                continue;
-            };
-            if let OpKind::Aggregate {
-                ty,
-                variant,
-                active_field: None,
-                fields,
-            } = &op.kind
-            {
-                if func.values[res].carrier != Carrier::Baseline {
-                    continue;
+    scratch.cand_aggs.clear();
+    let mut has_field = false;
+    for (bid, block) in func.blocks.iter_enumerated() {
+        for (oi, op) in block.plain_ops.iter().enumerate() {
+            match &op.kind {
+                OpKind::Aggregate {
+                    ty,
+                    active_field: None,
+                    ..
+                } => {
+                    if let Some(res) = op.result {
+                        scratch.cand_aggs.push((res, bid, oi, *ty));
+                    }
                 }
-                if matches!(
-                    table.get(table.peeled(*ty)).map(|d| &d.kind),
-                    Some(TypeKind::Adt {
-                        kind: AdtKind::Union { .. },
-                        ..
-                    }) | None
-                ) {
-                    continue;
-                }
-                aggs.insert(res, (*variant, fields.clone()));
+                OpKind::Field { .. } => has_field = true,
+                _ => {}
             }
         }
     }
-    if aggs.is_empty() {
-        return false;
+    if scratch.cand_aggs.is_empty() || !has_field {
+        return (false, false);
     }
 
-    let mut bad: BTreeSet<ValueId> = BTreeSet::new();
-    let mut has_discr_use: BTreeSet<ValueId> = BTreeSet::new();
-    let mut seen_fields: BTreeMap<ValueId, BTreeSet<u32>> = BTreeMap::new();
+    const AGG_BAD: u8 = 1 << 0;
+    const AGG_HAS_DISCR: u8 = 1 << 1;
+
+    let n_values = func.values.len();
+    scratch.agg_slot.clear();
+    scratch.agg_slot.resize(n_values, u32::MAX);
+    scratch.agg_locs.clear();
+    scratch.agg_flags.clear();
+    scratch.seen_mask.clear();
+    scratch.field_matches.clear();
+
+    for &(res, bid, oi, ty) in &scratch.cand_aggs {
+        if func.values[res].carrier != Carrier::Baseline {
+            continue;
+        }
+        if matches!(
+            table.get(table.peeled(ty)).map(|d| &d.kind),
+            Some(TypeKind::Adt {
+                kind: AdtKind::Union { .. },
+                ..
+            }) | None
+        ) {
+            continue;
+        }
+        let Ok(slot) = u32::try_from(scratch.agg_locs.len()) else {
+            continue;
+        };
+        if slot == u32::MAX {
+            continue;
+        }
+        scratch.agg_slot[res] = slot;
+        scratch.agg_locs.push((res, bid, oi));
+        scratch.agg_flags.push(0);
+        scratch.seen_mask.push(0);
+    }
+    if scratch.agg_locs.is_empty() {
+        return (false, false);
+    }
+
+    let agg_slot = &scratch.agg_slot;
+    let agg_locs = &scratch.agg_locs;
+    let agg_flags = &mut scratch.agg_flags;
+    let seen_mask = &mut scratch.seen_mask;
+    let field_matches = &mut scratch.field_matches;
+    let mut seen_overflow: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+
     for block in &func.blocks {
         for op in block.all_ops() {
             match &op.kind {
@@ -607,85 +658,109 @@ pub(super) fn fold_pure_aggregate_fields(func: &mut Func, table: &TypeTable) -> 
                     base,
                     variant,
                     field,
-                } if aggs.contains_key(base) => {
-                    let (agg_var, fields) = &aggs[base];
+                } if agg_slot[*base] != u32::MAX => {
+                    let slot = agg_slot[*base];
+                    if (agg_flags[slot as usize] & AGG_BAD) != 0 {
+                        continue;
+                    }
+                    let (_, ab, aoi) = agg_locs[slot as usize];
+                    let OpKind::Aggregate {
+                        variant: agg_var,
+                        fields,
+                        ..
+                    } = &func.blocks[ab].plain_ops[aoi].kind
+                    else {
+                        agg_flags[slot as usize] |= AGG_BAD;
+                        continue;
+                    };
+                    let mut matched_pair: Option<(ValueId, ValueId)> = None;
                     let ok = op.result.is_some_and(|res| {
                         *agg_var == variant.unwrap_or(0)
                             && fields.get(*field as usize).is_some_and(|&src| {
                                 let src_def = func.values[src];
                                 let res_def = func.values[res];
-                                src_def.ty == res_def.ty
+                                let ok = src_def.ty == res_def.ty
                                     && src_def.carrier == res_def.carrier
                                     && (!table.needs_clone(src_def.ty)
-                                        || seen_fields.entry(*base).or_default().insert(*field))
+                                        || if *field < 64 {
+                                            let bit = 1u64 << *field;
+                                            let mask = &mut seen_mask[slot as usize];
+                                            let fresh = (*mask & bit) == 0;
+                                            *mask |= bit;
+                                            fresh
+                                        } else {
+                                            seen_overflow.entry(slot).or_default().insert(*field)
+                                        });
+                                if ok {
+                                    matched_pair = Some((res, src));
+                                }
+                                ok
                             })
                     });
-                    if !ok {
-                        bad.insert(*base);
+                    if ok {
+                        if let Some((res, src)) = matched_pair {
+                            field_matches.push((res, src, slot));
+                        }
+                    } else {
+                        agg_flags[slot as usize] |= AGG_BAD;
                     }
                 }
-                OpKind::Discriminant(base) if aggs.contains_key(base) => {
-                    has_discr_use.insert(*base);
+                OpKind::Discriminant(base) if agg_slot[*base] != u32::MAX => {
+                    agg_flags[agg_slot[*base] as usize] |= AGG_HAS_DISCR;
                 }
                 OpKind::Drop {
                     root: Root::Value(v),
                     path,
                     glue: DropGlue::None,
-                } if path.is_empty() && aggs.contains_key(v) => {}
+                } if path.is_empty() && agg_slot[*v] != u32::MAX => {}
                 _ => {
                     op.kind.for_each_use(|u| {
-                        if aggs.contains_key(&u) {
-                            bad.insert(u);
+                        let slot = agg_slot[u];
+                        if slot != u32::MAX {
+                            agg_flags[slot as usize] |= AGG_BAD;
                         }
                     });
                 }
             }
         }
         block.term.for_each_use(|u| {
-            if aggs.contains_key(&u) {
-                bad.insert(u);
+            let slot = agg_slot[u];
+            if slot != u32::MAX {
+                agg_flags[slot as usize] |= AGG_BAD;
             }
         });
     }
 
-    let mut subst: BTreeMap<ValueId, ValueId> = BTreeMap::new();
-    let mut dead_vals: BTreeSet<ValueId> = BTreeSet::new();
-    for block in &func.blocks {
-        for op in &block.plain_ops {
-            if let OpKind::Field { base, field, .. } = op.kind {
-                if !bad.contains(&base) {
-                    if let Some((_, fields)) = aggs.get(&base) {
-                        if let (Some(res), Some(&src)) = (op.result, fields.get(field as usize)) {
-                            subst.insert(res, src);
-                            dead_vals.insert(res);
-                            if !has_discr_use.contains(&base) {
-                                dead_vals.insert(base);
-                            }
-                        }
-                    }
-                }
+    let any_fold = field_matches
+        .iter()
+        .any(|&(_, _, slot)| (agg_flags[slot as usize] & AGG_BAD) == 0);
+    if !any_fold {
+        return (false, false);
+    }
+
+    scratch.subst.clear();
+    scratch.subst.resize(n_values, u32::MAX);
+    scratch.dead_vals.clear();
+    scratch.dead_vals.resize(n_values, 0);
+    for &(res, src, slot) in &scratch.field_matches {
+        let flags = scratch.agg_flags[slot as usize];
+        if (flags & AGG_BAD) == 0 {
+            let base = scratch.agg_locs[slot as usize].0;
+            scratch.subst[res] = src.0;
+            scratch.dead_vals[res] = 1;
+            if (flags & AGG_HAS_DISCR) == 0 {
+                scratch.dead_vals[base] = 1;
             }
         }
     }
-    if subst.is_empty() {
-        return false;
-    }
-    let resolve = |mut v: ValueId| {
-        for _ in 0..16 {
-            let Some(&next) = subst.get(&v) else {
-                break;
-            };
-            if next == v {
-                break;
-            }
-            v = next;
-        }
-        v
-    };
-    for block in &mut func.blocks {
+
+    let subst = &scratch.subst;
+    let dead_vals = &scratch.dead_vals;
+    let mut any_empty_param_goto = false;
+    for (bid, block) in func.blocks.iter_enumerated_mut() {
         block.plain_ops.retain(|op| {
             if let Some(res) = op.result {
-                if dead_vals.contains(&res) {
+                if dead_vals[res] != 0 {
                     return false;
                 }
             }
@@ -695,18 +770,34 @@ pub(super) fn fold_pure_aggregate_fields(func: &mut Func, table: &TypeTable) -> 
                     root: Root::Value(v),
                     path,
                     glue: DropGlue::None,
-                } if path.is_empty() && dead_vals.contains(v)
+                } if path.is_empty() && dead_vals[*v] != 0
             )
         });
         block.visit_values_mut(|v| {
-            let mapped = resolve(*v);
-            if mapped != *v {
-                *v = mapped;
+            let mut cur = *v;
+            for _ in 0..16 {
+                let next = subst[cur];
+                if next == u32::MAX || next == cur.0 {
+                    break;
+                }
+                cur = ValueId(next);
+            }
+            if cur != *v {
+                *v = cur;
             }
         });
+        if bid.0 != 0
+            && block.plain_ops.is_empty()
+            && !block.params.is_empty()
+            && matches!(block.term, RTerm::Goto(_))
+        {
+            any_empty_param_goto = true;
+        }
     }
-    crate::lower::ssa::compact_values(func, &dead_vals);
-    true
+    if compact {
+        crate::opt::dce::cleanup::compact_values(func);
+    }
+    (true, any_empty_param_goto)
 }
 
 pub(super) fn clean_candidate_scoped(
@@ -719,17 +810,26 @@ pub(super) fn clean_candidate_scoped(
     dce_workspace: &mut crate::opt::dce::DceWorkspace,
 ) -> Result<CleanResult, InlineDecline> {
     let table = &interns.types;
+    let mut need_collapse = true;
     for _ in 0..4 {
-        crate::profile::time("clean.collapse", || collapse_forwarders(&mut candidate));
+        if need_collapse {
+            crate::profile::time("clean.collapse", || collapse_forwarders(&mut candidate));
+        }
         let cell_fwd = crate::profile::time("clean.fold_agg", || {
             forward_pure_aggregate_cells(&mut candidate, table)
         });
-        let field_fwd = crate::profile::time("clean.fold_agg", || {
-            fold_pure_aggregate_fields(&mut candidate, table)
+        let (field_fwd, any_empty_param_goto) = crate::profile::time("clean.fold_agg", || {
+            fold_pure_aggregate_fields_inner(
+                &mut candidate,
+                table,
+                dce_workspace.agg_fold_scratch(),
+                false,
+            )
         });
         if !cell_fwd && !field_fwd {
             break;
         }
+        need_collapse = cell_fwd || any_empty_param_goto;
     }
     if !candidate.cells.is_empty() {
         let promoted = crate::profile::time("clean.promote_cell", || {
@@ -739,17 +839,27 @@ pub(super) fn clean_candidate_scoped(
             partial_escape::unbox_cells(&mut candidate, table)
         });
         if promoted || unboxed_pre {
+            let mut need_collapse = true;
             for _ in 0..4 {
-                crate::profile::time("clean.collapse", || collapse_forwarders(&mut candidate));
+                if need_collapse {
+                    crate::profile::time("clean.collapse", || collapse_forwarders(&mut candidate));
+                }
                 let cell_fwd = crate::profile::time("clean.fold_agg", || {
                     forward_pure_aggregate_cells(&mut candidate, table)
                 });
-                let field_fwd = crate::profile::time("clean.fold_agg", || {
-                    fold_pure_aggregate_fields(&mut candidate, table)
-                });
+                let (field_fwd, any_empty_param_goto) =
+                    crate::profile::time("clean.fold_agg", || {
+                        fold_pure_aggregate_fields_inner(
+                            &mut candidate,
+                            table,
+                            dce_workspace.agg_fold_scratch(),
+                            false,
+                        )
+                    });
                 if !cell_fwd && !field_fwd {
                     break;
                 }
+                need_collapse = cell_fwd || any_empty_param_goto;
             }
         }
     }
@@ -794,18 +904,27 @@ pub(super) fn clean_candidate_scoped(
             dce.changed |= dce_unbox.changed;
         }
         let mut folded = false;
+        let mut need_collapse = true;
         for _ in 0..4 {
-            crate::profile::time("clean.collapse", || collapse_forwarders(&mut candidate));
+            if need_collapse {
+                crate::profile::time("clean.collapse", || collapse_forwarders(&mut candidate));
+            }
             let cell_fwd = crate::profile::time("clean.fold_agg", || {
                 forward_pure_aggregate_cells(&mut candidate, table)
             });
-            let field_fwd = crate::profile::time("clean.fold_agg", || {
-                fold_pure_aggregate_fields(&mut candidate, table)
+            let (field_fwd, any_empty_param_goto) = crate::profile::time("clean.fold_agg", || {
+                fold_pure_aggregate_fields_inner(
+                    &mut candidate,
+                    table,
+                    dce_workspace.agg_fold_scratch(),
+                    false,
+                )
             });
             if !cell_fwd && !field_fwd {
                 break;
             }
             folded = true;
+            need_collapse = cell_fwd || any_empty_param_goto;
         }
         if folded {
             let dce_fold = crate::profile::time("clean.dce", || {

@@ -90,7 +90,7 @@ pub(super) fn fresh_container_expr(em: &mut Emitter<'_>, ty: TypeId) -> Option<S
 
 /// Whether `expr` is already a simple JS identifier that can be evaluated multiple times cheaply
 /// with zero side effects and without binding to a `$tN` temp.
-fn is_simple_ident(expr: &str) -> bool {
+pub(super) fn is_simple_ident(expr: &str) -> bool {
     !expr.is_empty()
         && expr
             .bytes()
@@ -930,9 +930,6 @@ fn emit_clone_expr(
             ) {
                 return None;
             }
-            if variants.len() > super::MAX_CLONE_VARIANTS {
-                return None;
-            }
             let any_deep = variants.iter().any(|var| {
                 var.fields
                     .iter()
@@ -941,6 +938,9 @@ fn emit_clone_expr(
             if !any_deep {
                 em.record_ref("Object");
                 return Some(format!("Object.assign({{}}, {val})"));
+            }
+            if variants.len() > super::MAX_CLONE_VARIANTS {
+                return None;
             }
             wrap_iife(em, val, &mut |em, v| {
                 let mut arms: Vec<(String, String)> = Vec::with_capacity(variants.len());
@@ -1441,7 +1441,13 @@ pub(super) fn emit_enum_value(
 // Integer masking, binary, unary, casts, aggregates, discriminants
 // ---------------------------------------------------------------------------------------------
 
-fn mask_expr(em: &mut Emitter<'_>, repr: IntRepr, signed: bool, bits: u32, expr: String) -> String {
+pub(super) fn mask_expr(
+    em: &mut Emitter<'_>,
+    repr: IntRepr,
+    signed: bool,
+    bits: u32,
+    expr: String,
+) -> String {
     match repr {
         IntRepr::BigInt => {
             em.record_ref("BigInt");
@@ -1487,7 +1493,7 @@ fn scalar_int_repr(table: &TypeTable, ty: TypeId) -> IntRepr {
     IntRepr::Number
 }
 
-fn float_round(em: &mut Emitter<'_>, ty: TypeId, expr: String) -> String {
+pub(super) fn float_round(em: &mut Emitter<'_>, ty: TypeId, expr: String) -> String {
     if value::float_bits(em.input().table, ty) == Some(32) {
         em.record_ref("Math");
         format!("Math.fround({expr})")
@@ -1566,21 +1572,7 @@ pub(super) fn emit_rvalue(
                         Some(mask_ty_expr(em, operand.ty, format!("-({v})")))
                     }
                 }
-                UnaryOp::PtrMetadata => {
-                    let pointee = value::pointee_of(table, operand.ty)?;
-                    let pt = table.peeled(pointee);
-                    match &table.get(pt)?.kind {
-                        TypeKind::Slice(_) => Some(format!("({v}).{}", PtrProp::Len)),
-                        TypeKind::Str => {
-                            if super::is_fat_str_ptr(table, em.input().str_repr, operand.ty) {
-                                Some(format!("({v}).{}", PtrProp::Len))
-                            } else {
-                                Some(format!("({v}).length"))
-                            }
-                        }
-                        _ => Some("undefined".to_owned()),
-                    }
-                }
+                UnaryOp::PtrMetadata => emit_ptr_metadata(em, operand.ty, v),
             }
         }
         Rvalue::Discriminant(place) => emit_discriminant(em, indent, place, dest_ty),
@@ -2121,7 +2113,51 @@ fn emit_cast(
     }
 }
 
-fn emit_binary(
+pub(super) fn emit_ptr_metadata(em: &Emitter<'_>, pointer_ty: TypeId, v: String) -> Option<String> {
+    let table = em.input().table;
+    let pointee = value::pointee_of(table, pointer_ty)?;
+    let pt = table.peeled(pointee);
+    match &table.get(pt)?.kind {
+        TypeKind::Slice(_) => Some(format!("({v}).{}", PtrProp::Len)),
+        TypeKind::Dynamic { .. } => Some(format!("({v}).{}", PtrProp::Meta)),
+        TypeKind::Str => {
+            if super::is_fat_str_ptr(table, em.input().str_repr, pointer_ty) {
+                Some(format!("({v}).{}", PtrProp::Len))
+            } else {
+                Some(format!("({v}).length"))
+            }
+        }
+        _ if table.get(pt)?.layout.is_sized() => Some("undefined".to_owned()),
+        _ => None,
+    }
+}
+
+pub(super) fn emit_ordering_cmp(
+    em: &mut Emitter<'_>,
+    indent: &str,
+    l: String,
+    r: String,
+    ordering_ty: TypeId,
+) -> Option<String> {
+    let table = em.input().table;
+    let variants = value::enum_variants(table, ordering_ty);
+    let find_var = |wanted: &str| -> Option<String> {
+        let idx = variants
+            .iter()
+            .position(|v| value::variant_name(em.input().interns, v) == wanted)?;
+        emit_enum_value(em, ordering_ty, VariantIdx(idx as u32), Vec::new())
+    };
+    let less = find_var("Less")?;
+    let equal = find_var("Equal")?;
+    let greater = find_var("Greater")?;
+    let lv = materialize_if_needed(em, indent, l);
+    let rv = materialize_if_needed(em, indent, r);
+    Some(format!(
+        "({lv} < {rv} ? {less} : {lv} === {rv} ? {equal} : {greater})"
+    ))
+}
+
+pub(super) fn emit_binary(
     em: &mut Emitter<'_>,
     indent: &str,
     op: BinaryOp,
@@ -2135,23 +2171,7 @@ fn emit_binary(
     let ty = left.ty;
 
     match op {
-        BinaryOp::Cmp => {
-            let variants = value::enum_variants(table, dest_ty);
-            let find_var = |wanted: &str| -> Option<String> {
-                let idx = variants
-                    .iter()
-                    .position(|v| value::variant_name(em.input().interns, v) == wanted)?;
-                emit_enum_value(em, dest_ty, VariantIdx(idx as u32), Vec::new())
-            };
-            let less = find_var("Less")?;
-            let equal = find_var("Equal")?;
-            let greater = find_var("Greater")?;
-            let lv = materialize_if_needed(em, indent, l);
-            let rv = materialize_if_needed(em, indent, r);
-            Some(format!(
-                "({lv} < {rv} ? {less} : {lv} === {rv} ? {equal} : {greater})"
-            ))
-        }
+        BinaryOp::Cmp => emit_ordering_cmp(em, indent, l, r, dest_ty),
         BinaryOp::AddWithOverflow | BinaryOp::SubWithOverflow | BinaryOp::MulWithOverflow => {
             let (signed, bits) = table.int_info(ty)?;
             let repr = table.int_repr(ty);

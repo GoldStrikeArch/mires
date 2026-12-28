@@ -24,6 +24,15 @@ export interface MiresReactRefreshWrapOptions {
   componentFactories?: readonly string[];
 }
 
+/**
+ * Result of inspecting an emitted ESM module for React Fast Refresh targets.
+ */
+export interface MiresReactRefreshTargets {
+  readonly components: MiresReactComponentExport[];
+  readonly componentFactories: string[];
+  readonly hasTargets: boolean;
+}
+
 export const DEFAULT_REFRESH_RUNTIME_ID: "/@react-refresh";
 export const REACT_JSX_RUNTIMES: Set<string>;
 
@@ -31,6 +40,7 @@ export function normalizeReactRefreshOption(raw?: MiresReactRefreshMode, label?:
 export function normalizeRefreshRuntimeId(raw?: string, label?: string): string;
 export function extractReactComponentExports(code: string): MiresReactComponentExport[];
 export function extractMiresComponentFactories(code: string): string[];
+export function inspectReactRefreshTargets(code: string): MiresReactRefreshTargets;
 export function extractMiresHookSignatures(code: string): Map<string, string>;
 export function wrapWithReactRefresh(
   code: string,

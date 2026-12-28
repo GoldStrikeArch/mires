@@ -14,11 +14,20 @@ use mires_object::jir::types::{IntWidth, TypeKind, TypeTable};
 use mires_object::object::ItemKind;
 
 use crate::item::{JsName, LinkItem, Linkage};
-use crate::lower::js::byte_view_analysis::{analyze_with, is_immutable_byte_slice_pub};
+use crate::lower::js::byte_view_analysis::{
+    analyze_with, func_may_have_byte_view_seed, is_immutable_byte_slice_pub,
+    pre_probe_may_produce_byte_view_seed,
+};
 use crate::lower::js::{ByteView, ByteViewMode};
 use crate::opts::Opts;
 use crate::plan::abi_flat::{ByteStrParam, FlatParam, FlatReturnMode, FlatSig, PlannedAbi};
 use crate::plan::names::NamePool;
+use crate::ptr_key::TypeTableKey;
+
+/// Maximum number of active/candidate [`ProbedFunc`] entries retained inside [`BstrPlanner`]
+/// across Phases 0–3 to avoid redundant `optimize_for_probe` + `fuse::plan_raw` re-runs while
+/// keeping peak memory strictly bounded on very large programs.
+const MAX_CACHED_PROBES: usize = 512;
 
 /// Which items lower under `StrWireRepr::HostUtf16` (skipping `byte_view_analysis` in Phase C).
 #[derive(Clone, Copy, Debug, Default)]
@@ -149,6 +158,23 @@ struct ProbedFunc {
     probe_plan: crate::lower::plan::Plan,
     /// Original `(CallSiteKey, callee_item)` indexed by stamped `op.origin.0`.
     orig_sites: Vec<(CallSiteKey, ItemId)>,
+}
+
+enum ProbedRef<'a> {
+    Borrowed(&'a ProbedFunc),
+    Owned(Box<ProbedFunc>),
+}
+
+impl std::ops::Deref for ProbedRef<'_> {
+    type Target = ProbedFunc;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(probed) => probed,
+            Self::Owned(probed) => probed,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -290,6 +316,7 @@ struct BstrPlanner<'a, F> {
     abi_clone_by_source: BTreeMap<JsName, JsName>,
     cands: BTreeMap<ItemId, Candidate<'a>>,
     summaries: BTreeMap<JsName, FuncSummary>,
+    probed_cache: BTreeMap<JsName, ProbedFunc>,
 }
 
 impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
@@ -306,6 +333,7 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
             abi_clone_by_source: BTreeMap::new(),
             cands: BTreeMap::new(),
             summaries: BTreeMap::new(),
+            probed_cache: BTreeMap::new(),
         };
         planner.collect_candidates(plan);
         planner
@@ -313,26 +341,25 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
 
     /// 1. Collect all lowered candidate callees that take at least one immutable `&[u8]` param.
     fn collect_candidates(&mut self, plan: &PlannedAbi) {
-        self.interns_map = self
-            .cx
-            .table
-            .iter()
-            .filter_map(|(name, item)| Some((name.clone(), item.jir.interns()?)))
-            .collect();
-        for (name, res) in self.cx.funcs {
-            if let Ok(func) = res {
-                self.name_to_item.insert(name.clone(), func.borrow().item);
-            }
-        }
         self.abi_clone_by_source = plan
             .clones()
             .iter()
             .map(|(clone, source)| (source.clone(), clone.clone()))
             .collect();
 
+        let mut usize_ty_cache: BTreeMap<TypeTableKey<'a>, Option<TypeId>> = BTreeMap::new();
         for (name, res) in self.cx.funcs {
             let Ok(func) = res else { continue };
             let func: &'a Func = func.borrow();
+            self.name_to_item.insert(name.clone(), func.item);
+            let Some(link_item) = self.cx.table.get(name) else {
+                continue;
+            };
+            let Some(interns) = link_item.jir.interns() else {
+                continue;
+            };
+            self.interns_map.insert(name.clone(), interns);
+
             if self.cx.host_str.is_host(name)
                 || self.cx.excluded.contains(&func.item)
                 || func.blocks.is_empty()
@@ -342,15 +369,9 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
             if func.sig.abi.spread.is_some() || func.sig.abi.caller_location {
                 continue;
             }
-            let Some(link_item) = self.cx.table.get(name) else {
-                continue;
-            };
             if link_item.kind == ItemKind::Import {
                 continue;
             }
-            let Some(interns) = link_item.jir.interns() else {
-                continue;
-            };
             let semantic = link_item.jir.semantic();
             if !bstr_semantic_allowed(semantic) {
                 continue;
@@ -369,7 +390,10 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
             if byte_slice_params.is_empty() {
                 continue;
             }
-            let Some(usize_ty) = find_usize_ty(types) else {
+            let Some(usize_ty) = *usize_ty_cache
+                .entry(TypeTableKey::of(types))
+                .or_insert_with(|| find_usize_ty(types))
+            else {
                 continue;
             };
 
@@ -400,20 +424,29 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
         }
     }
 
-    fn probe_one(&self, name: &JsName) -> Option<(ProbedFunc, &'a Interns)> {
-        let func: &Func = self.cx.funcs.get(name)?.as_ref().ok()?.borrow();
+    fn probe_one(&self, name: &JsName) -> Option<(ProbedRef<'_>, &'a Interns)> {
         let &interns = self.interns_map.get(name)?;
+        if let Some(cached) = self.probed_cache.get(name) {
+            return Some((ProbedRef::Borrowed(cached), interns));
+        }
+        let func: &Func = self.cx.funcs.get(name)?.as_ref().ok()?.borrow();
         Some((
-            probe_one_func(func, interns, &self.probe_opts, &self.cands),
+            ProbedRef::Owned(Box::new(probe_one_func(
+                func,
+                interns,
+                &self.probe_opts,
+                &self.cands,
+            ))),
             interns,
         ))
     }
 
-    /// Streams each candidate and direct caller through the intra-procedural probe optimizer in
-    /// parallel, extracting only compact summary facts and dropping every cloned `Func` and
-    /// `fuse::Plan` immediately inside the worker.
+    /// Streams each candidate and non-inert direct caller through the intra-procedural probe
+    /// optimizer in parallel, extracting compact summary facts and retaining up to
+    /// [`MAX_CACHED_PROBES`] active/candidate [`ProbedFunc`]s so Phases 1–3 avoid redundant
+    /// re-optimization.
     fn scan_summaries(&mut self) {
-        let mut work: Vec<(&JsName, &Func, &Interns)> = Vec::new();
+        let mut work: Vec<(&JsName, &Func, &Interns, bool)> = Vec::new();
         for (name, res) in self.cx.funcs {
             let Ok(func) = res else { continue };
             let func: &Func = func.borrow();
@@ -424,22 +457,27 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
                 continue;
             };
             let is_cand = self.cands.contains_key(&func.item);
-            let calls_cand = func.blocks.iter().any(|b| {
-                b.all_ops().any(|op| {
-                    matches!(
-                        &op.kind,
-                        OpKind::Call {
-                            callee: RCallee::Direct { item, .. },
-                            semantic,
-                            ..
-                        } if !semantic.is_host() && self.cands.contains_key(item)
-                    )
-                })
-            });
-            if !is_cand && !calls_cand {
-                continue;
+            if !is_cand {
+                let called_cands = collect_called_cands(func, &self.cands);
+                if called_cands.is_empty() {
+                    continue;
+                }
+                if self.cx.host_str.is_host(name)
+                    || !pre_probe_may_produce_byte_view_seed(func, &interns.types, interns)
+                {
+                    self.summaries.insert(
+                        name.clone(),
+                        FuncSummary {
+                            item: func.item,
+                            called_cands,
+                            cand_safety: None,
+                            canon_caller: CanonCallerSummary::Inert,
+                        },
+                    );
+                    continue;
+                }
             }
-            work.push((name, func, interns));
+            work.push((name, func, interns, is_cand));
         }
         // Probe largest functions first so dynamic work-stealing avoids tail-straggler stalls.
         work.sort_by(|a, b| {
@@ -451,17 +489,68 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
         let cands = &self.cands;
         let probe_opts = &self.probe_opts;
         let host_str = self.cx.host_str;
-        let entries = crate::par::map(&work, |&(name, func, interns)| {
-            let probed = probe_one_func(func, interns, probe_opts, cands);
+        let entries = crate::par::map(&work, |&(name, func, interns, is_cand)| {
+            let (scratch, orig_sites) = run_probe_optimizer(func, interns, probe_opts, cands);
+            // Non-candidate callers whose post-probe IR has zero byte-view seeds under empty
+            // `param_roots` are guaranteed `Inert` without inspecting `fuse::Plan`.
+            if !is_cand && !func_may_have_byte_view_seed(&scratch, &interns.types, interns, &[]) {
+                let called_cands = collect_called_cands(&scratch, cands);
+                let item = scratch.item;
+                drop(scratch);
+                return (
+                    name.clone(),
+                    FuncSummary {
+                        item,
+                        called_cands,
+                        cand_safety: None,
+                        canon_caller: CanonCallerSummary::Inert,
+                    },
+                    None,
+                );
+            }
+            let probe_plan =
+                crate::lower::fuse::plan_raw(&scratch, None, &interns.types, interns, probe_opts);
+            let probed = ProbedFunc {
+                scratch,
+                probe_plan,
+                orig_sites,
+            };
             let mut summary = summarize_probed_func(&probed, interns, cands);
             if host_str.is_host(name) {
                 summary.canon_caller = CanonCallerSummary::Inert;
             }
-            drop(probed);
-            (name.clone(), summary)
+            let keep_probe = summary
+                .cand_safety
+                .as_ref()
+                .is_some_and(|cs| !cs.init_safety.is_empty())
+                || matches!(summary.canon_caller, CanonCallerSummary::Active { .. });
+            let kept = if keep_probe {
+                Some(probed)
+            } else {
+                drop(probed);
+                None
+            };
+            (name.clone(), summary, kept)
         });
-        for (name, summary) in entries {
-            self.summaries.insert(name, summary);
+        let mut kept: Vec<(JsName, ProbedFunc)> = Vec::new();
+        for (name, summary, probed_opt) in entries {
+            self.summaries.insert(name.clone(), summary);
+            if let Some(probed) = probed_opt {
+                kept.push((name, probed));
+            }
+        }
+        if kept.len() > MAX_CACHED_PROBES {
+            kept.sort_by(|a, b| {
+                b.1.scratch
+                    .blocks
+                    .len()
+                    .cmp(&a.1.scratch.blocks.len())
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            kept.truncate(MAX_CACHED_PROBES);
+        }
+        for (name, probed) in kept {
+            self.probed_cache.insert(name, probed);
         }
     }
 
@@ -1372,14 +1461,31 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
     }
 }
 
-/// Runs the lane's intra-procedural probe optimizer on one function, stamping each direct call to
-/// a candidate with its original `(block, op_idx)` in `op.origin`.
-fn probe_one_func(
+fn collect_called_cands(func: &Func, cands: &BTreeMap<ItemId, Candidate<'_>>) -> BTreeSet<ItemId> {
+    let mut called_cands: BTreeSet<ItemId> = BTreeSet::new();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let OpKind::Call {
+                callee: RCallee::Direct { item, .. },
+                semantic,
+                ..
+            } = &op.kind
+            {
+                if !semantic.is_host() && cands.contains_key(item) {
+                    called_cands.insert(*item);
+                }
+            }
+        }
+    }
+    called_cands
+}
+
+fn run_probe_optimizer(
     func: &Func,
     interns: &Interns,
     probe_opts: &Opts,
     cands: &BTreeMap<ItemId, Candidate<'_>>,
-) -> ProbedFunc {
+) -> (Func, Vec<(CallSiteKey, ItemId)>) {
     let mut scratch = func.clone();
     let orig_sites = stamp_candidate_call_sites(&mut scratch, cands);
     let mut stats = crate::opt::OptStats::default();
@@ -1397,6 +1503,18 @@ fn probe_one_func(
         let _ = stamp_candidate_call_sites(&mut scratch, cands);
         let _ = crate::opt::slice_iter::run(&mut scratch, &interns.types);
     }
+    (scratch, orig_sites)
+}
+
+/// Runs the lane's intra-procedural probe optimizer on one function, stamping each direct call to
+/// a candidate with its original `(block, op_idx)` in `op.origin`.
+fn probe_one_func(
+    func: &Func,
+    interns: &Interns,
+    probe_opts: &Opts,
+    cands: &BTreeMap<ItemId, Candidate<'_>>,
+) -> ProbedFunc {
+    let (scratch, orig_sites) = run_probe_optimizer(func, interns, probe_opts, cands);
     let probe_plan =
         crate::lower::fuse::plan_raw(&scratch, None, &interns.types, interns, probe_opts);
     ProbedFunc {
@@ -1411,21 +1529,7 @@ fn summarize_probed_func(
     interns: &Interns,
     cands: &BTreeMap<ItemId, Candidate<'_>>,
 ) -> FuncSummary {
-    let mut called_cands: BTreeSet<ItemId> = BTreeSet::new();
-    for block in &probed.scratch.blocks {
-        for op in block.all_ops() {
-            if let OpKind::Call {
-                callee: RCallee::Direct { item, .. },
-                semantic,
-                ..
-            } = &op.kind
-            {
-                if !semantic.is_host() && cands.contains_key(item) {
-                    called_cands.insert(*item);
-                }
-            }
-        }
-    }
+    let called_cands = collect_called_cands(&probed.scratch, cands);
     let cand_safety = cands
         .get(&probed.scratch.item)
         .map(|cand| summarize_cand_safety(probed, cand, interns, cands));
@@ -2326,5 +2430,306 @@ mod tests {
             "cloned `leaf` keeps its canonical ABI while allocating a synthetic clone"
         );
         assert!(planned.clones().values().any(|src| src.as_str() == "leaf"));
+
+        // Verify `probed_cache` retained only active/candidate entries (never `escape` or
+        // `inert_caller`) and that clearing the cache produces an identical `PlannedAbi`.
+        assert!(!planner.probed_cache.contains_key("escape"));
+        assert!(!planner.probed_cache.contains_key("inert_caller"));
+        assert!(planner.probed_cache.contains_key("entry"));
+        assert!(planner.probed_cache.contains_key("leaf"));
+        planner.probed_cache.clear();
+        let safety_uncached = planner.solve_callee_safety_gfp();
+        let selected_uncached = planner.solve_demand_lfp(&safety_uncached);
+        let solution_uncached = planner.solve_consistency_fixpoint(selected_uncached);
+        let mut pool_uncached = NamePool::from_table(&table);
+        let mut planned_uncached = PlannedAbi::default();
+        planner.commit_to_plan(solution_uncached, &mut pool_uncached, &mut planned_uncached);
+        assert_eq!(planned.flat_map(), planned_uncached.flat_map());
+        assert_eq!(planned.clones(), planned_uncached.clones());
+        for name in table.keys() {
+            assert_eq!(
+                planned.caller_site_retargets(name),
+                planned_uncached.caller_site_retargets(name)
+            );
+        }
+    }
+
+    fn mk_leaf_read_first_byte_fn(id: ItemId, tt: &TestTypes) -> Func {
+        let sig = Signature {
+            arguments: vec![tt.t_ref_slice_u8],
+            result: tt.t_u8,
+            abi: AbiSignature::default(),
+        };
+        let mut b = FuncBuilder::new(id, sig);
+        let s = b.param(tt.t_ref_slice_u8, OriginId(0));
+        let r = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(s),
+                path: vec![
+                    Proj::Deref,
+                    Proj::ConstantIndex {
+                        offset: 0,
+                        min_length: 1,
+                        from_end: false,
+                    },
+                ],
+                mutable: false,
+            },
+            tt.t_ref_u8,
+            OriginId(0),
+        );
+        let v = b.op(FuncBuilder::ENTRY, OpKind::Deref(r), tt.t_u8, OriginId(0));
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v)));
+        b.finish()
+    }
+
+    fn mk_const_slice_caller_fn(
+        id: ItemId,
+        tt: &TestTypes,
+        t_pair: Option<TypeId>,
+        bytes: &[u8],
+        callee: ItemId,
+        callee_name: StrId,
+    ) -> Func {
+        let sig = Signature {
+            arguments: Vec::new(),
+            result: tt.t_u8,
+            abi: AbiSignature::default(),
+        };
+        let elems: Vec<ConstTree> = bytes
+            .iter()
+            .map(|&ch| ConstTree::Scalar {
+                bits: u128::from(ch),
+                width: IntWidth::W8,
+            })
+            .collect();
+        let slice_tree = ConstTree::Reference(Box::new(ConstTree::Slice(elems)));
+        let mut b = FuncBuilder::new(id, sig);
+        let bs = match t_pair {
+            None => b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(slice_tree),
+                tt.t_ref_slice_u8,
+                OriginId(0),
+            ),
+            Some(pair_ty) => {
+                let pair = b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Const(ConstTree::Aggregate(vec![
+                        slice_tree,
+                        ConstTree::Scalar {
+                            bits: 1,
+                            width: IntWidth::W8,
+                        },
+                    ])),
+                    pair_ty,
+                    OriginId(0),
+                );
+                b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Field {
+                        base: pair,
+                        variant: None,
+                        field: 0,
+                    },
+                    tt.t_ref_slice_u8,
+                    OriginId(0),
+                )
+            }
+        };
+        let r = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: callee,
+                    link_name: callee_name,
+                },
+                args: vec![bs],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            tt.t_u8,
+            OriginId(0),
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+        b.finish()
+    }
+
+    #[test]
+    fn const_ref_slice_caller_fails_closed_in_prefilter_and_matches_uncached_plan() {
+        let mut tt = make_test_types();
+        let t_pair = TypeId(20);
+        tt.interns.types.insert(TypeDescriptor {
+            id: t_pair,
+            name: None,
+            kind: TypeKind::Tuple(vec![tt.t_ref_slice_u8, tt.t_u8]),
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                shape: mires_object::jir::types::JsShape::PositionalFields(IndexVec::from(vec![
+                    mires_object::jir::types::FieldDescriptor {
+                        key: mires_object::jir::types::FieldKey::Index(0),
+                        ty: tt.t_ref_slice_u8,
+                        offset: 0,
+                    },
+                    mires_object::jir::types::FieldDescriptor {
+                        key: mires_object::jir::types::FieldKey::Index(1),
+                        ty: tt.t_u8,
+                        offset: 8,
+                    },
+                ])),
+                ..JsFacts::plain(t_pair)
+            },
+        });
+        let s_leaf = tt.interns.intern_str("leaf_const");
+        let id_leaf = item_id(2001);
+        let id_direct_caller = item_id(2002);
+        let id_nested_caller = item_id(2003);
+        let id_inert_caller = item_id(2004);
+
+        let sig_slice_u8 = Signature {
+            arguments: vec![tt.t_ref_slice_u8],
+            result: tt.t_u8,
+            abi: AbiSignature::default(),
+        };
+
+        let f_leaf = mk_leaf_read_first_byte_fn(id_leaf, &tt);
+        // Direct `ConstTree::Reference(Slice(..))` and nested `ConstTree::Aggregate` callers.
+        let f_direct_caller =
+            mk_const_slice_caller_fn(id_direct_caller, &tt, None, b"hi", id_leaf, s_leaf);
+        let f_nested_caller =
+            mk_const_slice_caller_fn(id_nested_caller, &tt, Some(t_pair), b"z", id_leaf, s_leaf);
+
+        // Inert non-candidate caller excluded from candidates.
+        let f_inert_caller = mk_forward_fn(
+            id_inert_caller,
+            sig_slice_u8,
+            tt.t_ref_slice_u8,
+            tt.t_u8,
+            id_leaf,
+            s_leaf,
+        );
+
+        let shared = std::sync::Arc::new(tt.interns);
+        let mut table = BTreeMap::new();
+        for (name, id, func, exported, refs) in [
+            ("leaf_const", id_leaf, &f_leaf, false, &[][..]),
+            (
+                "direct_caller",
+                id_direct_caller,
+                &f_direct_caller,
+                true,
+                &["leaf_const"][..],
+            ),
+            (
+                "nested_caller",
+                id_nested_caller,
+                &f_nested_caller,
+                true,
+                &["leaf_const"][..],
+            ),
+            (
+                "inert_caller",
+                id_inert_caller,
+                &f_inert_caller,
+                true,
+                &["leaf_const"][..],
+            ),
+        ] {
+            table.insert(
+                JsName::new(name.to_owned()),
+                mk_link_item(name, id, func.sig.clone(), exported, refs, &shared),
+            );
+        }
+
+        let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+        for (name, func) in [
+            ("leaf_const", f_leaf),
+            ("direct_caller", f_direct_caller),
+            ("nested_caller", f_nested_caller),
+            ("inert_caller", f_inert_caller),
+        ] {
+            funcs.insert(JsName::new(name.to_owned()), Ok(func));
+        }
+
+        let opts = Opts::default().with_optimized();
+        let empty = BTreeSet::new();
+        let excluded = BTreeSet::from([id_inert_caller]);
+        let make_cx = || BstrAugmentCx {
+            table: &table,
+            funcs: &funcs,
+            opts: &opts,
+            excluded: &excluded,
+            ineligible: &empty,
+            pinned_by_tracked_caller: &empty,
+            fat_str: false,
+            host_str: HostStrMask::None,
+        };
+
+        // Run with cached probes + pre-filter.
+        let mut planner_cached = BstrPlanner::new(make_cx(), &PlannedAbi::default());
+        planner_cached.scan_summaries();
+        assert!(matches!(
+            planner_cached.summaries[&JsName::new("direct_caller".to_owned())].canon_caller,
+            CanonCallerSummary::Active { .. }
+        ));
+        assert!(matches!(
+            planner_cached.summaries[&JsName::new("nested_caller".to_owned())].canon_caller,
+            CanonCallerSummary::Active { .. }
+        ));
+        assert!(matches!(
+            planner_cached.summaries[&JsName::new("inert_caller".to_owned())].canon_caller,
+            CanonCallerSummary::Inert
+        ));
+        let mut pool_cached = NamePool::from_table(&table);
+        let mut plan_cached = PlannedAbi::default();
+        let safety = planner_cached.solve_callee_safety_gfp();
+        let selected = planner_cached.solve_demand_lfp(&safety);
+        let solution = planner_cached.solve_consistency_fixpoint(selected);
+        planner_cached.commit_to_plan(solution, &mut pool_cached, &mut plan_cached);
+
+        // Both `direct_caller` and `nested_caller` must retarget their calls to the ByteStr clone.
+        assert!(plan_cached
+            .clones()
+            .values()
+            .any(|src| src.as_str() == "leaf_const"));
+        assert!(plan_cached
+            .caller_site_retargets(&JsName::new("direct_caller".to_owned()))
+            .is_some());
+        assert!(plan_cached
+            .caller_site_retargets(&JsName::new("nested_caller".to_owned()))
+            .is_some());
+        assert!(plan_cached
+            .caller_site_retargets(&JsName::new("inert_caller".to_owned()))
+            .is_none());
+
+        // Compare against completely uncached, unfiltered full probing.
+        let mut planner_full = BstrPlanner::new(make_cx(), &PlannedAbi::default());
+        for (name, res) in &funcs {
+            let Ok(func) = res else { continue };
+            let interns = planner_full.interns_map[name];
+            let probed =
+                probe_one_func(func, interns, &planner_full.probe_opts, &planner_full.cands);
+            let summary = summarize_probed_func(&probed, interns, &planner_full.cands);
+            planner_full.summaries.insert(name.clone(), summary);
+        }
+        assert!(planner_full.probed_cache.is_empty());
+        let mut pool_full = NamePool::from_table(&table);
+        let mut plan_full = PlannedAbi::default();
+        let safety_full = planner_full.solve_callee_safety_gfp();
+        let selected_full = planner_full.solve_demand_lfp(&safety_full);
+        let solution_full = planner_full.solve_consistency_fixpoint(selected_full);
+        planner_full.commit_to_plan(solution_full, &mut pool_full, &mut plan_full);
+
+        assert_eq!(plan_cached.flat_map(), plan_full.flat_map());
+        assert_eq!(plan_cached.clones(), plan_full.clones());
+        for name in table.keys() {
+            assert_eq!(
+                plan_cached.caller_site_retargets(name),
+                plan_full.caller_site_retargets(name)
+            );
+        }
     }
 }

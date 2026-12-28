@@ -2734,6 +2734,7 @@ fn cross_chunk_import<'a>(
         fn_abi_params: None,
         has_jir_summary: false,
         cgu_bucket: None,
+        lex_facts: None,
     }
 }
 

@@ -218,6 +218,7 @@ fn collect_missing_stubs_from_live(
                 fn_abi_params: None,
                 has_jir_summary: false,
                 cgu_bucket: None,
+                lex_facts: None,
             }
         })
         .collect()

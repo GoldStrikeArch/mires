@@ -135,6 +135,14 @@ impl UnboxableTarget {
     }
 }
 
+/// Cached whole-program Phase-1 discovery result for immutable `HostBox<T>` unboxing.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UnboxScalarPhase1Plan {
+    eligible: BTreeSet<UnboxableTarget>,
+    target_fns: BTreeMap<UnboxableTarget, BTreeSet<JsName>>,
+    facts: UnboxEligibilityFacts,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResolvedInner {
     Unknown,
@@ -143,6 +151,7 @@ enum ResolvedInner {
 }
 
 /// Whole-program drop and `rc_cell` commitment facts gathered before Phase 1 auditing.
+#[derive(Clone, Debug, Default)]
 struct UnboxEligibilityFacts {
     allow_native_string: bool,
     committed_rc_tys: BTreeSet<TypeId>,
@@ -1719,51 +1728,231 @@ pub(super) fn run(
     run_with_count(table, funcs, live, items).0
 }
 
-struct AuditResult {
-    eligible: BTreeSet<UnboxableTarget>,
-    target_fns: BTreeMap<UnboxableTarget, BTreeSet<JsName>>,
+#[cfg(test)]
+pub(super) fn run_with_count(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+) -> (BTreeSet<JsName>, u32) {
+    let (touched, count, _) = run_with_count_cached(table, funcs, live, items, None, None);
+    (touched, count)
 }
 
-fn audit_program_targets(prog: UnboxProgramCtx<'_>) -> Option<AuditResult> {
-    let UnboxProgramCtx {
-        table,
-        funcs,
-        live,
-        facts,
-        ..
-    } = prog;
-    let mut seen: BTreeSet<UnboxableTarget> = BTreeSet::new();
-    let mut disqualified: BTreeSet<UnboxableTarget> = BTreeSet::new();
-    let mut target_fns: BTreeMap<UnboxableTarget, BTreeSet<JsName>> = BTreeMap::new();
+#[derive(Clone, Copy)]
+pub(super) struct UnboxCacheCtx<'a> {
+    pub(super) cache: &'a crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache,
+    pub(super) program_react_equiv: mires_object::jir::hash::Hash128,
+    pub(super) items_digest: mires_object::jir::hash::Hash128,
+    pub(super) live_digest: mires_object::jir::hash::Hash128,
+}
 
+fn int_width_tag(width: IntWidth) -> u8 {
+    match width {
+        IntWidth::W8 => 0,
+        IntWidth::W16 => 1,
+        IntWidth::W32 => 2,
+        IntWidth::W64 => 3,
+        IntWidth::W128 => 4,
+    }
+}
+
+fn hash_unboxable_scalar(h: &mut mires_object::jir::hash::Hasher128, scalar: UnboxableScalar) {
+    match scalar {
+        UnboxableScalar::Bool => h.write(&[0]),
+        UnboxableScalar::Char => h.write(&[1]),
+        UnboxableScalar::Int { signed, width } => {
+            h.write(&[2, u8::from(signed), int_width_tag(width)]);
+        }
+        UnboxableScalar::Float(fw) => {
+            let w = match fw {
+                FloatWidth::F16 => 0u8,
+                FloatWidth::F32 => 1,
+                FloatWidth::F64 => 2,
+                FloatWidth::F128 => 3,
+            };
+            h.write(&[3, w]);
+        }
+    }
+}
+
+fn hash_unboxable_target(h: &mut mires_object::jir::hash::Hasher128, target: UnboxableTarget) {
+    match target {
+        UnboxableTarget::Scalar(s) => {
+            h.write(&[0]);
+            hash_unboxable_scalar(h, s);
+        }
+        UnboxableTarget::ThinStrRef => h.write(&[1]),
+        UnboxableTarget::OptionScalar(ns) => {
+            h.write(&[2]);
+            match ns {
+                UnboxableNonFloatScalar::Bool => h.write(&[0]),
+                UnboxableNonFloatScalar::Char => h.write(&[1]),
+                UnboxableNonFloatScalar::Int { signed, width } => {
+                    h.write(&[2, u8::from(signed), int_width_tag(width)]);
+                }
+            }
+        }
+        UnboxableTarget::OptionThinStrRef => h.write(&[3]),
+        UnboxableTarget::NativeString => h.write(&[4]),
+        UnboxableTarget::OptionNativeString => h.write(&[5]),
+        UnboxableTarget::RcFree(ty) => {
+            h.write(&[6]);
+            h.write(&ty.0.to_le_bytes());
+        }
+        UnboxableTarget::OptionRcFree(ty) => {
+            h.write(&[7]);
+            h.write(&ty.0.to_le_bytes());
+        }
+    }
+}
+
+fn hash_eligibility_facts(
+    h: &mut mires_object::jir::hash::Hasher128,
+    facts: &UnboxEligibilityFacts,
+) {
+    h.write(&[u8::from(facts.allow_native_string)]);
+    h.write(&(facts.committed_rc_tys.len() as u64).to_le_bytes());
+    for ty in &facts.committed_rc_tys {
+        h.write(&ty.0.to_le_bytes());
+    }
+    h.write(&(facts.active_drop_tys.len() as u64).to_le_bytes());
+    for ty in &facts.active_drop_tys {
+        h.write(&ty.0.to_le_bytes());
+    }
+}
+
+fn hash_eligibility_env(
+    h: &mut mires_object::jir::hash::Hasher128,
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+) {
     for fname in live {
+        h.write(&[u8::from(funcs.contains_key(fname))]);
         let Some(item) = table.get(fname) else {
+            h.write(&[0]);
             continue;
         };
         if item.kind != ItemKind::Fn {
+            h.write(&[1]);
             continue;
         }
-        let Some(func_res) = funcs.get(fname) else {
+        let Some(interns) = item.jir.interns() else {
+            h.write(&[2]);
             continue;
         };
-        // A declined live function cannot be audited or rewritten -> fail closed globally.
-        let Ok(func) = func_res else {
-            return None;
-        };
-        let interns = item.jir.interns()?;
-        let types = &interns.types;
-        let doms = Dominators::of(func);
-
-        for (bi, blk) in func.blocks.iter_enumerated() {
-            if !doms.is_reachable(bi) {
-                continue;
+        match item.jir.semantic() {
+            Some(BodySemantic::DropGlue { ty, .. }) => {
+                h.write(&[3]);
+                h.write(&ty.0.to_le_bytes());
+                let is_string = interns
+                    .types
+                    .get(ty)
+                    .is_some_and(|d| d.candidate() == RepresentationCandidate::String);
+                let is_rc_or_arc = interns.types.get(ty).is_some_and(|d| {
+                    matches!(
+                        d.candidate(),
+                        RepresentationCandidate::Rc | RepresentationCandidate::Arc
+                    )
+                });
+                let freeze = is_rc_or_arc && rc_payload_is_deeply_freeze(interns, ty);
+                h.write(&[
+                    u8::from(is_string),
+                    u8::from(is_rc_or_arc),
+                    u8::from(freeze),
+                ]);
             }
-            for op in blk.all_ops() {
-                let Some(intr) = call_host_intrinsic(op, interns) else {
-                    continue;
-                };
-                if !matches!(
-                    intr,
+            Some(BodySemantic::Standard(std_op)) => {
+                h.write(&[4, u8::from(matches!(std_op, StandardOperation::StringDrop))]);
+                if let Some(sig) = item.jir.body_ref().and_then(BodyRef::fn_signature) {
+                    if let Some((rc_ty, is_counted_op)) =
+                        rc_ty_for_std_op(std_op, &sig.arguments, Some(sig.result), &interns.types)
+                    {
+                        let freeze = rc_payload_is_deeply_freeze(interns, rc_ty);
+                        h.write(&[1, u8::from(is_counted_op), u8::from(freeze)]);
+                        h.write(&rc_ty.0.to_le_bytes());
+                    } else {
+                        h.write(&[0]);
+                    }
+                } else {
+                    h.write(&[2]);
+                }
+            }
+            _ => h.write(&[5]),
+        }
+    }
+    for entry in items.values() {
+        let Some(std_op) = entry.standard else {
+            continue;
+        };
+        let name = JsName::new(entry.name.clone());
+        if !live.contains(&name) {
+            continue;
+        }
+        h.write(&[u8::from(funcs.contains_key(&name))]);
+        let Some(interns) = table.get(&name).and_then(|it| it.jir.interns()) else {
+            h.write(&[0]);
+            continue;
+        };
+        if let Some((rc_ty, is_counted_op)) =
+            rc_ty_for_std_op(std_op, &entry.arguments, entry.result, &interns.types)
+        {
+            let freeze = rc_payload_is_deeply_freeze(interns, rc_ty);
+            h.write(&[1, u8::from(is_counted_op), u8::from(freeze)]);
+            h.write(&rc_ty.0.to_le_bytes());
+        } else {
+            h.write(&[2]);
+        }
+    }
+}
+
+enum Phase1FnAudit {
+    FailClosed,
+    Ok {
+        seen: Vec<UnboxableTarget>,
+        disq: Vec<UnboxableTarget>,
+    },
+}
+
+fn audit_phase1_one_fn(fname: &JsName, prog: UnboxProgramCtx<'_>) -> Phase1FnAudit {
+    let UnboxProgramCtx {
+        table,
+        funcs,
+        facts,
+        ..
+    } = prog;
+    let Some(item) = table.get(fname) else {
+        return Phase1FnAudit::Ok {
+            seen: Vec::new(),
+            disq: Vec::new(),
+        };
+    };
+    if item.kind != ItemKind::Fn {
+        return Phase1FnAudit::Ok {
+            seen: Vec::new(),
+            disq: Vec::new(),
+        };
+    }
+    let Some(func_res) = funcs.get(fname) else {
+        return Phase1FnAudit::Ok {
+            seen: Vec::new(),
+            disq: Vec::new(),
+        };
+    };
+    // A declined live function cannot be audited or rewritten -> fail closed globally.
+    let Ok(func) = func_res else {
+        return Phase1FnAudit::FailClosed;
+    };
+    let Some(interns) = item.jir.interns() else {
+        return Phase1FnAudit::FailClosed;
+    };
+    let has_box_intr = func.blocks.iter().any(|blk| {
+        blk.all_ops().any(|op| {
+            matches!(
+                call_host_intrinsic(op, interns),
+                Some(
                     HostIntrinsic::BoxNew
                         | HostIntrinsic::BoxVal
                         | HostIntrinsic::BoxRef
@@ -1771,189 +1960,257 @@ fn audit_program_targets(prog: UnboxProgramCtx<'_>) -> Option<AuditResult> {
                         | HostIntrinsic::BoxTake
                         | HostIntrinsic::BoxDrop
                         | HostIntrinsic::BoxAlive
-                ) {
-                    continue;
-                }
-                let OpKind::Call { args, semantic, .. } = &op.kind else {
-                    return None;
-                };
+                )
+            )
+        })
+    });
+    if !has_box_intr {
+        return Phase1FnAudit::Ok {
+            seen: Vec::new(),
+            disq: Vec::new(),
+        };
+    }
+    let types = &interns.types;
+    let doms = Dominators::of(func);
+    let mut seen: Vec<UnboxableTarget> = Vec::new();
+    let mut disq: Vec<UnboxableTarget> = Vec::new();
 
-                match intr {
-                    HostIntrinsic::BoxNew => {
-                        if args.len() == 1 {
-                            match classify_resolved_inner(types, func.values[args[0]].ty, facts) {
-                                ResolvedInner::Unknown => return None,
-                                ResolvedInner::NonEligible => {}
-                                ResolvedInner::Target(k) => {
-                                    seen.insert(k);
-                                    target_fns.entry(k).or_default().insert(fname.clone());
-                                    let res_ok = op.result.is_some_and(|res| {
-                                        let rty = func.values[res].ty;
-                                        let adt_agrees = host_box_adt_inner_ty(types, rty)
-                                            .is_none_or(|u| {
-                                                classify_unboxable_target(types, u, facts)
-                                                    == Some(k)
-                                            });
-                                        is_host_handle_like(types, rty) && adt_agrees
-                                    });
-                                    if !res_ok {
-                                        disqualified.insert(k);
-                                    }
+    for (bi, blk) in func.blocks.iter_enumerated() {
+        if !doms.is_reachable(bi) {
+            continue;
+        }
+        for op in blk.all_ops() {
+            let Some(intr) = call_host_intrinsic(op, interns) else {
+                continue;
+            };
+            if !matches!(
+                intr,
+                HostIntrinsic::BoxNew
+                    | HostIntrinsic::BoxVal
+                    | HostIntrinsic::BoxRef
+                    | HostIntrinsic::BoxMut
+                    | HostIntrinsic::BoxTake
+                    | HostIntrinsic::BoxDrop
+                    | HostIntrinsic::BoxAlive
+            ) {
+                continue;
+            }
+            let OpKind::Call { args, semantic, .. } = &op.kind else {
+                return Phase1FnAudit::FailClosed;
+            };
+            match intr {
+                HostIntrinsic::BoxNew => {
+                    if args.len() == 1 {
+                        match classify_resolved_inner(types, func.values[args[0]].ty, facts) {
+                            ResolvedInner::Unknown => return Phase1FnAudit::FailClosed,
+                            ResolvedInner::NonEligible => {}
+                            ResolvedInner::Target(k) => {
+                                seen.push(k);
+                                let res_ok = op.result.is_some_and(|res| {
+                                    let rty = func.values[res].ty;
+                                    let adt_agrees =
+                                        host_box_adt_inner_ty(types, rty).is_none_or(|u| {
+                                            classify_unboxable_target(types, u, facts) == Some(k)
+                                        });
+                                    is_host_handle_like(types, rty) && adt_agrees
+                                });
+                                if !res_ok {
+                                    disq.push(k);
                                 }
                             }
-                        } else if let Some(&first) = args.first() {
-                            match classify_resolved_inner(types, func.values[first].ty, facts) {
-                                ResolvedInner::Unknown => return None,
-                                ResolvedInner::NonEligible => {}
-                                ResolvedInner::Target(k) => {
-                                    disqualified.insert(k);
-                                }
-                            }
-                            if let Some(&prev) = args.get(1) {
-                                if let Some(u) = host_box_adt_inner_ty(types, func.values[prev].ty)
-                                {
-                                    if let Some(k2) = classify_unboxable_target(types, u, facts) {
-                                        disqualified.insert(k2);
-                                    }
-                                }
-                            }
-                        } else {
-                            return None;
                         }
+                    } else if let Some(&first) = args.first() {
+                        match classify_resolved_inner(types, func.values[first].ty, facts) {
+                            ResolvedInner::Unknown => return Phase1FnAudit::FailClosed,
+                            ResolvedInner::NonEligible => {}
+                            ResolvedInner::Target(k) => disq.push(k),
+                        }
+                        if let Some(&prev) = args.get(1) {
+                            if let Some(u) = host_box_adt_inner_ty(types, func.values[prev].ty) {
+                                if let Some(k2) = classify_unboxable_target(types, u, facts) {
+                                    disq.push(k2);
+                                }
+                            }
+                        }
+                    } else {
+                        return Phase1FnAudit::FailClosed;
                     }
-                    HostIntrinsic::BoxVal => {
-                        if args.len() != 1 {
-                            return None;
+                }
+                HostIntrinsic::BoxVal => {
+                    if args.len() != 1 {
+                        return Phase1FnAudit::FailClosed;
+                    }
+                    let adt_inner = host_box_adt_inner_ty(types, func.values[args[0]].ty)
+                        .map(|u| classify_resolved_inner(types, u, facts));
+                    let Some(res) = op.result else {
+                        match adt_inner {
+                            Some(ResolvedInner::Target(k)) => disq.push(k),
+                            Some(ResolvedInner::NonEligible) => {}
+                            Some(ResolvedInner::Unknown) | None => {
+                                return Phase1FnAudit::FailClosed;
+                            }
                         }
-                        let adt_inner = host_box_adt_inner_ty(types, func.values[args[0]].ty)
-                            .map(|u| classify_resolved_inner(types, u, facts));
-                        let Some(res) = op.result else {
+                        continue;
+                    };
+                    match classify_resolved_inner(types, func.values[res].ty, facts) {
+                        ResolvedInner::Unknown => return Phase1FnAudit::FailClosed,
+                        ResolvedInner::NonEligible => {
+                            if let Some(ResolvedInner::Target(k)) = adt_inner {
+                                disq.push(k);
+                            }
+                        }
+                        ResolvedInner::Target(k) => {
+                            seen.push(k);
+                            let marker_ok =
+                                matches!(k.rewrite_mode(), TargetRewriteMode::DirectRaw)
+                                    || matches!(
+                                        semantic,
+                                        CallSemantic::Host(HostPayload::Marker { .. })
+                                    );
+                            if !marker_ok {
+                                disq.push(k);
+                            }
                             match adt_inner {
-                                Some(ResolvedInner::Target(k)) => {
-                                    disqualified.insert(k);
+                                None => {}
+                                Some(ResolvedInner::Target(ak)) if ak == k => {}
+                                Some(ResolvedInner::Target(ak)) => {
+                                    disq.push(k);
+                                    disq.push(ak);
                                 }
-                                Some(ResolvedInner::NonEligible) => {}
-                                Some(ResolvedInner::Unknown) | None => return None,
-                            }
-                            continue;
-                        };
-                        match classify_resolved_inner(types, func.values[res].ty, facts) {
-                            ResolvedInner::Unknown => return None,
-                            ResolvedInner::NonEligible => {
-                                if let Some(ResolvedInner::Target(k)) = adt_inner {
-                                    disqualified.insert(k);
+                                Some(ResolvedInner::NonEligible | ResolvedInner::Unknown) => {
+                                    disq.push(k);
                                 }
                             }
+                        }
+                    }
+                }
+                HostIntrinsic::BoxRef => match resolve_borrow_inner(func, interns, prog, args) {
+                    ResolvedInner::Unknown => return Phase1FnAudit::FailClosed,
+                    ResolvedInner::NonEligible => {}
+                    ResolvedInner::Target(k) => {
+                        seen.push(k);
+                        if plan_box_ref_site(op, args, k, func, interns, prog).is_none() {
+                            disq.push(k);
+                        }
+                    }
+                },
+                HostIntrinsic::BoxMut => match resolve_borrow_inner(func, interns, prog, args) {
+                    ResolvedInner::Unknown => return Phase1FnAudit::FailClosed,
+                    ResolvedInner::NonEligible => {
+                        if let Some(&clos) = args.get(1) {
+                            if let ResolvedInner::Target(k) = resolve_closure_param_inner(
+                                types,
+                                interns,
+                                prog,
+                                func.values[clos].ty,
+                            ) {
+                                disq.push(k);
+                            }
+                        }
+                    }
+                    ResolvedInner::Target(k) => disq.push(k),
+                },
+                HostIntrinsic::BoxTake => {
+                    if args.len() != 1 {
+                        return Phase1FnAudit::FailClosed;
+                    }
+                    let from_adt = host_box_adt_inner_ty(types, func.values[args[0]].ty)
+                        .map(|u| classify_resolved_inner(types, u, facts));
+                    let from_opt = op
+                        .result
+                        .and_then(|res| option_some_payload_ty(types, interns, func.values[res].ty))
+                        .map(|u| classify_resolved_inner(types, u, facts));
+                    let mut resolved_any = false;
+                    for r in [from_adt, from_opt].into_iter().flatten() {
+                        match r {
+                            ResolvedInner::Unknown => return Phase1FnAudit::FailClosed,
+                            ResolvedInner::NonEligible => resolved_any = true,
                             ResolvedInner::Target(k) => {
-                                seen.insert(k);
-                                target_fns.entry(k).or_default().insert(fname.clone());
-                                let marker_ok =
-                                    matches!(k.rewrite_mode(), TargetRewriteMode::DirectRaw)
-                                        || matches!(
-                                            semantic,
-                                            CallSemantic::Host(HostPayload::Marker { .. })
-                                        );
-                                if !marker_ok {
-                                    disqualified.insert(k);
-                                }
-                                match adt_inner {
-                                    None => {}
-                                    Some(ResolvedInner::Target(ak)) if ak == k => {}
-                                    Some(ResolvedInner::Target(ak)) => {
-                                        disqualified.insert(k);
-                                        disqualified.insert(ak);
-                                    }
-                                    Some(ResolvedInner::NonEligible | ResolvedInner::Unknown) => {
-                                        disqualified.insert(k);
-                                    }
-                                }
+                                resolved_any = true;
+                                disq.push(k);
                             }
                         }
                     }
-                    HostIntrinsic::BoxRef => {
-                        match resolve_borrow_inner(func, interns, prog, args) {
-                            ResolvedInner::Unknown => return None,
-                            ResolvedInner::NonEligible => {}
-                            ResolvedInner::Target(k) => {
-                                seen.insert(k);
-                                target_fns.entry(k).or_default().insert(fname.clone());
-                                if plan_box_ref_site(op, args, k, func, interns, prog).is_none() {
-                                    disqualified.insert(k);
-                                }
-                            }
-                        }
+                    if !resolved_any {
+                        return Phase1FnAudit::FailClosed;
                     }
-                    HostIntrinsic::BoxMut => {
-                        match resolve_borrow_inner(func, interns, prog, args) {
-                            ResolvedInner::Unknown => return None,
-                            ResolvedInner::NonEligible => {
-                                if let Some(&clos) = args.get(1) {
-                                    if let ResolvedInner::Target(k) = resolve_closure_param_inner(
-                                        types,
-                                        interns,
-                                        prog,
-                                        func.values[clos].ty,
-                                    ) {
-                                        disqualified.insert(k);
-                                    }
-                                }
-                            }
-                            ResolvedInner::Target(k) => {
-                                disqualified.insert(k);
-                            }
-                        }
+                }
+                HostIntrinsic::BoxDrop | HostIntrinsic::BoxAlive => {
+                    if args.len() != 1 {
+                        return Phase1FnAudit::FailClosed;
                     }
-                    HostIntrinsic::BoxTake => {
-                        if args.len() != 1 {
-                            return None;
-                        }
-                        let from_adt = host_box_adt_inner_ty(types, func.values[args[0]].ty)
-                            .map(|u| classify_resolved_inner(types, u, facts));
-                        let from_opt = op
-                            .result
-                            .and_then(|res| {
-                                option_some_payload_ty(types, interns, func.values[res].ty)
-                            })
-                            .map(|u| classify_resolved_inner(types, u, facts));
-                        let mut resolved_any = false;
-                        for r in [from_adt, from_opt].into_iter().flatten() {
-                            match r {
-                                ResolvedInner::Unknown => return None,
-                                ResolvedInner::NonEligible => resolved_any = true,
-                                ResolvedInner::Target(k) => {
-                                    resolved_any = true;
-                                    disqualified.insert(k);
-                                }
-                            }
-                        }
-                        if !resolved_any {
-                            return None;
-                        }
+                    let Some(inner) = host_box_adt_inner_ty(types, func.values[args[0]].ty) else {
+                        return Phase1FnAudit::FailClosed;
+                    };
+                    match classify_resolved_inner(types, inner, facts) {
+                        ResolvedInner::Unknown => return Phase1FnAudit::FailClosed,
+                        ResolvedInner::NonEligible => {}
+                        ResolvedInner::Target(k) => disq.push(k),
                     }
-                    HostIntrinsic::BoxDrop | HostIntrinsic::BoxAlive => {
-                        if args.len() != 1 {
-                            return None;
-                        }
-                        let inner = host_box_adt_inner_ty(types, func.values[args[0]].ty)?;
-                        match classify_resolved_inner(types, inner, facts) {
-                            ResolvedInner::Unknown => return None,
-                            ResolvedInner::NonEligible => {}
-                            ResolvedInner::Target(k) => {
-                                disqualified.insert(k);
-                            }
-                        }
-                    }
-                    _ => {}
+                }
+                _ => {}
+            }
+        }
+    }
+    Phase1FnAudit::Ok { seen, disq }
+}
+
+fn compute_phase1_plan(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+) -> UnboxScalarPhase1Plan {
+    let facts = compute_eligibility_facts(table, funcs, live, items);
+    let prog = UnboxProgramCtx {
+        table,
+        funcs,
+        live,
+        items,
+        facts: &facts,
+    };
+    let live_vec: Vec<&JsName> = live.iter().collect();
+    let results: Vec<(&JsName, Phase1FnAudit)> =
+        if live_vec.len() >= 16 && crate::par::num_threads() > 1 {
+            crate::par::map(&live_vec, |&fname| {
+                (fname, audit_phase1_one_fn(fname, prog))
+            })
+        } else {
+            live_vec
+                .iter()
+                .map(|&fname| (fname, audit_phase1_one_fn(fname, prog)))
+                .collect()
+        };
+    let mut seen: BTreeSet<UnboxableTarget> = BTreeSet::new();
+    let mut disqualified: BTreeSet<UnboxableTarget> = BTreeSet::new();
+    let mut target_fns: BTreeMap<UnboxableTarget, BTreeSet<JsName>> = BTreeMap::new();
+    for (fname, res) in results {
+        match res {
+            Phase1FnAudit::FailClosed => return UnboxScalarPhase1Plan::default(),
+            Phase1FnAudit::Ok {
+                seen: fn_seen,
+                disq: fn_disq,
+            } => {
+                for k in fn_seen {
+                    seen.insert(k);
+                    target_fns.entry(k).or_default().insert(fname.clone());
+                }
+                for k in fn_disq {
+                    disqualified.insert(k);
                 }
             }
         }
     }
-
-    let eligible = seen.difference(&disqualified).copied().collect();
-    Some(AuditResult {
+    let eligible: BTreeSet<UnboxableTarget> = seen.difference(&disqualified).copied().collect();
+    if eligible.is_empty() {
+        return UnboxScalarPhase1Plan::default();
+    }
+    target_fns.retain(|k, _| eligible.contains(k));
+    UnboxScalarPhase1Plan {
         eligible,
         target_fns,
-    })
+        facts,
+    }
 }
 
 fn rewrite_fn_for_target(
@@ -2113,42 +2370,242 @@ fn rewrite_fn_for_target(
     })
 }
 
-pub(super) fn run_with_count(
+type PreparedFnSites = (
+    Interns,
+    SynthIds,
+    BTreeMap<(RBlockId, usize), PreparedSite>,
+    BTreeSet<JsName>,
+);
+
+fn prepare_fn_sites_for_target(
+    sites: BTreeMap<(RBlockId, usize), SitePlan>,
+    orig_interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+    target: UnboxableTarget,
+    facts: &UnboxEligibilityFacts,
+) -> Option<PreparedFnSites> {
+    let mut next_interns = orig_interns.clone();
+    let ids = ensure_synth_interns(&mut next_interns);
+    let mut prepared: BTreeMap<(RBlockId, usize), PreparedSite> = BTreeMap::new();
+    let mut extra_refs: BTreeSet<JsName> = BTreeSet::new();
+
+    for (loc, site) in sites {
+        match site {
+            SitePlan::New { val } => {
+                prepared.insert(loc, PreparedSite::New { val });
+            }
+            SitePlan::Val { cell } => {
+                prepared.insert(loc, PreparedSite::Val { cell });
+            }
+            SitePlan::Ref(plan) => {
+                let plan = *plan;
+                let callee_interns = table.get(&plan.clos_fn).and_then(|it| it.jir.interns())?;
+                let types_ok = match plan.ref_pass {
+                    RefArgPass::DirectRef { ref_ty, inner_ty } => {
+                        ensure_target_ty_in_interns(
+                            &mut next_interns,
+                            callee_interns,
+                            inner_ty,
+                            target,
+                            facts,
+                        ) && ensure_ref_ty_in_interns(
+                            &mut next_interns,
+                            callee_interns,
+                            ref_ty,
+                            inner_ty,
+                            false,
+                        )
+                    }
+                    RefArgPass::Tuple1Ref {
+                        tuple_ty,
+                        ref_ty,
+                        inner_ty,
+                    } => {
+                        ensure_target_ty_in_interns(
+                            &mut next_interns,
+                            callee_interns,
+                            inner_ty,
+                            target,
+                            facts,
+                        ) && ensure_ref_ty_in_interns(
+                            &mut next_interns,
+                            callee_interns,
+                            ref_ty,
+                            inner_ty,
+                            false,
+                        ) && ensure_tuple1_ty_in_interns(
+                            &mut next_interns,
+                            callee_interns,
+                            tuple_ty,
+                            ref_ty,
+                        )
+                    }
+                };
+                let env_ok = match plan.env_pass {
+                    EnvPass::NoneFnDef | EnvPass::ByValue => true,
+                    EnvPass::ByRef {
+                        env_ref_ty,
+                        mutable,
+                    } => ensure_ref_ty_in_interns(
+                        &mut next_interns,
+                        callee_interns,
+                        env_ref_ty,
+                        plan.clos_ty,
+                        mutable,
+                    ),
+                };
+                if !types_ok || !env_ok {
+                    return None;
+                }
+                let link_name = next_interns.intern_str(plan.clos_fn.as_str());
+                extra_refs.insert(plan.clos_fn.clone());
+                prepared.insert(
+                    loc,
+                    PreparedSite::Ref(Box::new(PreparedBoxRef { plan, link_name })),
+                );
+            }
+        }
+    }
+
+    Some((next_interns, ids, prepared, extra_refs))
+}
+
+pub(super) fn run_with_count_cached(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     live: &BTreeSet<JsName>,
     items: &ItemIndex,
-) -> (BTreeSet<JsName>, u32) {
-    let facts = compute_eligibility_facts(table, funcs, live, items);
-    let Some(audit) = audit_program_targets(UnboxProgramCtx {
-        table,
-        funcs,
-        live,
-        items,
-        facts: &facts,
-    }) else {
-        return (BTreeSet::new(), 0);
+    cache_ctx: Option<UnboxCacheCtx<'_>>,
+    mut digest_state: Option<&mut super::ReactDigestState<'_>>,
+) -> (BTreeSet<JsName>, u32, BTreeMap<JsName, BTreeSet<JsName>>) {
+    use crate::link::thin_lto::stage2::post_o_cache::CachedReactUnboxFnResult;
+    use mires_object::jir::hash::{Hash128, Hasher128};
+    use std::sync::Arc;
+
+    // Phase 1: Whole-program fail-closed audit across ALL `live` functions (parallel + cached).
+    let plan: Arc<UnboxScalarPhase1Plan> = if let Some(ctx) = cache_ctx {
+        let mut kh = Hasher128::new();
+        kh.write(b"mires.react.unbox_plan.v2\0");
+        kh.write(&ctx.program_react_equiv.to_bytes());
+        kh.write(&ctx.items_digest.to_bytes());
+        kh.write(&ctx.live_digest.to_bytes());
+        hash_eligibility_env(&mut kh, table, funcs, live, items);
+        let plan_key = kh.finish();
+        if let Some(hit) = ctx.cache.get_react_unbox_plan(plan_key) {
+            hit
+        } else {
+            let computed = Arc::new(compute_phase1_plan(table, funcs, live, items));
+            ctx.cache
+                .insert_react_unbox_plan(plan_key, Arc::clone(&computed));
+            computed
+        }
+    } else {
+        Arc::new(compute_phase1_plan(table, funcs, live, items))
     };
-    if audit.eligible.is_empty() {
-        return (BTreeSet::new(), 0);
+
+    if plan.eligible.is_empty() {
+        return (BTreeSet::new(), 0, BTreeMap::new());
     }
 
-    // Phase 2: Atomic per-target transactional rewriting.
+    // Phase 2: Atomic per-target transactional rewriting with per-function caching.
     let mut touched: BTreeSet<JsName> = BTreeSet::new();
+    let mut extra_refs_added: BTreeMap<JsName, BTreeSet<JsName>> = BTreeMap::new();
     let mut unboxed_count = 0u32;
-    for target in audit.eligible {
-        let Some(target_fns) = audit.target_fns.get(&target) else {
+    for &target in &plan.eligible {
+        let Some(target_fns) = plan.target_fns.get(&target) else {
             continue;
         };
         if target_fns.is_empty() {
             continue;
         }
 
-        let mut staged: BTreeMap<JsName, (VerifiedFunc<PreAbi>, Interns, BTreeSet<JsName>)> =
-            BTreeMap::new();
+        type StagedUnboxFn = (VerifiedFunc<PreAbi>, Arc<Interns>, BTreeSet<JsName>);
+        let mut staged: BTreeMap<JsName, StagedUnboxFn> = BTreeMap::new();
         let mut all_ok = true;
+        let mut to_cache: Vec<(Hash128, CachedReactUnboxFnResult)> = Vec::new();
 
-        for fname in target_fns {
+        let target_vec: Vec<&JsName> = target_fns.iter().collect();
+        let fn_keys: Vec<Option<Hash128>> =
+            if let (Some(ctx), Some(ds)) = (cache_ctx, digest_state.as_deref()) {
+                target_vec
+                    .iter()
+                    .map(|&fname| {
+                        let local_raw = ds.local_raw_of(fname)?;
+                        let policy = funcs
+                            .get(fname)
+                            .and_then(|r| r.as_ref().ok())
+                            .map(VerifiedFunc::carrier_policy)?;
+                        let mut kh = Hasher128::new();
+                        kh.write(b"mires.react.unbox_fn.v4\0");
+                        kh.write(&local_raw.to_bytes());
+                        crate::link::thin_lto::stage2::post_o_cache::hash_carrier_policy(
+                            &mut kh, policy,
+                        );
+                        hash_unboxable_target(&mut kh, target);
+                        hash_eligibility_facts(&mut kh, &plan.facts);
+                        kh.write(&ctx.items_digest.to_bytes());
+                        kh.write(&ctx.program_react_equiv.to_bytes());
+                        kh.write(&ctx.live_digest.to_bytes());
+                        Some(kh.finish())
+                    })
+                    .collect()
+            } else {
+                vec![None; target_vec.len()]
+            };
+        let cached_hits = if let Some(ctx) = cache_ctx {
+            let probe: Vec<Hash128> = fn_keys.iter().copied().flatten().collect();
+            ctx.cache.get_react_unbox_fn_batch(&probe)
+        } else {
+            Vec::new()
+        };
+        let mut hit_iter = cached_hits.into_iter();
+
+        for (&fname, key_opt) in target_vec.iter().zip(fn_keys) {
+            let hit = key_opt.and_then(|_| hit_iter.next().flatten());
+            if let Some(entry) = hit {
+                match entry {
+                    CachedReactUnboxFnResult::NoSites => continue,
+                    CachedReactUnboxFnResult::Failed => {
+                        all_ok = false;
+                        break;
+                    }
+                    CachedReactUnboxFnResult::Rewritten {
+                        func: cached_fn,
+                        interns: cached_ins,
+                        extra_refs,
+                        input_raw_hash,
+                    } => {
+                        let ins_safe = table.get(fname).is_some_and(|item| {
+                            if matches!(item.jir, crate::item::LinkJir::Decoded { .. }) {
+                                return digest_state
+                                    .as_deref()
+                                    .and_then(|ds| ds.raw_of(fname, table, funcs))
+                                    == Some(input_raw_hash);
+                            }
+                            if let Some(origins) = item.jir.origins() {
+                                let Some(cur_ins) = item.jir.interns() else {
+                                    return false;
+                                };
+                                return mires_object::jir::summary::ThinSummary::compute_origin_full_hash(
+                                    Some(origins),
+                                    &cached_ins,
+                                ) == mires_object::jir::summary::ThinSummary::compute_origin_full_hash(
+                                    Some(origins),
+                                    cur_ins,
+                                );
+                            }
+                            true
+                        });
+                        if ins_safe {
+                            staged.insert(
+                                fname.clone(),
+                                ((*cached_fn).clone(), cached_ins, extra_refs),
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
             let (Some(Ok(func)), Some(orig_interns)) = (
                 funcs.get(fname),
                 table.get(fname).and_then(|it| it.jir.interns()),
@@ -2161,136 +2618,94 @@ pub(super) fn run_with_count(
                 funcs,
                 live,
                 items,
-                facts: &facts,
+                facts: &plan.facts,
             };
             let Some(sites) = collect_fn_sites_for_target(func, orig_interns, prog, target) else {
+                if let Some(k) = key_opt {
+                    to_cache.push((k, CachedReactUnboxFnResult::Failed));
+                }
                 all_ok = false;
                 break;
             };
             if sites.is_empty() {
+                if let Some(k) = key_opt {
+                    to_cache.push((k, CachedReactUnboxFnResult::NoSites));
+                }
                 continue;
             }
 
-            let mut next_interns = orig_interns.clone();
-            let ids = ensure_synth_interns(&mut next_interns);
-            let mut prepared: BTreeMap<(RBlockId, usize), PreparedSite> = BTreeMap::new();
-            let mut extra_refs: BTreeSet<JsName> = BTreeSet::new();
-            let mut prep_ok = true;
-
-            for (loc, site) in sites {
-                match site {
-                    SitePlan::New { val } => {
-                        prepared.insert(loc, PreparedSite::New { val });
-                    }
-                    SitePlan::Val { cell } => {
-                        prepared.insert(loc, PreparedSite::Val { cell });
-                    }
-                    SitePlan::Ref(plan) => {
-                        let plan = *plan;
-                        let Some(callee_interns) =
-                            table.get(&plan.clos_fn).and_then(|it| it.jir.interns())
-                        else {
-                            prep_ok = false;
-                            break;
-                        };
-                        let types_ok = match plan.ref_pass {
-                            RefArgPass::DirectRef { ref_ty, inner_ty } => {
-                                ensure_target_ty_in_interns(
-                                    &mut next_interns,
-                                    callee_interns,
-                                    inner_ty,
-                                    target,
-                                    &facts,
-                                ) && ensure_ref_ty_in_interns(
-                                    &mut next_interns,
-                                    callee_interns,
-                                    ref_ty,
-                                    inner_ty,
-                                    false,
-                                )
-                            }
-                            RefArgPass::Tuple1Ref {
-                                tuple_ty,
-                                ref_ty,
-                                inner_ty,
-                            } => {
-                                ensure_target_ty_in_interns(
-                                    &mut next_interns,
-                                    callee_interns,
-                                    inner_ty,
-                                    target,
-                                    &facts,
-                                ) && ensure_ref_ty_in_interns(
-                                    &mut next_interns,
-                                    callee_interns,
-                                    ref_ty,
-                                    inner_ty,
-                                    false,
-                                ) && ensure_tuple1_ty_in_interns(
-                                    &mut next_interns,
-                                    callee_interns,
-                                    tuple_ty,
-                                    ref_ty,
-                                )
-                            }
-                        };
-                        let env_ok = match plan.env_pass {
-                            EnvPass::NoneFnDef | EnvPass::ByValue => true,
-                            EnvPass::ByRef {
-                                env_ref_ty,
-                                mutable,
-                            } => ensure_ref_ty_in_interns(
-                                &mut next_interns,
-                                callee_interns,
-                                env_ref_ty,
-                                plan.clos_ty,
-                                mutable,
-                            ),
-                        };
-                        if !types_ok || !env_ok {
-                            prep_ok = false;
-                            break;
-                        }
-                        let link_name = next_interns.intern_str(plan.clos_fn.as_str());
-                        extra_refs.insert(plan.clos_fn.clone());
-                        prepared.insert(
-                            loc,
-                            PreparedSite::Ref(Box::new(PreparedBoxRef { plan, link_name })),
-                        );
-                    }
+            let Some((next_interns, ids, prepared, extra_refs)) =
+                prepare_fn_sites_for_target(sites, orig_interns, table, target, &plan.facts)
+            else {
+                if let Some(k) = key_opt {
+                    to_cache.push((k, CachedReactUnboxFnResult::Failed));
                 }
-            }
-            if !prep_ok {
                 all_ok = false;
                 break;
-            }
+            };
 
             let outcome = rewrite_fn_for_target(func, &next_interns, &ids, target, &prepared);
             match outcome {
                 TxOutcome::Committed { func: updated, .. } => {
-                    staged.insert(fname.clone(), (updated, next_interns, extra_refs));
+                    let ins_arc = Arc::new(next_interns);
+                    if let (Some(k), Some(input_raw_hash)) = (
+                        key_opt,
+                        digest_state
+                            .as_deref()
+                            .and_then(|ds| ds.raw_of(fname, table, funcs)),
+                    ) {
+                        to_cache.push((
+                            k,
+                            CachedReactUnboxFnResult::Rewritten {
+                                func: Arc::new(updated.clone()),
+                                interns: Arc::clone(&ins_arc),
+                                extra_refs: extra_refs.clone(),
+                                input_raw_hash,
+                            },
+                        ));
+                    }
+                    staged.insert(fname.clone(), (updated, ins_arc, extra_refs));
                 }
                 TxOutcome::Unchanged | TxOutcome::InvalidIr(_) | TxOutcome::WitnessRejected => {
+                    if let Some(k) = key_opt {
+                        to_cache.push((k, CachedReactUnboxFnResult::Failed));
+                    }
                     all_ok = false;
                     break;
                 }
             }
         }
+        if let Some(ctx) = cache_ctx {
+            if !to_cache.is_empty() {
+                ctx.cache.insert_react_unbox_fn_batch(to_cache);
+            }
+        }
 
         if all_ok {
             unboxed_count = unboxed_count.saturating_add(1);
+            let mut target_touched = BTreeSet::new();
             for (fname, (updated, next_interns, extra_refs)) in staged {
+                if !extra_refs.is_empty() {
+                    extra_refs_added
+                        .entry(fname.clone())
+                        .or_default()
+                        .extend(extra_refs.iter().cloned());
+                }
                 if let Some(item) = table.get_mut(&fname) {
-                    item.jir.use_interns(next_interns);
+                    item.jir.use_shared_interns(next_interns);
                     item.refs.extend(extra_refs);
                 }
                 if let Some(slot) = funcs.get_mut(&fname) {
                     *slot = Ok(updated);
                 }
+                target_touched.insert(fname.clone());
                 touched.insert(fname);
+            }
+            if let Some(ds) = digest_state.as_deref_mut() {
+                ds.update_touched_local(&target_touched, table, funcs);
             }
         }
     }
 
-    (touched, unboxed_count)
+    (touched, unboxed_count, extra_refs_added)
 }

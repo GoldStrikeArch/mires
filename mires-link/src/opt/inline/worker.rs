@@ -26,9 +26,9 @@ use super::cost::{
     is_speed_hot_loop_callee, is_speed_in_loop_tiny_ref_leaf, is_speed_loop_consumed_agg_ctor,
     is_speed_small_in_loop_leaf, is_speed_sole_multi_loop_iter_callee,
     speed_fast_exit_closure_recursive_cap, speed_recursive_caller_cap, BudgetTicket, CostModel,
-    SiteCostInput, SiteFlags, SpeedExemptFacts, SpeedExemptQuery, SPEED_NON_LOOP_GROWTH_CAP,
-    SPEED_NON_LOOP_INLINE_ALWAYS_DELTA, SPEED_NON_LOOP_TINY_DELTA, SPEED_V8_CLIFF_MIN_DELTA,
-    SPEED_V8_HOT_HELPER_CLIFF, SPEED_V8_SMALL_CALLER_BYTES,
+    SiteCostInput, SiteFlags, SiteReject, SpeedExemptFacts, SpeedExemptQuery,
+    SPEED_NON_LOOP_GROWTH_CAP, SPEED_NON_LOOP_INLINE_ALWAYS_DELTA, SPEED_NON_LOOP_TINY_DELTA,
+    SPEED_V8_CLIFF_MIN_DELTA, SPEED_V8_HOT_HELPER_CLIFF, SPEED_V8_SMALL_CALLER_BYTES,
 };
 use super::driver::{
     AcceptedUpdate, CallSiteAbi, CallerIr, CallerState, CallerWorkResult, ImportBackend,
@@ -1067,23 +1067,19 @@ where
         // Ensure the baseline probe candidate is post-`clean_candidate` before calling
         // `measure`, matching all post-splice calls (`measure_inline_item_precleaned`).
         let caller_interns = self.backend.caller_interns(current_metadata);
+        let baseline_scope = DceScope::default();
         let cleaned = clean_candidate_scoped(
             func.as_func().clone(),
             caller_interns,
             func.carrier_policy(),
             None,
-            DceScope::default(),
+            baseline_scope,
             probe_dce.fresh_cache_for(&caller_interns.types),
             self.dce_workspace,
         )
         .ok();
         if let Some(ref res) = cleaned {
-            probe_dce.observe_probe(
-                DceScope::default(),
-                res.dce,
-                false,
-                SplicedDceFacts::default(),
-            );
+            probe_dce.observe_probe(baseline_scope, res.dce, false, SplicedDceFacts::default());
         }
         let probe_func = cleaned.as_ref().map_or(func, |res| &res.verified);
         self.measure_with_pool(caller, probe_func, current_metadata)
@@ -2764,26 +2760,14 @@ where
                 && after > SPEED_NON_LOOP_GROWTH_CAP);
         let recursive_growth_capped =
             caller_recursive && !all_tiny_for_recursive && delta > 0 && after > max_rec_caller_cap;
+        let local_caps_ok = !non_loop_growth_capped
+            && !recursive_growth_capped
+            && after <= size_limit
+            && after <= max_growth_bound;
         let ticket = self
             .cost
             .try_batch_ticket(charge, all_tiny_leaf, all_budget_free);
-        let rej_delta = (self.cost.growth - cx.state.start_growth) + charge;
-        if ticket.is_none() {
-            self.stats.hit_program_budget = true;
-            cx.state.record_rejected_budget_delta(rej_delta);
-        } else if !all_budget_free
-            && (non_loop_growth_capped
-                || recursive_growth_capped
-                || after > size_limit
-                || after > max_growth_bound)
-        {
-            cx.state.record_rejected_budget_delta(rej_delta);
-        }
-        if !non_loop_growth_capped
-            && !recursive_growth_capped
-            && after <= size_limit
-            && after <= max_growth_bound
-        {
+        if local_caps_ok {
             if let Some(ticket) = ticket {
                 self.commit_accepted_batch(
                     cx.state,
@@ -2806,6 +2790,9 @@ where
                 );
                 return SpeedBatchOutcome::Committed;
             }
+            let rej_delta = (self.cost.growth - cx.state.start_growth) + charge;
+            self.stats.hit_program_budget = true;
+            cx.state.record_rejected_budget_delta(rej_delta);
         }
         if let Some((scope, outcome)) = verified.clean_info {
             cx.probe
@@ -3288,26 +3275,19 @@ where
                     && delta > tiny_batch_delta
                     && after > SPEED_NON_LOOP_GROWTH_CAP);
             let charge = net.max(0);
-            let ticket = self
-                .cost
-                .try_batch_ticket(charge, speed_tiny_leaf, speed_budget_free);
-            let rej_delta = (self.cost.growth - state.start_growth) + charge;
-            if ticket.is_none() {
-                self.stats.hit_program_budget = true;
-                state.record_rejected_budget_delta(rej_delta);
-            } else if !speed_budget_free
-                && (non_loop_growth_capped
-                    || recursive_growth_capped
-                    || after > size_limit
-                    || after > max_growth_bound)
-            {
-                state.record_rejected_budget_delta(rej_delta);
-            }
-            if !non_loop_growth_capped
+            let local_caps_ok = !non_loop_growth_capped
                 && !recursive_growth_capped
                 && after <= size_limit
-                && after <= max_growth_bound
-            {
+                && after <= max_growth_bound;
+            if local_caps_ok {
+                let ticket = self
+                    .cost
+                    .try_batch_ticket(charge, speed_tiny_leaf, speed_budget_free);
+                if ticket.is_none() {
+                    let rej_delta = (self.cost.growth - state.start_growth) + charge;
+                    self.stats.hit_program_budget = true;
+                    state.record_rejected_budget_delta(rej_delta);
+                }
                 ticket
             } else {
                 None
@@ -4432,7 +4412,7 @@ where
                 return false;
             }
         }
-        let ticket = match self.cost.evaluate_site(&SiteCostInput {
+        let ticket = match self.cost.evaluate_site_detailed(&SiteCostInput {
             caller: state.caller,
             site,
             criterion,
@@ -4454,22 +4434,21 @@ where
             callee_func: eval_callee,
         }) {
             Ok(ticket) => ticket,
-            Err(reason) => {
+            Err(reject) => {
                 if let Some((scope, outcome)) = clean_info {
                     probe
                         .dce
                         .observe_probe(scope, outcome, false, spliced_facts);
                 }
                 // `cost.budget`: the whole site is reverted, never a partial inline.
-                let delta = after as i64 - current_bytes as i64;
-                let rej_delta =
-                    (self.cost.growth - state.start_growth) + delta.max(MIN_SITE_CHARGE);
-                state.record_rejected_budget_delta(rej_delta);
-                if self.cost.growth + delta.max(MIN_SITE_CHARGE) > self.cost.budget as i64 {
+                if let SiteReject::ProgramBudget { charge, .. } = reject {
+                    let rej_delta =
+                        (self.cost.growth - state.start_growth) + charge.max(MIN_SITE_CHARGE);
+                    state.record_rejected_budget_delta(rej_delta);
                     self.stats.hit_program_budget = true;
                 }
                 self.stats.declined_budget += 1;
-                self.stats.decline(reason);
+                self.stats.decline(reject.decline());
                 return false;
             }
         };
@@ -4686,12 +4665,14 @@ where
             }
             Err(reason) => return Err(reason),
         };
-        dce.observe_probe(scope, cleaned.dce, false, batch_facts);
+        let dce_outcome = cleaned.dce;
         let candidate = cleaned.verified;
         state.probes = state.probes.saturating_add(1);
-        let (after, refs) = self
-            .measure_with_pool(state.caller, &candidate, &trial_meta)
-            .ok_or(InlineDecline::CostUnavailable)?;
+        let Some((after, refs)) = self.measure_with_pool(state.caller, &candidate, &trial_meta)
+        else {
+            dce.observe_probe(scope, dce_outcome, false, batch_facts);
+            return Err(InlineDecline::CostUnavailable);
+        };
         let delta = after as i64 - current_bytes as i64;
         if !self.cost.is_speed()
             && matches!(self.config.profile, Some(crate::opts::Profile::ReleaseSize))
@@ -4868,8 +4849,10 @@ where
             || (!compact_loop_batch
                 && (net > 0 || after > current_bytes.saturating_add(callee_bytes)))
         {
+            dce.observe_probe(scope, dce_outcome, false, batch_facts);
             return Err(InlineDecline::CostRejected);
         }
+        dce.observe_probe(scope, dce_outcome, true, batch_facts);
         let ticket = if compact_loop_batch && net > 0 {
             self.cost.try_batch_ticket(net, false, true)
         } else {

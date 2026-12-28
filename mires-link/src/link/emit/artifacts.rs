@@ -252,9 +252,18 @@ fn build_program_metadata(
         }
     }
     let mut dynamic_imports = BTreeSet::new();
+    let dyn_candidates: Vec<&EmittedItem> = renamed_refs
+        .iter()
+        .copied()
+        .filter(|item| {
+            item.lex_facts
+                .as_ref()
+                .is_none_or(|facts| facts.has_rel_dyn_imports())
+        })
+        .collect();
     let workers = crate::par::num_threads();
-    if renamed_refs.len() > 256 && workers > 1 {
-        let chunks = byte_balanced_item_chunks(renamed_refs, workers);
+    if dyn_candidates.len() > 256 && workers > 1 {
+        let chunks = byte_balanced_item_chunks(&dyn_candidates, workers);
         let partials: Vec<BTreeSet<String>> = crate::par::map(&chunks, |chunk| {
             let mut local = BTreeSet::new();
             for &item in *chunk {
@@ -266,7 +275,7 @@ fn build_program_metadata(
             dynamic_imports.extend(partial);
         }
     } else {
-        for item in renamed_refs {
+        for item in dyn_candidates {
             collect_dynamic_relative_imports_into(&item.js, &mut dynamic_imports);
         }
     }
@@ -469,30 +478,47 @@ pub(super) fn finalize_unit_outputs(
         return (item_bytes, artifacts);
     };
 
-    // Stage A: overlap source-map generation with item-byte accounting, metadata extraction, and
-    // `.d.ts` synthesis.
+    // Stage A: overlap parallel source-map generation (SWAR JSON escaping + multi-threaded VLQ)
+    // with item-byte accounting, metadata extraction, and `.d.ts` synthesis.
+    let workers = crate::par::num_threads();
     let (map_bytes, item_bytes, mut meta, dts_prep) = if parallel {
         std::thread::scope(|scope| {
-            let sm_handle = scope.spawn(|| {
-                let maps: Vec<&ItemMap> = renamed_refs.iter().map(|item| &item.map).collect();
-                crate::sourcemap::build_bytes_from_maps(
-                    sources, text, &maps, ctx.starts, &plan.file,
-                )
+            let side_handle = scope.spawn(|| {
+                let item_bytes = if want_item_bytes {
+                    build_item_bytes(renamed_refs)
+                } else {
+                    BTreeMap::new()
+                };
+                let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
+                let dts_prep =
+                    emit_dts.then(|| prepare_declarations(path, unit, ctx.extra_dts_items));
+                (item_bytes, meta, dts_prep)
             });
-            let item_bytes = if want_item_bytes {
-                build_item_bytes(renamed_refs)
-            } else {
-                BTreeMap::new()
-            };
-            let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
-            let dts_prep = emit_dts.then(|| prepare_declarations(path, unit, ctx.extra_dts_items));
-            let map_bytes = sm_handle.join().expect("source map worker panicked");
+            let maps: Vec<&ItemMap> = renamed_refs.iter().map(|item| &item.map).collect();
+            let map_bytes = crate::sourcemap::build_bytes_from_maps_configured(
+                sources,
+                text,
+                &maps,
+                ctx.starts,
+                &plan.file,
+                workers,
+                |_| None,
+            );
+            let (item_bytes, meta, dts_prep) =
+                side_handle.join().expect("unit metadata worker panicked");
             (map_bytes, item_bytes, meta, dts_prep)
         })
     } else {
         let maps: Vec<&ItemMap> = renamed_refs.iter().map(|item| &item.map).collect();
-        let map_bytes =
-            crate::sourcemap::build_bytes_from_maps(sources, text, &maps, ctx.starts, &plan.file);
+        let map_bytes = crate::sourcemap::build_bytes_from_maps_configured(
+            sources,
+            text,
+            &maps,
+            ctx.starts,
+            &plan.file,
+            1,
+            |_| None,
+        );
         let item_bytes = if want_item_bytes {
             build_item_bytes(renamed_refs)
         } else {

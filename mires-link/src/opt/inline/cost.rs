@@ -1,5 +1,6 @@
 //! Size-first and speed-first inlining cost model and budget tickets.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use crate::item::JsName;
@@ -101,12 +102,38 @@ pub(super) fn speed_recursive_caller_cap(
 
 /// Counts natural loop headers in `callee` and computes the maximum natural loop nesting depth.
 pub(super) fn callee_loop_shape(callee: &Func) -> (usize, usize) {
-    if callee.blocks.len() < 2 {
+    let n = callee.blocks.len();
+    if n < 2 {
+        return (0, 0);
+    }
+    // Fast O(B) pre-check before constructing `Cfg`: a natural loop header is either block 0
+    // with `in_deg >= 1` or a non-entry block with `in_deg >= 2` (entry edge + backedge).
+    let mut in_deg = vec![0u8; n];
+    let mut potential_headers = 0usize;
+    for block in &callee.blocks {
+        block.term.for_each_succ(|succ| {
+            let idx = succ.0 as usize;
+            if idx < n {
+                let d = &mut in_deg[idx];
+                if *d < 2 {
+                    *d += 1;
+                    if (idx == 0 && *d == 1) || (idx != 0 && *d == 2) {
+                        potential_headers += 1;
+                    }
+                }
+            }
+        });
+    }
+    if potential_headers == 0 {
         return (0, 0);
     }
     let cfg = crate::opt::cfg::Cfg::of(callee);
     let mut headers: Vec<crate::jir::repr::RBlockId> = Vec::new();
     for &header in &cfg.doms.rpo {
+        let idx = header.0 as usize;
+        if (idx == 0 && in_deg[0] == 0) || (idx != 0 && in_deg[idx] < 2) {
+            continue;
+        }
         if cfg
             .reachable_preds(header)
             .any(|pred| cfg.doms.dominates(header, pred))
@@ -145,6 +172,24 @@ pub(super) fn callee_loop_shape(callee: &Func) -> (usize, usize) {
     (headers.len(), max_depth)
 }
 
+#[inline]
+fn shape_is_heavy_multi_loop(
+    callee: &Func,
+    callee_bytes: u64,
+    loop_count: usize,
+    max_depth: usize,
+) -> bool {
+    if loop_count < 2 {
+        return false;
+    }
+    let total_ops: usize = callee.blocks.iter().map(|b| b.op_count()).sum();
+    total_ops > SPEED_MULTI_LOOP_IN_LOOP_MAX_OPS
+        || callee_bytes > SPEED_MULTI_LOOP_IN_LOOP_MAX_BYTES
+        || ((loop_count >= 3 || max_depth >= 3)
+            && (callee_bytes > SPEED_DEEP_MULTI_LOOP_IN_LOOP_MAX_BYTES
+                || total_ops > SPEED_DEEP_MULTI_LOOP_IN_LOOP_MAX_OPS))
+}
+
 /// Whether `callee` contains multiple natural loops (`>= 2` loop headers, covering both sibling
 /// and nested loops). Single-loop helpers and 0-loop leaves return `false`.
 pub(super) fn callee_is_multi_loop(callee: &Func) -> bool {
@@ -168,15 +213,7 @@ pub(super) const SPEED_DEEP_MULTI_LOOP_IN_LOOP_MAX_OPS: usize = 120;
 /// bloat and V8 OSR deopts.
 pub(super) fn callee_is_heavy_multi_loop(callee: &Func, callee_bytes: u64) -> bool {
     let (loop_count, max_depth) = callee_loop_shape(callee);
-    if loop_count < 2 {
-        return false;
-    }
-    let total_ops: usize = callee.blocks.iter().map(|b| b.op_count()).sum();
-    total_ops > SPEED_MULTI_LOOP_IN_LOOP_MAX_OPS
-        || callee_bytes > SPEED_MULTI_LOOP_IN_LOOP_MAX_BYTES
-        || ((loop_count >= 3 || max_depth >= 3)
-            && (callee_bytes > SPEED_DEEP_MULTI_LOOP_IN_LOOP_MAX_BYTES
-                || total_ops > SPEED_DEEP_MULTI_LOOP_IN_LOOP_MAX_OPS))
+    shape_is_heavy_multi_loop(callee, callee_bytes, loop_count, max_depth)
 }
 
 /// Whether `block` inside `caller` is a cold/fallback site: not the entry block, and `caller` has
@@ -692,8 +729,14 @@ pub(super) fn is_speed_hot_loop_callee(
     callee_has_multi_ret: bool,
     conditional_in_loop: bool,
 ) -> bool {
-    if callee_is_heavy_multi_loop(callee_func, callee_bytes)
-        || is_blocked_conditional_multi_loop(callee_func, callee_bytes, conditional_in_loop)
+    let (loop_count, max_depth) = callee_loop_shape(callee_func);
+    if shape_is_heavy_multi_loop(callee_func, callee_bytes, loop_count, max_depth)
+        || (conditional_in_loop
+            && loop_count >= 2
+            && !(callee_bytes <= SPEED_EARLY_EXIT_MULTI_LOOP_MAX_BYTES
+                && loop_count == 2
+                && max_depth <= 2
+                && callee_has_entry_early_exit(callee_func)))
     {
         return false;
     }
@@ -702,7 +745,7 @@ pub(super) fn is_speed_hot_loop_callee(
     (callee_is_leaf
         && (hot_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT
             || (hot_bytes <= SPEED_SINGLE_LOOP_LEAF_IN_LOOP_FOOTPRINT
-                && callee_loop_shape(callee_func) == (1, 1))))
+                && (loop_count, max_depth) == (1, 1))))
         || (callee_has_multi_ret
             && ((callee_is_leaf && hot_bytes <= SPEED_MULTI_RET_LOOP_FOOTPRINT)
                 || (callee_is_single_call_wrapper(callee_func)
@@ -826,6 +869,14 @@ pub(super) struct CostModel {
     pub(super) budget: u64,
     /// Growth spent so far, signed: a site that shrinks its caller gives headroom back.
     pub(super) growth: i64,
+    /// Initial `growth` when this `CostModel` instance was constructed (worker baseline).
+    pub(super) start_growth: i64,
+    /// Minimum `(growth_before - start_growth) + charge` (or `growth_before - start_growth` for
+    /// `speed_budget_exceeded() == true`) across all program-budget rejections in this instance.
+    min_rejected_budget_delta: Cell<Option<i64>>,
+    /// Maximum `growth_before - start_growth` observed when `speed_budget_exceeded()` returned
+    /// `false` under `SpeedFirst`.
+    max_speed_ok_delta: Cell<Option<i64>>,
     /// Per-run `MIRES_O_DEBUG_FUNC` filter captured once in [`CostModel::new`].
     pub(super) debug_func_filter: Option<Arc<str>>,
 }
@@ -936,6 +987,23 @@ pub(super) enum ChargeKind {
     BudgetChecked(i64),
 }
 
+/// Detailed reason a candidate site failed [`CostModel::evaluate_site_detailed`], separating
+/// caller-local cap rejections from whole-program growth-budget rejections.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SiteReject {
+    LocalCap(InlineDecline),
+    ProgramBudget { decline: InlineDecline, charge: i64 },
+}
+
+impl SiteReject {
+    #[inline]
+    pub(super) const fn decline(self) -> InlineDecline {
+        match self {
+            Self::LocalCap(decline) | Self::ProgramBudget { decline, .. } => decline,
+        }
+    }
+}
+
 /// Capability token issued by [`CostModel`] when a site or batch passes cost checks; must be
 /// consumed by [`CostModel::commit`] when applying the inline.
 #[must_use = "BudgetTicket must be committed to CostModel when accepting an inline"]
@@ -953,9 +1021,48 @@ impl CostModel {
             policy,
             budget,
             growth: 0,
+            start_growth: 0,
+            min_rejected_budget_delta: Cell::new(None),
+            max_speed_ok_delta: Cell::new(None),
             debug_func_filter: crate::env::read_knob(crate::env::EnvKnob::ODebugFunc)
                 .map(Arc::<str>::from),
         }
+    }
+
+    pub(super) fn for_worker(
+        policy: CostPolicy,
+        budget: u64,
+        start_growth: i64,
+        debug_func_filter: Option<Arc<str>>,
+    ) -> Self {
+        Self {
+            policy,
+            budget,
+            growth: start_growth,
+            start_growth,
+            min_rejected_budget_delta: Cell::new(None),
+            max_speed_ok_delta: Cell::new(None),
+            debug_func_filter,
+        }
+    }
+
+    #[inline]
+    fn record_rejected_budget_delta(&self, delta: i64) {
+        let next = match self.min_rejected_budget_delta.get() {
+            Some(cur) => cur.min(delta),
+            None => delta,
+        };
+        self.min_rejected_budget_delta.set(Some(next));
+    }
+
+    #[inline]
+    pub(super) fn min_rejected_budget_delta(&self) -> Option<i64> {
+        self.min_rejected_budget_delta.get()
+    }
+
+    #[inline]
+    pub(super) fn max_speed_ok_delta(&self) -> Option<i64> {
+        self.max_speed_ok_delta.get()
     }
 
     pub(super) const fn is_speed(&self) -> bool {
@@ -965,8 +1072,22 @@ impl CostModel {
     /// True under `SpeedFirst` once `growth` has strictly exceeded `budget` (e.g. via
     /// `GrowthOnly` hot-loop inlines), guaranteeing every non-exempt `charge >= 0` site will fail
     /// the program-budget gate regardless of post-clean byte count.
-    pub(super) const fn speed_budget_exceeded(&self) -> bool {
-        self.is_speed() && self.growth > self.budget as i64
+    pub(super) fn speed_budget_exceeded(&self) -> bool {
+        if !self.is_speed() {
+            return false;
+        }
+        let delta = self.growth - self.start_growth;
+        if self.growth > self.budget as i64 {
+            self.record_rejected_budget_delta(delta);
+            true
+        } else {
+            let next = match self.max_speed_ok_delta.get() {
+                Some(cur) => cur.max(delta),
+                None => delta,
+            };
+            self.max_speed_ok_delta.set(Some(next));
+            false
+        }
     }
 
     pub(super) fn speed_exempt_facts(&self, q: &SpeedExemptQuery<'_>) -> SpeedExemptFacts {
@@ -1156,14 +1277,23 @@ impl CostModel {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "keeps all speed/size inline site gates and decline reasons in one coherent decision table"
-    )]
+    #[cfg(test)]
     pub(super) fn evaluate_site(
         &self,
         input: &SiteCostInput<'_>,
     ) -> Result<BudgetTicket, InlineDecline> {
+        self.evaluate_site_detailed(input)
+            .map_err(SiteReject::decline)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps all speed/size inline site gates and decline reasons in one coherent decision table"
+    )]
+    pub(super) fn evaluate_site_detailed(
+        &self,
+        input: &SiteCostInput<'_>,
+    ) -> Result<BudgetTicket, SiteReject> {
         let speed = self.is_speed();
         let f = input.flags;
         let is_sole = f.has(SiteFlags::IS_SOLE);
@@ -1171,7 +1301,7 @@ impl CostModel {
         let in_loop = f.has(SiteFlags::IN_LOOP);
         let trivial_leaf = f.has(SiteFlags::TRIVIAL_LEAF);
         if speed && f.has(SiteFlags::COLD_DIVERGING) {
-            return Err(InlineDecline::CostRejected);
+            return Err(SiteReject::LocalCap(InlineDecline::CostRejected));
         }
         let delta = input.after as i64 - input.bytes as i64;
         let net = delta.saturating_sub(input.removed.min(i64::MAX as u64) as i64);
@@ -1248,24 +1378,30 @@ impl CostModel {
                 SPEED_RECURSIVE_CALLEE_CAP
             };
             if input.after > rec_caller_cap || (!in_loop && input.callee_bytes > max_rec_callee) {
-                return Err(InlineDecline::CostRejected);
+                return Err(SiteReject::LocalCap(InlineDecline::CostRejected));
             }
         }
-        if speed
+        let heavy_multi_loop_for_site = speed
             && in_loop
-            && (callee_is_heavy_multi_loop_for_site(
+            && callee_is_heavy_multi_loop_for_site(
                 f,
                 input.callee_func,
                 input.callee_bytes,
                 input.bytes,
-            ) || (is_blocked_conditional_multi_loop_for_site(
+            );
+        let blocked_cond_multi_loop_for_site = speed
+            && in_loop
+            && is_blocked_conditional_multi_loop_for_site(
                 f,
                 input.callee_func,
                 input.callee_bytes,
                 input.bytes,
-            ) && input.callee_bytes > SPEED_LOOP_CALLEE_FOOTPRINT))
+            );
+        if heavy_multi_loop_for_site
+            || (blocked_cond_multi_loop_for_site
+                && input.callee_bytes > SPEED_LOOP_CALLEE_FOOTPRINT)
         {
-            return Err(InlineDecline::CostRejected);
+            return Err(SiteReject::LocalCap(InlineDecline::CostRejected));
         }
         let tiny_accessor_slack = if matches!(input.criterion, Criterion::SmallCallee)
             && input.callee_bytes <= 36
@@ -1349,18 +1485,8 @@ impl CostModel {
             && f.has(SiteFlags::FLAT_MUTATOR)
             && input.callee_bytes <= SPEED_FLAT_MUTATOR_FOOTPRINT
             && input.bytes <= SPEED_SMALL_SOLE_CALLER_CAP;
-        let cold_branch_multi_loop = in_loop
-            && (callee_is_heavy_multi_loop_for_site(
-                f,
-                input.callee_func,
-                input.callee_bytes,
-                input.bytes,
-            ) || is_blocked_conditional_multi_loop_for_site(
-                f,
-                input.callee_func,
-                input.callee_bytes,
-                input.bytes,
-            ));
+        let cold_branch_multi_loop =
+            in_loop && (heavy_multi_loop_for_site || blocked_cond_multi_loop_for_site);
         if self.v8_hot_helper_cliff_capped(
             f,
             input.callee_func,
@@ -1371,7 +1497,7 @@ impl CostModel {
             input.bytes,
             input.after,
         ) {
-            return Err(InlineDecline::CostRejected);
+            return Err(SiteReject::LocalCap(InlineDecline::CostRejected));
         }
         let hot_loop_closure = speed
             && in_loop
@@ -1512,12 +1638,19 @@ impl CostModel {
         if non_loop_growth_capped
             || input.after > size_limit
             || input.after > input.bytes.saturating_add(effective_callee_bytes)
-            || (!bounded_loop_virtualization
-                && !speed_budget_free
-                && self.growth + charge > self.budget as i64)
             || (!growth_allowed && net > 0)
         {
-            return Err(InlineDecline::CostRejected);
+            return Err(SiteReject::LocalCap(InlineDecline::CostRejected));
+        }
+        if !bounded_loop_virtualization
+            && !speed_budget_free
+            && self.growth + charge > self.budget as i64
+        {
+            self.record_rejected_budget_delta((self.growth - self.start_growth) + charge);
+            return Err(SiteReject::ProgramBudget {
+                decline: InlineDecline::CostRejected,
+                charge,
+            });
         }
         let kind = if bounded_loop_virtualization || speed_tiny_leaf {
             ChargeKind::Exempt
@@ -1542,6 +1675,7 @@ impl CostModel {
             "growth-exempt batches must also bypass the program budget check"
         );
         if !budget_free && self.growth + charge > self.budget as i64 {
+            self.record_rejected_budget_delta((self.growth - self.start_growth) + charge);
             return None;
         }
         let kind = if exempt_growth {
@@ -1566,9 +1700,11 @@ impl CostModel {
         match ticket.kind {
             ChargeKind::Exempt => {}
             ChargeKind::GrowthOnly(charge) => {
+                debug_assert!(charge >= 0, "CostModel growth charges must be non-negative");
                 self.growth += charge;
             }
             ChargeKind::BudgetChecked(charge) => {
+                debug_assert!(charge >= 0, "CostModel growth charges must be non-negative");
                 let peak = (self.growth - start_growth) + charge;
                 *peak_budget_delta = Some(peak_budget_delta.map_or(peak, |cur| cur.max(peak)));
                 self.growth += charge;

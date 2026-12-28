@@ -31,7 +31,7 @@ use crate::jir::TypeTable;
 use super::super::cfg::mask;
 use super::super::witness::IntBytes;
 use super::const_fold::uninhabited;
-use super::{CfgCache, CfgMutation};
+use super::{reset_index_vec, CfgCache, CfgMutation, DceScratch};
 
 const ATOMIC_ORDERINGS: [&str; 5] = ["seqcst", "acquire", "release", "acqrel", "relaxed"];
 const MAX_NORM_BLOCK_OPS: usize = 16;
@@ -171,7 +171,9 @@ pub(super) fn collapse_identical_switches(
     func: &mut FuncMut<'_>,
     table: &TypeTable,
     interns: Option<&Interns>,
+    has_discr: bool,
     cfg: &mut CfgCache,
+    scratch: &mut DceScratch,
 ) -> CfgMutation {
     let mut changed = false;
     let bypassed = bypass_switch_empty_forwarders(func, interns, cfg);
@@ -179,7 +181,7 @@ pub(super) fn collapse_identical_switches(
         let _ = cfg.record(CfgMutation::CfgChanged);
         changed = true;
     }
-    let merged = merge_identical_switch_arms(func, interns, cfg);
+    let merged = merge_identical_switch_arms(func, interns, cfg, scratch);
     if merged {
         let _ = cfg.record(CfgMutation::CfgChanged);
         changed = true;
@@ -189,31 +191,77 @@ pub(super) fn collapse_identical_switches(
         let _ = cfg.record(CfgMutation::CfgChanged);
         changed = true;
     }
-    let rebalanced = rebalance_majority_enum_switches(func, table);
-    if rebalanced {
-        let _ = cfg.record(CfgMutation::CfgChanged);
-        changed = true;
-    }
-    for _ in 0..4 {
-        if !normalize_null_niche_nested_eq_switches(func, table) {
-            break;
+    if has_discr {
+        let rebalanced = rebalance_majority_enum_switches(func, table, scratch);
+        if rebalanced {
+            let _ = cfg.record(CfgMutation::CfgChanged);
+            changed = true;
         }
-        let _ = cfg.record(CfgMutation::CfgChanged);
-        changed = true;
+        for _ in 0..4 {
+            if !normalize_null_niche_nested_eq_switches(func, table) {
+                break;
+            }
+            let _ = cfg.record(CfgMutation::CfgChanged);
+            changed = true;
+        }
     }
     CfgMutation::cfg_if(changed)
 }
 
-fn collect_protected_invoke_blocks(func: &Func) -> (BTreeSet<RBlockId>, BTreeSet<RBlockId>) {
-    let mut normals = BTreeSet::new();
-    let mut unwinds = BTreeSet::new();
+const INV_NORMAL: u8 = 1 << 0;
+const INV_UNWIND: u8 = 1 << 1;
+
+fn collect_protected_invoke_flags(func: &Func) -> (IndexVec<RBlockId, u8>, bool) {
+    let mut flags: IndexVec<RBlockId, u8> = IndexVec::from_elem(0, func.blocks.len());
+    let mut has_unwind = false;
     for block in &func.blocks {
         if let RTerm::Invoke { normal, unwind, .. } = &block.term {
-            normals.insert(normal.block);
-            unwinds.insert(unwind.block);
+            flags[normal.block] |= INV_NORMAL;
+            flags[unwind.block] |= INV_UNWIND;
+            has_unwind = true;
         }
     }
-    (normals, unwinds)
+    (flags, has_unwind)
+}
+
+#[inline]
+fn is_empty_goto_forwarder(func: &Func, bid: RBlockId) -> bool {
+    if bid == RBlockId(0) {
+        return false;
+    }
+    let b = &func.blocks[bid];
+    b.params.is_empty()
+        && b.plain_ops.is_empty()
+        && matches!(&b.term, RTerm::Goto(next) if next.block != bid)
+}
+
+struct SwitchForwarderRewrite {
+    block: RBlockId,
+    cases: Vec<(usize, BlockTarget)>,
+    default: Option<BlockTarget>,
+}
+
+fn follow_empty_gotos_quick<'a>(func: &'a Func, orig: &'a BlockTarget) -> &'a BlockTarget {
+    if !orig.args.is_empty() {
+        return orig;
+    }
+    let mut cur = orig.block;
+    let mut last = orig;
+    for _ in 0..8 {
+        if !is_empty_goto_forwarder(func, cur) {
+            break;
+        }
+        let RTerm::Goto(next) = &func.blocks[cur].term else {
+            break;
+        };
+        last = next;
+        if next.args.is_empty() {
+            cur = next.block;
+        } else {
+            break;
+        }
+    }
+    last
 }
 
 fn bypass_switch_empty_forwarders(
@@ -221,95 +269,139 @@ fn bypass_switch_empty_forwarders(
     interns: Option<&Interns>,
     cfg: &mut CfgCache,
 ) -> bool {
-    let (invoke_normals, invoke_unwinds) = collect_protected_invoke_blocks(func);
-    let rpo: Vec<RBlockId> = cfg.get(func).doms.rpo.clone();
-    let mut changed = false;
-
-    let resolve = |func: &Func, orig: &BlockTarget| -> Option<BlockTarget> {
-        if !orig.args.is_empty() {
-            return None;
+    // Fast O(switches) pre-check before building `Cfg` / `Dominators`: `resolve` can only succeed
+    // when an eligible switch has at least one zero-arg arm pointing directly to an empty `Goto`.
+    let has_candidate = func.blocks.iter().any(|block| {
+        let RTerm::Switch { cases, default, .. } = &block.term else {
+            return false;
+        };
+        if cases.len() >= 2 {
+            (default.args.is_empty() && is_empty_goto_forwarder(func, default.block))
+                || cases.iter().any(|c| {
+                    c.target.args.is_empty() && is_empty_goto_forwarder(func, c.target.block)
+                })
+        } else if cases.len() == 1 {
+            let has_fwd = (default.args.is_empty() && is_empty_goto_forwarder(func, default.block))
+                || (cases[0].target.args.is_empty()
+                    && is_empty_goto_forwarder(func, cases[0].target.block));
+            if !has_fwd {
+                return false;
+            }
+            if interns.is_some() {
+                return true;
+            }
+            // Without `interns`, a 1-case switch is only eligible as a `dead_diamond` whose both
+            // arms resolve to the exact same target — verify in O(hops) before constructing `Cfg`.
+            follow_empty_gotos_quick(func, &cases[0].target)
+                == follow_empty_gotos_quick(func, default)
+        } else {
+            false
         }
-        let mut cur = orig.block;
-        let mut hops = 0u8;
-        let mut last_target: Option<BlockTarget> = None;
-        while hops < 8 {
-            if cur == RBlockId(0) || invoke_normals.contains(&cur) || invoke_unwinds.contains(&cur)
-            {
-                break;
+    });
+    if !has_candidate {
+        return false;
+    }
+
+    let (invoke_flags, _) = collect_protected_invoke_flags(func);
+    let rewrites = {
+        let f = func.as_func();
+        let rpo = &cfg.get(f).doms.rpo;
+
+        let resolve = |orig: &BlockTarget| -> Option<BlockTarget> {
+            if !orig.args.is_empty() {
+                return None;
             }
-            let b = &func.blocks[cur];
-            if !b.params.is_empty() || !b.plain_ops.is_empty() {
-                break;
+            let mut cur = orig.block;
+            let mut hops = 0u8;
+            let mut last_target: Option<BlockTarget> = None;
+            while hops < 8 {
+                if cur == RBlockId(0) || invoke_flags[cur] != 0 {
+                    break;
+                }
+                let b = &f.blocks[cur];
+                if !b.params.is_empty() || !b.plain_ops.is_empty() {
+                    break;
+                }
+                let RTerm::Goto(next) = &b.term else {
+                    break;
+                };
+                if next.block == cur || invoke_flags[next.block] != 0 {
+                    break;
+                }
+                if next.args.is_empty() {
+                    cur = next.block;
+                    last_target = Some(next.clone());
+                    hops += 1;
+                } else {
+                    last_target = Some(next.clone());
+                    break;
+                }
             }
-            let RTerm::Goto(next) = &b.term else {
-                break;
+            last_target.filter(|t| t != orig)
+        };
+
+        let mut rewrites: Vec<SwitchForwarderRewrite> = Vec::new();
+        for &bid in rpo {
+            let RTerm::Switch { cases, default, .. } = &f.blocks[bid].term else {
+                continue;
             };
-            if next.block == cur
-                || invoke_normals.contains(&next.block)
-                || invoke_unwinds.contains(&next.block)
-            {
-                break;
-            }
-            if next.args.is_empty() {
-                cur = next.block;
-                last_target = Some(next.clone());
-                hops += 1;
-            } else {
-                last_target = Some(next.clone());
-                break;
-            }
-        }
-        last_target.filter(|t| t != orig)
-    };
-
-    for bid in rpo {
-        let mut case_rewrites: Vec<(usize, BlockTarget)> = Vec::new();
-        let mut default_rewrite: Option<BlockTarget> = None;
-        if let RTerm::Switch { cases, default, .. } = &func.blocks[bid].term {
             // Only bypass empty forwarders on multi-arm switches (`cases.len() >= 2`), 2-arm
             // atomic switches, or dead 1-case diamonds whose both arms resolve to the exact same
             // target (e.g. after `fold_two_arm_const_params` empties both constant-producing arms);
             // general 1-case branch forwarding belongs to `cfg_simplify`.
             let eligible = cases.len() >= 2
                 || (cases.len() == 1 && {
-                    let c_res = resolve(func, &cases[0].target);
-                    let d_res = resolve(func, default);
+                    let c_res = resolve(&cases[0].target);
+                    let d_res = resolve(default);
                     let dead_diamond = (c_res.is_some() || d_res.is_some())
                         && c_res.as_ref().unwrap_or(&cases[0].target)
                             == d_res.as_ref().unwrap_or(default);
                     dead_diamond
-                        || block_has_atomic_intrinsic(func, cases[0].target.block, interns)
-                        || block_has_atomic_intrinsic(func, default.block, interns)
-                        || c_res.is_some_and(|t| block_has_atomic_intrinsic(func, t.block, interns))
-                        || d_res.is_some_and(|t| block_has_atomic_intrinsic(func, t.block, interns))
+                        || (interns.is_some()
+                            && (block_has_atomic_intrinsic(f, cases[0].target.block, interns)
+                                || block_has_atomic_intrinsic(f, default.block, interns)
+                                || c_res.is_some_and(|t| {
+                                    block_has_atomic_intrinsic(f, t.block, interns)
+                                })
+                                || d_res.is_some_and(|t| {
+                                    block_has_atomic_intrinsic(f, t.block, interns)
+                                })))
                 });
             if !eligible {
                 continue;
             }
+            let mut case_rewrites: Vec<(usize, BlockTarget)> = Vec::new();
             for (ci, case) in cases.iter().enumerate() {
-                if let Some(next) = resolve(func, &case.target) {
+                if let Some(next) = resolve(&case.target) {
                     case_rewrites.push((ci, next));
                 }
             }
-            if let Some(next) = resolve(func, default) {
-                default_rewrite = Some(next);
+            let default_rewrite = resolve(default);
+            if !case_rewrites.is_empty() || default_rewrite.is_some() {
+                rewrites.push(SwitchForwarderRewrite {
+                    block: bid,
+                    cases: case_rewrites,
+                    default: default_rewrite,
+                });
             }
-        } else {
-            continue;
         }
-        if !case_rewrites.is_empty() || default_rewrite.is_some() {
-            if let RTerm::Switch { cases, default, .. } = func.term_mut(bid) {
-                for (ci, next) in case_rewrites {
-                    cases[ci].target = next;
-                }
-                if let Some(next) = default_rewrite {
-                    *default = next;
-                }
+        rewrites
+    };
+
+    if rewrites.is_empty() {
+        return false;
+    }
+    for rw in rewrites {
+        if let RTerm::Switch { cases, default, .. } = func.term_mut(rw.block) {
+            for (ci, next) in rw.cases {
+                cases[ci].target = next;
             }
-            changed = true;
+            if let Some(next) = rw.default {
+                *default = next;
+            }
         }
     }
-    changed
+    true
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -527,6 +619,9 @@ struct BlockBucket {
     op_count: u8,
     term_tag: u8,
     primary: u32,
+    /// Alpha-invariant structural fingerprint of `block.plain_ops` and `block.term`.
+    /// Guaranteed identical whenever two blocks produce equal [`NormBlock`]s.
+    ops_fp: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -541,10 +636,8 @@ impl NormBlock {
         bid: RBlockId,
         interns: Option<&Interns>,
     ) -> Option<(BlockBucket, Self)> {
+        let bucket = quick_block_bucket(func, bid, interns)?;
         let block = &func.blocks[bid];
-        if !block.params.is_empty() || block.plain_ops.len() > MAX_NORM_BLOCK_OPS {
-            return None;
-        }
         let mut local_map: Vec<(ValueId, u16)> = Vec::new();
         let mut ops = Vec::with_capacity(block.plain_ops.len());
         for op in &block.plain_ops {
@@ -560,12 +653,7 @@ impl NormBlock {
             ops.push(NormOp { result, kind });
         }
 
-        let (term_tag, primary, term) = normalize_term(&block.term, bid, &local_map)?;
-        let bucket = BlockBucket {
-            op_count: ops.len() as u8,
-            term_tag,
-            primary,
-        };
+        let (_, _, term) = normalize_term(&block.term, bid, &local_map)?;
         Some((bucket, Self { ops, term }))
     }
 }
@@ -838,117 +926,627 @@ fn block_has_atomic_intrinsic(func: &Func, bid: RBlockId, interns: Option<&Inter
     })
 }
 
+#[inline]
+const fn fp_mix(h: u64, x: u64) -> u64 {
+    (h ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+#[inline]
+const fn fp_ty(h: u64, ty: TypeId) -> u64 {
+    fp_mix(fp_mix(h, ty.0 as u64), (ty.0 >> 64) as u64)
+}
+
+#[inline]
+const fn fp_cast_kind(kind: CastKind) -> u64 {
+    match kind {
+        CastKind::PointerExposeProvenance => 1,
+        CastKind::PointerWithExposedProvenance => 2,
+        CastKind::PointerCoercion => 3,
+        CastKind::IntToInt => 4,
+        CastKind::FloatToInt => 5,
+        CastKind::FloatToFloat => 6,
+        CastKind::IntToFloat => 7,
+        CastKind::PtrToPtr => 8,
+        CastKind::FnPtrToPtr => 9,
+        CastKind::Transmute => 10,
+        CastKind::Subtype => 11,
+        CastKind::DynUpcast { slot } => {
+            let s = match slot {
+                Some(v) => v as u64,
+                None => u32::MAX as u64,
+            };
+            fp_mix(12, s)
+        }
+    }
+}
+
+#[inline]
+fn fp_val(locals: &[ValueId], v: ValueId) -> u64 {
+    for (idx, &lv) in locals.iter().enumerate() {
+        if lv == v {
+            return (1u64 << 32) | (idx as u64);
+        }
+    }
+    u64::from(v.0)
+}
+
+#[inline]
+fn fp_root(locals: &[ValueId], root: Root) -> u64 {
+    match root {
+        Root::Value(v) => fp_mix(1, fp_val(locals, v)),
+        Root::Cell(c) => fp_mix(2, u64::from(c.0)),
+    }
+}
+
+#[inline]
+fn fp_path(mut h: u64, locals: &[ValueId], path: &[Proj]) -> u64 {
+    h = fp_mix(h, path.len() as u64);
+    for p in path {
+        h = match *p {
+            Proj::Deref => fp_mix(h, 1),
+            Proj::Field { field, ty } => fp_ty(fp_mix(fp_mix(h, 2), u64::from(field)), ty),
+            Proj::Downcast { variant } => fp_mix(fp_mix(h, 3), u64::from(variant)),
+            Proj::Index(v) => fp_mix(fp_mix(h, 4), fp_val(locals, v)),
+            Proj::ConstantIndex {
+                offset,
+                min_length,
+                from_end,
+            } => fp_mix(
+                fp_mix(fp_mix(fp_mix(h, 5), offset), min_length),
+                u64::from(from_end),
+            ),
+            Proj::Subslice { from, to, from_end } => {
+                fp_mix(fp_mix(fp_mix(fp_mix(h, 6), from), to), u64::from(from_end))
+            }
+        };
+    }
+    h
+}
+
+#[inline]
+fn fp_op_kind(h: u64, kind: &OpKind, loc: &[ValueId], interns: Option<&Interns>) -> Option<u64> {
+    let next = match kind {
+        OpKind::Const(tree) => {
+            let h = fp_mix(h, 1);
+            match tree {
+                ConstTree::Unit => fp_mix(h, 1),
+                ConstTree::Scalar { bits, width } => fp_mix(
+                    fp_mix(fp_mix(fp_mix(h, 2), *bits as u64), (*bits >> 64) as u64),
+                    u64::from(width.bytes()),
+                ),
+                ConstTree::Str(s) => fp_mix(fp_mix(h, 3), u64::from(s.0)),
+                ConstTree::Aggregate(fields) => fp_mix(fp_mix(h, 4), fields.len() as u64),
+                ConstTree::Variant { variant, fields } => fp_mix(
+                    fp_mix(fp_mix(h, 5), u64::from(variant.0)),
+                    fields.len() as u64,
+                ),
+                ConstTree::Reference(_) => fp_mix(h, 6),
+                ConstTree::Slice(elems) => fp_mix(fp_mix(h, 7), elems.len() as u64),
+                ConstTree::Global { offset, .. } => fp_mix(fp_mix(h, 8), *offset),
+                ConstTree::Address(addr) => fp_mix(fp_mix(h, 9), *addr),
+                ConstTree::Dyn { vtable, .. } => fp_mix(fp_mix(h, 10), u64::from(vtable.0)),
+                ConstTree::SliceAddress { address, length } => {
+                    fp_mix(fp_mix(fp_mix(h, 11), *address), *length)
+                }
+                ConstTree::StaticField { target, .. } => {
+                    fp_mix(fp_mix(h, 12), u64::from(target.link_name.0))
+                }
+                ConstTree::StaticSlice {
+                    target,
+                    start,
+                    length,
+                    ..
+                } => fp_mix(
+                    fp_mix(
+                        fp_mix(fp_mix(h, 13), u64::from(target.link_name.0)),
+                        u64::from(*start),
+                    ),
+                    *length,
+                ),
+                ConstTree::ConstSlot { index, elements } => fp_mix(
+                    fp_mix(fp_mix(h, 14), u64::from(*index)),
+                    elements.len() as u64,
+                ),
+            }
+        }
+        OpKind::Copy(v) => fp_mix(fp_mix(h, 2), fp_val(loc, *v)),
+        OpKind::Move(v) => fp_mix(fp_mix(h, 3), fp_val(loc, *v)),
+        OpKind::Binary { op, l, r, ty } => fp_mix(
+            fp_mix(
+                fp_ty(fp_mix(fp_mix(h, 4), *op as u64), *ty),
+                fp_val(loc, *l),
+            ),
+            fp_val(loc, *r),
+        ),
+        OpKind::Unary { op, v, ty } => fp_mix(
+            fp_ty(fp_mix(fp_mix(h, 5), *op as u64), *ty),
+            fp_val(loc, *v),
+        ),
+        OpKind::Cast { kind, v, from, to } => fp_mix(
+            fp_ty(fp_ty(fp_mix(fp_mix(h, 6), fp_cast_kind(*kind)), *from), *to),
+            fp_val(loc, *v),
+        ),
+        OpKind::Aggregate {
+            ty,
+            variant,
+            active_field,
+            fields,
+        } => {
+            let mut h = fp_mix(
+                fp_mix(
+                    fp_mix(fp_ty(fp_mix(h, 7), *ty), u64::from(*variant)),
+                    u64::from(active_field.unwrap_or(u32::MAX)),
+                ),
+                fields.len() as u64,
+            );
+            for &f in fields {
+                h = fp_mix(h, fp_val(loc, f));
+            }
+            h
+        }
+        OpKind::Repeat { v, count } => fp_mix(fp_mix(fp_mix(h, 8), fp_val(loc, *v)), *count),
+        OpKind::Field {
+            base,
+            variant,
+            field,
+        } => fp_mix(
+            fp_mix(
+                fp_mix(fp_mix(h, 9), fp_val(loc, *base)),
+                u64::from(variant.unwrap_or(u32::MAX)),
+            ),
+            u64::from(*field),
+        ),
+        OpKind::SetField {
+            base,
+            variant,
+            field,
+            v,
+        } => fp_mix(
+            fp_mix(
+                fp_mix(
+                    fp_mix(fp_mix(h, 10), fp_val(loc, *base)),
+                    u64::from(variant.unwrap_or(u32::MAX)),
+                ),
+                u64::from(*field),
+            ),
+            fp_val(loc, *v),
+        ),
+        OpKind::Discriminant(v) => fp_mix(fp_mix(h, 11), fp_val(loc, *v)),
+        OpKind::SetDiscriminant { base, variant } => fp_mix(
+            fp_mix(fp_mix(h, 12), fp_val(loc, *base)),
+            u64::from(*variant),
+        ),
+        OpKind::CellLoad(c) => fp_mix(fp_mix(h, 13), u64::from(c.0)),
+        OpKind::CellStore { cell, v } => {
+            fp_mix(fp_mix(fp_mix(h, 14), u64::from(cell.0)), fp_val(loc, *v))
+        }
+        OpKind::BorrowView {
+            root,
+            path,
+            mutable,
+        } => fp_path(
+            fp_mix(
+                fp_mix(fp_mix(h, 15), fp_root(loc, *root)),
+                u64::from(*mutable),
+            ),
+            loc,
+            path,
+        ),
+        OpKind::RawView {
+            root,
+            path,
+            mutable,
+        } => fp_path(
+            fp_mix(
+                fp_mix(fp_mix(h, 16), fp_root(loc, *root)),
+                u64::from(*mutable),
+            ),
+            loc,
+            path,
+        ),
+        OpKind::SliceView { ptr, len } => {
+            fp_mix(fp_mix(fp_mix(h, 17), fp_val(loc, *ptr)), fp_val(loc, *len))
+        }
+        OpKind::Deref(v) => fp_mix(fp_mix(h, 18), fp_val(loc, *v)),
+        OpKind::StoreThrough { ptr, v } => {
+            fp_mix(fp_mix(fp_mix(h, 19), fp_val(loc, *ptr)), fp_val(loc, *v))
+        }
+        OpKind::Call {
+            callee,
+            args,
+            track_caller,
+            semantic,
+        } => {
+            if semantic.is_host() {
+                return None;
+            }
+            let mut h = fp_mix(h, 20);
+            h = match *callee {
+                RCallee::Direct { link_name, .. } => fp_mix(fp_mix(h, 1), u64::from(link_name.0)),
+                RCallee::Indirect {
+                    function,
+                    signature,
+                } => fp_ty(fp_mix(fp_mix(h, 2), fp_val(loc, function)), signature),
+                RCallee::Virtual { receiver, slot } => {
+                    fp_mix(fp_ty(fp_mix(h, 3), receiver), u64::from(slot))
+                }
+                RCallee::Foreign { symbol, .. } => fp_mix(fp_mix(h, 4), u64::from(symbol.0)),
+                RCallee::Runtime { member, sysroot } => fp_mix(
+                    fp_mix(fp_mix(h, 5), u64::from(member.0)),
+                    u64::from(sysroot),
+                ),
+                RCallee::Nop => fp_mix(h, 6),
+            };
+            h = fp_mix(h, u64::from(track_caller.is_none()));
+            h = fp_mix(h, args.len() as u64);
+            for &a in args {
+                h = fp_mix(h, fp_val(loc, a));
+            }
+            h
+        }
+        OpKind::Intrinsic {
+            name,
+            types,
+            args,
+            fallback,
+            track_caller,
+        } => {
+            let mut h = fp_mix(h, 21);
+            if let Some(base) = interns
+                .and_then(|i| i.str(*name))
+                .and_then(static_atomic_base)
+            {
+                h = fp_mix(h, 1);
+                for &byte in base.as_bytes() {
+                    h = fp_mix(h, u64::from(byte));
+                }
+            } else {
+                h = fp_mix(fp_mix(h, 2), u64::from(name.0));
+            }
+            h = fp_mix(h, types.len() as u64);
+            for &t in types {
+                h = fp_ty(h, t);
+            }
+            h = fp_mix(h, args.len() as u64);
+            for &a in args {
+                h = fp_mix(h, fp_val(loc, a));
+            }
+            h = fp_mix(h, u64::from(fallback.is_some()));
+            fp_mix(h, u64::from(track_caller.is_none()))
+        }
+        OpKind::Drop { root, path, glue } => {
+            let glue_tag = match glue {
+                DropGlue::None => 0u64,
+                DropGlue::Direct(t) => fp_mix(1, u64::from(t.link_name.0)),
+                DropGlue::Dynamic => 2,
+            };
+            fp_mix(
+                fp_path(fp_mix(fp_mix(h, 22), fp_root(loc, *root)), loc, path),
+                glue_tag,
+            )
+        }
+        OpKind::VtableEq { fat, vtable } => fp_mix(
+            fp_mix(fp_mix(h, 23), fp_val(loc, *fat)),
+            u64::from(vtable.0),
+        ),
+        OpKind::CellAlloc(_)
+        | OpKind::Assert { .. }
+        | OpKind::Host { .. }
+        | OpKind::SpillRead(_)
+        | OpKind::SpillWrite { .. }
+        | OpKind::NativeMap(_) => return None,
+    };
+    Some(next)
+}
+
+#[inline]
+fn quick_block_bucket(
+    func: &Func,
+    bid: RBlockId,
+    interns: Option<&Interns>,
+) -> Option<BlockBucket> {
+    if bid == RBlockId(0) {
+        return None;
+    }
+    let b = &func.blocks[bid];
+    if !b.params.is_empty() || b.plain_ops.len() > MAX_NORM_BLOCK_OPS {
+        return None;
+    }
+    let mut locals = [ValueId(0); MAX_NORM_BLOCK_OPS];
+    let mut local_len = 0usize;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for op in &b.plain_ops {
+        h = fp_op_kind(h, &op.kind, &locals[..local_len], interns)?;
+        if let Some(res) = op.result {
+            let def = func.values[res];
+            h = fp_mix(fp_ty(h, def.ty), def.carrier as u64);
+            locals[local_len] = res;
+            local_len += 1;
+        } else {
+            h = fp_mix(h, u64::MAX);
+        }
+    }
+
+    let loc = &locals[..local_len];
+    let (term_tag, primary) = match &b.term {
+        RTerm::Return(v) => {
+            if let Some(v) = v {
+                h = fp_mix(h, fp_val(loc, *v));
+            }
+            (0, u32::from(v.is_some()))
+        }
+        RTerm::Goto(t) => {
+            if t.block == bid {
+                return None;
+            }
+            h = fp_mix(h, t.args.len() as u64);
+            for &a in &t.args {
+                h = fp_mix(h, fp_val(loc, a));
+            }
+            (1, t.block.0)
+        }
+        RTerm::Switch {
+            scrut,
+            scrut_ty,
+            cases,
+            default,
+        } => {
+            if default.block == bid || cases.iter().any(|c| c.target.block == bid) {
+                return None;
+            }
+            h = fp_ty(fp_mix(h, fp_val(loc, *scrut)), *scrut_ty);
+            h = fp_mix(h, cases.len() as u64);
+            // Order-independent accumulation matching `NormTerm::Switch`'s sorted `cases`.
+            let mut cases_acc = 0u64;
+            for c in cases {
+                let ch = fp_mix(
+                    fp_mix(
+                        fp_mix(c.value as u64, (c.value >> 64) as u64),
+                        u64::from(c.target.block.0),
+                    ),
+                    c.target.args.len() as u64,
+                );
+                cases_acc = cases_acc.wrapping_add(ch);
+            }
+            h = fp_mix(h, cases_acc);
+            h = fp_mix(h, default.args.len() as u64);
+            for &a in &default.args {
+                h = fp_mix(h, fp_val(loc, a));
+            }
+            (2, default.block.0)
+        }
+        RTerm::Unreachable => (3, 0),
+        RTerm::Invoke { .. } | RTerm::Throw(_) => return None,
+    };
+    Some(BlockBucket {
+        op_count: b.plain_ops.len() as u8,
+        term_tag,
+        primary,
+        ops_fp: h,
+    })
+}
+
+/// Fast O(#switch_targets) read-only `BlockBucket` pre-filter before building `Cfg` or
+/// allocating `invoke_flags` / `pending_exc` / `def_block` / `NormBlock`: merging requires at
+/// least two distinct zero-arg switch target blocks sharing the exact same `BlockBucket`.
+fn has_duplicate_switch_arm_bucket(func: &Func, interns: Option<&Interns>) -> bool {
+    let mut target_buckets: Vec<(BlockBucket, RBlockId)> = Vec::new();
+    for block in &func.blocks {
+        let RTerm::Switch { cases, default, .. } = &block.term else {
+            continue;
+        };
+        let eligible = cases.len() >= 2
+            || (cases.len() == 1
+                && interns.is_some()
+                && (block_has_atomic_intrinsic(func, cases[0].target.block, interns)
+                    || block_has_atomic_intrinsic(func, default.block, interns)));
+        if !eligible {
+            continue;
+        }
+        for c in cases {
+            if c.target.args.is_empty() {
+                if let Some(bucket) = quick_block_bucket(func, c.target.block, interns) {
+                    target_buckets.push((bucket, c.target.block));
+                }
+            }
+        }
+        if default.args.is_empty() {
+            if let Some(bucket) = quick_block_bucket(func, default.block, interns) {
+                target_buckets.push((bucket, default.block));
+            }
+        }
+    }
+    if target_buckets.len() < 2 {
+        return false;
+    }
+    target_buckets.sort_unstable();
+    target_buckets.dedup();
+    target_buckets.windows(2).any(|w| w[0].0 == w[1].0)
+}
+
 fn merge_identical_switch_arms(
     func: &mut FuncMut<'_>,
     interns: Option<&Interns>,
     cfg: &mut CfgCache,
+    scratch: &mut DceScratch,
 ) -> bool {
-    let rpo: Vec<RBlockId> = cfg.get(func).doms.rpo.clone();
-    let mut eligible_switches: Vec<RBlockId> = Vec::new();
-    let mut switch_targets: BTreeSet<RBlockId> = BTreeSet::new();
-    for &bid in &rpo {
-        if let RTerm::Switch { cases, default, .. } = &func.blocks[bid].term {
-            // Merge targets of multi-arm switches (`cases.len() >= 2`, e.g. `Ordering` / `match`
-            // switches) unconditionally, and also 2-arm switches whose arms perform atomic ops.
-            let eligible = cases.len() >= 2
-                || (cases.len() == 1
-                    && (block_has_atomic_intrinsic(func, cases[0].target.block, interns)
-                        || block_has_atomic_intrinsic(func, default.block, interns)));
-            if !eligible {
-                continue;
-            }
-            eligible_switches.push(bid);
-            for c in cases {
-                if c.target.args.is_empty() {
-                    switch_targets.insert(c.target.block);
-                }
-            }
-            if default.args.is_empty() {
-                switch_targets.insert(default.block);
-            }
-        }
-    }
-    if switch_targets.len() < 2 {
+    if !has_duplicate_switch_arm_bucket(func.as_func(), interns) {
         return false;
     }
 
-    let (invoke_normals, invoke_unwinds) = collect_protected_invoke_blocks(func);
+    let (eligible_switches, remap) = {
+        let f = func.as_func();
+        let n_blocks = f.blocks.len();
+        let rpo = &cfg.get(f).doms.rpo;
+        let mut eligible_switches: Vec<RBlockId> = Vec::new();
+        let mut is_switch_target: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n_blocks);
+        let mut switch_target_count = 0usize;
+        for &bid in rpo {
+            if let RTerm::Switch { cases, default, .. } = &f.blocks[bid].term {
+                // Merge targets of multi-arm switches (`cases.len() >= 2`, e.g. `Ordering` /
+                // `match` switches) unconditionally, and also 2-arm switches whose arms perform
+                // atomic ops.
+                let eligible = cases.len() >= 2
+                    || (cases.len() == 1
+                        && interns.is_some()
+                        && (block_has_atomic_intrinsic(f, cases[0].target.block, interns)
+                            || block_has_atomic_intrinsic(f, default.block, interns)));
+                if !eligible {
+                    continue;
+                }
+                eligible_switches.push(bid);
+                for c in cases {
+                    if c.target.args.is_empty()
+                        && quick_block_bucket(f, c.target.block, interns).is_some()
+                        && !is_switch_target[c.target.block]
+                    {
+                        is_switch_target[c.target.block] = true;
+                        switch_target_count += 1;
+                    }
+                }
+                if default.args.is_empty()
+                    && quick_block_bucket(f, default.block, interns).is_some()
+                    && !is_switch_target[default.block]
+                {
+                    is_switch_target[default.block] = true;
+                    switch_target_count += 1;
+                }
+            }
+        }
+        if switch_target_count < 2 {
+            return false;
+        }
 
-    // Match `Func::verify`'s `check_exception_flow` lattice so normal blocks and unwind cleanup
-    // blocks are never merged into the same target.
-    let pending_exc: IndexVec<RBlockId, bool> = if invoke_unwinds.is_empty() {
-        IndexVec::from_elem(false, func.blocks.len())
-    } else {
-        let mut pending: IndexVec<RBlockId, bool> = IndexVec::from_elem(true, func.blocks.len());
-        pending[RBlockId(0)] = false;
-        loop {
-            let mut progressed = false;
-            for &id in &rpo {
-                let block = &func.blocks[id];
-                block.term.for_each_succ(|target| {
-                    let caught = matches!(&block.term, RTerm::Invoke { unwind, .. }
-                        if unwind.block == target);
-                    let incoming = pending[id] || caught;
-                    let state = &mut pending[target];
-                    if *state && !incoming {
-                        *state = false;
-                        progressed = true;
+        let (invoke_flags, has_unwind) = collect_protected_invoke_flags(f);
+        let mut raw_candidates: Vec<(RBlockId, BlockBucket)> =
+            Vec::with_capacity(switch_target_count);
+        for &bid in rpo {
+            if is_switch_target[bid] && invoke_flags[bid] == 0 {
+                if let Some(bucket) = quick_block_bucket(f, bid, interns) {
+                    raw_candidates.push((bid, bucket));
+                }
+            }
+        }
+        if raw_candidates.len() < 2 {
+            return false;
+        }
+
+        // Match `Func::verify`'s `check_exception_flow` lattice so normal blocks and unwind cleanup
+        // blocks are never merged into the same target.
+        let pending_exc: IndexVec<RBlockId, bool> = if !has_unwind {
+            IndexVec::from_elem(false, n_blocks)
+        } else {
+            let mut pending: IndexVec<RBlockId, bool> = IndexVec::from_elem(true, n_blocks);
+            pending[RBlockId(0)] = false;
+            loop {
+                let mut progressed = false;
+                for &id in rpo {
+                    let block = &f.blocks[id];
+                    block.term.for_each_succ(|target| {
+                        let caught = matches!(&block.term, RTerm::Invoke { unwind, .. }
+                            if unwind.block == target);
+                        let incoming = pending[id] || caught;
+                        let state = &mut pending[target];
+                        if *state && !incoming {
+                            *state = false;
+                            progressed = true;
+                        }
+                    });
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            pending
+        };
+
+        // Keep only target blocks whose `(BlockBucket, pending_exc)` key occurs `>= 2` times so
+        // singleton buckets never pay for escape scanning or `NormBlock` construction.
+        let mut bucket_counts: BTreeMap<(BlockBucket, bool), usize> = BTreeMap::new();
+        for &(bid, bucket) in &raw_candidates {
+            *bucket_counts.entry((bucket, pending_exc[bid])).or_default() += 1;
+        }
+        let mut candidate_targets: Vec<(RBlockId, BlockBucket)> =
+            Vec::with_capacity(raw_candidates.len());
+        let mut any_target_defines_value = false;
+        for (bid, bucket) in raw_candidates {
+            if bucket_counts
+                .get(&(bucket, pending_exc[bid]))
+                .copied()
+                .unwrap_or(0)
+                >= 2
+            {
+                candidate_targets.push((bid, bucket));
+                if !any_target_defines_value
+                    && f.blocks[bid].plain_ops.iter().any(|op| op.result.is_some())
+                {
+                    any_target_defines_value = true;
+                }
+            }
+        }
+        if candidate_targets.len() < 2 {
+            return false;
+        }
+
+        // Track candidate target blocks whose locally-defined values are referenced by another
+        // block (cannot drop such a block without breaking dominance of external uses).
+        let mut block_escapes: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n_blocks);
+        if any_target_defines_value {
+            reset_index_vec(&mut scratch.val_slots, f.values.len(), u32::MAX);
+            let def_block = &mut scratch.val_slots;
+            for &(bid, _) in &candidate_targets {
+                for op in &f.blocks[bid].plain_ops {
+                    if let Some(res) = op.result {
+                        def_block[res] = bid.0;
+                    }
+                }
+            }
+            for (bid, block) in f.blocks.iter_enumerated() {
+                block.for_each_use(|v| {
+                    let db = def_block[v];
+                    if db != u32::MAX && db != bid.0 {
+                        block_escapes[RBlockId(db)] = true;
                     }
                 });
             }
-            if !progressed {
-                break;
+            // Decrement bucket counts for any escaped block so singleton surviving buckets also
+            // skip `NormBlock::from_block`.
+            for &(bid, bucket) in &candidate_targets {
+                if block_escapes[bid] {
+                    if let Some(cnt) = bucket_counts.get_mut(&(bucket, pending_exc[bid])) {
+                        *cnt = cnt.saturating_sub(1);
+                    }
+                }
             }
         }
-        pending
+
+        let mut buckets: BTreeMap<(BlockBucket, bool), Vec<(NormBlock, RBlockId)>> =
+            BTreeMap::new();
+        let mut remap: BTreeMap<RBlockId, RBlockId> = BTreeMap::new();
+
+        for (bid, quick_bucket) in candidate_targets {
+            if block_escapes[bid]
+                || bucket_counts
+                    .get(&(quick_bucket, pending_exc[bid]))
+                    .copied()
+                    .unwrap_or(0)
+                    < 2
+            {
+                continue;
+            }
+            let Some((bucket, norm)) = NormBlock::from_block(f, bid, interns) else {
+                continue;
+            };
+            debug_assert_eq!(bucket, quick_bucket);
+            let entries = buckets.entry((bucket, pending_exc[bid])).or_default();
+            if let Some((_, canon)) = entries.iter().find(|(existing, _)| *existing == norm) {
+                remap.insert(bid, *canon);
+            } else {
+                entries.push((norm, bid));
+            }
+        }
+        (eligible_switches, remap)
     };
-
-    // Track blocks whose locally-defined values are referenced by another block (cannot drop
-    // such a block without breaking dominance of external uses).
-    let mut def_block: IndexVec<ValueId, RBlockId> =
-        IndexVec::from_elem(RBlockId(u32::MAX), func.values.len());
-    for (bid, block) in func.blocks.iter_enumerated() {
-        for &p in &block.params {
-            def_block[p] = bid;
-        }
-        for op in block.all_ops() {
-            if let Some(res) = op.result {
-                def_block[res] = bid;
-            }
-        }
-    }
-    let mut block_escapes: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, func.blocks.len());
-    for (bid, block) in func.blocks.iter_enumerated() {
-        block.for_each_use(|v| {
-            let db = def_block[v];
-            if db != RBlockId(u32::MAX) && db != bid {
-                block_escapes[db] = true;
-            }
-        });
-    }
-
-    let mut buckets: BTreeMap<(BlockBucket, bool), Vec<(NormBlock, RBlockId)>> = BTreeMap::new();
-    let mut remap: BTreeMap<RBlockId, RBlockId> = BTreeMap::new();
-
-    for &bid in &rpo {
-        if bid == RBlockId(0)
-            || !switch_targets.contains(&bid)
-            || invoke_normals.contains(&bid)
-            || invoke_unwinds.contains(&bid)
-            || block_escapes[bid]
-        {
-            continue;
-        }
-        let Some((bucket, norm)) = NormBlock::from_block(func, bid, interns) else {
-            continue;
-        };
-        let entries = buckets.entry((bucket, pending_exc[bid])).or_default();
-        if let Some((_, canon)) = entries.iter().find(|(existing, _)| *existing == norm) {
-            remap.insert(bid, *canon);
-        } else {
-            entries.push((norm, bid));
-        }
-    }
     if remap.is_empty() {
         return false;
     }
@@ -1027,25 +1625,69 @@ pub(super) fn prune_redundant_switch_cases(func: &mut FuncMut<'_>) -> bool {
 /// Rebalances exhaustive enum `Switch`es whose `default` covers fewer inhabited variants than a
 /// repeated explicit `case` target (e.g. `cases: [0 => op, 2 => op, 4 => op], default => panic`
 /// becomes `cases: [1 => panic, 3 => panic], default => op`).
-fn rebalance_majority_enum_switches(func: &mut FuncMut<'_>, table: &TypeTable) -> bool {
-    let mut discr_base: IndexVec<ValueId, Option<ValueId>> =
-        IndexVec::from_elem(None, func.values.len());
-    let mut copy_src: IndexVec<ValueId, Option<ValueId>> =
-        IndexVec::from_elem(None, func.values.len());
+fn rebalance_majority_enum_switches(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    scratch: &mut DceScratch,
+) -> bool {
+    // Rebalancing requires `best_count > missing_discrs.len() >= 1`, so at least two explicit
+    // `cases` in some switch must share the same `target.block`.
+    scratch.switch_blocks.clear();
+    for (bid, block) in func.blocks.iter_enumerated() {
+        if let RTerm::Switch { cases, .. } = &block.term {
+            if cases.len() >= 2 {
+                scratch.switch_blocks.push(bid);
+            }
+        }
+    }
+    if scratch.switch_blocks.is_empty() {
+        return false;
+    }
+
+    reset_index_vec(&mut scratch.block_slots, func.blocks.len(), 0);
+    let mut gen_stamp = 0u32;
+    let mut candidate_switches: Vec<RBlockId> = Vec::new();
+    for &bid in &scratch.switch_blocks {
+        let RTerm::Switch { cases, .. } = &func.blocks[bid].term else {
+            continue;
+        };
+        gen_stamp += 1;
+        let mut has_dup_block = false;
+        for c in cases {
+            if scratch.block_slots[c.target.block] == gen_stamp {
+                has_dup_block = true;
+                break;
+            }
+            scratch.block_slots[c.target.block] = gen_stamp;
+        }
+        if has_dup_block {
+            candidate_switches.push(bid);
+        }
+    }
+    if candidate_switches.is_empty() {
+        return false;
+    }
+
+    let n_values = func.values.len();
+    reset_index_vec(&mut scratch.val_slots, n_values, u32::MAX);
+    reset_index_vec(&mut scratch.val_remap, n_values, None);
     for block in &func.blocks {
         for op in &block.plain_ops {
             let Some(res) = op.result else { continue };
             match &op.kind {
-                OpKind::Discriminant(base) => discr_base[res] = Some(*base),
-                OpKind::Copy(src) | OpKind::Move(src) => copy_src[res] = Some(*src),
+                OpKind::Discriminant(base) => scratch.val_slots[res] = base.0,
+                OpKind::Copy(src) | OpKind::Move(src) => scratch.val_remap[res] = Some(*src),
                 _ => {}
             }
         }
     }
+    let discr_base = &scratch.val_slots;
+    let copy_src = &scratch.val_remap;
     let resolve_discr_base = |mut v: ValueId| -> Option<ValueId> {
         for _ in 0..8 {
-            if let Some(base) = discr_base[v] {
-                return Some(base);
+            let base = discr_base[v];
+            if base != u32::MAX {
+                return Some(ValueId(base));
             }
             if let Some(src) = copy_src[v] {
                 v = src;
@@ -1057,7 +1699,7 @@ fn rebalance_majority_enum_switches(func: &mut FuncMut<'_>, table: &TypeTable) -
     };
 
     let mut changed = false;
-    for block_id in func.blocks.indices() {
+    for block_id in candidate_switches {
         let rewrite = {
             let RTerm::Switch {
                 scrut,
@@ -2920,8 +3562,16 @@ mod tests {
             before.verify(&interns.types).expect("pre verify nested eq");
             let mut after = before.clone();
             let mut cfg = super::super::CfgCache::new();
+            let mut scratch = DceScratch::default();
             let changed = FuncMut::track(&mut after, |fm| {
-                collapse_identical_switches(fm, &interns.types, Some(&interns), &mut cfg)
+                collapse_identical_switches(
+                    fm,
+                    &interns.types,
+                    Some(&interns),
+                    true,
+                    &mut cfg,
+                    &mut scratch,
+                )
             })
             .0
             .changed();
@@ -3085,8 +3735,16 @@ mod tests {
             let mut func = b.finish();
             func.verify(&interns.types).expect("pre verify neg nested");
             let mut cfg = super::super::CfgCache::new();
+            let mut scratch = DceScratch::default();
             let changed = FuncMut::track(&mut func, |fm| {
-                collapse_identical_switches(fm, &interns.types, Some(&interns), &mut cfg)
+                collapse_identical_switches(
+                    fm,
+                    &interns.types,
+                    Some(&interns),
+                    true,
+                    &mut cfg,
+                    &mut scratch,
+                )
             })
             .0
             .changed();
@@ -3094,6 +3752,90 @@ mod tests {
                 !changed,
                 "SOUNDNESS: {label} must refuse NullNiche nested-Switch normalization"
             );
+        }
+    }
+
+    #[test]
+    fn merge_identical_switch_arms_skips_cfg_on_distinct_const_arms_and_merges_equal_arms() {
+        let interns = atomic_test_interns();
+        let build = |arm_consts: [u128; 3]| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 888,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![U8],
+                    result: U32,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let scrut = b.param(U8, O);
+            let join = b.block();
+            let jp = b.block_param(join, U32, O);
+            b.terminate(join, RTerm::Return(Some(jp)));
+            let mut arms = Vec::new();
+            for c in arm_consts {
+                let arm = b.block();
+                let v = b.op(
+                    arm,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: c,
+                        width: IntWidth::W32,
+                    }),
+                    U32,
+                    O,
+                );
+                b.terminate(arm, RTerm::Goto(BlockTarget::new(join, vec![v])));
+                arms.push(arm);
+            }
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut,
+                    scrut_ty: U8,
+                    cases: vec![SwitchCase::bare(0, arms[0]), SwitchCase::bare(1, arms[1])],
+                    default: BlockTarget::bare(arms[2]),
+                },
+            );
+            b.finish()
+        };
+
+        // Distinct constants (1, 2, 3): `ops_fp` separates arms BEFORE `Cfg::of`.
+        let mut f_distinct = build([1, 2, 3]);
+        let mut cfg_distinct = CfgCache::new();
+        let mut scratch = DceScratch::default();
+        let (changed_distinct, _) = FuncMut::track(&mut f_distinct, |fm| {
+            merge_identical_switch_arms(fm, Some(&interns), &mut cfg_distinct, &mut scratch)
+        });
+        assert!(!changed_distinct);
+        assert!(
+            cfg_distinct.get_cached().is_none(),
+            "distinct Const(1)/Const(2)/Const(3) switch arms must not construct Cfg"
+        );
+
+        // Alpha-equivalent arms (`Const(7); Goto(join, [v])` in arms 0 and 1): MUST merge!
+        let mut f_same = build([7, 7, 9]);
+        let mut cfg_same = CfgCache::new();
+        let (changed_same, _) = FuncMut::track(&mut f_same, |fm| {
+            merge_identical_switch_arms(fm, Some(&interns), &mut cfg_same, &mut scratch)
+        });
+        assert!(changed_same);
+        f_same
+            .verify(&interns.types)
+            .expect("merged arms func verifies");
+        match &f_same.blocks[FuncBuilder::ENTRY].term {
+            RTerm::Switch { cases, .. } => {
+                assert_eq!(cases[0].target.block, cases[1].target.block);
+            }
+            other => panic!("expected Switch, got {other:?}"),
         }
     }
 }

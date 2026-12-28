@@ -246,6 +246,7 @@ impl EnvKnob {
             | Self::JirSelfcheck
             | Self::CacheDir
             | Self::CacheDisable
+            | Self::CostProfile
             | Self::DiagFormat
             | Self::SummaryReport
             | Self::ReactReport
@@ -264,7 +265,6 @@ impl EnvKnob {
             | Self::WitnessCheck
             | Self::WitnessFault
             | Self::Threads
-            | Self::CostProfile
             | Self::OptDebugFunc
             | Self::ReprDebugSolve
             | Self::ReprDebug
@@ -345,6 +345,59 @@ impl EnvKnob {
             self,
             Self::OptDebugFunc | Self::SummaryReport | Self::ReactReport
         )
+    }
+
+    /// Whether enabling this knob emits ad-hoc `eprintln!` trace output directly to process stderr
+    /// across internal compiler modules.
+    ///
+    /// Persistent `mires-link --daemon` requests carrying any of these knobs fail closed with
+    /// `FallbackRequired` so the client runs locally with inherited stderr instead of losing trace
+    /// output to the detached daemon's `/dev/null`.
+    #[must_use]
+    pub const fn writes_unbuffered_stderr(self) -> bool {
+        match self {
+            Self::SummaryReport
+            | Self::OptDebugFunc
+            | Self::ODebugFunc
+            | Self::ReprDebugSolve
+            | Self::ReprDebug
+            | Self::ExplainRepr
+            | Self::HeapDebug
+            | Self::BvDebug
+            | Self::PodFlatDebug
+            | Self::SoaDebug
+            | Self::FlatI64ArrayDebug
+            | Self::TypeIdDebug
+            | Self::StrProvDebug
+            | Self::Utf16StrDebug
+            | Self::HostStrDebug
+            | Self::ThinLtoDebug => true,
+
+            // Captured in `DaemonResponse::LinkResult.stderr` (`Sink` diagnostics, witness summary,
+            // React report, JIR selfcheck, cost profile) or does not print to stderr.
+            Self::JirPasses
+            | Self::DisablePasses
+            | Self::ThinLto
+            | Self::StrProvenance
+            | Self::FatStrRegion
+            | Self::World2Raw
+            | Self::Utf16Str
+            | Self::HostStr
+            | Self::DisableRcCell
+            | Self::WitnessCheck
+            | Self::DynamicWitness
+            | Self::WitnessStrict
+            | Self::AssertZeroWitnessFailures
+            | Self::WitnessFault
+            | Self::JirAbiFault
+            | Self::JirSelfcheck
+            | Self::CacheDir
+            | Self::CacheDisable
+            | Self::Threads
+            | Self::CostProfile
+            | Self::DiagFormat
+            | Self::ReactReport => false,
+        }
     }
 }
 
@@ -476,7 +529,8 @@ mod tests {
             );
         }
 
-        // Diagnostic knobs whose OnceLocks were removed in Phase 2.1b are read per link.
+        // Diagnostic knobs whose OnceLocks were removed are read per link.
+        assert_eq!(EnvKnob::CostProfile.scope(), EnvScope::PerLink);
         assert_eq!(EnvKnob::ODebugFunc.scope(), EnvScope::PerLink);
         assert_eq!(EnvKnob::StrProvDebug.scope(), EnvScope::PerLink);
         assert_eq!(EnvKnob::ExplainRepr.scope(), EnvScope::PerLink);

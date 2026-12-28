@@ -3,15 +3,40 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_object::jir::hash::{Hash128, Hasher128};
-use mires_object::jir::summary::{ItemSummary, PhysicalSummary, PHYSICAL_SUMMARY_FORMAT};
+use mires_object::jir::summary::{
+    ItemSummary, PhysicalSummary, ThinFlags, PHYSICAL_SUMMARY_FORMAT,
+};
 use mires_object::object::{ItemKind, Object, SectionId};
 
+use crate::analysis::heap::native_rc::NativeRcPlan;
+use crate::analysis::heap::{HeapPlanExt, NonAdtElemKey, TrackedSet};
 use crate::item::{JsName, LinkItem, LinkJir};
 use crate::opt::pass_config::PassConfig;
 use crate::opts::{EcmaTarget, Opts};
 
 use super::cache::{exe_fingerprint, ContentKey, FullKey, StrProvProgramKey, StrProvWitnessKey};
-use super::{is_core_or_alloc_item, is_offered_item, needs_origins, GlobalPlan, PartitionId};
+use super::{is_core_or_alloc_item, is_offered_item, GlobalPlan, PartitionId};
+
+/// Controls how per-item origin metadata enters cache keys.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OriginHashMode {
+    /// Omit origin metadata (external dependencies, `TypeId` zero-arg callees, repr/heap/strprov
+    /// probes).
+    Skip,
+    /// Hash canonical per-item origin digests according to `opts` (or fail closed to S4 blob ref +
+    /// `SectionId::Origins` when `ThinSummary` is absent).
+    FromOpts { source_map: bool, minified: bool },
+}
+
+impl OriginHashMode {
+    #[inline]
+    pub(crate) fn from_opts(opts: &Opts) -> Self {
+        Self::FromOpts {
+            source_map: opts.source_map(),
+            minified: opts.minify().is_enabled(),
+        }
+    }
+}
 
 fn section_checksum(object: &Object, section: SectionId) -> Option<Hash128> {
     let target_id = section as u16;
@@ -65,8 +90,10 @@ pub(crate) fn opts_hash(opts: &Opts) -> Hash128 {
 
 /// Deterministic [`opts_hash`] parameterized by an explicit [`crate::env::LinkEnv`] snapshot.
 pub(crate) fn opts_hash_with_env(opts: &Opts, env: &crate::env::LinkEnv) -> Hash128 {
+    use mires_object::opts::DiscoverChunks;
+
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.partition.opts.v8\0");
+    hasher.write(b"mires.partition.opts.v9\0");
     let link_tuple = (
         opts.comments(),
         opts.source_map(),
@@ -82,6 +109,30 @@ pub(crate) fn opts_hash_with_env(opts: &Opts, env: &crate::env::LinkEnv) -> Hash
     let link_bytes = postcard::to_allocvec(&link_tuple)
         .expect("postcard serialization of lowering opts is infallible");
     hash_bytes(&mut hasher, &link_bytes);
+    let discover_tag: u8 = match opts.discover_chunks() {
+        DiscoverChunks::Auto => 0,
+        DiscoverChunks::On => 1,
+        DiscoverChunks::Off => 2,
+    };
+    hasher.write(&[discover_tag]);
+    let mut chunks: Vec<(&str, &str)> = opts
+        .chunks()
+        .iter()
+        .map(|(name, entry)| (name.as_str(), entry.as_str()))
+        .collect();
+    chunks.sort_unstable();
+    hasher.write(&(chunks.len() as u64).to_le_bytes());
+    for (name, entry) in chunks {
+        hash_bytes(&mut hasher, name.as_bytes());
+        hash_bytes(&mut hasher, entry.as_bytes());
+    }
+    let mut roots: Vec<&str> = opts.roots().iter().map(String::as_str).collect();
+    roots.sort_unstable();
+    roots.dedup();
+    hasher.write(&(roots.len() as u64).to_le_bytes());
+    for root in roots {
+        hash_bytes(&mut hasher, root.as_bytes());
+    }
     PassConfig::from_opts(opts).hash_env_into(&mut hasher);
     env.hash_codegen_into(&mut hasher);
     hasher.finish()
@@ -161,7 +212,7 @@ fn hash_external_dep_for_baseline(
     }
 
     hasher.write(&[2]);
-    hash_item_summary_and_sections(hasher, dep, false, false);
+    hash_item_summary_and_sections(hasher, dep, OriginHashMode::Skip, false);
     if dep.kind == ItemKind::Const || !dep.jir.has_body() {
         hash_str(hasher, &dep.js);
     }
@@ -177,7 +228,7 @@ pub(crate) fn compute_content_key(
     core_and_alloc_ids: &BTreeSet<u64>,
 ) -> ContentKey {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.partition.content.v2\0");
+    hasher.write(b"mires.partition.content.v3\0");
     hasher.write(&exe_fingerprint().to_bytes());
     hasher.write(&opts_digest.to_bytes());
     hash_str(&mut hasher, &pid.crate_name);
@@ -211,7 +262,7 @@ pub(crate) fn compute_content_key(
 
         let offered = is_offered_item(item, opts);
         hasher.write(&[u8::from(offered)]);
-        hash_item_summary_and_sections(&mut hasher, item, needs_origins(opts), true);
+        hash_item_summary_and_sections(&mut hasher, item, OriginHashMode::from_opts(opts), true);
         if !offered {
             hash_str(&mut hasher, &item.js);
         }
@@ -229,10 +280,75 @@ pub(crate) fn compute_content_key(
     ContentKey::from_hash(hasher.finish())
 }
 
+/// Hashes per-item type-closure and origin digests from `ThinSummary` when available (avoiding
+/// CGU-wide `SectionId::Interns` / `SectionId::Origins` / `origin_blob()` S4 offset churn), and
+/// fails closed to CGU section checksums + `origin_blob()` when `ThinSummary` is missing or lacks
+/// canonical hashes.
+pub(crate) fn hash_item_types_and_origins(
+    hasher: &mut Hasher128,
+    item: &LinkItem,
+    origin_mode: OriginHashMode,
+) {
+    if let Some(thin) = item
+        .jir
+        .summary()
+        .and_then(ItemSummary::thin)
+        .filter(|thin| thin.has_canonical_hashes())
+    {
+        hasher.write(&[1]);
+        hasher.write(&thin.types_hash.to_bytes());
+        match origin_mode {
+            OriginHashMode::Skip => hasher.write(&[0]),
+            OriginHashMode::FromOpts {
+                source_map,
+                minified,
+            } => {
+                if source_map {
+                    hasher.write(&[1]);
+                    hasher.write(&thin.origin_full_hash.to_bytes());
+                } else if !minified {
+                    hasher.write(&[2]);
+                    hasher.write(&thin.origin_locals_hash.to_bytes());
+                    if thin.flags.contains(ThinFlags::MAY_READ_ORIGIN_SPANS) {
+                        hasher.write(&[1]);
+                        hasher.write(&thin.origin_full_hash.to_bytes());
+                    } else {
+                        hasher.write(&[0]);
+                    }
+                } else if thin.flags.contains(ThinFlags::MAY_READ_ORIGIN_SPANS) {
+                    hasher.write(&[3]);
+                    hasher.write(&thin.origin_full_hash.to_bytes());
+                } else {
+                    hasher.write(&[0]);
+                }
+            }
+        }
+        return;
+    }
+
+    // Fail closed when `ThinSummary` is missing, stale, or lacks canonical hashes.
+    hasher.write(&[0]);
+    let obj = backing_object(&item.jir);
+    hash_opt_hash(
+        hasher,
+        obj.and_then(|o| section_checksum(o, SectionId::Interns)),
+    );
+    if matches!(origin_mode, OriginHashMode::FromOpts { .. }) {
+        let origin_bytes =
+            postcard::to_allocvec(&item.jir.summary().and_then(ItemSummary::origin_blob))
+                .expect("BlobRef serialization is infallible");
+        hash_bytes(hasher, &origin_bytes);
+        hash_opt_hash(
+            hasher,
+            obj.and_then(|o| section_checksum(o, SectionId::Origins)),
+        );
+    }
+}
+
 pub(crate) fn hash_item_summary_and_sections(
     hasher: &mut Hasher128,
     item: &LinkItem,
-    include_origins: bool,
+    origin_mode: OriginHashMode,
     include_decline: bool,
 ) {
     match item.jir.summary() {
@@ -251,26 +367,133 @@ pub(crate) fn hash_item_summary_and_sections(
                     .expect("Decline serialization is infallible");
                 hash_bytes(hasher, &decline_bytes);
             }
-            if include_origins {
-                let origin_bytes = postcard::to_allocvec(&summary.origin_blob())
-                    .expect("BlobRef serialization is infallible");
-                hash_bytes(hasher, &origin_bytes);
-            }
         }
         None => hasher.write(&[0]),
     }
-    // Pin S1 interns checksum (and S5 origins checksum when source maps are enabled) without
-    // decompressing S1/S5, so struct field renames or layout edits invalidate affected CGUs.
-    let obj = backing_object(&item.jir);
-    hash_opt_hash(
-        hasher,
-        obj.and_then(|o| section_checksum(o, SectionId::Interns)),
-    );
-    if include_origins {
-        hash_opt_hash(
-            hasher,
-            obj.and_then(|o| section_checksum(o, SectionId::Origins)),
-        );
+    hash_item_types_and_origins(hasher, item, origin_mode);
+}
+
+fn hash_non_adt_elem_key(hasher: &mut Hasher128, elem: NonAdtElemKey) {
+    match elem {
+        NonAdtElemKey::Adt(def) => {
+            hasher.write(&[0]);
+            hasher.write(&def.crate_id.to_le_bytes());
+            hasher.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtElemKey::Int(signed, width) => {
+            hasher.write(&[1, u8::from(signed), width.bytes()]);
+        }
+        NonAdtElemKey::Float(width) => {
+            hasher.write(&[2, width.bytes()]);
+        }
+        NonAdtElemKey::Bool => hasher.write(&[3]),
+        NonAdtElemKey::Char => hasher.write(&[4]),
+        NonAdtElemKey::Str => hasher.write(&[5]),
+        NonAdtElemKey::Ref => hasher.write(&[6]),
+        NonAdtElemKey::Raw => hasher.write(&[7]),
+        NonAdtElemKey::Array(len) => {
+            hasher.write(&[8]);
+            hasher.write(&len.to_le_bytes());
+        }
+        NonAdtElemKey::Slice => hasher.write(&[9]),
+        NonAdtElemKey::Tuple(arity) => {
+            hasher.write(&[10]);
+            hasher.write(&(arity as u64).to_le_bytes());
+        }
+        NonAdtElemKey::Closure(def) => {
+            hasher.write(&[11]);
+            hasher.write(&def.crate_id.to_le_bytes());
+            hasher.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtElemKey::Coroutine(def) => {
+            hasher.write(&[12]);
+            hasher.write(&def.crate_id.to_le_bytes());
+            hasher.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtElemKey::CoroutineClosure(def) => {
+            hasher.write(&[13]);
+            hasher.write(&def.crate_id.to_le_bytes());
+            hasher.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtElemKey::Other => hasher.write(&[14]),
+    }
+}
+
+fn hash_heap_plan_ext(hasher: &mut Hasher128, ext: Option<&HeapPlanExt>) {
+    match ext {
+        None => hasher.write(&[0]),
+        Some(HeapPlanExt {
+            vec_internally_accessed,
+            vec_from_raw_disqualified,
+            rc_retyped,
+            boxed_array_elems,
+            isolated_raw_alloc_needs_byte_slice_ref,
+            ptr_world,
+            native_rc:
+                NativeRcPlan {
+                    raw_map_handles,
+                    count_observed_handles,
+                },
+            intrusive_native_rc_types,
+            intrusive_native_rc_pointees,
+            noop_drop_dyn_principals,
+            noop_drop_dyn_tys,
+        }) => {
+            hasher.write(&[1, u8::from(*isolated_raw_alloc_needs_byte_slice_ref)]);
+            for ts in [
+                vec_internally_accessed,
+                vec_from_raw_disqualified,
+                rc_retyped,
+                raw_map_handles,
+                count_observed_handles,
+            ] {
+                match ts {
+                    TrackedSet::All => hasher.write(&[1]),
+                    TrackedSet::Exact(set) => {
+                        hasher.write(&[0]);
+                        hasher.write(&(set.len() as u64).to_le_bytes());
+                        for &ty in set {
+                            hasher.write(&ty.0.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            for set in [
+                intrusive_native_rc_types,
+                intrusive_native_rc_pointees,
+                noop_drop_dyn_tys,
+            ] {
+                hasher.write(&(set.len() as u64).to_le_bytes());
+                for &ty in set {
+                    hasher.write(&ty.0.to_le_bytes());
+                }
+            }
+            hasher.write(&(noop_drop_dyn_principals.len() as u64).to_le_bytes());
+            for def in noop_drop_dyn_principals {
+                hasher.write(&def.crate_id.to_le_bytes());
+                hasher.write(&def.local_hash.to_le_bytes());
+            }
+            match boxed_array_elems {
+                TrackedSet::All => hasher.write(&[1]),
+                TrackedSet::Exact(set) => {
+                    hasher.write(&[0]);
+                    hasher.write(&(set.len() as u64).to_le_bytes());
+                    for &elem in set {
+                        hash_non_adt_elem_key(hasher, elem);
+                    }
+                }
+            }
+            match ptr_world {
+                None => hasher.write(&[0]),
+                Some(pw) => {
+                    hasher.write(&[1]);
+                    hasher.write(
+                        &crate::link::compile::fn_cache::compute_ptr_world_plan_digest(pw)
+                            .to_bytes(),
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -306,7 +529,7 @@ pub(crate) fn compute_full_key(
             hash_opt_hash(&mut hasher, type_id_epoch);
         }
         GlobalPlan::ThinLto(tp) => {
-            hasher.write(b"mires.partition.full.thin_lto.v1\0");
+            hasher.write(b"mires.partition.full.thin_lto.v2\0");
             hasher.write(&content_key.to_bytes());
             let bv_tag = match tp.byte_views {
                 crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar => 0u8,
@@ -318,13 +541,10 @@ pub(crate) fn compute_full_key(
                 u8::from(tp.fat_str()),
                 u8::from(tp.track_panic_unwind()),
                 bv_tag,
-                u8::from(tp.heap.typed_heap_enabled()),
-                u8::from(tp.heap.native_vec_enabled()),
-                u8::from(tp.heap.native_string_enabled()),
-                u8::from(tp.heap.string_capacity_observed()),
-                u8::from(tp.heap.rc_retype_reachable()),
-                u8::from(tp.heap.any_boxed()),
             ]);
+            let heap_obs = tp.heap.cache_observable();
+            heap_obs.hash_into(&mut hasher);
+            hash_heap_plan_ext(&mut hasher, heap_obs.ext);
             hash_opt_hash(&mut hasher, type_id_epoch);
         }
     }

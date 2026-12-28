@@ -25,6 +25,7 @@ use mires_jir_ssa::repr::{
 use mires_marker_abi::host::HostIntrinsic;
 use mires_object::index_vec::IndexVec;
 use mires_object::item::ItemKind;
+use mires_object::jir::hash::{Hash128, Hasher128};
 use mires_object::jir::interns::{Interns, StrId};
 use mires_object::jir::semantic::{
     Body, CallSemantic, CastKind, DefinitionId, DropGlue, HostPayload, Signature,
@@ -39,6 +40,7 @@ use crate::analysis::heap::{is_global_vec_ty, is_unsafe_cell_descriptor};
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::plan::native_types::NativeBody;
+use crate::ptr_key::TypeTableKey;
 
 /// Upper bound on distinct `Vec<T, Global>` types tracked per function before widening to
 /// [`VecResizeEffect::Unknown`].
@@ -605,6 +607,117 @@ impl FieldEffects {
         }
         total
     }
+
+    /// Computes a deterministic 128-bit digest of every field of this [`FieldEffects`] snapshot
+    /// so `b1_field_effects.opt` can skip per-function key hashing and cloning when `FieldEffects`
+    /// is unchanged across links.
+    pub(crate) fn content_digest(&self) -> mires_object::jir::hash::Hash128 {
+        use mires_object::jir::hash::Hasher128;
+
+        fn hash_vec_resize(h: &mut Hasher128, vr: &VecResizeEffect) {
+            match vr {
+                VecResizeEffect::Unknown => h.write(&[1]),
+                VecResizeEffect::Known(set) => {
+                    h.write(&[0]);
+                    h.write(&(set.len() as u64).to_le_bytes());
+                    for ty in set {
+                        h.write(&ty.0.to_le_bytes());
+                    }
+                }
+            }
+        }
+        fn hash_summary(h: &mut Hasher128, s: &FnEffectSummary) {
+            h.write(&[u8::from(s.may_call_external)]);
+            hash_vec_resize(h, &s.vec_resize);
+        }
+
+        let mut h = Hasher128::new();
+        h.write(b"mires.field_effects.content_digest.v1\0");
+        let Self {
+            slot_immutable_fields,
+            value_immutable_fields,
+            fn_effects,
+            virtual_methods,
+            incomplete_virtual_slots,
+            dynamic_drop_summary,
+            vec_header_owners,
+            benign_alloc_syms,
+            closed_world,
+            has_custom_allocator,
+        } = self;
+        h.write(&[u8::from(*closed_world), u8::from(*has_custom_allocator)]);
+        h.write(&(slot_immutable_fields.len() as u64).to_le_bytes());
+        for &(ty, f) in slot_immutable_fields {
+            h.write(&ty.0.to_le_bytes());
+            h.write(&f.to_le_bytes());
+        }
+        h.write(&(value_immutable_fields.len() as u64).to_le_bytes());
+        for &(ty, f) in value_immutable_fields {
+            h.write(&ty.0.to_le_bytes());
+            h.write(&f.to_le_bytes());
+        }
+        h.write(&(fn_effects.len() as u64).to_le_bytes());
+        for (name, summary) in fn_effects {
+            let bytes = name.as_str().as_bytes();
+            h.write(&(bytes.len() as u64).to_le_bytes());
+            h.write(bytes);
+            hash_summary(&mut h, summary);
+        }
+        h.write(&(virtual_methods.len() as u64).to_le_bytes());
+        for (&(def, slot), methods) in virtual_methods {
+            h.write(&def.crate_id.to_le_bytes());
+            h.write(&def.local_hash.to_le_bytes());
+            h.write(&slot.to_le_bytes());
+            h.write(&(methods.len() as u64).to_le_bytes());
+            for m in methods {
+                match &m.sig {
+                    None => h.write(&[0]),
+                    Some(sig) => {
+                        h.write(&[1]);
+                        h.write(&(sig.param_count as u64).to_le_bytes());
+                        h.write(&(sig.arg_tys.len() as u64).to_le_bytes());
+                        for a in &sig.arg_tys {
+                            match a {
+                                None => h.write(&[0]),
+                                Some(ty) => {
+                                    h.write(&[1]);
+                                    h.write(&ty.0.to_le_bytes());
+                                }
+                            }
+                        }
+                        match sig.ret_ty {
+                            VirtualRetTy::Zst => h.write(&[0]),
+                            VirtualRetTy::Concrete(ty) => {
+                                h.write(&[1]);
+                                h.write(&ty.0.to_le_bytes());
+                            }
+                            VirtualRetTy::Opaque => h.write(&[2]),
+                        }
+                    }
+                }
+                hash_summary(&mut h, &m.summary);
+            }
+        }
+        h.write(&(incomplete_virtual_slots.len() as u64).to_le_bytes());
+        for &(def, slot) in incomplete_virtual_slots {
+            h.write(&def.crate_id.to_le_bytes());
+            h.write(&def.local_hash.to_le_bytes());
+            h.write(&slot.to_le_bytes());
+        }
+        hash_summary(&mut h, dynamic_drop_summary);
+        h.write(&(vec_header_owners.len() as u64).to_le_bytes());
+        for (&ty, vr) in vec_header_owners {
+            h.write(&ty.0.to_le_bytes());
+            hash_vec_resize(&mut h, vr);
+        }
+        h.write(&(benign_alloc_syms.len() as u64).to_le_bytes());
+        for name in benign_alloc_syms {
+            let bytes = name.as_str().as_bytes();
+            h.write(&(bytes.len() as u64).to_le_bytes());
+            h.write(bytes);
+        }
+        h.finish()
+    }
 }
 
 /// Computes whole-program [`FieldEffects`] over the live closed-world program.
@@ -614,6 +727,27 @@ pub(crate) fn analyze<F: Borrow<Func>>(
     repr_bodies: &BTreeMap<JsName, NativeBody>,
     live: &BTreeSet<JsName>,
     has_custom_allocator: bool,
+) -> FieldEffects {
+    analyze_cached(
+        table,
+        funcs,
+        repr_bodies,
+        live,
+        has_custom_allocator,
+        None,
+        None,
+    )
+}
+
+/// Computes whole-program [`FieldEffects`] with optional daemon-RAM per-function scan caching.
+pub(crate) fn analyze_cached<F: Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    repr_bodies: &BTreeMap<JsName, NativeBody>,
+    live: &BTreeSet<JsName>,
+    has_custom_allocator: bool,
+    ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
 ) -> FieldEffects {
     let mut live_funcs: Vec<LiveFunc<'_>> = Vec::new();
     let mut name_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
@@ -706,6 +840,8 @@ pub(crate) fn analyze<F: Borrow<Func>>(
         &vec_header_owners,
         &benign_alloc_syms,
         has_custom_allocator,
+        ram_cache,
+        digests,
     );
     // Record inert stubs (empty or constant-throw `NativeBody`s) so `op_effect_summary` treats
     // direct calls/drops to them identically to `scan_op_for_fn_effects`.
@@ -748,7 +884,16 @@ pub(crate) fn analyze<F: Borrow<Func>>(
     };
 
     let immut = if closed_world {
-        compute_immutable_fields(&live_funcs, table, live, &name_to_idx, repr_bodies, explain)
+        compute_immutable_fields(
+            &live_funcs,
+            table,
+            live,
+            &name_to_idx,
+            repr_bodies,
+            explain,
+            ram_cache,
+            digests,
+        )
     } else {
         ImmutableFieldsResult::fail_closed()
     };
@@ -1038,9 +1183,13 @@ fn compute_can_reach_return(func: &Func) -> IndexVec<RBlockId, bool> {
 fn compute_vec_header_owners(live_funcs: &[LiveFunc<'_>]) -> BTreeMap<TypeId, VecResizeEffect> {
     let mut vec_roots: Vec<(TypeId, VecResizeEffect)> = Vec::new();
     let mut header_children: BTreeMap<TypeId, BTreeSet<TypeId>> = BTreeMap::new();
+    let mut seen_tables: BTreeSet<TypeTableKey<'_>> = BTreeSet::new();
 
     for lf in live_funcs {
         let types = &lf.interns.types;
+        if !seen_tables.insert(TypeTableKey::of(types)) {
+            continue;
+        }
         for desc in types.iter() {
             let raw_id = desc.id;
             let peeled = types.peeled(raw_id);
@@ -1139,6 +1288,110 @@ fn compute_vec_header_owners(live_funcs: &[LiveFunc<'_>]) -> BTreeMap<TypeId, Ve
     owners
 }
 
+fn compute_fe_local_env_digest(
+    live_funcs: &[LiveFunc<'_>],
+    name_to_idx: &BTreeMap<&str, usize>,
+    repr_bodies: &BTreeMap<JsName, NativeBody>,
+    vtables: &VtableIndex,
+    vec_header_owners: &BTreeMap<TypeId, VecResizeEffect>,
+    benign_alloc_syms: &BTreeSet<JsName>,
+    has_custom_allocator: bool,
+) -> Hash128 {
+    let mut h = Hasher128::new();
+    h.write(b"mires.field_effects.local_env.v1\0");
+    h.write(&[
+        u8::from(has_custom_allocator),
+        u8::from(vtables.incomplete_drops),
+    ]);
+    h.write(&(name_to_idx.len() as u64).to_le_bytes());
+    for &name in name_to_idx.keys() {
+        h.write(&(name.len() as u64).to_le_bytes());
+        h.write(name.as_bytes());
+    }
+    let inert_count = repr_bodies.values().filter(|b| b.is_inert_stub()).count();
+    h.write(&(inert_count as u64).to_le_bytes());
+    for (name, body) in repr_bodies {
+        if body.is_inert_stub() {
+            h.write(&(name.as_str().len() as u64).to_le_bytes());
+            h.write(name.as_str().as_bytes());
+        }
+    }
+    h.write(&(benign_alloc_syms.len() as u64).to_le_bytes());
+    for name in benign_alloc_syms {
+        h.write(&(name.as_str().len() as u64).to_le_bytes());
+        h.write(name.as_str().as_bytes());
+    }
+    h.write(&(vec_header_owners.len() as u64).to_le_bytes());
+    for (&ty, eff) in vec_header_owners {
+        h.write(&ty.0.to_le_bytes());
+        match eff {
+            VecResizeEffect::Unknown => h.write(&[1]),
+            VecResizeEffect::Known(s) => {
+                h.write(&[0]);
+                h.write(&(s.len() as u64).to_le_bytes());
+                for &v in s {
+                    h.write(&v.0.to_le_bytes());
+                }
+            }
+        }
+    }
+    h.write(&(vtables.incomplete_slots.len() as u64).to_le_bytes());
+    for &(def, slot) in &vtables.incomplete_slots {
+        h.write(&def.crate_id.to_le_bytes());
+        h.write(&def.local_hash.to_le_bytes());
+        h.write(&slot.to_le_bytes());
+    }
+    h.write(&(vtables.drop_targets.len() as u64).to_le_bytes());
+    for &idx in &vtables.drop_targets {
+        let name = live_funcs[idx].name.as_str();
+        h.write(&(name.len() as u64).to_le_bytes());
+        h.write(name.as_bytes());
+    }
+    h.write(&(vtables.methods.len() as u64).to_le_bytes());
+    for (&(def, slot), targets) in &vtables.methods {
+        h.write(&def.crate_id.to_le_bytes());
+        h.write(&def.local_hash.to_le_bytes());
+        h.write(&slot.to_le_bytes());
+        h.write(&(targets.len() as u64).to_le_bytes());
+        for &idx in targets {
+            let lf = &live_funcs[idx];
+            let name = lf.name.as_str();
+            h.write(&(name.len() as u64).to_le_bytes());
+            h.write(name.as_bytes());
+            match &lf.virtual_sig {
+                None => h.write(&[0]),
+                Some(sig) => {
+                    h.write(&[1]);
+                    h.write(&(sig.param_count as u64).to_le_bytes());
+                    h.write(&(sig.arg_tys.len() as u64).to_le_bytes());
+                    for a in &sig.arg_tys {
+                        match a {
+                            None => h.write(&[0]),
+                            Some(t) => {
+                                h.write(&[1]);
+                                h.write(&t.0.to_le_bytes());
+                            }
+                        }
+                    }
+                    match sig.ret_ty {
+                        VirtualRetTy::Zst => h.write(&[0]),
+                        VirtualRetTy::Opaque => h.write(&[1]),
+                        VirtualRetTy::Concrete(t) => {
+                            h.write(&[2]);
+                            h.write(&t.0.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    h.finish()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal per-function effect computation threads whole-program indices and optional daemon cache"
+)]
 fn compute_fn_effects(
     live_funcs: &[LiveFunc<'_>],
     name_to_idx: &BTreeMap<&str, usize>,
@@ -1147,14 +1400,18 @@ fn compute_fn_effects(
     vec_header_owners: &BTreeMap<TypeId, VecResizeEffect>,
     benign_alloc_syms: &BTreeSet<JsName>,
     has_custom_allocator: bool,
+    ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
 ) -> BTreeMap<JsName, FnEffectSummary> {
-    let n = live_funcs.len();
-    let mut local_summaries: Vec<FnEffectSummary> = Vec::with_capacity(n);
-    let mut edges: Vec<Vec<usize>> = Vec::with_capacity(n);
+    use crate::link::thin_lto::stage2::post_o_cache::{combine_hash, CachedFieldEffectsLocalScan};
 
-    for lf in live_funcs {
-        let (summary, callees) = scan_func_local_effects(
-            lf,
+    let n = live_funcs.len();
+    let mut local_summaries: Vec<FnEffectSummary> = vec![FnEffectSummary::empty(); n];
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    let mut miss_indices: Vec<(usize, Option<Hash128>)> = Vec::new();
+    if let (Some(cache), Some(d)) = (ram_cache, digests) {
+        let env_hash = compute_fe_local_env_digest(
             live_funcs,
             name_to_idx,
             repr_bodies,
@@ -1163,8 +1420,86 @@ fn compute_fn_effects(
             benign_alloc_syms,
             has_custom_allocator,
         );
-        local_summaries.push(summary);
-        edges.push(callees);
+        let keys: Vec<Option<Hash128>> = live_funcs
+            .iter()
+            .map(|lf| {
+                d.exact_of(lf.name)
+                    .map(|fh| combine_hash(b"mires.fe.local.v1\0", fh, env_hash))
+            })
+            .collect();
+        let probe_keys: Vec<Hash128> = keys.iter().copied().flatten().collect();
+        let hits = cache.get_fe_local_batch(&probe_keys);
+        let mut hit_iter = hits.into_iter();
+        for (idx, key_opt) in keys.into_iter().enumerate() {
+            let hit = key_opt.and_then(|_| hit_iter.next().flatten());
+            if let Some(cached) = hit {
+                let mut resolved_edges = Vec::with_capacity(cached.callees.len());
+                let mut all_valid = true;
+                for cname in &cached.callees {
+                    if let Some(&cidx) = name_to_idx.get(cname.as_str()) {
+                        resolved_edges.push(cidx);
+                    } else {
+                        all_valid = false;
+                        break;
+                    }
+                }
+                if all_valid {
+                    local_summaries[idx] = cached.summary.clone();
+                    edges[idx] = resolved_edges;
+                    continue;
+                }
+            }
+            miss_indices.push((idx, key_opt));
+        }
+    } else {
+        for idx in 0..n {
+            miss_indices.push((idx, None));
+        }
+    }
+
+    if !miss_indices.is_empty() {
+        let scan_one = |&(idx, key_opt): &(usize, Option<Hash128>)| {
+            let (summary, callees) = scan_func_local_effects(
+                &live_funcs[idx],
+                live_funcs,
+                name_to_idx,
+                repr_bodies,
+                vtables,
+                vec_header_owners,
+                benign_alloc_syms,
+                has_custom_allocator,
+            );
+            (idx, key_opt, summary, callees)
+        };
+        let scanned: Vec<(usize, Option<Hash128>, FnEffectSummary, Vec<usize>)> =
+            if miss_indices.len() > 16 && crate::par::num_threads() > 1 {
+                crate::par::map(&miss_indices, scan_one)
+            } else {
+                miss_indices.iter().map(scan_one).collect()
+            };
+        let mut to_insert: Vec<(Hash128, std::sync::Arc<CachedFieldEffectsLocalScan>)> = Vec::new();
+        for (idx, key_opt, summary, callees) in scanned {
+            if let Some(k) = key_opt {
+                let callee_names: Vec<JsName> = callees
+                    .iter()
+                    .map(|&cidx| live_funcs[cidx].name.clone())
+                    .collect();
+                to_insert.push((
+                    k,
+                    std::sync::Arc::new(CachedFieldEffectsLocalScan {
+                        summary: summary.clone(),
+                        callees: callee_names,
+                    }),
+                ));
+            }
+            local_summaries[idx] = summary;
+            edges[idx] = callees;
+        }
+        if let Some(cache) = ram_cache {
+            if !to_insert.is_empty() {
+                cache.insert_fe_local_batch(to_insert);
+            }
+        }
     }
 
     // Iterative Tarjan SCC returns components in reverse topological order (callees before callers).
@@ -3254,6 +3589,34 @@ impl ImmutableFieldsResult {
     }
 }
 
+fn compute_fe_immut_env_digest(
+    name_to_idx: &BTreeMap<&str, usize>,
+    repr_bodies: &BTreeMap<JsName, NativeBody>,
+    explain: bool,
+) -> Hash128 {
+    let mut h = Hasher128::new();
+    h.write(b"mires.field_effects.immut_env.v1\0");
+    h.write(&[u8::from(explain)]);
+    h.write(&(name_to_idx.len() as u64).to_le_bytes());
+    for &name in name_to_idx.keys() {
+        h.write(&(name.len() as u64).to_le_bytes());
+        h.write(name.as_bytes());
+    }
+    let inert_count = repr_bodies.values().filter(|b| b.is_inert_stub()).count();
+    h.write(&(inert_count as u64).to_le_bytes());
+    for (name, body) in repr_bodies {
+        if body.is_inert_stub() {
+            h.write(&(name.as_str().len() as u64).to_le_bytes());
+            h.write(name.as_str().as_bytes());
+        }
+    }
+    h.finish()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal immutable-field pass threads live indices and optional daemon cache"
+)]
 fn compute_immutable_fields(
     live_funcs: &[LiveFunc<'_>],
     table: &BTreeMap<JsName, LinkItem>,
@@ -3261,6 +3624,8 @@ fn compute_immutable_fields(
     name_to_idx: &BTreeMap<&str, usize>,
     repr_bodies: &BTreeMap<JsName, NativeBody>,
     explain: bool,
+    ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
 ) -> ImmutableFieldsResult {
     let mut shapes: BTreeMap<TypeId, StructShape> = BTreeMap::new();
     let mut by_value_children: BTreeMap<TypeId, BTreeSet<TypeId>> = BTreeMap::new();
@@ -3280,114 +3645,132 @@ fn compute_immutable_fields(
         }
     }
 
+    // Deduplicate TypeTable visits across functions before scanning per-function ops in parallel.
+    let mut seen_tables: BTreeSet<TypeTableKey<'_>> = BTreeSet::new();
     for lf in live_funcs {
-        let func = lf.func;
         let interns = lf.interns;
         let types = &interns.types;
+        if seen_tables.insert(TypeTableKey::of(types)) {
+            register_type_table(
+                types,
+                interns,
+                &mut shapes,
+                &mut by_value_children,
+                &mut type_mutated_internally,
+            );
+        }
+    }
 
-        // Register type graph metadata from this item's TypeTable.
-        register_type_table(
-            types,
-            interns,
-            &mut shapes,
-            &mut by_value_children,
-            &mut type_mutated_internally,
-        );
-
-        // Build fast per-function ValueId -> defining OpKind map for StoreThrough tracing.
-        let mut defs: Vec<Option<&OpKind>> = vec![None; func.values.len()];
-        let mut cell_store_counts: Vec<u32> = vec![0; func.cells.len()];
-        let mut cell_addr_taken: Vec<bool> = vec![false; func.cells.len()];
-        for block in &func.blocks {
-            for op in block.all_ops() {
-                if let Some(r) = op.result {
-                    if let Some(slot) = defs.get_mut(r.0 as usize) {
-                        *slot = Some(&op.kind);
-                    }
-                }
-                match &op.kind {
-                    OpKind::CellStore { cell, .. } => {
-                        if let Some(c) = cell_store_counts.get_mut(cell.0 as usize) {
-                            *c = c.saturating_add(1);
-                        }
-                    }
-                    OpKind::BorrowView {
-                        root: Root::Cell(cell),
-                        ..
-                    }
-                    | OpKind::RawView {
-                        root: Root::Cell(cell),
-                        ..
-                    } => {
-                        if let Some(a) = cell_addr_taken.get_mut(cell.0 as usize) {
-                            *a = true;
-                        }
-                    }
-                    _ => {}
+    let per_func_audits: Vec<Result<PerFuncImmutAudit, Option<String>>> =
+        if let (Some(cache), Some(d)) = (ram_cache, digests) {
+            use crate::link::thin_lto::stage2::post_o_cache::{
+                combine_hash, CachedFieldEffectsImmutScan,
+            };
+            let env_hash = compute_fe_immut_env_digest(name_to_idx, repr_bodies, explain);
+            let keys: Vec<Option<Hash128>> = live_funcs
+                .iter()
+                .map(|lf| {
+                    d.exact_of(lf.name)
+                        .map(|fh| combine_hash(b"mires.fe.immut.v1\0", fh, env_hash))
+                })
+                .collect();
+            let probe_keys: Vec<Hash128> = keys.iter().copied().flatten().collect();
+            use std::sync::Arc;
+            let cached_hits = cache.get_fe_immut_batch(&probe_keys);
+            let mut hit_iter = cached_hits.into_iter();
+            let mut hit_entries: Vec<Arc<CachedFieldEffectsImmutScan>> = Vec::new();
+            let mut misses: Vec<(usize, Option<Hash128>)> = Vec::new();
+            for (idx, key_opt) in keys.into_iter().enumerate() {
+                let hit = key_opt.and_then(|_| hit_iter.next().flatten());
+                if let Some(entry) = hit {
+                    hit_entries.push(entry);
+                } else {
+                    misses.push((idx, key_opt));
                 }
             }
-        }
-
-        // Any address-taken cell that may be stored more than once (or stored outside bb0 before
-        // borrows) could overwrite the cell's value while a reference exists.
-        let mut cell_stored_outside_bb0_prefix: Vec<bool> = vec![false; func.cells.len()];
-        for (bi, block) in func.blocks.iter().enumerate() {
-            let mut seen_borrow = false;
-            for op in block.all_ops() {
-                if matches!(
-                    op.kind,
-                    OpKind::BorrowView {
-                        root: Root::Cell(_),
-                        ..
-                    } | OpKind::RawView {
-                        root: Root::Cell(_),
-                        ..
+            let mut results: Vec<Result<PerFuncImmutAudit, Option<String>>> = Vec::new();
+            for entry in hit_entries {
+                match entry.as_ref() {
+                    CachedFieldEffectsImmutScan::Ok(a) => {
+                        directly_mutated_fields.extend(a.directly_mutated_fields.iter().copied());
+                        type_overwritten_via_ref.extend(a.type_overwritten_via_ref.iter().copied());
+                        stored_field_val_types.extend(a.stored_field_val_types.iter().copied());
+                        type_mutated_internally.extend(a.type_mutated_internally.iter().copied());
                     }
-                ) {
-                    seen_borrow = true;
-                }
-                if let OpKind::CellStore { cell, .. } = op.kind {
-                    if bi != 0 || seen_borrow {
-                        if let Some(flag) = cell_stored_outside_bb0_prefix.get_mut(cell.0 as usize)
-                        {
-                            *flag = true;
-                        }
+                    CachedFieldEffectsImmutScan::FailClosed(msg) => {
+                        results.push(Err(msg.clone()));
                     }
                 }
             }
-        }
-        for (ci, cell) in func.cells.iter().enumerate() {
-            if cell_addr_taken[ci]
-                && (cell_store_counts[ci] > 1 || cell_stored_outside_bb0_prefix[ci])
-            {
-                type_overwritten_via_ref.insert(types.peeled(cell.ty));
-            }
-        }
-
-        for block in &func.blocks {
-            for op in block.all_ops() {
-                if !scan_op_for_immut_fields(
-                    func,
-                    types,
-                    interns,
-                    op,
-                    &defs,
-                    name_to_idx,
-                    repr_bodies,
-                    &mut directly_mutated_fields,
-                    &mut type_overwritten_via_ref,
-                    &mut stored_field_val_types,
-                    &mut type_mutated_internally,
-                ) {
-                    if explain {
-                        eprintln!(
-                            "[field_effects] fail_closed fn={} op={:?}",
-                            lf.name.as_str(),
-                            op.kind,
-                        );
+            if !misses.is_empty() {
+                let scan_one = |&(idx, key_opt): &(usize, Option<Hash128>)| {
+                    let res = audit_func_for_immut_fields(
+                        &live_funcs[idx],
+                        name_to_idx,
+                        repr_bodies,
+                        explain,
+                    );
+                    (key_opt, res)
+                };
+                type ImmutScanRow = (Option<Hash128>, Result<PerFuncImmutAudit, Option<String>>);
+                let scanned: Vec<ImmutScanRow> =
+                    if misses.len() > 16 && crate::par::num_threads() > 1 {
+                        crate::par::map(&misses, scan_one)
+                    } else {
+                        misses.iter().map(scan_one).collect()
+                    };
+                let mut to_insert: Vec<(Hash128, Arc<CachedFieldEffectsImmutScan>)> =
+                    Vec::with_capacity(scanned.len());
+                for (key_opt, res) in scanned {
+                    match res {
+                        Ok(local) => {
+                            directly_mutated_fields
+                                .extend(local.directly_mutated_fields.iter().copied());
+                            type_overwritten_via_ref
+                                .extend(local.type_overwritten_via_ref.iter().copied());
+                            stored_field_val_types
+                                .extend(local.stored_field_val_types.iter().copied());
+                            type_mutated_internally
+                                .extend(local.type_mutated_internally.iter().copied());
+                            if let Some(k) = key_opt {
+                                to_insert
+                                    .push((k, Arc::new(CachedFieldEffectsImmutScan::Ok(local))));
+                            }
+                        }
+                        Err(msg) => {
+                            if let Some(k) = key_opt {
+                                to_insert.push((
+                                    k,
+                                    Arc::new(CachedFieldEffectsImmutScan::FailClosed(msg.clone())),
+                                ));
+                            }
+                            results.push(Err(msg));
+                        }
                     }
-                    return ImmutableFieldsResult::fail_closed();
                 }
+                if !to_insert.is_empty() {
+                    cache.insert_fe_immut_batch(to_insert);
+                }
+            }
+            results
+        } else {
+            crate::par::map(live_funcs, |lf| {
+                audit_func_for_immut_fields(lf, name_to_idx, repr_bodies, explain)
+            })
+        };
+    for audit in per_func_audits {
+        match audit {
+            Ok(local) => {
+                directly_mutated_fields.extend(local.directly_mutated_fields);
+                type_overwritten_via_ref.extend(local.type_overwritten_via_ref);
+                stored_field_val_types.extend(local.stored_field_val_types);
+                type_mutated_internally.extend(local.type_mutated_internally);
+            }
+            Err(explain_msg) => {
+                if let Some(msg) = explain_msg {
+                    eprintln!("{msg}");
+                }
+                return ImmutableFieldsResult::fail_closed();
             }
         }
     }
@@ -3475,6 +3858,123 @@ fn compute_immutable_fields(
         slot_immutable_fields,
         value_immutable_fields,
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PerFuncImmutAudit {
+    pub(crate) directly_mutated_fields: BTreeSet<(TypeId, u32)>,
+    pub(crate) type_overwritten_via_ref: BTreeSet<TypeId>,
+    pub(crate) stored_field_val_types: BTreeSet<TypeId>,
+    pub(crate) type_mutated_internally: BTreeSet<TypeId>,
+}
+
+fn audit_func_for_immut_fields(
+    lf: &LiveFunc<'_>,
+    name_to_idx: &BTreeMap<&str, usize>,
+    repr_bodies: &BTreeMap<JsName, NativeBody>,
+    explain: bool,
+) -> Result<PerFuncImmutAudit, Option<String>> {
+    let func = lf.func;
+    let interns = lf.interns;
+    let types = &interns.types;
+    let mut local = PerFuncImmutAudit::default();
+
+    // Build fast per-function ValueId -> defining OpKind map for StoreThrough tracing.
+    let mut defs: Vec<Option<&OpKind>> = vec![None; func.values.len()];
+    let mut cell_store_counts: Vec<u32> = vec![0; func.cells.len()];
+    let mut cell_addr_taken: Vec<bool> = vec![false; func.cells.len()];
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let Some(r) = op.result {
+                if let Some(slot) = defs.get_mut(r.0 as usize) {
+                    *slot = Some(&op.kind);
+                }
+            }
+            match &op.kind {
+                OpKind::CellStore { cell, .. } => {
+                    if let Some(c) = cell_store_counts.get_mut(cell.0 as usize) {
+                        *c = c.saturating_add(1);
+                    }
+                }
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(cell),
+                    ..
+                } => {
+                    if let Some(a) = cell_addr_taken.get_mut(cell.0 as usize) {
+                        *a = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Any address-taken cell that may be stored more than once (or stored outside bb0 before
+    // borrows) could overwrite the cell's value while a reference exists.
+    let mut cell_stored_outside_bb0_prefix: Vec<bool> = vec![false; func.cells.len()];
+    for (bi, block) in func.blocks.iter().enumerate() {
+        let mut seen_borrow = false;
+        for op in block.all_ops() {
+            if matches!(
+                op.kind,
+                OpKind::BorrowView {
+                    root: Root::Cell(_),
+                    ..
+                } | OpKind::RawView {
+                    root: Root::Cell(_),
+                    ..
+                }
+            ) {
+                seen_borrow = true;
+            }
+            if let OpKind::CellStore { cell, .. } = op.kind {
+                if bi != 0 || seen_borrow {
+                    if let Some(flag) = cell_stored_outside_bb0_prefix.get_mut(cell.0 as usize) {
+                        *flag = true;
+                    }
+                }
+            }
+        }
+    }
+    for (ci, cell) in func.cells.iter().enumerate() {
+        if cell_addr_taken[ci] && (cell_store_counts[ci] > 1 || cell_stored_outside_bb0_prefix[ci])
+        {
+            local.type_overwritten_via_ref.insert(types.peeled(cell.ty));
+        }
+    }
+
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if !scan_op_for_immut_fields(
+                func,
+                types,
+                interns,
+                op,
+                &defs,
+                name_to_idx,
+                repr_bodies,
+                &mut local.directly_mutated_fields,
+                &mut local.type_overwritten_via_ref,
+                &mut local.stored_field_val_types,
+                &mut local.type_mutated_internally,
+            ) {
+                let msg = explain.then(|| {
+                    format!(
+                        "[field_effects] fail_closed fn={} op={:?}",
+                        lf.name.as_str(),
+                        op.kind,
+                    )
+                });
+                return Err(msg);
+            }
+        }
+    }
+
+    Ok(local)
 }
 
 fn register_type_table(

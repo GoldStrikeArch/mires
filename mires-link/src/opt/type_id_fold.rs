@@ -1849,8 +1849,27 @@ pub(crate) fn fold_const_type_id_branches<S: FuncStage>(
     live: &BTreeSet<JsName>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, crate::jir::decline::Decline>>,
 ) {
-    let _ =
-        fold_const_type_id_branches_impl(table, live, None, funcs, AnyVtableFoldConfig::default());
+    let _ = fold_const_type_id_branches_tracking(table, live, funcs, false);
+}
+
+/// Same as [`fold_const_type_id_branches`], returning the exact set of functions modified so
+/// incremental caches can track mutations precisely. When `force_run` is `true`, skips the
+/// `program_uses_type_id` early-exit gate (used when dirty-closure Phase O runs on a subset of a
+/// partition already known to mention `TypeId`).
+pub(crate) fn fold_const_type_id_branches_tracking<S: FuncStage>(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, crate::jir::decline::Decline>>,
+    force_run: bool,
+) -> BTreeSet<JsName> {
+    fold_const_type_id_branches_impl(
+        table,
+        live,
+        None,
+        funcs,
+        AnyVtableFoldConfig::default(),
+        force_run,
+    )
 }
 
 /// ThinLTO / mutable-interns entry point for [`fold_const_type_id_branches`], supporting
@@ -1865,7 +1884,7 @@ pub(crate) fn fold_const_type_id_branches_with_interns<S: FuncStage>(
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, crate::jir::decline::Decline>>,
     cfg: AnyVtableFoldConfig<'_>,
 ) -> BTreeSet<JsName> {
-    fold_const_type_id_branches_impl(table, live, Some(part_interns), funcs, cfg)
+    fold_const_type_id_branches_impl(table, live, Some(part_interns), funcs, cfg, false)
 }
 
 fn fold_const_type_id_branches_impl<S: FuncStage>(
@@ -1874,8 +1893,9 @@ fn fold_const_type_id_branches_impl<S: FuncStage>(
     mut part_interns: Option<&mut BTreeMap<JsName, Arc<Interns>>>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, crate::jir::decline::Decline>>,
     cfg: AnyVtableFoldConfig<'_>,
+    force_run: bool,
 ) -> BTreeSet<JsName> {
-    if !program_uses_type_id(table, live, funcs, part_interns.as_deref()) {
+    if !force_run && !program_uses_type_id(table, live, funcs, part_interns.as_deref()) {
         return BTreeSet::new();
     }
     let debug = crate::env::knob_enabled(crate::env::EnvKnob::TypeIdDebug);
@@ -3521,7 +3541,7 @@ mod tests {
             let mut it = mk_item(name, "user", &format!("vtable::{name}"), Interns::default());
             it.kind = ItemKind::Vtable;
             it.jir = LinkJir::SummaryOnly {
-                summary: Box::new(summary),
+                summary: Arc::new(summary),
                 linked_interns: None,
             };
             it

@@ -3,9 +3,11 @@
 //! `hex_u64`, `av46_pairs`), and immutable small slice-backing pooling when `opts.is_optimized()`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mires_runtime::rt_helper::ShimHelper;
 
+use crate::fast_hash::{LookupMap, LookupSet};
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::Body;
 use crate::jsast::{
@@ -15,8 +17,8 @@ use crate::opts::{EcmaTarget, Opts};
 
 use super::exclusions::ProgramExclusions;
 use super::{
-    build_synthesized_link_item_for, par_chunks, par_for_each_lowered_mut, HoistProgramState,
-    HoistRow, HoistSkippedSummary, LocalBindingState, LoweredEntry,
+    build_synthesized_link_item_for, par_chunks, par_for_each_indexed_mut, BindingScanHints,
+    HoistProgramState, HoistRow, HoistSkippedSummary, LocalBindingState,
 };
 
 /// Immutable module-level `ItemKind::Const` environment for a single function body, tracking
@@ -1629,17 +1631,55 @@ pub(super) fn disqualify_non_lowered_refs<R: HoistRow>(
     live: &BTreeSet<JsName>,
     mut retain: impl FnMut(&mut dyn FnMut(&str) -> bool),
 ) {
-    let lowered_ok: BTreeSet<&JsName> = lowered
-        .iter()
-        .map(HoistRow::entry)
-        .filter(|entry| entry.is_lowered_ok())
-        .map(LoweredEntry::name)
-        .collect();
-    for item in table.values() {
-        if !live.contains(&item.name) || lowered_ok.contains(&item.name) {
+    let mut lowered_ok: LookupSet<&str> = LookupSet::with_capacity(lowered.len());
+    for row in lowered {
+        let entry = row.entry();
+        if entry.is_lowered_ok() {
+            lowered_ok.insert(entry.name().as_str());
+        }
+    }
+    for name in live {
+        if lowered_ok.contains(name.as_str()) {
             continue;
         }
-        retain(&mut |c| !item.refs.iter().any(|r| r.as_str() == c) && !item.js.contains(c));
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        if item.js.is_empty() {
+            retain(&mut |c| !item.refs.contains(c));
+        } else {
+            retain(&mut |c| !item.refs.contains(c) && !item.js.contains(c));
+        }
+    }
+}
+
+/// 256-bit first-byte filter allowing O(1) rejection of identifiers that cannot match any key in
+/// a candidate set before hashing or table lookup.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct FirstByteMask([u64; 4]);
+
+impl FirstByteMask {
+    #[inline]
+    pub(super) fn insert(&mut self, s: &str) {
+        if let Some(&b) = s.as_bytes().first() {
+            self.0[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    }
+
+    #[inline]
+    pub(super) fn may_contain(self, s: &str) -> bool {
+        let Some(&b) = s.as_bytes().first() else {
+            return false;
+        };
+        (self.0[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
+    }
+
+    #[inline]
+    pub(super) const fn intersects(self, other: Self) -> bool {
+        (self.0[0] & other.0[0]) != 0
+            || (self.0[1] & other.0[1]) != 0
+            || (self.0[2] & other.0[2]) != 0
+            || (self.0[3] & other.0[3]) != 0
     }
 }
 
@@ -1657,6 +1697,7 @@ pub(super) fn filter_readonly_array_items<R: HoistRow>(
     cands: &mut BTreeSet<String>,
     aliases_for_fn: Option<FnTableAliasCollector>,
     skipped: Option<&HoistSkippedSummary>,
+    binding_hints: Option<&super::BindingScanHints<'_>>,
 ) {
     if let Some(skipped) = skipped {
         for bound in skipped
@@ -1671,21 +1712,40 @@ pub(super) fn filter_readonly_array_items<R: HoistRow>(
         return;
     }
 
+    let cand_names: Vec<String> = cands.iter().cloned().collect();
+    let mut cand_idx: LookupMap<&str, usize> = LookupMap::with_capacity(cand_names.len());
+    let mut first_bytes = FirstByteMask::default();
+    for (idx, name) in cand_names.iter().enumerate() {
+        cand_idx.insert(name.as_str(), idx);
+        first_bytes.insert(name.as_str());
+    }
+    let num_cands = cand_names.len();
+
     struct UseChecker<'a> {
-        cands: &'a BTreeSet<String>,
+        cand_idx: &'a LookupMap<&'a str, usize>,
+        first_bytes: FirstByteMask,
         aliases: &'a BTreeMap<String, String>,
-        disqualified: &'a mut BTreeSet<String>,
+        disqualified: &'a mut [bool],
+        disqualified_count: &'a mut usize,
+        num_cands: usize,
     }
     impl UseChecker<'_> {
+        #[inline]
         fn disqualify(&mut self, id: &str) {
-            if self.cands.contains(id) {
-                self.disqualified.insert(id.to_owned());
+            if !self.first_bytes.may_contain(id) {
+                return;
+            }
+            if let Some(&idx) = self.cand_idx.get(id) {
+                if !self.disqualified[idx] {
+                    self.disqualified[idx] = true;
+                    *self.disqualified_count += 1;
+                }
             }
         }
     }
     impl Visit for UseChecker<'_> {
         fn visit_stmt(&mut self, s: &Stmt) {
-            if self.disqualified.len() == self.cands.len() {
+            if *self.disqualified_count == self.num_cands {
                 return;
             }
             match s {
@@ -1721,7 +1781,7 @@ pub(super) fn filter_readonly_array_items<R: HoistRow>(
             walk_stmt(self, s);
         }
         fn visit_assign_target(&mut self, target: &AssignTarget) {
-            if self.disqualified.len() == self.cands.len() {
+            if *self.disqualified_count == self.num_cands {
                 return;
             }
             match target {
@@ -1734,7 +1794,7 @@ pub(super) fn filter_readonly_array_items<R: HoistRow>(
             }
         }
         fn visit_expr(&mut self, e: &Expr) {
-            if self.disqualified.len() == self.cands.len() {
+            if *self.disqualified_count == self.num_cands {
                 return;
             }
             match e {
@@ -1743,7 +1803,9 @@ pub(super) fn filter_readonly_array_items<R: HoistRow>(
                 }
                 Expr::Index(obj, idx) => {
                     if let Expr::Ident(id) = obj.as_ref() {
-                        if self.cands.contains(id) {
+                        if self.first_bytes.may_contain(id)
+                            && self.cand_idx.contains_key(id.as_str())
+                        {
                             self.visit_expr(idx);
                             return;
                         }
@@ -1754,7 +1816,9 @@ pub(super) fn filter_readonly_array_items<R: HoistRow>(
                 Expr::Member(obj, prop) => {
                     if prop == "length" {
                         if let Expr::Ident(id) = obj.as_ref() {
-                            if self.cands.contains(id) {
+                            if self.first_bytes.may_contain(id)
+                                && self.cand_idx.contains_key(id.as_str())
+                            {
                                 return;
                             }
                         }
@@ -1774,43 +1838,86 @@ pub(super) fn filter_readonly_array_items<R: HoistRow>(
 
     let cand_snapshot = &*cands;
     let chunks = par_chunks(lowered.len());
-    let disqualified_chunks: Vec<BTreeSet<String>> = crate::par::map(&chunks, |range| {
-        let mut disqualified = BTreeSet::new();
+    let disqualified_chunks: Vec<Vec<bool>> = crate::par::map(&chunks, |range| {
+        let mut disqualified = vec![false; num_cands];
+        let mut disqualified_count = 0usize;
         let empty_aliases = BTreeMap::new();
-        for row in &lowered[range.clone()] {
-            if disqualified.len() == cand_snapshot.len() {
+        for idx in range.clone() {
+            if disqualified_count == num_cands {
                 break;
             }
-            let entry = row.entry();
+            let entry = lowered[idx].entry();
             let item_name = entry.name();
             let Some(item) = entry.item() else { continue };
-            if cand_snapshot.contains(item_name.as_str()) {
+            if first_bytes.may_contain(item_name.as_str())
+                && cand_idx.contains_key(item_name.as_str())
+            {
                 // Skip scanning the candidate's own top-level declaration.
                 continue;
+            }
+            let bound_scan = item
+                .cached_scan()
+                .map(super::BoundScanRef::from_cached)
+                .or_else(|| binding_hints.and_then(|h| h.bound_scan_for(idx)));
+            if let Some(scan) = bound_scan {
+                let refs_hit = item.refs.iter().any(|r| {
+                    first_bytes.may_contain(r.as_str()) && cand_idx.contains_key(r.as_str())
+                });
+                if !refs_hit {
+                    if scan.bound_first_bytes.intersects(first_bytes) {
+                        for b in scan.bound_idents {
+                            if first_bytes.may_contain(b.as_str()) {
+                                if let Some(&c_idx) = cand_idx.get(b.as_str()) {
+                                    if !disqualified[c_idx] {
+                                        disqualified[c_idx] = true;
+                                        disqualified_count += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
             }
             if let (Some(collect_aliases), Stmt::FunctionDecl { name, params, body }) =
                 (aliases_for_fn, item.decl)
             {
-                if cand_snapshot.contains(name) {
-                    disqualified.insert(name.clone());
+                if first_bytes.may_contain(name) {
+                    if let Some(&idx) = cand_idx.get(name.as_str()) {
+                        if !disqualified[idx] {
+                            disqualified[idx] = true;
+                            disqualified_count += 1;
+                        }
+                    }
                 }
                 for p in params {
-                    if cand_snapshot.contains(p) {
-                        disqualified.insert(p.clone());
+                    if first_bytes.may_contain(p) {
+                        if let Some(&idx) = cand_idx.get(p.as_str()) {
+                            if !disqualified[idx] {
+                                disqualified[idx] = true;
+                                disqualified_count += 1;
+                            }
+                        }
                     }
                 }
                 let aliases = collect_aliases(params, body, cand_snapshot);
                 let mut checker = UseChecker {
-                    cands: cand_snapshot,
+                    cand_idx: &cand_idx,
+                    first_bytes,
                     aliases: &aliases,
                     disqualified: &mut disqualified,
+                    disqualified_count: &mut disqualified_count,
+                    num_cands,
                 };
                 checker.visit_stmts(body);
             } else {
                 let mut checker = UseChecker {
-                    cands: cand_snapshot,
+                    cand_idx: &cand_idx,
+                    first_bytes,
                     aliases: &empty_aliases,
                     disqualified: &mut disqualified,
+                    disqualified_count: &mut disqualified_count,
+                    num_cands,
                 };
                 checker.visit_stmt(item.decl);
             }
@@ -1818,8 +1925,10 @@ pub(super) fn filter_readonly_array_items<R: HoistRow>(
         disqualified
     });
     for part in disqualified_chunks {
-        for bad in part {
-            cands.remove(&bad);
+        for (idx, is_bad) in part.into_iter().enumerate() {
+            if is_bad {
+                cands.remove(&cand_names[idx]);
+            }
         }
     }
 }
@@ -1833,21 +1942,14 @@ pub(super) fn upgrade_readonly_static_int_arrays<R: HoistRow>(
     live: &BTreeSet<JsName>,
     exclusions: &ProgramExclusions,
     skipped: Option<&HoistSkippedSummary>,
+    binding_hints: Option<&super::BindingScanHints<'_>>,
 ) {
     let mut cands: BTreeSet<String> = BTreeSet::new();
-    for row in lowered.iter() {
+    let mut cand_rows: Vec<(usize, String)> = Vec::new();
+    for (idx, row) in lowered.iter().enumerate() {
         let entry = row.entry();
         let item_name = entry.name();
         let Some(item) = entry.item() else { continue };
-        if !live.contains(item_name) {
-            continue;
-        }
-        if table
-            .get(item_name)
-            .is_some_and(|t| t.linkage.is_exported() || t.kind == ItemKind::Import)
-        {
-            continue;
-        }
         let arr_opt = match item.decl {
             Stmt::Let(n, Some(Expr::Array(elems))) | Stmt::Const(n, Expr::Array(elems))
                 if n == item_name.as_str() =>
@@ -1857,10 +1959,21 @@ pub(super) fn upgrade_readonly_static_int_arrays<R: HoistRow>(
             _ => None,
         };
         let Some(elems) = arr_opt else { continue };
+        if !live.contains(item_name) {
+            continue;
+        }
+        if table
+            .get(item_name)
+            .is_some_and(|t| t.linkage.is_exported() || t.kind == ItemKind::Import)
+        {
+            continue;
+        }
         if classify_typed_num_array(elems, 4).is_some()
             && !exclusions.raw_tokens.contains(item_name.as_str())
         {
-            cands.insert(item_name.as_str().to_owned());
+            let name_str = item_name.as_str().to_owned();
+            cands.insert(name_str.clone());
+            cand_rows.push((idx, name_str));
         }
     }
     if cands.is_empty() {
@@ -1868,18 +1981,18 @@ pub(super) fn upgrade_readonly_static_int_arrays<R: HoistRow>(
     }
 
     disqualify_non_lowered_refs(table, lowered, live, |keep| cands.retain(|c| keep(c)));
-    filter_readonly_array_items(lowered, &mut cands, None, skipped);
+    filter_readonly_array_items(lowered, &mut cands, None, skipped, binding_hints);
     if cands.is_empty() {
         return;
     }
 
-    for row in lowered.iter_mut() {
-        let Some((item_name, mut item)) = row.entry_mut() else {
-            continue;
-        };
-        if !cands.contains(item_name.as_str()) {
+    for (idx, name_str) in cand_rows {
+        if !cands.contains(&name_str) {
             continue;
         }
+        let Some((item_name, mut item)) = lowered[idx].entry_mut() else {
+            continue;
+        };
         let decl_mut = item.decl.edit_mut();
         let decl = std::mem::replace(decl_mut, Stmt::Comment(String::new()));
         let upgraded = match decl {
@@ -2329,6 +2442,35 @@ pub(super) fn compact_const_expr(
     changed
 }
 
+/// Read-only check mirroring [`compact_const_expr`] so untouched CoW `Decl`s never deep-clone.
+fn can_compact_const_expr(expr: &Expr, ecma_target: EcmaTarget, allow_hex_u8: bool) -> bool {
+    if plan_compact_expr(expr, ecma_target, allow_hex_u8).is_some() {
+        return true;
+    }
+    match expr {
+        Expr::Object(entries) => entries
+            .iter()
+            .any(|(_, val)| can_compact_const_expr(val, ecma_target, allow_hex_u8)),
+        Expr::Array(elems) => elems.iter().any(|elem| {
+            matches!(elem, ArgOrElem::Value(val) if can_compact_const_expr(val, ecma_target, allow_hex_u8))
+        }),
+        Expr::Cond(_, then_e, else_e) => {
+            can_compact_const_expr(then_e, ecma_target, allow_hex_u8)
+                || can_compact_const_expr(else_e, ecma_target, allow_hex_u8)
+        }
+        _ => false,
+    }
+}
+
+fn can_compact_const_stmt(stmt: &Stmt, ecma_target: EcmaTarget, allow_hex_u8: bool) -> bool {
+    match stmt {
+        Stmt::Const(_, init) | Stmt::Let(_, Some(init)) => {
+            can_compact_const_expr(init, ecma_target, allow_hex_u8)
+        }
+        _ => false,
+    }
+}
+
 /// Compacts eligible constant tables inside a module-level `Stmt::Const` or `Stmt::Let`.
 pub(super) fn compact_const_stmt(
     stmt: &mut Stmt,
@@ -2350,7 +2492,7 @@ pub(super) fn compact_const_stmt(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SliceUseState {
     Active {
-        first_order: Option<usize>,
+        first_order: Option<(usize, usize)>,
         uses: usize,
     },
     Disqualified,
@@ -2364,7 +2506,8 @@ impl SliceUseState {
         }
     }
 
-    fn record_use(&mut self, order: usize) {
+    #[inline]
+    fn record_use(&mut self, order: (usize, usize)) {
         if let Self::Active { first_order, uses } = self {
             if first_order.is_none() {
                 *first_order = Some(order);
@@ -2373,17 +2516,48 @@ impl SliceUseState {
         }
     }
 
+    #[inline]
     fn disqualify(&mut self) {
         *self = Self::Disqualified;
+    }
+
+    #[inline]
+    fn merge(&mut self, other: Self) {
+        match (*self, other) {
+            (Self::Disqualified, _) | (_, Self::Disqualified) => *self = Self::Disqualified,
+            (
+                Self::Active {
+                    first_order: a_ord,
+                    uses: a_uses,
+                },
+                Self::Active {
+                    first_order: b_ord,
+                    uses: b_uses,
+                },
+            ) => {
+                let first_order = match (a_ord, b_ord) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                *self = Self::Active {
+                    first_order,
+                    uses: a_uses + b_uses,
+                };
+            }
+        }
     }
 }
 
 /// Matches a read-only slice literal `{ $b: <cand>, $o: 0, $l: <len> }` where `<len>` equals the
-/// candidate's exact backing array length.
-fn match_slice_const_ref<'a>(
-    expr: &'a Expr,
-    cand_lens: &BTreeMap<String, usize>,
-) -> Option<&'a str> {
+/// candidate's exact backing array length, returning the dense candidate index.
+#[inline]
+fn match_slice_const_ref_idx(
+    expr: &Expr,
+    first_bytes: FirstByteMask,
+    cand_map: &LookupMap<&str, (usize, usize)>,
+) -> Option<usize> {
     let Expr::Object(entries) = expr else {
         return None;
     };
@@ -2397,47 +2571,65 @@ fn match_slice_const_ref<'a>(
     let Expr::Ident(name) = buf else {
         return None;
     };
-    let &expected_len = cand_lens.get(name.as_str())?;
+    if !first_bytes.may_contain(name) {
+        return None;
+    }
+    let &(cand_idx, expected_len) = cand_map.get(name.as_str())?;
     (exact_int_lit(off) == Some(0) && exact_int_lit(len) == Some(expected_len as i64))
-        .then_some(name.as_str())
+        .then_some(cand_idx)
 }
 
 /// Verifies across all live lowered items that each candidate in `cand_lens` is referenced
 /// strictly inside `{ $b: <cand>, $o: 0, $l: <len> }` read-only slice literals (never bare, never
 /// shadowed, never mutated, never with `$o != 0` or mismatched `$l`), recording deterministic
-/// first-encounter use order for pool packing.
+/// first-encounter use order `(row_idx, local_seq)` for pool packing.
 fn verify_slice_only_const_uses<R: HoistRow>(
     lowered: &[R],
     live: &BTreeSet<JsName>,
     cand_lens: &BTreeMap<String, usize>,
     skipped: Option<&HoistSkippedSummary>,
+    binding_hints: Option<&super::BindingScanHints<'_>>,
 ) -> BTreeMap<String, SliceUseState> {
-    let mut states: BTreeMap<String, SliceUseState> = cand_lens
-        .keys()
-        .map(|k| (k.clone(), SliceUseState::new()))
-        .collect();
+    if cand_lens.is_empty() {
+        return BTreeMap::new();
+    }
+    let cand_names: Vec<&str> = cand_lens.keys().map(String::as_str).collect();
+    let num_cands = cand_names.len();
+    let mut cand_map: LookupMap<&str, (usize, usize)> = LookupMap::with_capacity(num_cands);
+    let mut first_bytes = FirstByteMask::default();
+    for (idx, (name, &len)) in cand_lens.iter().enumerate() {
+        cand_map.insert(name.as_str(), (idx, len));
+        first_bytes.insert(name.as_str());
+    }
+
+    let mut base_states = vec![SliceUseState::new(); num_cands];
     if let Some(skipped) = skipped {
         for bound in &skipped.live_bound_idents {
-            if let Some(state) = states.get_mut(bound.as_str()) {
-                state.disqualify();
+            if first_bytes.may_contain(bound) {
+                if let Some(&(idx, _)) = cand_map.get(bound.as_str()) {
+                    base_states[idx].disqualify();
+                }
             }
         }
     }
-    if states.is_empty() {
-        return states;
-    }
 
     struct Scanner<'a> {
-        cand_lens: &'a BTreeMap<String, usize>,
-        states: &'a mut BTreeMap<String, SliceUseState>,
-        next_order: usize,
+        cand_map: &'a LookupMap<&'a str, (usize, usize)>,
+        first_bytes: FirstByteMask,
+        states: &'a mut [SliceUseState],
+        row_idx: usize,
+        local_seq: usize,
         in_assign_target: bool,
     }
 
     impl Scanner<'_> {
+        #[inline]
         fn disqualify(&mut self, id: &str) {
-            if let Some(state) = self.states.get_mut(id) {
-                state.disqualify();
+            if !self.first_bytes.may_contain(id) {
+                return;
+            }
+            if let Some(&(idx, _)) = self.cand_map.get(id) {
+                self.states[idx].disqualify();
             }
         }
     }
@@ -2475,12 +2667,11 @@ fn verify_slice_only_const_uses<R: HoistRow>(
 
         fn visit_expr(&mut self, expr: &Expr) {
             if !self.in_assign_target {
-                if let Some(name) = match_slice_const_ref(expr, self.cand_lens) {
-                    if let Some(state) = self.states.get_mut(name) {
-                        let order = self.next_order;
-                        self.next_order += 1;
-                        state.record_use(order);
-                    }
+                if let Some(idx) = match_slice_const_ref_idx(expr, self.first_bytes, self.cand_map)
+                {
+                    let seq = self.local_seq;
+                    self.local_seq += 1;
+                    self.states[idx].record_use((self.row_idx, seq));
                     return;
                 }
             }
@@ -2497,25 +2688,65 @@ fn verify_slice_only_const_uses<R: HoistRow>(
         }
     }
 
-    let mut scanner = Scanner {
-        cand_lens,
-        states: &mut states,
-        next_order: 0,
-        in_assign_target: false,
-    };
-    for row in lowered {
-        let entry = row.entry();
-        if !live.contains(entry.name()) || cand_lens.contains_key(entry.name().as_str()) {
-            continue;
+    let chunks = par_chunks(lowered.len());
+    let partials: Vec<Vec<SliceUseState>> = crate::par::map(&chunks, |range| {
+        let mut states = vec![SliceUseState::new(); num_cands];
+        let mut scanner = Scanner {
+            cand_map: &cand_map,
+            first_bytes,
+            states: &mut states,
+            row_idx: 0,
+            local_seq: 0,
+            in_assign_target: false,
+        };
+        for idx in range.clone() {
+            let entry = lowered[idx].entry();
+            if !live.contains(entry.name())
+                || (first_bytes.may_contain(entry.name().as_str())
+                    && cand_map.contains_key(entry.name().as_str()))
+            {
+                continue;
+            }
+            let Some(item) = entry.item() else { continue };
+            let bound_scan = item
+                .cached_scan()
+                .map(super::BoundScanRef::from_cached)
+                .or_else(|| binding_hints.and_then(|h| h.bound_scan_for(idx)));
+            if let Some(scan) = bound_scan {
+                let refs_hit = item.refs.iter().any(|r| {
+                    first_bytes.may_contain(r.as_str()) && cand_map.contains_key(r.as_str())
+                });
+                if !refs_hit {
+                    if scan.bound_first_bytes.intersects(first_bytes) {
+                        for b in scan.bound_idents {
+                            scanner.disqualify(b.as_str());
+                        }
+                    }
+                    continue;
+                }
+            }
+            // Visit every live non-candidate item without a valid cached binding scan (or whose
+            // free `refs` mention a candidate) so lexical shadowing of a candidate name inside any
+            // item disqualifies it cleanly and prevents `SlicePoolRewriter` from ever rewriting a
+            // shadowed local binding.
+            scanner.row_idx = idx;
+            scanner.local_seq = 0;
+            scanner.visit_stmt(item.decl);
         }
-        let Some(item) = entry.item() else { continue };
-        // Visit every live non-candidate item (not only those whose free `refs` mention a
-        // candidate) so lexical shadowing of a candidate name inside any item disqualifies it
-        // cleanly and prevents `SlicePoolRewriter` from ever rewriting a shadowed local binding.
-        scanner.visit_stmt(item.decl);
+        states
+    });
+
+    for part in partials {
+        for (dst, src) in base_states.iter_mut().zip(part) {
+            dst.merge(src);
+        }
     }
 
-    states
+    cand_names
+        .into_iter()
+        .zip(base_states)
+        .map(|(name, st)| (name.to_owned(), st))
+        .collect()
 }
 
 /// Pass 4: Compacts eligible immutable constant tables across `lowered` (`hex_u8`,
@@ -2528,6 +2759,7 @@ pub(super) fn compact_const_tables<R: HoistRow>(
     state: &HoistProgramState<'_>,
     opts: &Opts,
     skipped: Option<&HoistSkippedSummary>,
+    binding_hints: Option<&super::BindingScanHints<'_>>,
 ) -> bool {
     let table = &*state.table;
     let defined = &*state.defined;
@@ -2547,17 +2779,36 @@ pub(super) fn compact_const_tables<R: HoistRow>(
     //      zero `Array:Proxy` fallback.
     let mut slice_u8_cands: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut speed_u8_ta_cands: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for row in lowered.iter() {
+    let mut compact_row_indices: Vec<usize> = Vec::new();
+    for (idx, row) in lowered.iter().enumerate() {
         let entry = row.entry();
         let name = entry.name();
-        if !live.contains(name)
-            || !name
-                .as_str()
-                .starts_with(crate::lower::js::constant::U8_MEMORY_SLOT_PREFIX)
+        let Some(item) = entry.item() else { continue };
+        let is_top_const_or_let = match item.decl {
+            Stmt::Const(n, _) | Stmt::Let(n, Some(_)) => n == name.as_str(),
+            _ => false,
+        };
+        if !is_top_const_or_let {
+            continue;
+        }
+        compact_row_indices.push(idx);
+        if !name
+            .as_str()
+            .starts_with(crate::lower::js::constant::U8_MEMORY_SLOT_PREFIX)
         {
             continue;
         }
-        let Some(item) = entry.item() else { continue };
+        let Stmt::Const(_, Expr::Array(elems)) = item.decl else {
+            continue;
+        };
+        let min_len = if promote_small_u8_ta {
+            4
+        } else {
+            COMPACT_HEX_U8_MIN_LEN
+        };
+        if elems.len() < min_len || !live.contains(name) {
+            continue;
+        }
         let Some(t_item) = table.get(name) else {
             continue;
         };
@@ -2568,20 +2819,6 @@ pub(super) fn compact_const_tables<R: HoistRow>(
             || exclusions.raw_tokens.contains(name.as_str())
             || mutated_idents.contains(name.as_str())
         {
-            continue;
-        }
-        let Stmt::Const(decl_name, Expr::Array(elems)) = item.decl else {
-            continue;
-        };
-        if decl_name != name.as_str() {
-            continue;
-        }
-        let min_len = if promote_small_u8_ta {
-            4
-        } else {
-            COMPACT_HEX_U8_MIN_LEN
-        };
-        if elems.len() < min_len {
             continue;
         }
         let Some(bytes) = parse_u8_array_elems(elems) else {
@@ -2599,6 +2836,9 @@ pub(super) fn compact_const_tables<R: HoistRow>(
             speed_u8_ta_cands.insert(name.as_str().to_owned(), bytes);
         }
     }
+    if compact_row_indices.is_empty() {
+        return false;
+    }
     if !slice_u8_cands.is_empty() || !speed_u8_ta_cands.is_empty() {
         disqualify_non_lowered_refs(table, lowered, live, |keep| {
             slice_u8_cands.retain(|k, _| keep(k));
@@ -2609,7 +2849,8 @@ pub(super) fn compact_const_tables<R: HoistRow>(
             .chain(speed_u8_ta_cands.iter())
             .map(|(k, v)| (k.clone(), v.len()))
             .collect();
-        let states = verify_slice_only_const_uses(lowered, live, &cand_lens, skipped);
+        let states =
+            verify_slice_only_const_uses(lowered, live, &cand_lens, skipped, binding_hints);
         slice_u8_cands.retain(|k, _| {
             matches!(
                 states.get(k),
@@ -2624,38 +2865,26 @@ pub(super) fn compact_const_tables<R: HoistRow>(
         });
     }
 
-    // 2. Compact every eligible immutable `Stmt::Const` / `Stmt::Let` in `lowered`.
-    let mut used_rt = false;
-    for row in lowered.iter_mut() {
-        let Some((name, mut item)) = row.entry_mut() else {
-            continue;
-        };
+    // 2. Compact ONLY the filtered `Stmt::Const` / `Stmt::Let` rows in parallel.
+    let used_rt = AtomicBool::new(false);
+    let tasks: Vec<(usize, ())> = compact_row_indices.into_iter().map(|i| (i, ())).collect();
+    par_for_each_indexed_mut(lowered, tasks, |name, mut item, ()| {
         if !live.contains(name) {
-            continue;
+            return;
         }
-        if let Some(bytes) = slice_u8_cands.remove(name.as_str()) {
-            let init = CompactTablePlan::HexU8(bytes).into_expr();
+        if let Some(bytes) = slice_u8_cands.get(name.as_str()) {
+            let init = CompactTablePlan::HexU8(bytes.clone()).into_expr();
             *item.decl.edit_mut() = Stmt::Const(name.as_str().to_owned(), init);
             *item.refs = super::super::compile::refs_of(item.decl.as_stmt(), name);
-            used_rt = true;
-            continue;
+            used_rt.store(true, Ordering::Relaxed);
+            return;
         }
-        if let Some(bytes) = speed_u8_ta_cands.remove(name.as_str()) {
-            let elems = bytes
-                .into_iter()
-                .map(|b| jsast::num(f64::from(b)))
-                .collect();
+        if let Some(bytes) = speed_u8_ta_cands.get(name.as_str()) {
+            let elems = bytes.iter().map(|&b| jsast::num(f64::from(b))).collect();
             let init = jsast::new(jsast::id("Uint8Array"), vec![jsast::array(elems)]);
             *item.decl.edit_mut() = Stmt::Const(name.as_str().to_owned(), init);
             *item.refs = super::super::compile::refs_of(item.decl.as_stmt(), name);
-            continue;
-        }
-        let is_top_const_or_let = match item.decl.as_stmt() {
-            Stmt::Const(n, _) | Stmt::Let(n, Some(_)) => n == name.as_str(),
-            _ => false,
-        };
-        if !is_top_const_or_let {
-            continue;
+            return;
         }
         if table.get(name).is_some_and(|t| {
             t.linkage.is_exported()
@@ -2665,20 +2894,23 @@ pub(super) fn compact_const_tables<R: HoistRow>(
                     .and_then(Body::as_static)
                     .is_some_and(|s| s.mutable)
         }) {
-            continue;
+            return;
         }
         if exclusions.raw_tokens.contains(name.as_str()) || mutated_idents.contains(name.as_str()) {
-            continue;
+            return;
+        }
+        if !can_compact_const_stmt(item.decl.as_stmt(), ecma_target, !uint8_shadowed) {
+            return;
         }
         if item
             .decl
             .edit_if_changed(|decl| compact_const_stmt(decl, ecma_target, !uint8_shadowed))
         {
             *item.refs = super::super::compile::refs_of(item.decl.as_stmt(), name);
-            used_rt = true;
+            used_rt.store(true, Ordering::Relaxed);
         }
-    }
-    used_rt
+    });
+    used_rt.load(Ordering::Relaxed)
 }
 
 // ---------------------------------------------------------------------------
@@ -2702,6 +2934,7 @@ impl SliceCandidateElems {
 pub(super) struct SlicePoolOutcome {
     pub(super) added_any: bool,
     pub(super) used_rt_helper: bool,
+    pub(super) mutated_rows: BTreeSet<usize>,
 }
 
 fn pick_fresh_pool_name<R: HoistRow>(
@@ -2710,6 +2943,7 @@ fn pick_fresh_pool_name<R: HoistRow>(
     defined: &BTreeSet<JsName>,
     lowered: &[R],
     using_items: &[usize],
+    binding_hints: Option<&super::BindingScanHints<'_>>,
 ) -> JsName {
     for suffix in 0usize.. {
         let candidate = if suffix == 0 {
@@ -2720,12 +2954,26 @@ fn pick_fresh_pool_name<R: HoistRow>(
         if table.contains_key(&candidate) || defined.contains(&candidate) {
             continue;
         }
-        let target = BTreeSet::from([candidate.as_str().to_owned()]);
+        let cand_str = candidate.as_str();
+        let mut target_opt: Option<BTreeSet<String>> = None;
         let shadowed = using_items.iter().any(|&idx| {
-            lowered[idx]
-                .entry()
-                .item()
-                .is_some_and(|item| !collect_bound_idents_in_set(item.decl, &target).is_empty())
+            lowered[idx].entry().item().is_some_and(|item| {
+                let bound_scan = item
+                    .cached_scan()
+                    .map(super::BoundScanRef::from_cached)
+                    .or_else(|| binding_hints.and_then(|h| h.bound_scan_for(idx)));
+                if let Some(scan) = bound_scan {
+                    scan.bound_first_bytes.may_contain(cand_str)
+                        && scan
+                            .bound_idents
+                            .binary_search_by(|b| b.as_str().cmp(cand_str))
+                            .is_ok()
+                } else {
+                    let target =
+                        target_opt.get_or_insert_with(|| BTreeSet::from([cand_str.to_owned()]));
+                    !collect_bound_idents_in_set(item.decl, target).is_empty()
+                }
+            })
         });
         if !shadowed {
             return candidate;
@@ -2737,9 +2985,17 @@ fn pick_fresh_pool_name<R: HoistRow>(
 fn rewrite_pooled_slice_refs<R: HoistRow>(
     lowered: &mut [R],
     rewrites: &BTreeMap<String, (JsName, usize)>,
+    using_items: &[usize],
 ) {
+    let mut rw_map: LookupMap<&str, (&JsName, usize)> = LookupMap::with_capacity(rewrites.len());
+    let mut first_bytes = FirstByteMask::default();
+    for (k, (pool, off)) in rewrites {
+        rw_map.insert(k.as_str(), (pool, *off));
+        first_bytes.insert(k.as_str());
+    }
     struct SlicePoolRewriter<'a> {
-        rewrites: &'a BTreeMap<String, (JsName, usize)>,
+        rewrites: &'a LookupMap<&'a str, (&'a JsName, usize)>,
+        first_bytes: FirstByteMask,
         changed: bool,
     }
     impl VisitMut for SlicePoolRewriter<'_> {
@@ -2751,11 +3007,13 @@ fn rewrite_pooled_slice_refs<R: HoistRow>(
                     && entries[2].0 == mires_jsast::ptr::LEN
                 {
                     if let Expr::Ident(id) = &entries[0].1 {
-                        if let Some((pool_name, offset)) = self.rewrites.get(id.as_str()) {
-                            entries[0].1 = Expr::Ident(pool_name.as_str().to_owned());
-                            entries[1].1 = Expr::Num(*offset as f64);
-                            self.changed = true;
-                            return;
+                        if self.first_bytes.may_contain(id.as_str()) {
+                            if let Some(&(pool_name, offset)) = self.rewrites.get(id.as_str()) {
+                                entries[0].1 = Expr::Ident(pool_name.as_str().to_owned());
+                                entries[1].1 = Expr::Num(offset as f64);
+                                self.changed = true;
+                                return;
+                            }
                         }
                     }
                 }
@@ -2764,20 +3022,12 @@ fn rewrite_pooled_slice_refs<R: HoistRow>(
         }
     }
 
-    par_for_each_lowered_mut(lowered, |item_name, mut lowered_item| {
-        if rewrites.contains_key(item_name.as_str()) {
-            return;
-        }
-        if !lowered_item
-            .refs
-            .iter()
-            .any(|r| rewrites.contains_key(r.as_str()))
-        {
-            return;
-        }
+    let tasks: Vec<(usize, ())> = using_items.iter().map(|&idx| (idx, ())).collect();
+    par_for_each_indexed_mut(lowered, tasks, |item_name, mut lowered_item, ()| {
         let changed = lowered_item.decl.edit_if_changed(|decl| {
             let mut rw = SlicePoolRewriter {
-                rewrites,
+                rewrites: &rw_map,
+                first_bytes,
                 changed: false,
             };
             rw.visit_stmt_mut(decl);
@@ -2800,11 +3050,16 @@ fn rewrite_pooled_slice_refs<R: HoistRow>(
 ///   preserving exact `Array.isArray` and element semantics.
 ///
 /// Disabled on chunked builds so chunk-specific constants are never pulled into the shared chunk.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass byte/int small slice pool builder with dedup and indexed ref rewriting"
+)]
 pub(super) fn pool_small_slice_consts<R: HoistRow>(
     lowered: &mut [R],
     state: &mut HoistProgramState<'_>,
     opts: &Opts,
     skipped: Option<&HoistSkippedSummary>,
+    binding_hints: Option<&super::BindingScanHints<'_>>,
 ) -> SlicePoolOutcome {
     let table = &mut *state.table;
     let defined = &mut *state.defined;
@@ -2816,6 +3071,7 @@ pub(super) fn pool_small_slice_consts<R: HoistRow>(
         return SlicePoolOutcome {
             added_any: false,
             used_rt_helper: false,
+            mutated_rows: BTreeSet::new(),
         };
     }
 
@@ -2823,10 +3079,18 @@ pub(super) fn pool_small_slice_consts<R: HoistRow>(
     for row in lowered.iter() {
         let entry = row.entry();
         let name = entry.name();
-        if !live.contains(name) || !defined.contains(name) {
+        let Some(item) = entry.item() else { continue };
+        let Stmt::Const(decl_name, Expr::Array(elems)) = item.decl else {
+            continue;
+        };
+        if decl_name != name.as_str()
+            || elems.is_empty()
+            || elems.len() > SLICE_POOL_MAX_ELEMS
+            || !live.contains(name)
+            || !defined.contains(name)
+        {
             continue;
         }
-        let Some(item) = entry.item() else { continue };
         let Some(t_item) = table.get(name) else {
             continue;
         };
@@ -2837,12 +3101,6 @@ pub(super) fn pool_small_slice_consts<R: HoistRow>(
             || exclusions.raw_tokens.contains(name.as_str())
             || mutated_idents.contains(name.as_str())
         {
-            continue;
-        }
-        let Stmt::Const(decl_name, Expr::Array(elems)) = item.decl else {
-            continue;
-        };
-        if decl_name != name.as_str() || elems.is_empty() || elems.len() > SLICE_POOL_MAX_ELEMS {
             continue;
         }
         let is_proven_u8 = name
@@ -2872,6 +3130,7 @@ pub(super) fn pool_small_slice_consts<R: HoistRow>(
         return SlicePoolOutcome {
             added_any: false,
             used_rt_helper: false,
+            mutated_rows: BTreeSet::new(),
         };
     }
 
@@ -2882,15 +3141,16 @@ pub(super) fn pool_small_slice_consts<R: HoistRow>(
         return SlicePoolOutcome {
             added_any: false,
             used_rt_helper: false,
+            mutated_rows: BTreeSet::new(),
         };
     }
 
     let cand_lens: BTreeMap<String, usize> =
         cands.iter().map(|(k, v)| (k.clone(), v.len())).collect();
-    let states = verify_slice_only_const_uses(lowered, live, &cand_lens, skipped);
+    let states = verify_slice_only_const_uses(lowered, live, &cand_lens, skipped, binding_hints);
 
-    let mut byte_eligible: Vec<(usize, String, Vec<u8>)> = Vec::new();
-    let mut int_eligible: Vec<(usize, String, Vec<i64>)> = Vec::new();
+    let mut byte_eligible: Vec<((usize, usize), String, Vec<u8>)> = Vec::new();
+    let mut int_eligible: Vec<((usize, usize), String, Vec<i64>)> = Vec::new();
     for (name, elems) in cands {
         let Some(SliceUseState::Active {
             first_order: Some(order),
@@ -2914,35 +3174,45 @@ pub(super) fn pool_small_slice_consts<R: HoistRow>(
         return SlicePoolOutcome {
             added_any: false,
             used_rt_helper: false,
+            mutated_rows: BTreeSet::new(),
         };
     }
 
-    let mut pooled_names: BTreeSet<String> = BTreeSet::new();
+    let mut pooled_names: LookupSet<&str> =
+        LookupSet::with_capacity(byte_eligible.len() + int_eligible.len());
+    let mut pooled_first_bytes = FirstByteMask::default();
     if do_bytes {
         for (_, name, _) in &byte_eligible {
-            pooled_names.insert(name.clone());
+            pooled_names.insert(name.as_str());
+            pooled_first_bytes.insert(name.as_str());
         }
     }
     if do_ints {
         for (_, name, _) in &int_eligible {
-            pooled_names.insert(name.clone());
+            pooled_names.insert(name.as_str());
+            pooled_first_bytes.insert(name.as_str());
         }
     }
-    let using_items: Vec<usize> = lowered
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, row)| {
-            let entry = row.entry();
-            if !live.contains(entry.name()) || pooled_names.contains(entry.name().as_str()) {
-                return None;
+    let mut using_items: Vec<usize> = Vec::new();
+    let mut rewrite_indices: Vec<usize> = Vec::new();
+    for (idx, row) in lowered.iter().enumerate() {
+        let entry = row.entry();
+        if pooled_first_bytes.may_contain(entry.name().as_str())
+            && pooled_names.contains(entry.name().as_str())
+        {
+            continue;
+        }
+        let Some(item) = entry.item() else { continue };
+        if item.refs.iter().any(|r| {
+            pooled_first_bytes.may_contain(r.as_str()) && pooled_names.contains(r.as_str())
+        }) {
+            rewrite_indices.push(idx);
+            if live.contains(entry.name()) {
+                using_items.push(idx);
             }
-            let item = entry.item()?;
-            item.refs
-                .iter()
-                .any(|r| pooled_names.contains(r.as_str()))
-                .then_some(idx)
-        })
-        .collect();
+        }
+    }
+    drop(pooled_names);
 
     let mut rewrites: BTreeMap<String, (JsName, usize)> = BTreeMap::new();
     let mut synthesized_pools: Vec<LinkItem> = Vec::new();
@@ -2950,7 +3220,14 @@ pub(super) fn pool_small_slice_consts<R: HoistRow>(
 
     if do_bytes {
         byte_eligible.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let pool_name = pick_fresh_pool_name("$sp_b", table, defined, lowered, &using_items);
+        let pool_name = pick_fresh_pool_name(
+            "$sp_b",
+            table,
+            defined,
+            lowered,
+            &using_items,
+            binding_hints,
+        );
         let mut buf: Vec<u8> = Vec::new();
         let mut dedup: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
         for (_, name, bytes) in byte_eligible {
@@ -2993,7 +3270,14 @@ pub(super) fn pool_small_slice_consts<R: HoistRow>(
 
     if do_ints {
         int_eligible.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let pool_name = pick_fresh_pool_name("$sp_i", table, defined, lowered, &using_items);
+        let pool_name = pick_fresh_pool_name(
+            "$sp_i",
+            table,
+            defined,
+            lowered,
+            &using_items,
+            binding_hints,
+        );
         let mut buf: Vec<i64> = Vec::new();
         let mut dedup: BTreeMap<Vec<i64>, usize> = BTreeMap::new();
         for (_, name, ints) in int_eligible {
@@ -3022,8 +3306,9 @@ pub(super) fn pool_small_slice_consts<R: HoistRow>(
         synthesized_pools.push(item);
     }
 
-    // Rewrite every `{ $b: <cand>, $o: 0, $l: <len> }` -> `{ $b: <pool>, $o: <offset>, $l: <len> }`.
-    rewrite_pooled_slice_refs(lowered, &rewrites);
+    // Rewrite every `{ $b: <cand>, $o: 0, $l: <len> }` -> `{ $b: <pool>, $o: <offset>, $l: <len> }`
+    // only across the `rewrite_indices` collected above.
+    rewrite_pooled_slice_refs(lowered, &rewrites, &rewrite_indices);
 
     for pool_item in synthesized_pools {
         table.insert(pool_item.name.clone(), pool_item);
@@ -3039,6 +3324,7 @@ pub(super) fn pool_small_slice_consts<R: HoistRow>(
     SlicePoolOutcome {
         added_any: true,
         used_rt_helper,
+        mutated_rows: using_items.into_iter().collect(),
     }
 }
 
@@ -3259,10 +3545,25 @@ fn intersect_ta_maps(
     out
 }
 
+enum BoundIdentsRef<'a> {
+    SortedSlice(&'a [String]),
+    OwnedSet(BTreeSet<String>),
+}
+
+impl BoundIdentsRef<'_> {
+    #[inline]
+    fn contains(&self, id: &str) -> bool {
+        match self {
+            Self::SortedSlice(slice) => slice.binary_search_by(|s| s.as_str().cmp(id)).is_ok(),
+            Self::OwnedSet(set) => set.contains(id),
+        }
+    }
+}
+
 struct KnownTaGuardFolder<'a> {
-    known_tas: &'a BTreeMap<String, (&'static str, usize)>,
+    known_tas: &'a LookupMap<&'a str, (&'static str, usize)>,
     defined: &'a BTreeSet<JsName>,
-    bound: &'a BTreeSet<String>,
+    bound: &'a BoundIdentsRef<'a>,
     closure_written: &'a BTreeSet<String>,
     local_ta: BTreeMap<String, (&'static str, usize)>,
     changed: bool,
@@ -3765,6 +4066,65 @@ impl KnownTaGuardFolder<'_> {
     }
 }
 
+/// Read-only pre-check matching every AST construct that [`KnownTaGuardFolder`] can ever
+/// simplify (`ArrayBuffer.isView`, `.constructor`, `.length`, `typeof`, boolean literals,
+/// 1-element sequence expressions, or self-assignments), allowing untouched functions to skip
+/// cloning their CoW `Arc<Stmt>` declaration completely.
+fn stmts_may_fold_ta_guard(stmts: &[Stmt]) -> bool {
+    struct V {
+        found: bool,
+    }
+    impl jsast::Visit for V {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.found {
+                return;
+            }
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return;
+            }
+            jsast::walk_stmt(self, stmt);
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.found {
+                return;
+            }
+            match expr {
+                Expr::Bool(_) | Expr::Unary(UnOp::TypeOf, _) => {
+                    self.found = true;
+                    return;
+                }
+                Expr::Member(_, prop)
+                    if matches!(prop.as_str(), "isView" | "constructor" | "length") =>
+                {
+                    self.found = true;
+                    return;
+                }
+                Expr::Seq(arms) if arms.len() == 1 => {
+                    self.found = true;
+                    return;
+                }
+                Expr::Assign(AssignTarget::Ident(d), rhs) if matches!(rhs.as_ref(), Expr::Ident(s) if s == d) =>
+                {
+                    self.found = true;
+                    return;
+                }
+                Expr::Arrow(..) => return,
+                _ => {}
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+    let mut v = V { found: false };
+    for s in stmts {
+        jsast::Visit::visit_stmt(&mut v, s);
+        if v.found {
+            return true;
+        }
+    }
+    false
+}
+
 /// Pass 5: Eliminates redundant runtime `ArrayBuffer.isView(x) && x.constructor === <TA>` and
 /// exact-length checks over immutable, non-exported top-level `TypedArray` bindings (such as
 /// readonly static `Uint8Array` LUTs compacted via `__rt.hex_u8` or `new Uint8Array([...])`) and
@@ -3772,6 +4132,7 @@ impl KnownTaGuardFolder<'_> {
 pub(super) fn fold_known_typed_array_guards<R: HoistRow>(
     lowered: &mut [R],
     state: &HoistProgramState<'_>,
+    binding_hints: Option<&BindingScanHints<'_>>,
 ) {
     let table = &*state.table;
     let defined = &*state.defined;
@@ -3782,14 +4143,18 @@ pub(super) fn fold_known_typed_array_guards<R: HoistRow>(
         return;
     }
 
-    let mut known_tas: BTreeMap<String, (&'static str, usize)> = BTreeMap::new();
+    let mut known_tas_owned: Vec<(String, (&'static str, usize))> = Vec::new();
     for row in lowered.iter() {
         let entry = row.entry();
         let name = entry.name();
+        let Some(item) = entry.item() else { continue };
+        let init = match item.decl {
+            Stmt::Const(n, init) | Stmt::Let(n, Some(init)) if n == name.as_str() => init,
+            _ => continue,
+        };
         if !live.contains(name) {
             continue;
         }
-        let Some(item) = entry.item() else { continue };
         if table.get(name).is_some_and(|t| {
             t.linkage.is_exported()
                 || matches!(t.kind, ItemKind::Fn | ItemKind::Import | ItemKind::Alloc)
@@ -3803,57 +4168,139 @@ pub(super) fn fold_known_typed_array_guards<R: HoistRow>(
         if exclusions.raw_tokens.contains(name.as_str()) || mutated_idents.contains(name.as_str()) {
             continue;
         }
-        let init = match item.decl {
-            Stmt::Const(n, init) | Stmt::Let(n, Some(init)) if n == name.as_str() => init,
-            _ => continue,
-        };
         if let Some(info) = parse_exact_typed_array_init(init, defined) {
-            known_tas.insert(name.as_str().to_owned(), info);
+            known_tas_owned.push((name.as_str().to_owned(), info));
         }
     }
-    if known_tas.is_empty() {
+    if known_tas_owned.is_empty() {
         return;
     }
+    let mut known_tas: LookupMap<&str, (&'static str, usize)> =
+        LookupMap::with_capacity(known_tas_owned.len());
+    let mut known_first_bytes = FirstByteMask::default();
+    for (name, info) in &known_tas_owned {
+        known_tas.insert(name.as_str(), *info);
+        known_first_bytes.insert(name.as_str());
+    }
 
-    par_for_each_lowered_mut(lowered, |item_name, mut item| {
-        if !live.contains(item_name) {
-            return;
-        }
-        if !item.refs.iter().any(|r| known_tas.contains_key(r.as_str())) {
-            return;
-        }
-        let changed = item.decl.edit_if_changed(|decl| {
+    let chunks = par_chunks(lowered.len());
+    let tasks: Vec<(usize, Option<BTreeSet<String>>)> = crate::par::map(&chunks, |range| {
+        let mut out = Vec::new();
+        for idx in range.clone() {
+            let entry = lowered[idx].entry();
+            let item_name = entry.name();
+            if !live.contains(item_name) {
+                continue;
+            }
+            let Some(item) = entry.item() else { continue };
+            if !item.refs.iter().any(|r| {
+                known_first_bytes.may_contain(r.as_str()) && known_tas.contains_key(r.as_str())
+            }) {
+                continue;
+            }
             let Stmt::FunctionDecl {
                 name: fn_name,
                 params,
                 body,
-            } = decl
+            } = item.decl
             else {
-                return false;
+                continue;
             };
-            if stmts_have_raw(body) {
-                return false;
+            if stmts_have_raw(body) || !stmts_may_fold_ta_guard(body) {
+                continue;
             }
-            let bound = collect_bound_idents(fn_name, params, body);
-            if bound.contains("ArrayBuffer") {
-                return false;
+            if let Some(scan) = item
+                .cached_scan()
+                .map(super::BoundScanRef::from_cached)
+                .or_else(|| binding_hints.and_then(|h| h.bound_scan_for(idx)))
+            {
+                if scan.bound_first_bytes.may_contain("ArrayBuffer")
+                    && scan
+                        .bound_idents
+                        .binary_search_by(|b| b.as_str().cmp("ArrayBuffer"))
+                        .is_ok()
+                {
+                    continue;
+                }
+                // `None` signals reuse of `binding_hints` / `cached_scan` sorted slice directly
+                // inside `par_for_each_indexed_mut` without cloning into a `BTreeSet<String>`.
+                out.push((idx, None));
+            } else {
+                let bound = collect_bound_idents(fn_name, params, body);
+                if bound.contains("ArrayBuffer") {
+                    continue;
+                }
+                out.push((idx, Some(bound)));
             }
-            let mut all_written = BTreeSet::new();
-            let mut closure_written = BTreeSet::new();
-            collect_written_and_closure_written_stmts(body, &mut all_written, &mut closure_written);
-            let mut folder = KnownTaGuardFolder {
-                known_tas: &known_tas,
-                defined,
-                bound: &bound,
-                closure_written: &closure_written,
-                local_ta: BTreeMap::new(),
-                changed: false,
-            };
-            folder.fold_stmts(body);
-            folder.changed
-        });
-        if changed {
-            *item.refs = super::super::compile::refs_of(item.decl.as_stmt(), item_name);
         }
-    });
+        out
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+
+    if tasks.is_empty() {
+        return;
+    }
+
+    struct GuardRewriteTask {
+        idx: usize,
+        bound_opt: Option<BTreeSet<String>>,
+    }
+    let task_indices: Vec<(usize, GuardRewriteTask)> = tasks
+        .into_iter()
+        .map(|(idx, bound_opt)| (idx, GuardRewriteTask { idx, bound_opt }))
+        .collect();
+    super::par_for_each_indexed_mut(
+        lowered,
+        task_indices,
+        |item_name, mut item, GuardRewriteTask { idx, bound_opt }| {
+            let bound_ref = match bound_opt {
+                Some(set) => BoundIdentsRef::OwnedSet(set),
+                None => {
+                    let slice = binding_hints
+                        .and_then(|h| h.bound_scan_for(idx))
+                        .map(|s| s.bound_idents);
+                    match slice {
+                        Some(s) => BoundIdentsRef::SortedSlice(s),
+                        None => match item.decl.as_stmt() {
+                            Stmt::FunctionDecl {
+                                name: fn_name,
+                                params,
+                                body,
+                            } => BoundIdentsRef::OwnedSet(collect_bound_idents(
+                                fn_name, params, body,
+                            )),
+                            _ => return,
+                        },
+                    }
+                }
+            };
+            let changed = item.decl.edit_if_changed(|decl| {
+                let Stmt::FunctionDecl { body, .. } = decl else {
+                    return false;
+                };
+                let mut all_written = BTreeSet::new();
+                let mut closure_written = BTreeSet::new();
+                collect_written_and_closure_written_stmts(
+                    body,
+                    &mut all_written,
+                    &mut closure_written,
+                );
+                let mut folder = KnownTaGuardFolder {
+                    known_tas: &known_tas,
+                    defined,
+                    bound: &bound_ref,
+                    closure_written: &closure_written,
+                    local_ta: BTreeMap::new(),
+                    changed: false,
+                };
+                folder.fold_stmts(body);
+                folder.changed
+            });
+            if changed {
+                *item.refs = super::super::compile::refs_of(item.decl.as_stmt(), item_name);
+            }
+        },
+    );
 }

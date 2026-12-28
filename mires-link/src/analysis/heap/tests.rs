@@ -16263,17 +16263,13 @@ fn heap_facade_key_equality_and_hash_parity() {
     assert_ne!(base.cache_observable(), more_defs.cache_observable());
     assert_eq!(hash_of(&base), hash_of(&more_defs));
 
-    // `without_ext()` ignores `ext` differences while keeping all other fields compared.
+    // `ext` differences are observable in `cache_observable()` (Stage 2 incremental drift check).
     let mut ext_changed = base.clone();
     ext_changed.set_ext(HeapPlanExt {
         isolated_raw_alloc_needs_byte_slice_ref: true,
         ..HeapPlanExt::default()
     });
     assert_ne!(base.cache_observable(), ext_changed.cache_observable());
-    assert_eq!(
-        base.cache_observable().without_ext(),
-        ext_changed.cache_observable().without_ext()
-    );
 }
 
 #[test]

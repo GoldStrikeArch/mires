@@ -1990,54 +1990,46 @@ fn const_params_ignores_host_marker_dummy_stub_caller() {
         (n_stub, Ok(stub_vf)),
         (n_cb.clone(), Ok(cb_vf)),
     ]);
+    let mk_entry = |name: &str, params: usize, result: TypeId, arguments: Vec<TypeId>| ItemEntry {
+        name: name.to_owned(),
+        params: Some(params),
+        result: Some(result),
+        arguments,
+        caller_location: false,
+        caller_location_def: None,
+        is_core: false,
+        is_zst_closure_receiver: false,
+        standard: None,
+    };
     let items: ItemIndex = BTreeMap::from([
-        (
-            poll_id,
-            ItemEntry {
-                name: "poll_entry".to_owned(),
-                params: Some(0),
-                result: Some(unit),
-                arguments: vec![],
-                caller_location: false,
-                caller_location_def: None,
-                is_core: false,
-                is_zst_closure_receiver: false,
-                standard: None,
-            },
-        ),
-        (
-            stub_id,
-            ItemEntry {
-                name: "on_settled_stub".to_owned(),
-                params: Some(0),
-                result: Some(unit),
-                arguments: vec![],
-                caller_location: false,
-                caller_location_def: None,
-                is_core: false,
-                is_zst_closure_receiver: false,
-                standard: None,
-            },
-        ),
-        (
-            cb_id,
-            ItemEntry {
-                name: "settle_cb".to_owned(),
-                params: Some(1),
-                result: Some(bool_ty),
-                arguments: vec![bool_ty],
-                caller_location: false,
-                caller_location_def: None,
-                is_core: false,
-                is_zst_closure_receiver: false,
-                standard: None,
-            },
-        ),
+        (poll_id, mk_entry("poll_entry", 0, unit, vec![])),
+        (stub_id, mk_entry("on_settled_stub", 0, unit, vec![])),
+        (cb_id, mk_entry("settle_cb", 1, bool_ty, vec![bool_ty])),
     ]);
     let repr = ReprOutcome::default();
     let opts = Opts::default().with_optimized();
+    let interns_meta = super::scan::InternsMetaMap::build(&table, &live);
+    let scans = super::scan::build_post_dce_fn_scans(
+        &table,
+        &live,
+        &funcs,
+        &interns_meta,
+        None,
+        false,
+        None,
+    );
+    let mut mutated = BTreeSet::new();
+    let mut eligible = BTreeSet::new();
     super::const_params::propagate_uniform_const_scalar_params(
-        &table, &live, &mut funcs, &items, &repr, &opts,
+        &table,
+        &live,
+        &mut funcs,
+        &items,
+        &repr,
+        &opts,
+        &scans,
+        &mut mutated,
+        &mut eligible,
     );
 
     let cb_after = funcs[&n_cb].as_ref().unwrap();

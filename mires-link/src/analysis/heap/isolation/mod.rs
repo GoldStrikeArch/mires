@@ -15,7 +15,7 @@ mod refine;
 mod tests;
 mod vec_from_raw;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{Func, OpKind, RCallee, ValueId};
@@ -68,50 +68,108 @@ fn solve_interproc_ptr_prov<F: std::borrow::Borrow<Func>>(
     reach: &ReachOutcome,
     pod_flat: Option<&PodFlatPlan>,
 ) -> IsolationFixpointMaps {
+    let jir_work: Vec<(&JsName, &Func, &Interns)> = reach
+        .reachable_jir
+        .iter()
+        .filter_map(|name| {
+            let func: &Func = funcs.get(name)?.as_ref().ok()?.borrow();
+            let interns = table.get(name)?.jir.interns()?;
+            Some((name, func, interns))
+        })
+        .collect();
+    let name_to_idx: HashMap<&str, usize> = jir_work
+        .iter()
+        .enumerate()
+        .map(|(i, &(name, ..))| (name.as_str(), i))
+        .collect();
+    let name_to_idx_ref = &name_to_idx;
+    let built_infos = crate::par::map(&jir_work, |&(name, func, interns)| {
+        let info = FnProvInfo::build(func, interns);
+        let mut callees = Vec::new();
+        for &b_id in &info.rpo_blocks {
+            if let Some(block) = func.blocks.get(b_id) {
+                for op in block.all_ops() {
+                    if let OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        ..
+                    } = &op.kind
+                    {
+                        if let Some(&callee_i) =
+                            interns.str(*link_name).and_then(|s| name_to_idx_ref.get(s))
+                        {
+                            callees.push(callee_i);
+                        }
+                    }
+                }
+            }
+        }
+        callees.sort_unstable();
+        callees.dedup();
+        (name, info, callees)
+    });
     let mut prov_info_map: BTreeMap<JsName, FnProvInfo> = BTreeMap::new();
-    for name in &reach.reachable_jir {
-        let (Some(Ok(func)), Some(interns)) = (
-            funcs.get(name),
-            table.get(name).and_then(|i| i.jir.interns()),
-        ) else {
-            continue;
-        };
-        prov_info_map.insert(name.clone(), FnProvInfo::build(func.borrow(), interns));
+    let mut callers_of: Vec<Vec<usize>> = vec![Vec::new(); jir_work.len()];
+    // Seed every JIR item in `jir_work` with `PtrProv::bottom()` while leaving external/non-JIR
+    // callees absent (`None -> PtrProv::Top` fail-closed). This makes Pass 0 order-independent
+    // and parallelizable while converging monotonically to the canonical least fixed point.
+    let mut func_ret_prov: BTreeMap<JsName, PtrProv> = BTreeMap::new();
+    for (caller_idx, (name, info, callees)) in built_infos.into_iter().enumerate() {
+        prov_info_map.insert(name.clone(), info);
+        func_ret_prov.insert(name.clone(), PtrProv::bottom());
+        for callee_idx in callees {
+            callers_of[callee_idx].push(caller_idx);
+        }
     }
 
-    let mut func_ret_prov: BTreeMap<JsName, PtrProv> = BTreeMap::new();
     let mut val_prov_map: BTreeMap<JsName, Vec<PtrProv>> = BTreeMap::new();
     let mut cell_prov_map: BTreeMap<JsName, Vec<PtrProv>> = BTreeMap::new();
-    loop {
-        let mut changed = false;
-        for (name, prov_info) in &prov_info_map {
-            let (Some(Ok(func)), Some(interns)) = (
-                funcs.get(name),
-                table.get(name).and_then(|i| i.jir.interns()),
-            ) else {
-                continue;
-            };
+
+    let mut dirty: Vec<usize> = (0..jir_work.len()).collect();
+    let mut next_dirty_mark: Vec<bool> = vec![false; jir_work.len()];
+    while !dirty.is_empty() {
+        let ret_snapshot = &func_ret_prov;
+        let prov_ref = &prov_info_map;
+        let jir_ref = &jir_work;
+        let eval_one = |idx: usize| {
+            let (name, func, interns) = jir_ref[idx];
+            let prov_info = &prov_ref[name];
             let (vprov, cprov, rprov) = compute_func_ptr_prov(
-                func.borrow(),
+                func,
                 interns,
                 prov_info,
                 table,
                 policy,
-                &func_ret_prov,
+                ret_snapshot,
                 pod_flat,
             );
+            (idx, name, vprov, cprov, rprov)
+        };
+        let wave = if dirty.len() >= 16 && crate::par::num_threads() > 1 {
+            crate::par::map(&dirty, |&idx| eval_one(idx))
+        } else {
+            dirty.iter().map(|&idx| eval_one(idx)).collect()
+        };
+        let mut next_dirty = Vec::new();
+        for (idx, name, vprov, cprov, rprov) in wave {
             val_prov_map.insert(name.clone(), vprov);
             cell_prov_map.insert(name.clone(), cprov);
             let entry = func_ret_prov
                 .entry(name.clone())
                 .or_insert_with(PtrProv::bottom);
             if entry.join(&rprov) {
-                changed = true;
+                for &caller_idx in &callers_of[idx] {
+                    if !next_dirty_mark[caller_idx] {
+                        next_dirty_mark[caller_idx] = true;
+                        next_dirty.push(caller_idx);
+                    }
+                }
             }
         }
-        if !changed {
-            break;
+        next_dirty.sort_unstable();
+        for &idx in &next_dirty {
+            next_dirty_mark[idx] = false;
         }
+        dirty = next_dirty;
     }
 
     IsolationFixpointMaps {
@@ -243,6 +301,11 @@ fn propagate_caller_sink_demands<F: std::borrow::Borrow<Func>>(
     is_external: &impl Fn(&JsName) -> bool,
     demands: &mut SinkDemandState,
 ) {
+    if (demands.eff_non_rc_raw_alloc || demands.param_reaches_dealloc.values().all(|&m| m == 0))
+        && (demands.byte_buf_retyped || demands.param_reaches_retype.values().all(|&m| m == 0))
+    {
+        return;
+    }
     let table = refine_cx.link_table;
     let funcs = refine_cx.funcs;
     let policy = refine_cx.policy;
@@ -425,15 +488,38 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
         demands.debug_reason = Some("fallback_fn_with_non_rc_raw_alloc".to_owned());
     }
 
-    let has_any_byte_retype_cast = reach.reachable_non_rc_jir.iter().any(|name| {
-        let (Some(Ok(func)), Some(interns)) = (
-            funcs.get(name),
-            table.get(name).and_then(|i| i.jir.interns()),
-        ) else {
-            return false;
+    let has_any_byte_retype_cast =
+        if reach.reachable_non_rc_jir.len() >= 64 && crate::par::num_threads() > 1 {
+            let work: Vec<(&Func, &TypeTable)> = reach
+                .reachable_non_rc_jir
+                .iter()
+                .filter_map(|name| {
+                    let func: &Func = funcs.get(name)?.as_ref().ok()?.borrow();
+                    let types = &table.get(name)?.jir.interns()?.types;
+                    Some((func, types))
+                })
+                .collect();
+            let n_chunks = (crate::par::num_threads() * 4).clamp(1, work.len().max(1));
+            let chunk_size = work.len().div_ceil(n_chunks);
+            let chunks: Vec<&[(&Func, &TypeTable)]> = work.chunks(chunk_size).collect();
+            crate::par::map(&chunks, |chunk| {
+                chunk
+                    .iter()
+                    .any(|&(func, types)| func_has_byte_retype_candidate(func, types, pod_flat))
+            })
+            .into_iter()
+            .any(|hit| hit)
+        } else {
+            reach.reachable_non_rc_jir.iter().any(|name| {
+                let (Some(Ok(func)), Some(interns)) = (
+                    funcs.get(name),
+                    table.get(name).and_then(|i| i.jir.interns()),
+                ) else {
+                    return false;
+                };
+                func_has_byte_retype_candidate(func.borrow(), &interns.types, pod_flat)
+            })
         };
-        func_has_byte_retype_candidate(func.borrow(), &interns.types, pod_flat)
-    });
 
     if (!reach.flags.raw_alloc_reach.non_rc() || demands.eff_non_rc_raw_alloc)
         && !has_any_byte_retype_cast
@@ -827,7 +913,7 @@ pub(super) struct TierAIsolation {
     pub(super) debug_reason: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct ConversionHookFlags {
     bits: u8,
     pub(super) rc_retyped_types: BTreeSet<TypeId>,
@@ -848,6 +934,16 @@ impl ConversionHookFlags {
     #[inline]
     pub(super) fn set(&mut self, mask: u8) {
         self.bits |= mask;
+    }
+
+    #[inline]
+    pub(super) const fn bits(&self) -> u8 {
+        self.bits
+    }
+
+    #[inline]
+    pub(super) fn set_bits(&mut self, bits: u8) {
+        self.bits |= bits;
     }
 }
 

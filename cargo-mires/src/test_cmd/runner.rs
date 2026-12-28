@@ -296,17 +296,23 @@ fn is_internal_harness_env_key(key: &str) -> bool {
         )
 }
 
-pub(super) fn collect_forwarded_test_env<I>(
+pub(super) fn collect_forwarded_test_env<I, K, V>(
     manifest_dir: Option<&Path>,
     host_vars: I,
 ) -> BTreeMap<String, String>
 where
-    I: IntoIterator<Item = (String, String)>,
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
 {
     let mut out = BTreeMap::new();
-    for (k, v) in host_vars {
-        if !is_internal_harness_env_key(&k) {
-            out.insert(k, v);
+    for (raw_k, raw_v) in host_vars {
+        let (Some(k), Some(v)) = (raw_k.as_ref().to_str(), raw_v.as_ref().to_str()) else {
+            // Skip non-UTF-8 entries safely instead of panicking; JS runtimes inherit OS env.
+            continue;
+        };
+        if !is_internal_harness_env_key(k) {
+            out.insert(k.to_owned(), v.to_owned());
         }
     }
     if let Some(dir) = manifest_dir {
@@ -420,7 +426,7 @@ pub(super) fn execute_mires_binaries(
             Some(&manifest_dir),
             &cwd,
         )?;
-        let forwarded_env = collect_forwarded_test_env(Some(&manifest_dir), env::vars());
+        let forwarded_env = collect_forwarded_test_env(Some(&manifest_dir), env::vars_os());
         let env_json = serde_json::to_string(&forwarded_env)
             .map_err(|err| MiresError::Build(format!("failed to encode MIRES_TEST_ENV: {err}")))?;
 

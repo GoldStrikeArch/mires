@@ -7,6 +7,7 @@ import type {
 import type {
   MiresReactComponentExport,
   MiresReactRefreshMode,
+  MiresReactRefreshTargets,
   MiresReactRefreshWrapOptions,
 } from "./react-refresh.mjs";
 
@@ -32,7 +33,7 @@ export type {
 } from "./react-refresh.mjs";
 
 export interface MiresVitePluginOptions extends MiresBundlerOptions {
-  /** Debounce delay in milliseconds for dev-server Rust file rebuilds (defaults to `100`). */
+  /** Debounce delay in milliseconds for dev-server Rust file rebuilds (defaults to `15`). */
   debounceMs?: number;
   /** React Fast Refresh HMR mode in Vite `serve` mode (defaults to `"auto"`). */
   reactRefresh?: MiresReactRefreshMode;
@@ -135,6 +136,47 @@ export interface MiresVitePlugin {
   closeBundle(): void;
 }
 
+export interface MiresReactRefreshTargetCacheStat {
+  readonly mtimeMs: number;
+  readonly size: number;
+}
+
+export interface MiresReactRefreshTargetCacheEntry {
+  readonly mtimeMs: number;
+  readonly size: number;
+  readonly targets: MiresReactRefreshTargets;
+  readonly rawCode: string | null;
+  readonly rawByteLength: number;
+}
+
+export interface MiresReactRefreshTargetCacheOptions {
+  maxEntries?: number;
+  maxRawBytes?: number;
+  maxSingleRawBytes?: number;
+  inspect?: (code: string) => MiresReactRefreshTargets;
+}
+
+export interface MiresReactRefreshTargetCache {
+  statFile(filePath: string): MiresReactRefreshTargetCacheStat | null;
+  getMatching(
+    filePath: string,
+    stat?: MiresReactRefreshTargetCacheStat | null
+  ): MiresReactRefreshTargetCacheEntry | null;
+  inspectFile(filePath: string): MiresReactRefreshTargetCacheEntry | null;
+  inspectLoaded(
+    filePath: string,
+    code: string,
+    stat?: MiresReactRefreshTargetCacheStat | null
+  ): MiresReactRefreshTargets;
+  invalidate(filePath: string): void;
+  clear(): void;
+  readonly size: number;
+}
+
+export const DEFAULT_DEBOUNCE_MS: 15;
+export function createReactRefreshTargetCache(
+  options?: MiresReactRefreshTargetCacheOptions
+): MiresReactRefreshTargetCache;
 export function extractErrorLocation(
   message: string,
   baseDir?: string

@@ -10,7 +10,7 @@ use crate::lower::js::host::ItemIndex;
 use crate::opts::Opts;
 use crate::plan::native_types::ReprOutcome;
 
-fn func_last_param_is_unused(func: &Func) -> bool {
+pub(super) fn func_last_param_is_unused(func: &Func) -> bool {
     let Some(&last_param) = func.params().last() else {
         return false;
     };
@@ -108,20 +108,25 @@ pub(super) fn collect_const_tree_fn_items(
     }
 }
 
-fn resolve_assert_lang_item_id(
-    msg: &mires_jir_ssa::repr::RAssertMessage,
-    summary: &mires_object::jir::ItemSummary,
-    name_to_item: &BTreeMap<JsName, mires_object::jir::semantic::ItemId>,
-) -> Option<Option<mires_object::jir::semantic::ItemId>> {
-    use crate::lower::js::emit::{names_lang_fn, panic_function};
+pub(super) fn assert_lang_fn_name(msg: &mires_jir_ssa::repr::RAssertMessage) -> &'static str {
+    use crate::lower::js::emit::panic_function;
     use mires_jir_ssa::repr::RAssertMessage;
 
-    let lang_fn = match msg {
+    match msg {
         RAssertMessage::BoundsCheck { .. } => "panic_bounds_check",
         RAssertMessage::MisalignedPointer { .. } => "panic_misaligned_pointer_dereference",
         RAssertMessage::InvalidEnum(_) => "panic_invalid_enum_construction",
         other => panic_function(other),
-    };
+    }
+}
+
+fn resolve_assert_lang_fn_name_id(
+    lang_fn: &str,
+    summary: &mires_object::jir::ItemSummary,
+    name_to_item: &BTreeMap<JsName, mires_object::jir::semantic::ItemId>,
+) -> Option<Option<mires_object::jir::semantic::ItemId>> {
+    use crate::lower::js::emit::names_lang_fn;
+
     let candidates: Vec<&JsName> = summary
         .deps
         .iter()
@@ -132,6 +137,30 @@ fn resolve_assert_lang_item_id(
         [] => Some(None),
         _ => None,
     }
+}
+
+fn func_has_tracked_call_to(
+    func: &Func,
+    stripped: &BTreeSet<mires_object::jir::semantic::ItemId>,
+) -> bool {
+    use mires_jir_ssa::repr::OpKind;
+    use mires_object::jir::origin::CallerLocation;
+
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let OpKind::Call {
+                callee: RCallee::Direct { item, .. },
+                track_caller,
+                ..
+            } = &op.kind
+            {
+                if stripped.contains(item) && !matches!(track_caller, CallerLocation::NotTracked) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 pub(super) fn rewrite_stripped_caller_loc_sites(
@@ -160,12 +189,21 @@ pub(super) fn rewrite_stripped_caller_loc_sites(
     changed
 }
 
-fn apply_stripped_caller_loc_items(
-    table: &BTreeMap<JsName, LinkItem>,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal caller_loc mutation helper tracking mutated functions and updating scans"
+)]
+fn apply_stripped_caller_loc_items<'a>(
+    table: &'a BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
     items: &ItemIndex,
     item_to_names: &BTreeMap<mires_object::jir::semantic::ItemId, Vec<JsName>>,
     stripped: &BTreeSet<mires_object::jir::semantic::ItemId>,
+    interns_meta: &super::scan::InternsMetaMap<'a>,
+    scans: &mut BTreeMap<JsName, std::sync::Arc<super::scan::CachedPostDceFnScan>>,
+    check_tw_dce: bool,
+    mutated_funcs: &mut BTreeSet<JsName>,
+    param_stripped_fns: &mut BTreeSet<JsName>,
 ) -> (
     Option<ItemIndex>,
     BTreeSet<mires_object::jir::semantic::ItemId>,
@@ -174,6 +212,7 @@ fn apply_stripped_caller_loc_items(
 
     let mut updated_items = items.clone();
     let mut actually_stripped: BTreeSet<ItemId> = BTreeSet::new();
+    let mut newly_mutated: BTreeSet<JsName> = BTreeSet::new();
     for &id in stripped {
         let mut staged: Vec<(JsName, VerifiedFunc<AbiRewritten>)> = Vec::new();
         let mut ok = true;
@@ -197,6 +236,8 @@ fn apply_stripped_caller_loc_items(
         }
         if ok {
             for (name, verified) in staged {
+                newly_mutated.insert(name.clone());
+                param_stripped_fns.insert(name.clone());
                 funcs.insert(name, Ok(verified));
             }
             if let Some(entry) = updated_items.get_mut(&id) {
@@ -214,10 +255,22 @@ fn apply_stripped_caller_loc_items(
         return (None, actually_stripped);
     }
 
+    // Only clone and rewrite functions that actually contain a tracked direct call to
+    // `actually_stripped` (skips ~98% of functions!).
     for (name, res) in funcs.iter_mut() {
         let Ok(vf) = res else {
             continue;
         };
+        let needs_rewrite = match scans.get(name) {
+            Some(scan) => scan
+                .tracked_direct_call_callees
+                .iter()
+                .any(|id| actually_stripped.contains(id)),
+            None => func_has_tracked_call_to(vf.as_func(), &actually_stripped),
+        };
+        if !needs_rewrite {
+            continue;
+        }
         let Some(interns) = table.get(name).and_then(|it| it.jir.interns()) else {
             continue;
         };
@@ -225,6 +278,14 @@ fn apply_stripped_caller_loc_items(
             rewrite_stripped_caller_loc_sites(fm.raw_mut(), &actually_stripped)
         }) {
             *vf = verified;
+            newly_mutated.insert(name.clone());
+        }
+    }
+
+    for name in &newly_mutated {
+        mutated_funcs.insert(name.clone());
+        if scans.contains_key(name) {
+            super::scan::rescan_mutated_func(name, table, funcs, interns_meta, check_tw_dce, scans);
         }
     }
 
@@ -292,23 +353,29 @@ fn strip_loc_from_h2b_adapter(
     Some(updated)
 }
 
-pub(super) fn strip_dead_caller_location_params(
-    table: &BTreeMap<JsName, LinkItem>,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal post_dce caller_loc pass consuming cached per-function scans"
+)]
+pub(super) fn strip_dead_caller_location_params<'a>(
+    table: &'a BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
     items: &ItemIndex,
     repr: &ReprOutcome,
     str_region: &InstalledStrRegion,
     opts: &Opts,
+    interns_meta: &super::scan::InternsMetaMap<'a>,
+    scans: &mut BTreeMap<JsName, std::sync::Arc<super::scan::CachedPostDceFnScan>>,
+    check_tw_dce: bool,
+    mutated_funcs: &mut BTreeSet<JsName>,
+    param_stripped_fns: &mut BTreeSet<JsName>,
 ) -> (
     Option<ItemIndex>,
     Option<BTreeMap<JsName, crate::plan::native_types::NativeBody>>,
     BTreeSet<mires_object::jir::semantic::ItemId>,
 ) {
-    use mires_jir_ssa::repr::OpKind;
-    use mires_object::jir::origin::CallerLocation;
-    use mires_object::jir::semantic::{CastKind, ItemId};
-    use mires_object::jir::types::TypeKind;
+    use mires_object::jir::semantic::ItemId;
 
     let mut name_to_item: BTreeMap<JsName, ItemId> = BTreeMap::new();
     for (&id, entry) in items {
@@ -348,6 +415,15 @@ pub(super) fn strip_dead_caller_location_params(
     let mut needs_loc: BTreeSet<ItemId> = BTreeSet::new();
     let mut forward_edges: Vec<(ItemId, ItemId)> = Vec::new();
 
+    let is_unused_loc = |name: &JsName, vf: &VerifiedFunc<AbiRewritten>| {
+        if let Some(scan) = scans.get(name) {
+            scan.flags
+                .has(super::scan::PostDceScanFlags::LAST_PARAM_UNUSED)
+        } else {
+            vf.sig.abi.caller_location && func_last_param_is_unused(vf)
+        }
+    };
+
     for (&id, entry) in items {
         if !entry.caller_location {
             continue;
@@ -357,11 +433,9 @@ pub(super) fn strip_dead_caller_location_params(
         let all_live_ok = names.is_some_and(|ns| {
             !ns.is_empty()
                 && ns.iter().all(|name| {
-                    funcs.get(name).is_some_and(|res| {
-                        res.as_ref().is_ok_and(|vf| {
-                            vf.sig.abi.caller_location && func_last_param_is_unused(vf)
-                        })
-                    })
+                    funcs
+                        .get(name)
+                        .is_some_and(|res| res.as_ref().is_ok_and(|vf| is_unused_loc(name, vf)))
                 })
         });
         if !all_live_ok
@@ -373,10 +447,7 @@ pub(super) fn strip_dead_caller_location_params(
     }
 
     // Any live non-`funcs` item (`Static`, `Vtable`, non-adapter `repr.bodies`, `generated`,
-    // declined) keeps `$loc` on every callee it actually references. For `repr.bodies` items,
-    // scan the synthesized `NativeBody`'s live identifiers rather than stale pre-replacement
-    // `item.refs` (e.g. `$h2b` adapters cloned from callers that do not themselves call every
-    // callee in the original function).
+    // declined) keeps `$loc` on every callee it actually references.
     for name in live {
         if funcs.get(name).is_some_and(Result::is_ok) || transparent_h2b_adapters.contains_key(name)
         {
@@ -409,100 +480,58 @@ pub(super) fn strip_dead_caller_location_params(
         let Some(item) = table.get(name) else {
             continue;
         };
-        let Some(interns) = item.jir.interns() else {
+        let Some(scan) = scans.get(name) else {
             continue;
         };
         let caller_id = vf.item;
         let caller_tracks = vf.sig.abi.caller_location;
-        if caller_tracks && !func_last_param_is_unused(vf.as_func()) {
+        if caller_tracks
+            && !scan
+                .flags
+                .has(super::scan::PostDceScanFlags::LAST_PARAM_UNUSED)
+        {
             needs_loc.insert(caller_id);
         }
 
-        for block in &vf.blocks {
-            for op in block.all_ops() {
-                match &op.kind {
-                    OpKind::Const(tree) => {
-                        collect_const_tree_fn_items(tree, &mut needs_loc);
+        needs_loc.extend(scan.const_fn_items.iter().copied());
+        needs_loc.extend(scan.cast_fn_def_items.iter().copied());
+        needs_loc.extend(scan.intrinsic_fallback_items.iter().copied());
+        if caller_tracks {
+            if scan
+                .flags
+                .has(super::scan::PostDceScanFlags::USES_CALLER_LOC_INTRINSIC)
+                || scan
+                    .flags
+                    .has(super::scan::PostDceScanFlags::OTHER_LOC_FORWARD_PINS_SELF)
+            {
+                needs_loc.insert(caller_id);
+            }
+            for &callee_id in &scan.direct_loc_forward_callees {
+                match items.get(&callee_id) {
+                    Some(entry) if entry.caller_location => {
+                        forward_edges.push((caller_id, callee_id));
                     }
-                    OpKind::Cast {
-                        kind: CastKind::PointerCoercion | CastKind::Transmute,
-                        from,
-                        ..
-                    } => {
-                        if let Some(TypeKind::FnDef {
-                            instance: Some(target),
-                            ..
-                        }) = interns
-                            .types
-                            .get(interns.types.peeled(*from))
-                            .map(|d| &d.kind)
-                        {
-                            needs_loc.insert(target.item);
+                    Some(_) => {}
+                    None => {
+                        needs_loc.insert(caller_id);
+                    }
+                }
+            }
+            for &lang_fn in &scan.assert_loc_lang_fns {
+                match item
+                    .jir
+                    .summary()
+                    .and_then(|s| resolve_assert_lang_fn_name_id(lang_fn, s, &name_to_item))
+                {
+                    Some(Some(callee_id)) => {
+                        if items.get(&callee_id).is_some_and(|e| e.caller_location) {
+                            forward_edges.push((caller_id, callee_id));
                         }
                     }
-                    OpKind::Intrinsic {
-                        name: iname,
-                        fallback,
-                        track_caller,
-                        ..
-                    } => {
-                        if let Some(fb) = fallback {
-                            needs_loc.insert(fb.item);
-                        }
-                        if caller_tracks
-                            && interns.str(*iname) == Some("caller_location")
-                            && !matches!(track_caller, CallerLocation::Site(_))
-                        {
-                            needs_loc.insert(caller_id);
-                        }
+                    Some(None) => {}
+                    None => {
+                        needs_loc.insert(caller_id);
                     }
-                    OpKind::Call {
-                        callee,
-                        track_caller,
-                        ..
-                    } if caller_tracks => {
-                        let forwards =
-                            matches!(track_caller, CallerLocation::Forward | CallerLocation::None);
-                        if forwards {
-                            match callee {
-                                RCallee::Direct {
-                                    item: callee_id, ..
-                                } => match items.get(callee_id) {
-                                    Some(entry) if entry.caller_location => {
-                                        forward_edges.push((caller_id, *callee_id));
-                                    }
-                                    Some(_) => {}
-                                    None => {
-                                        needs_loc.insert(caller_id);
-                                    }
-                                },
-                                _ if matches!(track_caller, CallerLocation::Forward) => {
-                                    needs_loc.insert(caller_id);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    OpKind::Assert {
-                        msg, track_caller, ..
-                    } if caller_tracks && !matches!(track_caller, CallerLocation::Site(_)) => {
-                        match item
-                            .jir
-                            .summary()
-                            .and_then(|s| resolve_assert_lang_item_id(msg, s, &name_to_item))
-                        {
-                            Some(Some(callee_id)) => {
-                                if items.get(&callee_id).is_some_and(|e| e.caller_location) {
-                                    forward_edges.push((caller_id, callee_id));
-                                }
-                            }
-                            Some(None) => {}
-                            None => {
-                                needs_loc.insert(caller_id);
-                            }
-                        }
-                    }
-                    _ => {}
                 }
             }
         }
@@ -527,10 +556,9 @@ pub(super) fn strip_dead_caller_location_params(
         }
         let all_ok = !names.is_empty()
             && names.iter().all(|name| {
-                funcs.get(name).is_some_and(|res| {
-                    res.as_ref()
-                        .is_ok_and(|vf| vf.sig.abi.caller_location && func_last_param_is_unused(vf))
-                })
+                funcs
+                    .get(name)
+                    .is_some_and(|res| res.as_ref().is_ok_and(|vf| is_unused_loc(name, vf)))
             });
         if all_ok {
             stripped.insert(id);
@@ -540,8 +568,18 @@ pub(super) fn strip_dead_caller_location_params(
     if stripped.is_empty() {
         return (None, None, stripped);
     }
-    let (updated_items, actually_stripped) =
-        apply_stripped_caller_loc_items(table, funcs, items, &item_to_names, &stripped);
+    let (updated_items, actually_stripped) = apply_stripped_caller_loc_items(
+        table,
+        funcs,
+        items,
+        &item_to_names,
+        &stripped,
+        interns_meta,
+        scans,
+        check_tw_dce,
+        mutated_funcs,
+        param_stripped_fns,
+    );
     let mut updated_repr_bodies: BTreeMap<JsName, crate::plan::native_types::NativeBody> =
         BTreeMap::new();
     for (adapter_name, (callee_id, stripped_body)) in transparent_h2b_adapters {

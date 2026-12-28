@@ -24,7 +24,7 @@ pub(crate) use self::known::{
     unsupported_export_boundary_reason, KnownType,
 };
 pub(crate) use self::meta::{
-    allocator_matches_global, enum_meta, enum_tag_key, nominal_abi, pinned_boundary, struct_meta,
+    allocator_matches_global, enum_meta, nominal_abi, pinned_boundary, struct_meta,
     ty_matches_global_allocator, union_is_opaque,
 };
 pub(crate) use self::str_fmt::str_op;

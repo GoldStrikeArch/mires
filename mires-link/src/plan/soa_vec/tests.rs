@@ -14994,3 +14994,155 @@ fn primitive_two_tuple_vec_selects_soa_and_slice_sort_fails_closed() {
         "escaping &(u32, u32) must fail closed"
     );
 }
+
+#[test]
+fn plan_with_pod_flat_cached_drains_disqualifications_identically_to_uncached() {
+    use crate::link::thin_lto::stage2::post_o_cache::{PostOB1MemCache, StageFnDigests};
+
+    let opts = speed_opts();
+    let heap = enabled_heap(Some(TypeId(6)));
+    let repr_bodies: BTreeMap<JsName, ()> = BTreeMap::new();
+    let cache = PostOB1MemCache::new();
+
+    // 1. Control: clean function alone commits `Node` on uncached, cold cached, and warm cached.
+    {
+        let mut f = build_node_fixture();
+        let func = build_clean_func(&mut f);
+        let name = JsName::new("main".to_owned());
+        let table = BTreeMap::from([(name.clone(), make_link_item("main", f.interns, true))]);
+        let funcs = BTreeMap::from([(name.clone(), Ok(func))]);
+        let live = BTreeSet::from([name]);
+        let digests = StageFnDigests::compute(&table, &funcs, None);
+
+        let uncached = plan_with_pod_flat(&table, &funcs, &repr_bodies, &live, &opts, &heap, None);
+        let cold = plan_with_pod_flat_cached(
+            &table,
+            &funcs,
+            &repr_bodies,
+            &live,
+            &opts,
+            &heap,
+            None,
+            Some(&cache),
+            Some(&digests),
+        );
+        let warm = plan_with_pod_flat_cached(
+            &table,
+            &funcs,
+            &repr_bodies,
+            &live,
+            &opts,
+            &heap,
+            None,
+            Some(&cache),
+            Some(&digests),
+        );
+        assert!(uncached.layouts.contains_key(&f.t_node));
+        assert_eq!(cold.layouts.len(), uncached.layouts.len());
+        assert_eq!(warm.layouts.len(), uncached.layouts.len());
+    }
+
+    // 2. Regression: a Phase-2 `SoaFuncAuditor` disqualification (`&outer.node` field-projected
+    //    borrow) MUST be drained from `merged.disqualified` on both cold and warm cached runs so
+    //    `plan_with_pod_flat_cached` matches uncached `plan_with_pod_flat`.
+    {
+        let mut f = build_node_fixture();
+        let s_outer = f.interns.intern_str("Outer");
+        let s_n = f.interns.intern_str("n");
+        let t_outer = TypeId(100);
+        let mut outer_d = TypeDescriptor {
+            id: t_outer,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 777,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_outer,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_n),
+                        ty: f.t_node,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(8).unwrap()),
+            js: base_facts(t_outer),
+        };
+        outer_d.js.is_indirect = true;
+        f.interns.types.insert(outer_d);
+
+        let mut func = build_clean_func(&mut f);
+        let c = crate::jir::repr::CellId(func.cells.len() as u32);
+        func.cells.push(crate::jir::repr::CellDef {
+            ty: t_outer,
+            boxed: false,
+            origin: OriginId(0),
+        });
+        let res = ValueId(func.values.len() as u32);
+        func.values.push(crate::jir::repr::ValueDef {
+            ty: f.t_ref_node,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        });
+        func.blocks[RBlockId(0)].plain_ops.push(Op {
+            result: Some(res),
+            kind: OpKind::BorrowView {
+                root: Root::Cell(c),
+                path: vec![Proj::Field {
+                    field: 0,
+                    ty: f.t_node,
+                }],
+                mutable: false,
+            },
+            origin: OriginId(0),
+        });
+
+        let name = JsName::new("main_disq".to_owned());
+        let table = BTreeMap::from([(name.clone(), make_link_item("main_disq", f.interns, true))]);
+        let funcs = BTreeMap::from([(name.clone(), Ok(func))]);
+        let live = BTreeSet::from([name]);
+        let digests = StageFnDigests::compute(&table, &funcs, None);
+
+        let uncached = plan_with_pod_flat(&table, &funcs, &repr_bodies, &live, &opts, &heap, None);
+        assert!(
+            uncached.is_empty(),
+            "uncached planner must disqualify Node on &outer.node"
+        );
+        let cold = plan_with_pod_flat_cached(
+            &table,
+            &funcs,
+            &repr_bodies,
+            &live,
+            &opts,
+            &heap,
+            None,
+            Some(&cache),
+            Some(&digests),
+        );
+        assert!(
+            cold.is_empty(),
+            "cold cached planner must drain merged.disqualified identically to uncached"
+        );
+        let warm = plan_with_pod_flat_cached(
+            &table,
+            &funcs,
+            &repr_bodies,
+            &live,
+            &opts,
+            &heap,
+            None,
+            Some(&cache),
+            Some(&digests),
+        );
+        assert!(
+            warm.is_empty(),
+            "warm cached planner hit must drain merged.disqualified identically to uncached"
+        );
+    }
+}

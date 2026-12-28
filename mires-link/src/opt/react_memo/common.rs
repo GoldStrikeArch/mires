@@ -130,15 +130,18 @@ pub(super) fn is_no_memo_marker_wrapper_call(
     )
 }
 
-pub(super) fn decode_extern_desc(op: &Op, interns: &Interns) -> Option<Descriptor> {
+fn extern_raw_text<'a>(op: &Op, interns: &'a Interns) -> Option<&'a str> {
     let OpKind::Call { semantic, .. } = &op.kind else {
         return None;
     };
     let HostPayload::Extern(bytes_id) = semantic.host_payload()? else {
         return None;
     };
-    let text = std::str::from_utf8(interns.bytes(*bytes_id)?).ok()?;
-    Descriptor::decode(text).ok()
+    std::str::from_utf8(interns.bytes(*bytes_id)?).ok()
+}
+
+pub(super) fn decode_extern_desc(op: &Op, interns: &Interns) -> Option<Descriptor> {
+    Descriptor::decode(extern_raw_text(op, interns)?).ok()
 }
 
 pub(super) fn is_react_hook_name(name: &str) -> bool {
@@ -147,7 +150,13 @@ pub(super) fn is_react_hook_name(name: &str) -> bool {
 
 /// Returns `true` if `op` directly calls a `module = "react"` hook (`useState`, `useEffect`, etc.).
 pub(super) fn is_direct_react_hook_call(op: &Op, interns: &Interns) -> bool {
-    let Some(desc) = decode_extern_desc(op, interns) else {
+    let Some(text) = extern_raw_text(op, interns) else {
+        return false;
+    };
+    if !text.contains("react") || !text.contains("use") {
+        return false;
+    }
+    let Ok(desc) = Descriptor::decode(text) else {
         return false;
     };
     let JsOp::Call {
@@ -163,7 +172,13 @@ pub(super) fn is_direct_react_hook_call(op: &Op, interns: &Interns) -> bool {
 /// Returns `true` if `op` creates a React JSX element (`react/jsx-runtime::{jsx,jsxs,jsxDEV}` or
 /// `react::createElement`).
 pub(super) fn is_jsx_element_creation_call(op: &Op, interns: &Interns) -> bool {
-    let Some(desc) = decode_extern_desc(op, interns) else {
+    let Some(text) = extern_raw_text(op, interns) else {
+        return false;
+    };
+    if !text.contains("react") || (!text.contains("jsx") && !text.contains("createElement")) {
+        return false;
+    }
+    let Ok(desc) = Descriptor::decode(text) else {
         return false;
     };
     let JsOp::Call {
@@ -2130,6 +2145,14 @@ pub(super) fn const_u32_val(
     None
 }
 
+pub(super) fn synthetic_type_id(tag: &[u8]) -> TypeId {
+    let mut h = mires_object::jir::hash::Hasher128::new();
+    h.write(b"mires.react_memo.synth_type_id.v1\0");
+    h.write(tag);
+    let d = h.finish();
+    TypeId(u128::from(d.lo) | (u128::from(d.hi) << 64))
+}
+
 pub(super) fn ensure_memo_interns(interns: &mut Interns) -> MemoInternIds {
     let c_desc = Descriptor {
         op: JsOp::Call {
@@ -2157,27 +2180,29 @@ pub(super) fn ensure_memo_interns(interns: &mut Interns) -> MemoInternIds {
     let s_memo_synth = interns.intern_str("__mires_react_memo");
 
     let mut max_ty_id = 0u128;
-    let mut bool_ty = None;
-    let mut u32_ty = None;
-    let mut js_val_ty = None;
+    let mut bool_ty: Option<TypeId> = None;
+    let mut u32_ty: Option<TypeId> = None;
+    let mut js_val_ty: Option<TypeId> = None;
     for d in interns.types.iter() {
         max_ty_id = max_ty_id.max(d.id.0);
-        if bool_ty.is_none() && matches!(d.kind, TypeKind::Bool) && d.js.transparent.is_none() {
+        if matches!(d.kind, TypeKind::Bool)
+            && d.js.transparent.is_none()
+            && bool_ty.is_none_or(|cur| d.id < cur)
+        {
             bool_ty = Some(d.id);
         }
-        if u32_ty.is_none()
-            && matches!(
-                d.kind,
-                TypeKind::Integer {
-                    signed: false,
-                    width: IntWidth::W32,
-                }
-            )
-            && d.js.transparent.is_none()
+        if matches!(
+            d.kind,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            }
+        ) && d.js.transparent.is_none()
+            && u32_ty.is_none_or(|cur| d.id < cur)
         {
             u32_ty = Some(d.id);
         }
-        if js_val_ty.is_none() && is_host_handle_like(&interns.types, d.id) {
+        if is_host_handle_like(&interns.types, d.id) && js_val_ty.is_none_or(|cur| d.id < cur) {
             js_val_ty = Some(d.id);
         }
     }
@@ -2185,9 +2210,17 @@ pub(super) fn ensure_memo_interns(interns: &mut Interns) -> MemoInternIds {
         shape: int.map_or(JsShape::Plain, JsShape::Int),
         ..JsFacts::plain(id)
     };
+    let mut alloc_synth_id = |tag: &[u8], types: &TypeTable| -> TypeId {
+        let preferred = synthetic_type_id(tag);
+        if types.get(preferred).is_none() {
+            preferred
+        } else {
+            max_ty_id = max_ty_id.saturating_add(1);
+            TypeId(max_ty_id)
+        }
+    };
     let bool_ty = bool_ty.unwrap_or_else(|| {
-        max_ty_id += 1;
-        let id = TypeId(max_ty_id);
+        let id = alloc_synth_id(b"bool", &interns.types);
         interns.intern_type(TypeDescriptor {
             id,
             name: None,
@@ -2198,8 +2231,7 @@ pub(super) fn ensure_memo_interns(interns: &mut Interns) -> MemoInternIds {
         id
     });
     let u32_ty = u32_ty.unwrap_or_else(|| {
-        max_ty_id += 1;
-        let id = TypeId(max_ty_id);
+        let id = alloc_synth_id(b"u32", &interns.types);
         interns.intern_type(TypeDescriptor {
             id,
             name: None,
@@ -2219,8 +2251,7 @@ pub(super) fn ensure_memo_interns(interns: &mut Interns) -> MemoInternIds {
         id
     });
     let js_val_ty = js_val_ty.unwrap_or_else(|| {
-        max_ty_id += 1;
-        let id = TypeId(max_ty_id);
+        let id = alloc_synth_id(b"js_val", &interns.types);
         interns.intern_type(TypeDescriptor {
             id,
             name: None,
@@ -2285,6 +2316,30 @@ pub(super) struct MemoInternIds {
     pub(super) bool_ty: TypeId,
     pub(super) u32_ty: TypeId,
     pub(super) js_val_ty: TypeId,
+}
+
+impl MemoInternIds {
+    pub(super) fn hash_into(&self, h: &mut mires_object::jir::hash::Hasher128) {
+        h.write(&self.c_extern_bytes.0.to_le_bytes());
+        h.write(&self.s_slotget.0.to_le_bytes());
+        h.write(&self.s_slotset.0.to_le_bytes());
+        h.write(&self.s_stricteq.0.to_le_bytes());
+        h.write(&self.s_read.0.to_le_bytes());
+        h.write(&self.s_rawtojs.0.to_le_bytes());
+        h.write(&self.s_rawfromjs.0.to_le_bytes());
+        h.write(&self.s_boxnew.0.to_le_bytes());
+        h.write(&self.s_memo_synth.0.to_le_bytes());
+        h.write(&self.bool_ty.0.to_le_bytes());
+        h.write(&self.u32_ty.0.to_le_bytes());
+        h.write(&self.js_val_ty.0.to_le_bytes());
+    }
+
+    pub(super) fn content_digest(&self) -> mires_object::jir::hash::Hash128 {
+        let mut h = mires_object::jir::hash::Hasher128::new();
+        h.write(b"mires.react.memo_ids.v1\0");
+        self.hash_into(&mut h);
+        h.finish()
+    }
 }
 
 pub(super) fn synthetic_def(salt: u64) -> DefinitionId {

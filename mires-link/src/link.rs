@@ -9,8 +9,13 @@ use std::fs;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
+use std::sync::Arc;
+
 use crate::diag::Sink;
-use crate::item::{read_object, ItemKind, JsName, LinkItem};
+use crate::item::{
+    extract_rlib_mires_members, read_object_shared_lazy, read_rlib_members, ItemKind, JsName,
+    LinkItem, RawRlibMember, RlibReadError,
+};
 use crate::jir::conflict::ConflictRecord;
 use crate::manifest::Manifest;
 use crate::opts::Opts;
@@ -44,7 +49,9 @@ use chunks::{write_chunks, LinkTarget, ResolvedLinkConfig, WriteChunksInput};
 use classes::ExportWireName;
 #[cfg(test)]
 use dedup_items::dedup;
-use dedup_items::dedup_with_source_ranks;
+use dedup_items::{
+    dedup_with_source_ranks, dedup_with_source_ranks_returning_ranks, merge_leaf_with_rlib_base,
+};
 #[cfg(test)]
 use emit::print_units_with_opts;
 use emit::{
@@ -145,6 +152,44 @@ pub(crate) fn run_with_test_main(manifest: &Manifest, test_main: Option<&str>) -
 /// Runs one link step with explicit per-invocation options (test-harness `main`, daemon caches,
 /// and automatic RSC client/server splitting).
 pub(crate) fn run_with_options(manifest: &Manifest, run_opts: LinkRunOptions<'_>) -> u32 {
+    run_with_options_impl(manifest, run_opts, false).0
+}
+
+/// Runs one link step with an optional test harness `main` symbol and explicit in-RAM daemon
+/// caches ([`crate::daemon::LinkCaches`]).
+#[cfg(test)]
+pub(crate) fn run_with_caches(
+    manifest: &Manifest,
+    test_main: Option<&str>,
+    caches: Option<&crate::daemon::LinkCaches>,
+) -> u32 {
+    let empty_specs = BTreeSet::new();
+    run_with_options_impl(
+        manifest,
+        LinkRunOptions {
+            test_main,
+            caches,
+            rsc_split: crate::env::RscSplitMode::Off,
+            rsc_client_specifiers: &empty_specs,
+            rsc_local_dirs: &[],
+        },
+        false,
+    )
+    .0
+}
+
+/// Runs one link step inside `mires-link --daemon`, returning `(error_count, captured_stderr)` so
+/// linker diagnostics, warnings, witness/React/selfcheck reports, and `MIRES_COST_PROFILE=1`
+/// output are forwarded back to the client in `DaemonResponse`.
+pub(crate) fn run_for_daemon(manifest: &Manifest, run_opts: LinkRunOptions<'_>) -> (u32, String) {
+    run_with_options_impl(manifest, run_opts, true)
+}
+
+fn run_with_options_impl(
+    manifest: &Manifest,
+    run_opts: LinkRunOptions<'_>,
+    capture_stderr: bool,
+) -> (u32, String) {
     let LinkRunOptions {
         test_main,
         caches,
@@ -152,26 +197,56 @@ pub(crate) fn run_with_options(manifest: &Manifest, run_opts: LinkRunOptions<'_>
         rsc_client_specifiers,
         rsc_local_dirs,
     } = run_opts;
+    let profile_session = crate::profile::begin_link();
     let total_scope = crate::profile::scope("link.total");
-    let dcx = Sink::new();
+    let dcx = if capture_stderr {
+        Sink::new_capturing()
+    } else {
+        Sink::new()
+    };
     let opts = &manifest.opts;
     let read_scope = crate::profile::scope("link.read");
 
-    let mut items = Read::new(manifest.opts.source_map(), manifest.sources.iter().cloned());
     let mut demoted_js_export_crates: BTreeSet<String> = BTreeSet::new();
-    read_all_inputs(
-        &dcx,
-        &ReadInputsCfg {
-            objects: &manifest.objects,
-            rlibs: &manifest.rlibs,
-            opts,
-            test_main,
-        },
-        caches,
-        &mut items,
-        &mut demoted_js_export_crates,
-    );
-    let has_any_export = items.items.iter().any(|item| item.linkage.is_exported());
+    let (sources, inputs, has_any_export) = if let Some((sources, inputs, has_any_export)) = caches
+        .and_then(|c| {
+            try_read_with_cached_rlib_base(
+                &dcx,
+                &ReadInputsCfg {
+                    objects: &manifest.objects,
+                    rlibs: &manifest.rlibs,
+                    opts,
+                    test_main,
+                },
+                &manifest.sources,
+                c,
+                &mut demoted_js_export_crates,
+            )
+        }) {
+        (sources, inputs, has_any_export)
+    } else {
+        let mut items = Read::new(manifest.opts.source_map(), manifest.sources.iter().cloned());
+        read_all_inputs(
+            &dcx,
+            &ReadInputsCfg {
+                objects: &manifest.objects,
+                rlibs: &manifest.rlibs,
+                opts,
+                test_main,
+            },
+            caches,
+            &mut items,
+            &mut demoted_js_export_crates,
+        );
+        let has_any_export = items.items.iter().any(|item| item.linkage.is_exported());
+        let sources = items.sources.into_map();
+        let inputs = LinkInputs::Raw {
+            items: items.items,
+            source_ranks: items.source_ranks,
+            cgu_map: items.cgu_map,
+        };
+        (sources, inputs, has_any_export)
+    };
     if test_main.is_none() && !has_any_export && !demoted_js_export_crates.is_empty() {
         let crates: Vec<&str> = demoted_js_export_crates
             .iter()
@@ -185,12 +260,6 @@ pub(crate) fn run_with_options(manifest: &Manifest, run_opts: LinkRunOptions<'_>
         ));
     }
     drop(read_scope);
-    let sources = items.sources.into_map();
-    let inputs = LinkInputs {
-        items: items.items,
-        source_ranks: items.source_ranks,
-        cgu_map: items.cgu_map,
-    };
 
     match manifest.output.as_deref() {
         Some(path) => {
@@ -244,14 +313,26 @@ pub(crate) fn run_with_options(manifest: &Manifest, run_opts: LinkRunOptions<'_>
         std::mem::forget(sources);
     }
     drop(total_scope);
-    crate::profile::dump();
-    dcx.errors()
+    let mut stderr = dcx.take_captured();
+    if capture_stderr {
+        stderr.push_str(&profile_session.finish_report());
+    } else {
+        profile_session.finish_and_dump();
+    }
+    (dcx.errors(), stderr)
 }
 
-struct LinkInputs {
-    items: Vec<LinkItem>,
-    source_ranks: Vec<u32>,
-    cgu_map: partition::CguPartitionMap,
+enum LinkInputs {
+    Raw {
+        items: Vec<LinkItem>,
+        source_ranks: Vec<u32>,
+        cgu_map: partition::CguPartitionMap,
+    },
+    PreDedupedRlibBase {
+        leaf_items: Vec<LinkItem>,
+        rlib_base: std::sync::Arc<crate::daemon::CachedRlibBase>,
+        cgu_map: partition::CguPartitionMap,
+    },
 }
 
 fn emit(
@@ -549,8 +630,8 @@ enum ParsedInput {
     Archive(std::ops::Range<usize>),
 }
 
-struct MemberJob<'a> {
-    data: &'a [u8],
+struct MemberJob {
+    data: Arc<[u8]>,
     label: String,
     err_prefix: String,
 }
@@ -615,26 +696,40 @@ fn read_all_inputs(
         return;
     }
 
-    let all_paths: Vec<&Path> = objects
+    enum InputReadKind<'a> {
+        Object(&'a Path),
+        Rlib(&'a Path),
+    }
+    enum RawInputLoaded {
+        Object(Result<Arc<[u8]>, std::io::Error>),
+        Rlib(Result<Vec<RawRlibMember>, RlibReadError>),
+    }
+
+    let all_inputs: Vec<InputReadKind<'_>> = objects
         .iter()
-        .chain(rlibs.iter())
-        .map(std::path::PathBuf::as_path)
+        .map(|p| InputReadKind::Object(p.as_path()))
+        .chain(rlibs.iter().map(|p| InputReadKind::Rlib(p.as_path())))
         .collect();
-    if all_paths.is_empty() {
+    if all_inputs.is_empty() {
         return;
     }
-    let loaded_files: Vec<Result<Vec<u8>, std::io::Error>> =
-        crate::par::map(&all_paths, |path| fs::read(path));
+    let loaded_inputs: Vec<RawInputLoaded> = crate::par::map(&all_inputs, |input| match input {
+        InputReadKind::Object(path) => RawInputLoaded::Object(fs::read(path).map(Arc::from)),
+        InputReadKind::Rlib(path) => RawInputLoaded::Rlib(extract_rlib_mires_members(path)),
+    });
 
-    let mut parsed_inputs: Vec<ParsedInput> = Vec::with_capacity(all_paths.len());
-    let mut jobs: Vec<MemberJob<'_>> = Vec::new();
+    let mut parsed_inputs: Vec<ParsedInput> = Vec::with_capacity(all_inputs.len());
+    let mut jobs: Vec<MemberJob> = Vec::new();
 
     for (idx, path) in objects.iter().enumerate() {
-        match &loaded_files[idx] {
+        let RawInputLoaded::Object(result) = &loaded_inputs[idx] else {
+            unreachable!("object index must hold RawInputLoaded::Object");
+        };
+        match result {
             Ok(bytes) => {
                 let job_idx = jobs.len();
                 jobs.push(MemberJob {
-                    data: bytes.as_slice(),
+                    data: Arc::clone(bytes),
                     label: path.display().to_string(),
                     err_prefix: format!("`{}`", path.display()),
                 });
@@ -651,37 +746,39 @@ fn read_all_inputs(
 
     let rlib_offset = objects.len();
     for (idx, path) in rlibs.iter().enumerate() {
-        let bytes = match &loaded_files[rlib_offset + idx] {
-            Ok(bytes) => bytes,
-            Err(err) => {
+        let RawInputLoaded::Rlib(result) = &loaded_inputs[rlib_offset + idx] else {
+            unreachable!("rlib index must hold RawInputLoaded::Rlib");
+        };
+        let raw_members = match result {
+            Ok(raw_members) => raw_members,
+            Err(RlibReadError::Io(err)) => {
                 parsed_inputs.push(ParsedInput::Error(format!(
                     "error reading `{}`: {err}",
                     path.display()
                 )));
                 continue;
             }
-        };
-        let archive = match object::read::archive::ArchiveFile::parse(bytes.as_slice()) {
-            Ok(archive) => archive,
-            Err(err) => {
+            Err(RlibReadError::Archive(err)) => {
                 parsed_inputs.push(ParsedInput::Error(format!(
                     "`{}` is not a readable archive: {err}",
                     path.display()
                 )));
                 continue;
             }
+            Err(RlibReadError::Object { member, error }) => {
+                parsed_inputs.push(ParsedInput::Error(format!(
+                    "`{}`, member `{member}`: {error}",
+                    path.display()
+                )));
+                continue;
+            }
         };
         let start = jobs.len();
-        for member in archive.members() {
-            let Ok(member) = member else { continue };
-            let Ok(data) = member.data(bytes.as_slice()) else {
-                continue;
-            };
-            let member_name = String::from_utf8_lossy(member.name());
+        for member in raw_members {
             jobs.push(MemberJob {
-                data,
-                label: format!("{}({member_name})", path.display()),
-                err_prefix: format!("`{}`, member `{member_name}`", path.display()),
+                data: Arc::clone(&member.bytes),
+                label: format!("{}({})", path.display(), member.name),
+                err_prefix: format!("`{}`, member `{}`", path.display(), member.name),
             });
         }
         parsed_inputs.push(ParsedInput::Archive(start..jobs.len()));
@@ -698,7 +795,8 @@ fn read_all_inputs(
     });
     let decoded_unordered = crate::par::map(&work_order, |&job_idx| {
         let job = &jobs[job_idx];
-        match read_object(job.data) {
+        let len = job.data.len();
+        match read_object_shared_lazy(Arc::clone(&job.data), 0..len) {
             Ok(Some(read)) => {
                 let sources = collect_sources.then(|| read.sources());
                 (job_idx, DecodedMember::Object { read, sources })
@@ -716,7 +814,7 @@ fn read_all_inputs(
     }
 
     let apply_member = |job_idx: usize,
-                        jobs: &[MemberJob<'_>],
+                        jobs: &[MemberJob],
                         decoded: &mut [Option<DecodedMember>],
                         items: &mut Read| {
         match decoded[job_idx]
@@ -759,6 +857,157 @@ fn read_all_inputs(
             demoted_js_export_crates,
         );
     }
+}
+
+/// Attempts to satisfy `.rlib` reading and deduplication from `caches.rlib_bases` (populating the
+/// cache on a clean miss). Fails closed (`None`) whenever conflict autopsy is requested, any `.rlib`
+/// fails `stat`, or building the `.rlib` base produces any diagnostic error so the caller falls
+/// back to full uncached reading with exact error ordering.
+fn try_read_with_cached_rlib_base(
+    dcx: &Sink,
+    cfg: &ReadInputsCfg<'_>,
+    initial_sources: &[(String, String)],
+    caches: &crate::daemon::LinkCaches,
+    demoted_js_export_crates: &mut BTreeSet<String>,
+) -> Option<(BTreeMap<String, String>, LinkInputs, bool)> {
+    let ReadInputsCfg {
+        objects,
+        rlibs,
+        opts,
+        test_main,
+    } = *cfg;
+    if rlibs.is_empty() || opts.jir_dump_conflicts().is_some() {
+        return None;
+    }
+    let collect_sources = opts.source_map();
+    let rlib_key = crate::daemon::RlibBaseKey::from_inputs(
+        rlibs,
+        opts.reexport_crates(),
+        opts.roots(),
+        test_main,
+        collect_sources,
+    )?;
+
+    let rlib_base = match caches.rlib_bases.get(&rlib_key) {
+        Some(hit) => hit,
+        None => {
+            let rlib_dcx = Sink::new();
+            let mut rlib_read = Read::new(collect_sources, std::iter::empty());
+            let mut rlib_demoted = BTreeSet::new();
+            let loaded_rlibs = if rlibs.len() > 1 && crate::par::num_threads() > 1 {
+                crate::par::map(rlibs, |path| {
+                    caches.objects.get_or_load_rlib(path, collect_sources)
+                })
+            } else {
+                rlibs
+                    .iter()
+                    .map(|path| caches.objects.get_or_load_rlib(path, collect_sources))
+                    .collect()
+            };
+            for (path, result) in rlibs.iter().zip(loaded_rlibs) {
+                rlib_read.advance_rlib_rank();
+                let first = rlib_read.items.len();
+                match result {
+                    Ok(cached_rlib) => {
+                        for member in &cached_rlib.members {
+                            rlib_read.extend_cached(
+                                &rlib_dcx,
+                                &member.label,
+                                &member.object,
+                                collect_sources,
+                            );
+                        }
+                    }
+                    Err(err) => rlib_dcx.err(err),
+                }
+                process_rlib_linkage(
+                    path,
+                    &mut rlib_read.items[first..],
+                    opts,
+                    test_main,
+                    &mut rlib_demoted,
+                );
+            }
+            if rlib_dcx.errors() > 0 {
+                return None;
+            }
+            let has_any_export = rlib_read
+                .items
+                .iter()
+                .any(|item| item.linkage.is_exported());
+            let deduped_items = dedup_with_source_ranks_returning_ranks(
+                &rlib_dcx,
+                rlib_read.items,
+                &rlib_read.source_ranks,
+            );
+            if rlib_dcx.errors() > 0 {
+                return None;
+            }
+            let base = std::sync::Arc::new(crate::daemon::CachedRlibBase {
+                items: deduped_items,
+                first_header: rlib_read.header,
+                cgu_map: rlib_read.cgu_map,
+                sources: rlib_read.sources.into_map(),
+                demoted_js_export_crates: rlib_demoted,
+                has_any_export,
+            });
+            caches
+                .rlib_bases
+                .insert(rlib_key, std::sync::Arc::clone(&base));
+            base
+        }
+    };
+
+    let mut leaf_read = Read::new(collect_sources, initial_sources.iter().cloned());
+    let loaded_objects = if objects.len() > 1 && crate::par::num_threads() > 1 {
+        crate::par::map(objects, |path| {
+            caches.objects.get_or_load_object(path, collect_sources)
+        })
+    } else {
+        objects
+            .iter()
+            .map(|path| caches.objects.get_or_load_object(path, collect_sources))
+            .collect()
+    };
+    for (path, result) in objects.iter().zip(loaded_objects) {
+        match result {
+            Ok(Some(cached)) => {
+                let label = path.display().to_string();
+                leaf_read.extend_cached(dcx, &label, &cached, collect_sources);
+            }
+            Ok(None) => {}
+            Err(err) => dcx.err(err),
+        }
+    }
+    if let Some((rlib_label, rlib_header)) = &rlib_base.first_header {
+        leaf_read.check_header(dcx, rlib_label, rlib_header);
+    }
+    if collect_sources && !rlib_base.sources.is_empty() {
+        let label = rlib_base
+            .first_header
+            .as_ref()
+            .map_or("rlib", |(l, _)| l.as_str());
+        leaf_read
+            .sources
+            .extend_result(dcx, label, Ok(rlib_base.sources.clone()));
+    }
+    leaf_read.cgu_map.extend_from(&rlib_base.cgu_map);
+    demoted_js_export_crates.extend(rlib_base.demoted_js_export_crates.iter().cloned());
+    let leaf_has_export = leaf_read
+        .items
+        .iter()
+        .any(|item| item.linkage.is_exported());
+    let has_any_export = leaf_has_export || rlib_base.has_any_export;
+
+    Some((
+        leaf_read.sources.into_map(),
+        LinkInputs::PreDedupedRlibBase {
+            leaf_items: leaf_read.items,
+            rlib_base,
+            cgu_map: leaf_read.cgu_map,
+        },
+        has_any_export,
+    ))
 }
 
 fn read_all_inputs_cached(
@@ -833,7 +1082,9 @@ fn read_into(dcx: &Sink, path: &Path, out: &mut Read) {
             return;
         }
     };
-    match read_object(&bytes) {
+    let backing: Arc<[u8]> = Arc::from(bytes);
+    let len = backing.len();
+    match read_object_shared_lazy(backing, 0..len) {
         Ok(Some(read)) => out.extend(dcx, &path.display().to_string(), read),
         // Neither trailer nor footer: not one of ours, or already a finished program. Nothing to
         // link.
@@ -844,52 +1095,33 @@ fn read_into(dcx: &Sink, path: &Path, out: &mut Read) {
     }
 }
 
-/// Reads every `mires` object out of an `ar` archive.
-///
-/// Members are read as bytes: a format 20 object is not UTF-8 past its text section, and rustc's
-/// metadata member never was. `read_object` tells the three apart.
+/// Reads every `mires` object out of an `ar` archive via stream-seeking (skipping `lib.rmeta` and
+/// non-MIRES members without reading their payloads).
 fn read_archive_into(dcx: &Sink, path: &Path, out: &mut Read) {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
+    let members = match read_rlib_members(path) {
+        Ok(members) => members,
+        Err(RlibReadError::Io(err)) => {
             dcx.err(format!("error reading `{}`: {err}", path.display()));
             return;
         }
-    };
-    let archive = match object::read::archive::ArchiveFile::parse(&*bytes) {
-        Ok(archive) => archive,
-        Err(err) => {
+        Err(RlibReadError::Archive(err)) => {
             dcx.err(format!(
                 "`{}` is not a readable archive: {err}",
                 path.display()
             ));
             return;
         }
-    };
-    for member in archive.members() {
-        let Ok(member) = member else { continue };
-        let Ok(data) = member.data(&*bytes) else {
-            continue;
-        };
-        match read_object(data) {
-            Ok(Some(read)) => out.extend(
-                dcx,
-                &format!(
-                    "{}({})",
-                    path.display(),
-                    String::from_utf8_lossy(member.name())
-                ),
-                read,
-            ),
-            Ok(None) => {}
-            Err(err) => {
-                dcx.err(format!(
-                    "`{}`, member `{}`: {err}",
-                    path.display(),
-                    String::from_utf8_lossy(member.name())
-                ));
-            }
+        Err(RlibReadError::Object { member, error }) => {
+            dcx.err(format!("`{}`, member `{member}`: {error}", path.display()));
+            return;
         }
+    };
+    for member in members {
+        out.extend(
+            dcx,
+            &format!("{}({})", path.display(), member.name),
+            member.object,
+        );
     }
 }
 
@@ -977,6 +1209,8 @@ struct LoweredProgram<'a> {
     parent_idx: Vec<u32>,
     lane_run: compile::LaneRun,
     box_sym_prescan: BoxSymPrescan,
+    lex_facts: BTreeMap<JsName, partition::cache::ItemLexFacts>,
+    root_item_ids: BTreeMap<JsName, crate::jir::ItemId>,
     pruned_dropped_items: usize,
     pruned_dropped_bytes: usize,
 }
@@ -1037,22 +1271,40 @@ impl<'a> DedupedTable<'a> {
     fn from_items(
         dcx: &Sink,
         opts: &Opts,
-        mut inputs: LinkInputs,
+        inputs: LinkInputs,
         target: &ResolveTarget<'a>,
     ) -> Option<Self> {
         let path = target.path;
         let test_main = target.test_main;
         let caches = target.caches;
-        if let Some(shim_module) = opts.esm_shim_module() {
-            inputs.items.push(shim_import(opts, shim_module));
-            if !inputs.source_ranks.is_empty() {
-                inputs.source_ranks.push(0);
-            }
-        }
-
         let mut conflicts = opts.jir_dump_conflicts().map(|_| Vec::new());
-        let mut table =
-            dedup_with_source_ranks(dcx, inputs.items, &inputs.source_ranks, conflicts.as_mut());
+        let (mut table, cgu_map) = match inputs {
+            LinkInputs::Raw {
+                mut items,
+                mut source_ranks,
+                cgu_map,
+            } => {
+                if let Some(shim_module) = opts.esm_shim_module() {
+                    items.push(shim_import(opts, shim_module));
+                    if !source_ranks.is_empty() {
+                        source_ranks.push(0);
+                    }
+                }
+                let table = dedup_with_source_ranks(dcx, items, &source_ranks, conflicts.as_mut());
+                (table, cgu_map)
+            }
+            LinkInputs::PreDedupedRlibBase {
+                leaf_items,
+                rlib_base,
+                cgu_map,
+            } => {
+                let shim = opts
+                    .esm_shim_module()
+                    .map(|shim_module| shim_import(opts, shim_module));
+                let table = merge_leaf_with_rlib_base(dcx, leaf_items, &rlib_base.items, shim);
+                (table, cgu_map)
+            }
+        };
         if let Some(main_sym) = test_main {
             // Test harnesses always link as a single executable module driven solely by
             // `main_sym`: demote other `#[js_export]` / `#[component(export)]` items to
@@ -1102,7 +1354,7 @@ impl<'a> DedupedTable<'a> {
         insert_weak_fallbacks(&mut table, &config.opts);
         Some(Self {
             table,
-            cgu_map: inputs.cgu_map,
+            cgu_map,
             conflicts,
             config,
             test_main,
@@ -1278,6 +1530,7 @@ impl<'a> SelectedLane<'a> {
                     &mut prog.core.table,
                     &prog.core.reachable,
                     &prog.core.config.opts,
+                    None,
                 );
                 let output = compile::run_monolithic_dev(
                     dcx,
@@ -1298,6 +1551,7 @@ impl<'a> SelectedLane<'a> {
                     &mut prog.core.table,
                     &prog.core.reachable,
                     &prog.core.config.opts,
+                    None,
                 );
                 let output = compile::run_monolithic_opt(
                     dcx,
@@ -1321,6 +1575,7 @@ impl<'a> SelectedLane<'a> {
                     &mut program.core.table,
                     &program.core.reachable,
                     &program.core.config.opts,
+                    None,
                 );
                 let output = compile::run_partitioned_baseline_lane(
                     dcx,
@@ -1341,6 +1596,7 @@ impl<'a> SelectedLane<'a> {
                     &mut program.core.table,
                     &program.core.reachable,
                     &program.core.config.opts,
+                    None,
                 );
                 let output = compile::run_thin_lto_lane(
                     dcx,
@@ -1380,6 +1636,8 @@ impl<'a> DecodedCore<'a> {
         let compile::LaneOutput {
             lane_run,
             mut box_sym_prescan,
+            mut lex_facts,
+            root_item_ids,
         } = output;
         // On warm-cache ThinLTO hits, root/test_main entry points (e.g. `fn main()`) may still be
         // `LinkJir::Encoded` because only `is_exported()` items were eagerly decoded. Decode those
@@ -1440,11 +1698,11 @@ impl<'a> DecodedCore<'a> {
         // Lowering has finished, so retries and lazy origin reads are complete.
         release_table_object_sections(&table, false, partition::OriginPolicy::None, caches);
         if crate::opt::witness::strict_zero_failures() {
-            eprintln!(
+            dcx.write_stderr_line(&format!(
                 "[witness] recorded={} failed={}",
                 lane_run.witnesses_recorded(),
                 lane_run.witnesses_failed()
-            );
+            ));
             if lane_run.witnesses_failed() > 0 {
                 dcx.err(format!(
                     "witness verification failed: {} witness failure(s) out of {} recorded \
@@ -1460,7 +1718,12 @@ impl<'a> DecodedCore<'a> {
         if pre_changed {
             let _prof = crate::profile::scope("link.run_lane.rereach");
             (reachable, parent_idx) = reach_indexed(dcx, &table, &config.opts);
-            materialize_synthesized_items(&mut table, &reachable, &config.opts);
+            materialize_synthesized_items(
+                &mut table,
+                &reachable,
+                &config.opts,
+                Some(&mut lex_facts),
+            );
         }
         LoweredProgram {
             table,
@@ -1473,6 +1736,8 @@ impl<'a> DecodedCore<'a> {
             parent_idx,
             lane_run,
             box_sym_prescan,
+            lex_facts,
+            root_item_ids,
             pruned_dropped_items,
             pruned_dropped_bytes,
         }
@@ -1483,6 +1748,7 @@ fn materialize_synthesized_items(
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
     opts: &Opts,
+    mut lex_facts: Option<&mut BTreeMap<JsName, partition::cache::ItemLexFacts>>,
 ) {
     for name in reachable {
         let Some(item) = table.get_mut(name) else {
@@ -1495,6 +1761,9 @@ fn materialize_synthesized_items(
             continue;
         }
         item.js = render_synthesized_item(item, synth, opts);
+        if let Some(facts) = lex_facts.as_deref_mut() {
+            facts.remove(name);
+        }
     }
 }
 
@@ -1621,6 +1890,8 @@ impl<'a> LoweredProgram<'a> {
         );
         for (name, body) in &moved {
             self.lane_run.rename(name, body);
+            self.lex_facts.remove(name);
+            self.lex_facts.remove(body);
         }
         !moved.is_empty()
     }
@@ -1837,6 +2108,15 @@ impl<'a> LoweredProgram<'a> {
             )
         });
         if dedup.references_changed() {
+            for rewritten in dedup.rewritten_items() {
+                self.lex_facts.remove(rewritten);
+            }
+            for rec in dedup.records() {
+                self.lex_facts.remove(&rec.winner);
+                for victim in &rec.merged {
+                    self.lex_facts.remove(victim);
+                }
+            }
             let _prof = crate::profile::scope("link.finalize.rereach");
             (self.reachable, self.parent_idx) = reach_indexed(dcx, &self.table, &opts);
             dedup.retain_reachable(&self.reachable);
@@ -1870,7 +2150,12 @@ impl<'a> LoweredProgram<'a> {
                     &rsc_mode,
                     label,
                 );
-                let table = convert_table_to_emitted(self.table, &self.cgu_map);
+                let table = convert_table_to_emitted(
+                    self.table,
+                    &self.cgu_map,
+                    &mut self.lex_facts,
+                    &mut self.root_item_ids,
+                );
                 FinalizedProgram {
                     table,
                     opts,
@@ -1895,7 +2180,12 @@ impl<'a> LoweredProgram<'a> {
                 if let Some(out_path) = output
                     .filter(|_| opts.use_dev_modules() && opts.optimization_report().is_none())
                 {
-                    let table = convert_table_to_emitted(self.table, &self.cgu_map);
+                    let table = convert_table_to_emitted(
+                        self.table,
+                        &self.cgu_map,
+                        &mut self.lex_facts,
+                        &mut self.root_item_ids,
+                    );
                     return FinalizedProgram {
                         table,
                         opts,
@@ -1922,10 +2212,23 @@ impl<'a> LoweredProgram<'a> {
                     )
                 });
                 let (table, report_table) = if opts.optimization_report().is_some() {
-                    let emitted = convert_table_ref_to_emitted(&self.table, &self.cgu_map);
+                    let emitted = convert_table_ref_to_emitted(
+                        &self.table,
+                        &self.cgu_map,
+                        &self.lex_facts,
+                        &self.root_item_ids,
+                    );
                     (emitted, Some(self.table))
                 } else {
-                    (convert_table_to_emitted(self.table, &self.cgu_map), None)
+                    (
+                        convert_table_to_emitted(
+                            self.table,
+                            &self.cgu_map,
+                            &mut self.lex_facts,
+                            &mut self.root_item_ids,
+                        ),
+                        None,
+                    )
                 };
                 FinalizedProgram {
                     table,
@@ -2256,6 +2559,8 @@ fn release_jir_bodies_for_dedup(table: &mut BTreeMap<JsName, LinkItem>) {
 fn convert_table_to_emitted(
     table: BTreeMap<JsName, LinkItem>,
     cgu_map: &partition::CguPartitionMap,
+    lex_facts: &mut BTreeMap<JsName, partition::cache::ItemLexFacts>,
+    root_item_ids: &mut BTreeMap<JsName, crate::jir::ItemId>,
 ) -> BTreeMap<JsName, EmittedItem> {
     let _prof = crate::profile::scope("link.to_emitted");
     let use_par = crate::par::num_threads() > 1 && table.len() > 256;
@@ -2266,7 +2571,14 @@ fn convert_table_to_emitted(
         Vec::new()
     };
     for (name, item) in table {
-        let (emitted_item, jir) = EmittedItem::from_link_item_splitting_jir(item, cgu_map);
+        let facts = lex_facts.remove(&name);
+        let cached_root_id = root_item_ids.remove(&name);
+        let (emitted_item, jir) = EmittedItem::from_link_item_splitting_jir_with_facts(
+            item,
+            cgu_map,
+            facts,
+            cached_root_id,
+        );
         emitted.insert(name, emitted_item);
         if use_par && !matches!(jir, crate::item::LinkJir::Synthesized) {
             jirs.push(Some(jir));
@@ -2283,10 +2595,22 @@ fn convert_table_to_emitted(
 fn convert_table_ref_to_emitted(
     table: &BTreeMap<JsName, LinkItem>,
     cgu_map: &partition::CguPartitionMap,
+    lex_facts: &BTreeMap<JsName, partition::cache::ItemLexFacts>,
+    root_item_ids: &BTreeMap<JsName, crate::jir::ItemId>,
 ) -> BTreeMap<JsName, EmittedItem> {
     table
         .iter()
-        .map(|(name, item)| (name.clone(), EmittedItem::from_link_item_ref(item, cgu_map)))
+        .map(|(name, item)| {
+            (
+                name.clone(),
+                EmittedItem::from_link_item_ref_with_facts(
+                    item,
+                    cgu_map,
+                    lex_facts.get(name).cloned(),
+                    root_item_ids.get(name).copied(),
+                ),
+            )
+        })
         .collect()
 }
 
@@ -2364,6 +2688,7 @@ impl FinalizedProgram<'_> {
                         out_path,
                         test_main,
                         use_client,
+                        caches,
                     })
                 });
                 write_sidecar_reports(dcx, &opts, &conflicts, &lane_run);
@@ -2544,7 +2869,7 @@ fn resolve(
         dcx,
         opts,
         sources,
-        LinkInputs {
+        LinkInputs::Raw {
             items,
             source_ranks: Vec::new(),
             cgu_map: partition::CguPartitionMap::default(),
@@ -2635,7 +2960,7 @@ fn resolve_with_rsc_mode_and_specs(
         dcx,
         opts,
         sources,
-        LinkInputs {
+        LinkInputs::Raw {
             items,
             source_ranks: Vec::new(),
             cgu_map: partition::CguPartitionMap::default(),
@@ -2711,17 +3036,19 @@ fn write_sidecar_reports(
         let mode = mode.trim();
         if mode == "1" || mode.eq_ignore_ascii_case("table") {
             if let Some(react) = lane_run.react_report() {
-                eprint!("{}", react.format_table());
+                dcx.write_stderr(&react.format_table());
             } else {
-                eprintln!("React optimization report: none (no React components optimized)");
+                dcx.write_stderr_line(
+                    "React optimization report: none (no React components optimized)",
+                );
             }
         } else if mode.eq_ignore_ascii_case("json") {
             match lane_run
                 .react_report()
                 .and_then(|react| react.to_json_pretty())
             {
-                Some(json) => eprintln!("{json}"),
-                None => eprintln!("null"),
+                Some(json) => dcx.write_stderr_line(&json),
+                None => dcx.write_stderr_line("null"),
             }
         }
     }
@@ -2885,10 +3212,10 @@ fn decode_reachable_bodies(
         );
     }
     if crate::env::read_bool_knob(crate::env::EnvKnob::JirSelfcheck) == Some(true) {
-        eprintln!(
+        dcx.write_stderr_line(&format!(
             "mires jir selfcheck: reachable items {}, with JIR body {with_body}, decoded {decoded}",
             reachable.len()
-        );
+        ));
     }
 }
 
@@ -4908,8 +5235,12 @@ assert.strictEqual(get_drops(), 2);
             "app",
         )
         .expect("plan split program");
-        let emitted_table =
-            convert_table_ref_to_emitted(&table, &partition::CguPartitionMap::default());
+        let emitted_table = convert_table_ref_to_emitted(
+            &table,
+            &partition::CguPartitionMap::default(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
         let (_, deployment) = write_chunks(WriteChunksInput {
             dcx: &dcx,
             opts: &cfg.opts,
@@ -5016,8 +5347,12 @@ assert.strictEqual(get_drops(), 2);
             "app",
         )
         .expect("plan split program");
-        let emitted_multi =
-            convert_table_ref_to_emitted(&multi_table, &partition::CguPartitionMap::default());
+        let emitted_multi = convert_table_ref_to_emitted(
+            &multi_table,
+            &partition::CguPartitionMap::default(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
         let (_, mjs_deployment) = write_chunks(WriteChunksInput {
             dcx: &dcx,
             opts: &cfg.opts,
@@ -5094,7 +5429,7 @@ assert.strictEqual(get_drops(), 2);
                 .map(|it| (it.name.clone(), it))
                 .collect();
             let names: Vec<JsName> = template_items.iter().map(|it| it.name.clone()).collect();
-            materialize_synthesized_items(&mut table, &names, opts);
+            materialize_synthesized_items(&mut table, &names, opts, None);
             let emitted: Vec<EmittedItem> = names
                 .iter()
                 .map(|n| {
@@ -8930,7 +9265,9 @@ assert.strictEqual(get_drops(), 2);
             "dyn_app",
         )
         .expect("plan_chunks must succeed");
-        let emitted = convert_table_to_emitted(table, &cgu_map);
+        let mut lex_facts = BTreeMap::new();
+        let mut root_item_ids = BTreeMap::new();
+        let emitted = convert_table_to_emitted(table, &cgu_map, &mut lex_facts, &mut root_item_ids);
         let lane = compile::LaneRun::default();
         let (printed, _) = write_chunks(WriteChunksInput {
             dcx: &dcx,

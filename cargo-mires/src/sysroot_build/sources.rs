@@ -4,11 +4,15 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::UNIX_EPOCH;
+
+use serde::{Deserialize, Serialize};
 
 use crate::cli::PanicMode;
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::patch;
 use crate::sysroot::scrub_cargo_env;
+use crate::toolchain;
 
 use super::remove_if_exists;
 
@@ -153,6 +157,97 @@ pub(super) fn apply_all_patches(
         })?;
     }
     Ok(())
+}
+
+const RUSTC_IDENTITY_CACHE_SCHEMA: u32 = 1;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RustcIdentityCacheEntry {
+    schema: u32,
+    rustc_path: String,
+    len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    identity: String,
+}
+
+pub(super) fn query_rustc_identity_cached(
+    channel: &str,
+    cache_root: Option<&Path>,
+) -> Result<String> {
+    let rustc_bin = toolchain::locate_rustup_rustc_bin(channel);
+    query_rustc_identity_cached_with(channel, rustc_bin.as_deref(), cache_root, || {
+        query_rustc_identity(channel)
+    })
+}
+
+pub(super) fn query_rustc_identity_cached_with<F>(
+    channel: &str,
+    rustc_bin: Option<&Path>,
+    cache_root: Option<&Path>,
+    query_fn: F,
+) -> Result<String>
+where
+    F: FnOnce() -> Result<String>,
+{
+    let Some((rustc_path, cache_root)) = rustc_bin.zip(cache_root) else {
+        return query_fn();
+    };
+
+    let Ok(meta) = fs::metadata(rustc_path) else {
+        return query_fn();
+    };
+    let len = meta.len();
+    let Some((mtime_secs, mtime_nanos)) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+    else {
+        return query_fn();
+    };
+
+    let canon_path = crate::util::canonicalize_clean(rustc_path);
+    let canon_str = canon_path.to_string_lossy().into_owned();
+    let mut key_material = Vec::with_capacity(32 + channel.len() + canon_str.len());
+    key_material.extend_from_slice(b"rustc-identity-v1\0");
+    key_material.extend_from_slice(channel.as_bytes());
+    key_material.push(0);
+    key_material.extend_from_slice(canon_str.as_bytes());
+    let key_hash = mires_config::sha256_bytes(&key_material);
+    let cache_file = cache_root
+        .join("sha256-cache")
+        .join(format!("rustc-id-{}.json", &key_hash.as_str()[..24]));
+
+    if let Ok(raw) = fs::read_to_string(&cache_file) {
+        if let Ok(entry) = serde_json::from_str::<RustcIdentityCacheEntry>(&raw) {
+            if entry.schema == RUSTC_IDENTITY_CACHE_SCHEMA
+                && entry.rustc_path == canon_str
+                && entry.len == len
+                && entry.mtime_secs == mtime_secs
+                && entry.mtime_nanos == mtime_nanos
+                && !entry.identity.is_empty()
+            {
+                return Ok(entry.identity);
+            }
+        }
+    }
+
+    let identity = query_fn()?;
+    let entry = RustcIdentityCacheEntry {
+        schema: RUSTC_IDENTITY_CACHE_SCHEMA,
+        rustc_path: canon_str,
+        len,
+        mtime_secs,
+        mtime_nanos,
+        identity: identity.clone(),
+    };
+    if let Ok(serialized) = serde_json::to_vec(&entry) {
+        if crate::util::write_file_atomic(&cache_file, &serialized).is_err() {
+            // Read-only cache directory: proceed without persisting cache entry.
+        }
+    }
+    Ok(identity)
 }
 
 pub(super) fn query_rustc_identity(channel: &str) -> Result<String> {

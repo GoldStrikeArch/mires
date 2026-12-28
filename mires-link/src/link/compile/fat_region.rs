@@ -30,6 +30,7 @@ use crate::opts::Opts;
 use crate::plan::abi_flat::AbiPlan;
 use crate::plan::enum_repr::EnumReprPlan;
 use crate::plan::native_types::NativeBody;
+use mires_object::jir::hash::{Hash128, Hasher128};
 
 use super::report::LaneHostStrMode;
 
@@ -1123,6 +1124,106 @@ impl InstalledStrRegion {
             merged.insert(id, target.clone());
         }
         Some(merged)
+    }
+
+    /// Computes a deterministic 128-bit content digest over the active string region variant and
+    /// every semantically observable field so Stage-2 whole-program `.part` entries are
+    /// domain-separated by the resolved string region plan.
+    pub(crate) fn digest(&self) -> Hash128 {
+        fn hash_str(h: &mut Hasher128, s: &str) {
+            h.write(&(s.len() as u64).to_le_bytes());
+            h.write(s.as_bytes());
+        }
+        fn hash_def_id(h: &mut Hasher128, def: DefinitionId) {
+            h.write(&def.crate_id.to_le_bytes());
+            h.write(&def.local_hash.to_le_bytes());
+        }
+        fn hash_item_id(h: &mut Hasher128, id: ItemId) {
+            hash_def_id(h, id.definition);
+            h.write(&id.instantiation.to_le_bytes());
+        }
+        fn hash_name_set(h: &mut Hasher128, set: &BTreeSet<JsName>) {
+            h.write(&(set.len() as u64).to_le_bytes());
+            for name in set {
+                hash_str(h, name.as_str());
+            }
+        }
+        fn hash_item_id_set(h: &mut Hasher128, set: &BTreeSet<ItemId>) {
+            h.write(&(set.len() as u64).to_le_bytes());
+            for &id in set {
+                hash_item_id(h, id);
+            }
+        }
+        fn hash_call_retargets(h: &mut Hasher128, map: &crate::lower::CallRetargets) {
+            h.write(&(map.len() as u64).to_le_bytes());
+            for (&id, target) in map {
+                hash_item_id(h, id);
+                hash_str(h, target.as_str());
+            }
+        }
+
+        let mut h = Hasher128::new();
+        h.write(b"mires.str_region.digest.v1\0");
+        match self {
+            Self::UniformBytes => h.write(&[0]),
+            Self::UniformFat => h.write(&[1]),
+            Self::PartitionedFat(active) => {
+                h.write(&[2]);
+                let ActiveFatRegion {
+                    fat_items,
+                    added_items,
+                    added_item_ids,
+                    fat_call_retargets,
+                    bstr_call_retargets,
+                    fat_vtables,
+                    abi_excluded_ids,
+                } = active.as_ref();
+                hash_name_set(&mut h, fat_items);
+                hash_name_set(&mut h, added_items);
+                let mut sorted_added_ids = added_item_ids.clone();
+                sorted_added_ids.sort_unstable();
+                h.write(&(sorted_added_ids.len() as u64).to_le_bytes());
+                for id in sorted_added_ids {
+                    hash_item_id(&mut h, id);
+                }
+                hash_call_retargets(&mut h, fat_call_retargets);
+                hash_call_retargets(&mut h, bstr_call_retargets);
+                match fat_vtables {
+                    Some(vtables) => {
+                        h.write(&[1]);
+                        h.write(&(vtables.len() as u64).to_le_bytes());
+                        for (&(ty, def), name) in vtables {
+                            h.write(&ty.0.to_le_bytes());
+                            match def {
+                                Some(d) => {
+                                    h.write(&[1]);
+                                    hash_def_id(&mut h, d);
+                                }
+                                None => h.write(&[0]),
+                            }
+                            hash_str(&mut h, name);
+                        }
+                    }
+                    None => h.write(&[0]),
+                }
+                hash_item_id_set(&mut h, abi_excluded_ids);
+            }
+            Self::HostUtf16Whole => h.write(&[3]),
+            Self::HostUtf16Partition(active) => {
+                h.write(&[4]);
+                let ActiveHostRegionInstalled {
+                    host_items,
+                    added_items,
+                    host_call_retargets,
+                    abi_excluded_ids,
+                } = active.as_ref();
+                hash_name_set(&mut h, host_items);
+                hash_name_set(&mut h, added_items);
+                hash_call_retargets(&mut h, host_call_retargets);
+                hash_item_id_set(&mut h, abi_excluded_ids);
+            }
+        }
+        h.finish()
     }
 }
 
@@ -2385,6 +2486,91 @@ mod tests {
                 && js_with_cap.contains("cap: $hs3.length")
                 && js_with_cap.contains("cap: $hrs.length"),
             "observed capacity $h2b adapter must preserve cap fields:\n{js_with_cap}"
+        );
+    }
+
+    #[test]
+    fn installed_str_region_digest_is_distinct_and_deterministic() {
+        let mk_id = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 7,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let a = JsName::new("app$a".to_owned());
+        let b = JsName::new("app$b".to_owned());
+        let h2b = JsName::new("app$b$h2b".to_owned());
+
+        let uniform_bytes = InstalledStrRegion::UniformBytes;
+        let uniform_fat = InstalledStrRegion::UniformFat;
+        let host_whole = InstalledStrRegion::HostUtf16Whole;
+        let part_fat_1 = InstalledStrRegion::PartitionedFat(Box::new(ActiveFatRegion {
+            fat_items: BTreeSet::from([a.clone()]),
+            added_items: BTreeSet::from([b.clone()]),
+            added_item_ids: vec![mk_id(2), mk_id(1)],
+            fat_call_retargets: BTreeMap::from([(mk_id(1), b.clone())]),
+            bstr_call_retargets: BTreeMap::new(),
+            fat_vtables: Some(BTreeMap::from([(
+                (mires_object::jir::TypeId(10), None),
+                "vt$fstr".to_owned(),
+            )])),
+            abi_excluded_ids: BTreeSet::from([mk_id(1)]),
+        }));
+        let part_fat_reordered = InstalledStrRegion::PartitionedFat(Box::new(ActiveFatRegion {
+            fat_items: BTreeSet::from([a.clone()]),
+            added_items: BTreeSet::from([b.clone()]),
+            added_item_ids: vec![mk_id(1), mk_id(2)],
+            fat_call_retargets: BTreeMap::from([(mk_id(1), b.clone())]),
+            bstr_call_retargets: BTreeMap::new(),
+            fat_vtables: Some(BTreeMap::from([(
+                (mires_object::jir::TypeId(10), None),
+                "vt$fstr".to_owned(),
+            )])),
+            abi_excluded_ids: BTreeSet::from([mk_id(1)]),
+        }));
+        let part_fat_diff_vt = InstalledStrRegion::PartitionedFat(Box::new(ActiveFatRegion {
+            fat_items: BTreeSet::from([a.clone()]),
+            added_items: BTreeSet::from([b]),
+            added_item_ids: vec![mk_id(1), mk_id(2)],
+            fat_call_retargets: BTreeMap::from([(mk_id(1), JsName::new("app$b".to_owned()))]),
+            bstr_call_retargets: BTreeMap::new(),
+            fat_vtables: None,
+            abi_excluded_ids: BTreeSet::from([mk_id(1)]),
+        }));
+        let host_part_1 =
+            InstalledStrRegion::HostUtf16Partition(Box::new(ActiveHostRegionInstalled {
+                host_items: BTreeSet::from([a.clone()]),
+                added_items: BTreeSet::from([h2b.clone()]),
+                host_call_retargets: BTreeMap::from([(mk_id(3), h2b)]),
+                abi_excluded_ids: BTreeSet::from([mk_id(3)]),
+            }));
+        let host_part_2 =
+            InstalledStrRegion::HostUtf16Partition(Box::new(ActiveHostRegionInstalled {
+                host_items: BTreeSet::from([a]),
+                added_items: BTreeSet::new(),
+                host_call_retargets: BTreeMap::new(),
+                abi_excluded_ids: BTreeSet::new(),
+            }));
+
+        assert_eq!(
+            part_fat_1.digest(),
+            part_fat_reordered.digest(),
+            "digest must be deterministic across added_item_ids ordering"
+        );
+        let all_distinct = BTreeSet::from([
+            uniform_bytes.digest(),
+            uniform_fat.digest(),
+            host_whole.digest(),
+            part_fat_1.digest(),
+            part_fat_diff_vt.digest(),
+            host_part_1.digest(),
+            host_part_2.digest(),
+        ]);
+        assert_eq!(
+            all_distinct.len(),
+            7,
+            "every distinct InstalledStrRegion variant and configuration must hash uniquely"
         );
     }
 }

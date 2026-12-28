@@ -6,6 +6,7 @@ use mires_marker_abi::host::HostIntrinsic;
 
 use crate::ident::JsName;
 use crate::jir::interns::{Interns, StrId};
+use crate::jir::origin::CallerLocation;
 use crate::jir::semantic::{
     AggregateKind, AssertMessage, BasicBlock, BinaryOp, BlockId, BodySemantic, BorrowKind, Call,
     CallSemantic, Callee, CastKind, ConstTree, Constant, DefinitionId, DropGlue, FnBody,
@@ -194,6 +195,7 @@ impl<'a> ThinScan<'a> {
                 }
                 if matches!(kind, AggregateKind::RawPointer { .. }) {
                     self.flags.insert(ThinFlags::HAS_RAW_BYTE_DEREF);
+                    self.flags.insert(ThinFlags::MAY_READ_ORIGIN_SPANS);
                 }
                 self.check_direct_container_ty(*result);
                 if matches!(kind, AggregateKind::RawPointer { .. })
@@ -287,6 +289,9 @@ impl<'a> ThinScan<'a> {
             }
             CastKind::PtrToPtr => {
                 self.flags.insert(ThinFlags::HAS_BOX_OR_UNSIZE);
+                // `core::slice::align_to` and incompatible aggregate pointer-cast zombies both
+                // query `JsCx::current_fact()` / `fact_of()` even when source maps are disabled.
+                self.flags.insert(ThinFlags::MAY_READ_ORIGIN_SPANS);
                 if ptr_cast_may_retype_bytes(types, op.ty, result, true) {
                     self.flags.insert(ThinFlags::HAS_RAW_BYTE_DEREF);
                 }
@@ -330,6 +335,8 @@ impl<'a> ThinScan<'a> {
     ) {
         let types = self.types();
         self.flags.insert(ThinFlags::HAS_BOX_OR_UNSIZE);
+        // Unsupported transmutes may emit lowering zombies that read `OriginTable` spans.
+        self.flags.insert(ThinFlags::MAY_READ_ORIGIN_SPANS);
         if ty_involves_ptr_or_byte(types, from) || ty_involves_ptr_or_byte(types, to) {
             self.flags.insert(ThinFlags::HAS_RAW_BYTE_DEREF);
         }
@@ -403,10 +410,19 @@ impl<'a> ThinScan<'a> {
                 condition,
                 message,
                 unwind,
+                track_caller,
                 ..
             } => {
                 self.flags.insert(ThinFlags::MAY_THROW);
                 self.is_pure_leaf = false;
+                if !self.func.signature.abi.caller_location
+                    && matches!(
+                        track_caller,
+                        CallerLocation::None | CallerLocation::NotTracked
+                    )
+                {
+                    self.flags.insert(ThinFlags::MAY_READ_ORIGIN_SPANS);
+                }
                 let cleanup_cost = self.record_unwind(*unwind);
                 self.raw_bytes = self.raw_bytes.saturating_add(20 + cleanup_cost);
                 self.scan_operand(condition);
@@ -455,6 +471,7 @@ impl<'a> ThinScan<'a> {
             }
             CallSemantic::RawParts => {
                 self.flags.insert(ThinFlags::HAS_RAW_BYTE_DEREF);
+                self.flags.insert(ThinFlags::MAY_READ_ORIGIN_SPANS);
             }
             CallSemantic::Standard(op) => {
                 if op.is_type_id_cmp() {
@@ -554,9 +571,11 @@ impl<'a> ThinScan<'a> {
             HostPayload::Block(_) => {
                 self.flags.insert(ThinFlags::HAS_HOST_OR_ZOMBIE);
                 self.flags.insert(ThinFlags::HAS_HOST_BLOCK);
+                self.flags.insert(ThinFlags::MAY_READ_ORIGIN_SPANS);
             }
             HostPayload::Extern(_) => {
                 self.flags.insert(ThinFlags::HAS_HOST_OR_ZOMBIE);
+                self.flags.insert(ThinFlags::MAY_READ_ORIGIN_SPANS);
             }
             HostPayload::Marker { section, .. } => {
                 if let Some(sec) = self.interns.str(*section) {
@@ -566,6 +585,7 @@ impl<'a> ThinScan<'a> {
                 } else {
                     self.flags.insert(ThinFlags::HAS_HOST_OR_ZOMBIE);
                     self.flags.insert(ThinFlags::HAS_HOST_BLOCK);
+                    self.flags.insert(ThinFlags::MAY_READ_ORIGIN_SPANS);
                 }
             }
             HostPayload::Map { .. } => {}
@@ -667,8 +687,21 @@ impl<'a> ThinScan<'a> {
             self.flags.insert(ThinFlags::MAY_THROW);
             self.flags.insert(ThinFlags::HAS_RAW_BYTE_DEREF);
             self.flags.insert(ThinFlags::HAS_STR_PROV_SINK);
+            self.flags.insert(ThinFlags::MAY_READ_ORIGIN_SPANS);
             return;
         };
+        if sym == "caller_location" {
+            if !self.func.signature.abi.caller_location
+                && matches!(
+                    call.track_caller,
+                    CallerLocation::None | CallerLocation::NotTracked
+                )
+            {
+                self.flags.insert(ThinFlags::MAY_READ_ORIGIN_SPANS);
+            }
+        } else if !is_infallible_intrinsic(sym, intr_types, self.types()) {
+            self.flags.insert(ThinFlags::MAY_READ_ORIGIN_SPANS);
+        }
         match sym {
             "catch_unwind" => {
                 self.flags.insert(ThinFlags::MAY_THROW);
@@ -849,10 +882,58 @@ impl<'a> ThinScan<'a> {
         for proj in &place.projection {
             match proj {
                 Projection::Deref => {
+                    if let Some(ptr_ty) = cur_ty {
+                        if let Some(desc) = types.get(types.peeled(ptr_ty)) {
+                            if desc.js.pointer_form()
+                                == Some(crate::jir::types::PointerForm::FatTail)
+                            {
+                                if let Some(pointee) = types.pointee(ptr_ty) {
+                                    if let Some(tail) = types.unsized_tail(types.peeled(pointee)) {
+                                        // Iteratively peel nested DST wrappers (e.g.
+                                        // `Outer<Inner<Foreign>>`) to check the leaf unsized tail;
+                                        // bound depth to fail closed on cyclic descriptors.
+                                        let mut cur = types.peeled(tail.ty);
+                                        let mut depth = 0usize;
+                                        let mut cyclic = false;
+                                        while let Some(next_tail) = types.unsized_tail(cur) {
+                                            depth += 1;
+                                            if depth > 64 {
+                                                cyclic = true;
+                                                break;
+                                            }
+                                            cur = types.peeled(next_tail.ty);
+                                        }
+                                        let tail_supported = !cyclic
+                                            && matches!(
+                                                types.get(cur).map(|d| &d.kind),
+                                                Some(
+                                                    TypeKind::Slice(_)
+                                                        | TypeKind::Str
+                                                        | TypeKind::Dynamic { .. }
+                                                )
+                                            );
+                                        if !tail_supported {
+                                            self.flags.insert(ThinFlags::MAY_READ_ORIGIN_SPANS);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if is_write {
                         self.is_pure_leaf = false;
                     }
                     cur_ty = cur_ty.and_then(|ty| types.pointee(ty));
+                    if is_write
+                        && cur_ty.is_some_and(|ty| {
+                            matches!(
+                                types.get(types.peeled(ty)).map(|d| &d.kind),
+                                Some(TypeKind::Str)
+                            )
+                        })
+                    {
+                        self.flags.insert(ThinFlags::MAY_READ_ORIGIN_SPANS);
+                    }
                 }
                 Projection::Field { ty, .. } => {
                     if let Some(container_ty) = cur_ty {
@@ -2696,4 +2777,35 @@ fn is_non_forging_cha_intrinsic(name: &str) -> bool {
             | "is_val_statically_known"
             | "raw_eq"
     )
+}
+
+/// Returns `true` only for intrinsics whose lowering never calls `JsCx::zombie` or
+/// `JsCx::current_fact` (so `OriginTable` spans are never read when source maps are off).
+fn is_infallible_intrinsic(name: &str, intr_types: &[TypeId], types: &TypeTable) -> bool {
+    match name {
+        "assume"
+        | "likely"
+        | "unlikely"
+        | "forget"
+        | "black_box"
+        | "breakpoint"
+        | "abort"
+        | "cold_path"
+        | "is_val_statically_known"
+        | "assert_inhabited"
+        | "assert_zero_valid"
+        | "assert_mem_uninitialized_valid"
+        | "discriminant_value"
+        | "needs_drop"
+        | "type_id"
+        | "type_name"
+        | "catch_unwind"
+        | "ptr_metadata"
+        | "select_unpredictable" => true,
+        "size_of" | "align_of" => intr_types
+            .first()
+            .and_then(|&ty| types.get(ty))
+            .is_some_and(|d| d.layout.size().is_some()),
+        _ => false,
+    }
 }

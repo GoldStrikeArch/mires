@@ -8468,6 +8468,7 @@ fn audit_func_fails_closed_on_previously_wildcarded_ops() {
             virtual_audit: &virtual_audit,
             fn_ptr_audit: &fn_ptr_audit,
             forwarding_shims: &forwarding_shims,
+            used_forwarding_shims: None,
             pure_ptr_helpers: &pure_ptr_helpers,
             safe_pure_cast_helpers: &safe_pure_cast_helpers,
             safe_raw_view_helpers: &safe_raw_view_helpers,

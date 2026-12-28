@@ -39,8 +39,8 @@ jobs:
           sh -n scripts/install.sh
           bash -n scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh scripts/react-ecosystem-smoke.sh scripts/react-dom-island-hardening.sh scripts/scaffold-e2e.sh scripts/bundler-e2e.sh .githooks/pre-commit .githooks/pre-push scripts/runtime-perf.sh
           shellcheck scripts/install.sh scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh scripts/react-ecosystem-smoke.sh scripts/react-dom-island-hardening.sh scripts/scaffold-e2e.sh scripts/bundler-e2e.sh .githooks/pre-commit .githooks/pre-push scripts/runtime-perf.sh
-          bash -n scripts/onboarding-e2e.sh scripts/react-release-parity-e2e.sh scripts/npm-consumer-e2e.sh scripts/framework-browser-e2e.sh scripts/bindgen-real-npm-e2e.sh
-          shellcheck scripts/onboarding-e2e.sh scripts/react-release-parity-e2e.sh scripts/npm-consumer-e2e.sh scripts/framework-browser-e2e.sh scripts/bindgen-real-npm-e2e.sh
+          bash -n scripts/onboarding-e2e.sh scripts/react-release-parity-e2e.sh scripts/npm-consumer-e2e.sh scripts/framework-browser-e2e.sh scripts/bindgen-real-npm-e2e.sh scripts/incremental-rebuild-e2e.sh
+          shellcheck scripts/onboarding-e2e.sh scripts/react-release-parity-e2e.sh scripts/npm-consumer-e2e.sh scripts/framework-browser-e2e.sh scripts/bindgen-real-npm-e2e.sh scripts/incremental-rebuild-e2e.sh
 
   deny:
     runs-on: ubuntu-latest
@@ -383,6 +383,10 @@ jobs:
         run: bash scripts/apps-e2e.sh
       - name: Run deterministic perf, bundle-size, fat_str & hygiene gate
         run: node scripts/perf-size-gate.mjs
+      - name: Run release-fast benchmark checksum & witness smoke
+        run: node oracle/run-bench.mjs --only toml,serde_json,dioxus --profiles release-fast --no-wasm --engines node --warmup 1 --samples 1 --witness 1 --assert-zero-witness-failures
+      - name: Run incremental edit-then-rebuild & daemon parity E2E suite
+        run: bash scripts/incremental-rebuild-e2e.sh
       - run: cargo +stable run --manifest-path examples/standalone-consumer/Cargo.toml
 
   compiler-e2e-dx:

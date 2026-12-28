@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import path from "node:path";
 
 export const DEFAULT_REFRESH_RUNTIME_ID = "/@react-refresh";
 export const REACT_JSX_RUNTIMES = new Set(["react/jsx-runtime", "react/jsx-dev-runtime"]);
@@ -769,16 +770,7 @@ export function extractReactComponentExports(code) {
 
 const MIRES_COMPONENT_FACTORY_RE = /__mires_component(?:\$h[0-9a-f]+)?$/;
 
-/**
- * Extracts top-level zero-parameter `#[component]` factory functions (`...___mires_component$h...()`)
- * emitted by `mires-react-macro`.
- */
-export function extractMiresComponentFactories(code, preTokens = null) {
-  if (!Array.isArray(preTokens) && (typeof code !== "string" || code.length === 0)) {
-    return [];
-  }
-
-  const tokens = Array.isArray(preTokens) ? preTokens : tokenizeJs(code);
+function extractMiresComponentFactoriesFromTokens(tokens) {
   const factories = [];
   const seen = new Set();
 
@@ -836,6 +828,85 @@ export function extractMiresComponentFactories(code, preTokens = null) {
   }
 
   return factories;
+}
+
+/**
+ * Extracts top-level zero-parameter `#[component]` factory functions (`...___mires_component$h...()`)
+ * emitted by `mires-react-macro`.
+ */
+export function extractMiresComponentFactories(code, preTokens = null) {
+  if (Array.isArray(preTokens)) {
+    return extractMiresComponentFactoriesFromTokens(preTokens);
+  }
+  if (typeof code !== "string" || code.length === 0) {
+    return [];
+  }
+  return extractMiresComponentFactoriesFromTokens(tokenizeJs(code));
+}
+
+/**
+ * Inspects emitted ESM code for React Fast Refresh targets, non-component exports, and
+ * non-component fingerprints in a single tokenization pass.
+ */
+export function inspectReactRefreshTargets(code, filePath = null) {
+  if (typeof code !== "string" || code.length === 0) {
+    return {
+      components: [],
+      nonComponentExports: [],
+      hasOpaqueNonComponentExports: false,
+      hasNonComponentExports: false,
+      nonComponentParts: new Set(),
+      hasLocalNonComponentExports: false,
+      nonComponentFingerprints: Object.create(null),
+      componentFactories: [],
+      hasTargets: false,
+    };
+  }
+  const tokens = tokenizeJs(code);
+  const {
+    components,
+    nonComponentExports,
+    hasOpaqueNonComponentExports,
+    hasNonComponentExports,
+  } = extractModuleExports(code, tokens);
+  const componentFactories = extractMiresComponentFactoriesFromTokens(tokens);
+  const hasTargets =
+    components.length > 0 ||
+    componentFactories.length > 0 ||
+    code.includes("__miresRefreshRegister");
+  const nonComponentParts = new Set();
+  let hasLocalNonComponentExports = hasOpaqueNonComponentExports;
+  const baseDir = filePath ? path.dirname(path.resolve(filePath)) : null;
+  for (const exp of nonComponentExports) {
+    if (typeof exp.from === "string" && isDevEsmPartsSpecifier(exp.from)) {
+      if (baseDir) {
+        nonComponentParts.add(path.resolve(baseDir, exp.from));
+      }
+    } else {
+      hasLocalNonComponentExports = true;
+    }
+  }
+  const nonComponentFingerprints = computeNonComponentExportFingerprints(
+    code,
+    {
+      components,
+      nonComponentExports,
+      hasOpaqueNonComponentExports,
+    },
+    tokens,
+    componentFactories
+  );
+  return {
+    components,
+    nonComponentExports,
+    hasOpaqueNonComponentExports,
+    hasNonComponentExports,
+    nonComponentParts,
+    hasLocalNonComponentExports,
+    nonComponentFingerprints,
+    componentFactories,
+    hasTargets,
+  };
 }
 
 const MIRES_HOOK_SIG_RE = /["']__mires_hook_sig:([A-Za-z0-9_$]+):([^"']+)["']/g;

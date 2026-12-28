@@ -375,29 +375,60 @@ fn record_cell_counts(
 pub(super) struct DefLoc(u64);
 
 impl DefLoc {
-    const NONE: Self = Self(u64::MAX);
+    pub(super) const NONE: Self = Self(u64::MAX);
 
     #[inline]
-    fn from_pair(block: RBlockId, idx: usize) -> Option<Self> {
+    pub(super) fn from_pair(block: RBlockId, idx: usize) -> Option<Self> {
         let idx = u32::try_from(idx).ok()?;
         let packed = (u64::from(block.0) << 32) | u64::from(idx);
         (packed != u64::MAX).then_some(Self(packed))
     }
 
     #[inline]
-    fn get(self) -> Option<(RBlockId, usize)> {
+    pub(super) fn get(self) -> Option<(RBlockId, usize)> {
         (self.0 != u64::MAX).then_some((RBlockId((self.0 >> 32) as u32), (self.0 as u32) as usize))
     }
 
     #[inline]
-    const fn is_some(self) -> bool {
+    pub(super) const fn is_some(self) -> bool {
         self.0 != u64::MAX
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct DeadOpsFlags(u8);
+
+impl DeadOpsFlags {
+    pub(super) const DELETED_ANY_OP: u8 = 1 << 0;
+    pub(super) const DELETED_ANY_USE: u8 = 1 << 1;
+    pub(super) const DELETED_PINNING_USE: u8 = 1 << 2;
+    pub(super) const DELETED_CELL_OP: u8 = 1 << 3;
+    pub(super) const DELETED_MOVE: u8 = 1 << 4;
+    pub(super) const DELETED_CALL_OR_VIEW: u8 = 1 << 5;
+    pub(super) const EMPTIED_BLOCK: u8 = 1 << 6;
+    pub(super) const SHRUNK_TO_ONE_OP: u8 = 1 << 7;
+
+    #[inline]
+    pub(super) const fn has(self, mask: u8) -> bool {
+        (self.0 & mask) != 0
+    }
+
+    #[inline]
+    fn set(&mut self, bits: u8) {
+        self.0 |= bits;
     }
 }
 
 pub(super) struct DeadOpsOutcome {
     pub(super) changed: bool,
     pub(super) all_values_alive: bool,
+    pub(super) flags: DeadOpsFlags,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct TrivialParamsOutcome {
+    pub(super) changed: bool,
+    pub(super) inserted_const: bool,
 }
 
 #[inline]
@@ -431,7 +462,7 @@ fn scan_dead_ops_inputs(
     interns: Option<&Interns>,
     has_cells: bool,
     scratch: &mut DceScratch,
-) -> (usize, usize) {
+) -> (usize, usize, bool) {
     let n_values = func.values.len();
     let n_cells = func.cells.len();
 
@@ -462,6 +493,7 @@ fn scan_dead_ops_inputs(
 
     let mut seen_defs = 0usize;
     let mut total_plain_ops = 0usize;
+    let mut has_opt_native_map_result = false;
 
     for (block_id, block) in func.blocks.iter_enumerated() {
         for &param in &block.params {
@@ -516,6 +548,11 @@ fn scan_dead_ops_inputs(
                         if *slot == 0 {
                             *slot = 1;
                             seen_defs += 1;
+                        }
+                    }
+                    if let OpKind::NativeMap(m) = &op.kind {
+                        if m.action.produces_value().is_none() {
+                            has_opt_native_map_result = true;
                         }
                     }
                     if is_deletable_value_op(func, table, &op.kind, result, pure_call, interns) {
@@ -605,7 +642,7 @@ fn scan_dead_ops_inputs(
             }
         }
     }
-    (seen_defs, total_plain_ops)
+    (seen_defs, total_plain_ops, has_opt_native_map_result)
 }
 
 /// Clears unused results on optional-result mutating `OpKind::NativeMap` ops (`Insert`,
@@ -787,14 +824,16 @@ pub(super) fn remove_dead_ops(
 ) -> DeadOpsOutcome {
     let n_values = func.values.len();
     let has_cells = !func.cells.is_empty();
-    let (seen_defs, total_plain_ops) =
+    let (seen_defs, total_plain_ops, has_opt_native_map_result) =
         scan_dead_ops_inputs(func, table, pure_call, interns, has_cells, scratch);
 
     if scratch.initial_dead.is_empty() {
-        let cleared_results = clear_unused_native_map_results(func, &scratch.val_uses);
+        let cleared_results =
+            has_opt_native_map_result && clear_unused_native_map_results(func, &scratch.val_uses);
         return DeadOpsOutcome {
             changed: cleared_results,
             all_values_alive: !cleared_results && seen_defs == n_values,
+            flags: DeadOpsFlags::default(),
         };
     }
 
@@ -803,22 +842,66 @@ pub(super) fn remove_dead_ops(
     let block_offsets = &scratch.dead_block_offsets;
     let dead_mask = &scratch.dead_mask;
     let block_has_dead = &scratch.block_has_dead;
+    let mut flags = DeadOpsFlags::default();
     for (b_id, block) in func.blocks_mut().iter_enumerated_mut() {
         if !block_has_dead[b_id] {
             continue;
         }
         let base = block_offsets[b_id];
         let mut idx = 0usize;
-        block.plain_ops.retain(|_| {
+        block.plain_ops.retain(|op| {
             let keep = !dead_mask[base + idx];
             idx += 1;
+            if !keep {
+                flags.set(DeadOpsFlags::DELETED_ANY_OP);
+                let mut has_use = false;
+                op.kind.for_each_use(|_| has_use = true);
+                if has_use {
+                    flags.set(DeadOpsFlags::DELETED_ANY_USE);
+                    if !matches!(
+                        op.kind,
+                        OpKind::Discriminant(_) | OpKind::Field { .. } | OpKind::Copy(_)
+                    ) {
+                        flags.set(DeadOpsFlags::DELETED_PINNING_USE);
+                    }
+                }
+                match &op.kind {
+                    OpKind::Move(_) => flags.set(DeadOpsFlags::DELETED_MOVE),
+                    OpKind::CellAlloc(_) | OpKind::CellLoad(_) | OpKind::CellStore { .. } => {
+                        flags.set(DeadOpsFlags::DELETED_CELL_OP)
+                    }
+                    OpKind::BorrowView { root, .. }
+                    | OpKind::RawView { root, .. }
+                    | OpKind::Drop { root, .. } => {
+                        flags.set(DeadOpsFlags::DELETED_CALL_OR_VIEW);
+                        if matches!(root, Root::Cell(_)) {
+                            flags.set(DeadOpsFlags::DELETED_CELL_OP);
+                        }
+                    }
+                    OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Cast { .. } => {
+                        flags.set(DeadOpsFlags::DELETED_CALL_OR_VIEW);
+                    }
+                    _ => {}
+                }
+            }
             keep
         });
+        match block.plain_ops.len() {
+            0 => flags.set(DeadOpsFlags::EMPTIED_BLOCK),
+            1 => flags.set(DeadOpsFlags::SHRUNK_TO_ONE_OP),
+            _ => {}
+        }
     }
-    let _ = clear_unused_native_map_results(func, &scratch.val_uses);
+    if has_opt_native_map_result {
+        let _ = clear_unused_native_map_results(func, &scratch.val_uses);
+    }
     DeadOpsOutcome {
         changed: true,
         all_values_alive: false,
+        flags,
     }
 }
 
@@ -1455,16 +1538,16 @@ pub(super) fn remove_trivial_params(
     constant_merge: bool,
     cfg: &mut CfgCache,
     scratch: &mut DceScratch,
-) -> bool {
+) -> TrivialParamsOutcome {
     if func.blocks.iter().skip(1).all(|b| b.params.is_empty()) {
-        return false;
+        return TrivialParamsOutcome::default();
     }
     let n_values = func.values.len();
     let (dead_params, candidates) =
         collect_trivial_param_candidates(func, table, constant_merge, cfg, scratch);
 
     if candidates.is_empty() && dead_params.is_empty() {
-        return false;
+        return TrivialParamsOutcome::default();
     }
 
     // A parameter replaced by another parameter that is itself going would end up standing for
@@ -1484,6 +1567,7 @@ pub(super) fn remove_trivial_params(
         IndexVec::from_elem(Vec::new(), func.blocks.len());
     reset_index_vec(&mut scratch.val_remap, n_values, None);
     let mut has_substitution = false;
+    let mut inserted_const = false;
     for (block_id, position, param, replacement) in candidates {
         let value = match replacement {
             Replacement::Value(value) => {
@@ -1500,6 +1584,7 @@ pub(super) fn remove_trivial_params(
                     origin: def.origin,
                     kind: OpKind::Const(tree),
                 });
+                inserted_const = true;
                 fresh
             }
         };
@@ -1508,7 +1593,7 @@ pub(super) fn remove_trivial_params(
         has_substitution = true;
     }
     if !has_substitution && dead_params.is_empty() {
-        return false;
+        return TrivialParamsOutcome::default();
     }
 
     for positions in &mut dropped {
@@ -1536,7 +1621,10 @@ pub(super) fn remove_trivial_params(
     if has_substitution {
         substitute(func.raw_mut(), &scratch.val_remap);
     }
-    true
+    TrivialParamsOutcome {
+        changed: true,
+        inserted_const,
+    }
 }
 
 /// Whether replacing trivial parameter(s) by `value` leaves `value` spelled as a name.
@@ -1900,11 +1988,11 @@ mod tests {
             func.verify(&table).expect("pre-dce verifies");
             let mut cfg = CfgCache::new();
             let mut scratch = DceScratch::default();
-            let (changed, _) = FuncMut::track(&mut func, |fm| {
+            let (outcome, _) = FuncMut::track(&mut func, |fm| {
                 remove_trivial_params(fm, &table, true, &mut cfg, &mut scratch)
             });
             assert!(
-                changed,
+                outcome.changed,
                 "post-sub use count >= 2 must collapse trivial param"
             );
             compact_values(&mut func);
@@ -1938,11 +2026,11 @@ mod tests {
             func.verify(&table).expect("pre-dce verifies");
             let mut cfg = CfgCache::new();
             let mut scratch = DceScratch::default();
-            let (changed, _) = FuncMut::track(&mut func, |fm| {
+            let (outcome, _) = FuncMut::track(&mut func, |fm| {
                 remove_trivial_params(fm, &table, true, &mut cfg, &mut scratch)
             });
             assert!(
-                !changed && func.blocks[next].params.len() == 1,
+                !outcome.changed && func.blocks[next].params.len() == 1,
                 "single-use non-loop trivial param must NOT collapse (protects fuse from expression blowup)"
             );
         }
@@ -1997,11 +2085,11 @@ mod tests {
             func.verify(&table).expect("pre-dce verifies");
             let mut cfg = CfgCache::new();
             let mut scratch = DceScratch::default();
-            let (changed, _) = FuncMut::track(&mut func, |fm| {
+            let (outcome, _) = FuncMut::track(&mut func, |fm| {
                 remove_trivial_params(fm, &table, true, &mut cfg, &mut scratch)
             });
             assert!(
-                !changed && func.blocks[hdr].params.len() == 1,
+                !outcome.changed && func.blocks[hdr].params.len() == 1,
                 "moved loop-invariant param MUST fail closed"
             );
         }

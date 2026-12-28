@@ -204,7 +204,7 @@ export interface MiresPluginOptions {
   devEsm?: boolean;
   /** Enable (`--boundary-checks`) or disable (`--no-boundary-checks`) JS->Rust runtime boundary checks. */
   boundaryChecks?: boolean;
-  /** Debounce delay in milliseconds for dev-server Rust file rebuilds (defaults to `100`). */
+  /** Debounce delay in milliseconds for dev-server Rust file rebuilds (defaults to `15`). */
   debounceMs?: number;
   /**
    * React Fast Refresh HMR mode in Vite `serve` mode (never active in `build` mode).

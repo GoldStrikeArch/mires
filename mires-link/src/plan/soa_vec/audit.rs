@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::analysis::reach::{self, InterceptedOpPolicy};
-use crate::analysis::type_escape::body_mentioned_types;
+use crate::analysis::type_escape::{body_mentioned_types, func_referenced_types};
 use crate::item::{JsName, LinkItem};
 use crate::jir::interns::{Interns, StrId};
 use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, RBlockId, RCallee, Root, ValueId};
@@ -25,13 +25,35 @@ use super::discover::{
 use super::{soa_debug, CandidateShape, SoaChildKind, SoaColIdx};
 
 /// Per-function audit outcome returned by [`SoaFuncAuditor::audit`].
-#[derive(Default)]
-pub(super) struct SoaFuncAuditOutcome {
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SoaFuncAuditOutcome {
     pub(super) disqualified: BTreeSet<TypeId>,
     pub(super) non_from_array_arr_cands: BTreeSet<TypeId>,
     pub(super) const_array_cands: BTreeSet<TypeId>,
     pub(super) zero_niche_col_view_blocked: BTreeSet<(TypeId, SoaColIdx)>,
     pub(super) zero_niche_raw_view_blocked: BTreeSet<(TypeId, SoaColIdx)>,
+}
+
+impl SoaFuncAuditOutcome {
+    pub(super) fn is_empty(&self) -> bool {
+        self.disqualified.is_empty()
+            && self.non_from_array_arr_cands.is_empty()
+            && self.const_array_cands.is_empty()
+            && self.zero_niche_col_view_blocked.is_empty()
+            && self.zero_niche_raw_view_blocked.is_empty()
+    }
+
+    pub(super) fn merge_ref(&mut self, other: &Self) {
+        self.disqualified.extend(other.disqualified.iter().copied());
+        self.non_from_array_arr_cands
+            .extend(other.non_from_array_arr_cands.iter().copied());
+        self.const_array_cands
+            .extend(other.const_array_cands.iter().copied());
+        self.zero_niche_col_view_blocked
+            .extend(other.zero_niche_col_view_blocked.iter().copied());
+        self.zero_niche_raw_view_blocked
+            .extend(other.zero_niche_raw_view_blocked.iter().copied());
+    }
 }
 
 /// Fail-closed intra-function SoA auditor for one JIR-R [`Func`].
@@ -41,11 +63,13 @@ pub(super) struct SoaFuncAuditor<'a> {
     pub(super) types: &'a TypeTable,
     pub(super) interns: &'a Interns,
     pub(super) table: &'a BTreeMap<JsName, LinkItem>,
+    pub(super) fn_lookup: &'a HashMap<&'a str, (&'a Func, &'a Interns)>,
     pub(super) direct_ok_fns: &'a HashSet<&'a str>,
     pub(super) repr_opaque_ok_fns: &'a HashMap<&'a str, BTreeSet<TypeId>>,
     pub(super) op_policy: InterceptedOpPolicy,
     pub(super) candidates: &'a BTreeMap<TypeId, CandidateShape>,
     pub(super) touching_types: &'a HashSet<TypeId>,
+    pub(super) dep_callees: Option<&'a std::cell::RefCell<BTreeSet<JsName>>>,
 }
 
 /// One `BorrowView` / `RawView` operation site audited by [`SoaFuncAuditor::audit_place_view`].
@@ -1242,6 +1266,8 @@ impl SoaFuncAuditor<'_> {
         audit_const_tree_with_arrays(
             ConstTreeAuditCx {
                 table: self.table,
+                fn_lookup: Some(self.fn_lookup),
+                dep_callees: self.dep_callees,
                 types: self.types,
                 interns: self.interns,
                 candidates: self.candidates,
@@ -2184,6 +2210,8 @@ fn is_safe_outer_unsize_to_dyn(
 #[derive(Clone, Copy)]
 pub(super) struct ConstTreeAuditCx<'a> {
     pub(super) table: &'a BTreeMap<JsName, LinkItem>,
+    pub(super) fn_lookup: Option<&'a HashMap<&'a str, (&'a Func, &'a Interns)>>,
+    pub(super) dep_callees: Option<&'a std::cell::RefCell<BTreeSet<JsName>>>,
     pub(super) types: &'a TypeTable,
     pub(super) interns: &'a Interns,
     pub(super) candidates: &'a BTreeMap<TypeId, CandidateShape>,
@@ -2341,6 +2369,8 @@ fn audit_const_tree_with_arrays(
 ) {
     let ConstTreeAuditCx {
         table,
+        fn_lookup,
+        dep_callees,
         types,
         interns,
         candidates,
@@ -2480,6 +2510,20 @@ fn audit_const_tree_with_arrays(
                                 (ti.jir.body(), ti.jir.interns())
                             {
                                 for mty in body_mentioned_types(ti_body) {
+                                    collect_any_soa_mentions(
+                                        &ti_interns.types,
+                                        mty,
+                                        candidates,
+                                        to_disqualify,
+                                    );
+                                }
+                            } else if let Some(&(ti_func, ti_interns)) =
+                                fn_lookup.and_then(|map| map.get(s))
+                            {
+                                if let Some(deps) = dep_callees {
+                                    deps.borrow_mut().insert(JsName::new(s.to_owned()));
+                                }
+                                for mty in func_referenced_types(ti_func) {
                                     collect_any_soa_mentions(
                                         &ti_interns.types,
                                         mty,

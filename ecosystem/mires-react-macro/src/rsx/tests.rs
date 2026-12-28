@@ -274,9 +274,9 @@ fn html_static_child_count_dispatches_jsx_vs_jsxs_and_extracts_key() {
         two.contains("obj1 (\"children\" , :: mires_react :: __private :: arr2 ("),
         "{two}"
     );
-    assert!(!two.contains("props_set_children_slice"), "{two}");
+    assert!(!two.contains("children_from_slice"), "{two}");
 
-    // >16 static children fall back cleanly to `props_set_children_slice`.
+    // >16 static children fall back cleanly to pure `children_from_slice` inside `obj1`.
     let seventeen = expand_ok(
         r#"<ul>
             <li>"1"</li><li>"2"</li><li>"3"</li><li>"4"</li><li>"5"</li>
@@ -286,8 +286,9 @@ fn html_static_child_count_dispatches_jsx_vs_jsxs_and_extracts_key() {
         </ul>"#,
     );
     assert!(seventeen.contains("jsxs_tag_unkeyed"), "{seventeen}");
+    assert!(seventeen.contains("children_from_slice"), "{seventeen}");
     assert!(
-        seventeen.contains("props_set_children_slice"),
+        !seventeen.contains("props_set_children_slice"),
         "{seventeen}"
     );
 }
@@ -333,9 +334,9 @@ fn fragments_support_zero_one_and_many_children_including_compact_tokens() {
     let many = expand_ok(r#"<><h1 class="t">"Hi"</h1><p>{body}</p></>"#);
     assert!(many.contains("jsxs_fragment_unkeyed"), "{many}");
     assert!(many.contains("arr2 ("), "{many}");
-    assert!(!many.contains("props_set_children_slice"), "{many}");
+    assert!(!many.contains("children_from_slice"), "{many}");
 
-    // >16 fragment children fall back to `props_set_children_slice`.
+    // >16 fragment children fall back to pure `children_from_slice` inside `obj1`.
     let many_overflow = expand_ok(
         r#"<>
             <span>"1"</span><span>"2"</span><span>"3"</span><span>"4"</span>
@@ -350,7 +351,11 @@ fn fragments_support_zero_one_and_many_children_including_compact_tokens() {
         "{many_overflow}"
     );
     assert!(
-        many_overflow.contains("props_set_children_slice"),
+        many_overflow.contains("children_from_slice"),
+        "{many_overflow}"
+    );
+    assert!(
+        !many_overflow.contains("props_set_children_slice"),
         "{many_overflow}"
     );
 }

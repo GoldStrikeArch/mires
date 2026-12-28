@@ -153,8 +153,15 @@ pub(crate) fn unsized_tail_indexed<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
 ) -> Option<(FieldIdx, Ty<'tcx>)> {
-    let ty = peel_transparent(tcx, ty);
-    let ty::Adt(def, args) = ty.kind() else {
+    unsized_tail_indexed_peeled(tcx, peel_transparent(tcx, ty))
+}
+
+/// [`unsized_tail_indexed`] when `peeled` has already passed through [`peel_transparent`].
+pub(crate) fn unsized_tail_indexed_peeled<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    peeled: Ty<'tcx>,
+) -> Option<(FieldIdx, Ty<'tcx>)> {
+    let ty::Adt(def, args) = peeled.kind() else {
         return None;
     };
     if !def.is_struct() {
@@ -190,8 +197,15 @@ pub(crate) const TAG: &str = "TAG";
 /// The type is asked in the shape its JavaScript value has, so a transparent wrapper around such an
 /// enum answers the way the enum does. `core::mem::Alignment` is exactly that wrapper.
 pub(crate) fn direct_tag<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(IntWidth, bool)> {
-    let ty = peel_transparent(tcx, ty);
-    let ty::Adt(def, _) = ty.kind() else {
+    direct_tag_peeled(tcx, peel_transparent(tcx, ty))
+}
+
+/// [`direct_tag`] when `peeled` has already passed through [`peel_transparent`].
+pub(crate) fn direct_tag_peeled<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    peeled: Ty<'tcx>,
+) -> Option<(IntWidth, bool)> {
+    let ty::Adt(def, _) = peeled.kind() else {
         return None;
     };
     if !def.is_enum()
@@ -205,7 +219,7 @@ pub(crate) fn direct_tag<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(IntWi
     // Without an integer `repr` the discriminants are the compiler's own numbering, and a variant
     // is spelled by name instead.
     let int_repr = def.repr().int?;
-    let layout = tcx.layout_of(typing_env().as_query_input(ty)).ok()?;
+    let layout = tcx.layout_of(typing_env().as_query_input(peeled)).ok()?;
     match layout.variants {
         Variants::Multiple {
             tag,
@@ -241,7 +255,14 @@ pub(crate) fn direct_tag<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(IntWi
 /// The type is asked in the shape its JavaScript value has, so a transparent wrapper around an enum
 /// answers the way the enum does.
 pub(crate) fn jir_enum_repr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<WireEnumRepr> {
-    let peeled = peel_transparent(tcx, ty);
+    jir_enum_repr_peeled(tcx, peel_transparent(tcx, ty))
+}
+
+/// [`jir_enum_repr`] when `peeled` has already passed through [`peel_transparent`].
+pub(crate) fn jir_enum_repr_peeled<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    peeled: Ty<'tcx>,
+) -> Option<WireEnumRepr> {
     // A coroutine is an enum over its states; see [`WireEnumRepr::State`].
     if let ty::Coroutine(..) = peeled.kind() {
         return Some(WireEnumRepr::State);
@@ -252,7 +273,7 @@ pub(crate) fn jir_enum_repr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Wir
     if !def.is_enum() {
         return None;
     }
-    if let Some((width, signed)) = direct_tag(tcx, peeled) {
+    if let Some((width, signed)) = direct_tag_peeled(tcx, peeled) {
         return Some(WireEnumRepr::Number { width, signed });
     }
     let fieldless = def
@@ -285,8 +306,19 @@ enum PeelUnions {
 
 /// Outcome of offset-free transparent-wrapper peeling.
 struct PeelOutcome<'tcx> {
+    first: Option<(FieldIdx, Ty<'tcx>)>,
     ty: Ty<'tcx>,
     hit_union: bool,
+}
+
+/// Single-pass transparent-wrapper summary for [`crate::jir::types`] so `describe_type` does not
+/// repeat transparent peeling across `transparent`, `peeled`, `crosses_transparent_union`,
+/// `is_indirect`, `needs_clone`, `is_byte_element`, and `jir_enum_repr`.
+#[derive(Clone, Copy)]
+pub(crate) struct TransparentSummary<'tcx> {
+    pub(crate) first: Option<(FieldIdx, Ty<'tcx>)>,
+    pub(crate) peeled: Ty<'tcx>,
+    pub(crate) crosses_union: bool,
 }
 
 fn peel_transparent_no_offset<'tcx>(
@@ -295,20 +327,42 @@ fn peel_transparent_no_offset<'tcx>(
     unions: PeelUnions,
 ) -> PeelOutcome<'tcx> {
     let mut ty = peel_pattern(ty);
+    let mut first = None;
     let mut hit_union = false;
-    for _ in 0..MAX_TRANSPARENT_DEPTH {
+    for step in 0..MAX_TRANSPARENT_DEPTH {
         if matches!(ty.kind(), ty::Adt(def, _) if def.is_union()) {
             hit_union = true;
             if unions == PeelUnions::StopAtUnion {
                 break;
             }
         }
-        let Some((_, field_ty)) = transparent_field_indexed(tcx, ty) else {
+        let Some((idx, field_ty)) = transparent_field_indexed(tcx, ty) else {
             break;
         };
+        if step == 0 {
+            first = Some((idx, field_ty));
+        }
         ty = peel_pattern(field_ty);
     }
-    PeelOutcome { ty, hit_union }
+    PeelOutcome {
+        first,
+        ty,
+        hit_union,
+    }
+}
+
+/// Computes the first transparent field, fully peeled type, and whether any peeled layer was a
+/// `union` in a single pass.
+pub(crate) fn peel_transparent_summary<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+) -> TransparentSummary<'tcx> {
+    let outcome = peel_transparent_no_offset(tcx, ty, PeelUnions::Allow);
+    TransparentSummary {
+        first: outcome.first,
+        peeled: outcome.ty,
+        crosses_union: outcome.hit_union,
+    }
 }
 
 /// Result of peeling transparent wrappers while accumulating each wrapper's field byte offset.
@@ -445,25 +499,6 @@ pub(crate) fn is_indirect<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     )
 }
 
-/// A copied aggregate needs independent storage. A copied reference still
-/// aliases its original place. Even a box whose allocator prevents transparent
-/// peeling is a handle to one allocation.
-pub(crate) fn needs_clone<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
-    if is_zst(tcx, ty) {
-        return false;
-    }
-    // A transparent union is its field, and copies the way the field does.
-    let ty = peel_transparent(tcx, ty);
-    match ty.kind() {
-        ty::Adt(def, _) if def.is_enum() => !is_primitive_enum(tcx, ty),
-        ty::Adt(def, _) => !def.is_box(),
-        ty::Tuple(tys) => !tys.is_empty(),
-        ty::Array(..) => true,
-        ty::Closure(..) | ty::CoroutineClosure(..) => true,
-        _ => false,
-    }
-}
-
 /// The variant a field projection reads from: the downcast one for an enum, the only one
 /// otherwise.
 pub(crate) fn variant_def<'tcx>(
@@ -573,18 +608,6 @@ pub(crate) fn resign(signed: bool, width: IntWidth, raw: u128) -> i128 {
     } else {
         raw as i128
     }
-}
-
-/// Whether `ty` is a one-byte element (`u8`, `i8`, or an 8-bit `repr(int)` fieldless enum,
-/// peeling transparent/pattern wrappers), so a buffer of `ty` is a byte buffer.
-pub(crate) fn is_byte_element<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
-    if matches!(
-        peel_transparent(tcx, ty).kind(),
-        ty::Uint(ty::UintTy::U8) | ty::Int(ty::IntTy::I8)
-    ) {
-        return true;
-    }
-    matches!(direct_tag(tcx, ty), Some((IntWidth::W8, _)))
 }
 
 /// Whether a raw pointer to `pointee` is a `{ buf, off }` slot record.

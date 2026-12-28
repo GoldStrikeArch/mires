@@ -9070,3 +9070,110 @@ fn intrusive_native_rc_thin_lto_parity_wire_and_hash_slice() {
         "unrelated crate's intrusive NativeRc TypeId MUST NOT invalidate this partition's cache key"
     );
 }
+
+#[test]
+fn scan_partition_heap_facts_parallel_and_item_ram_cache_match_serial_bit_exact() {
+    let mut interns = Interns::new();
+    let u32_ty = TypeId(1);
+    interns.types.insert(mk_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    let interns = Arc::new(interns);
+
+    // Build 40 items (`>= 32` threshold) so intra-partition parallel scanning activates.
+    let mut table = BTreeMap::new();
+    let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+    let mut part_items = Vec::new();
+    for i in 0..40u64 {
+        let name_str = format!("big_part$fn_{i:02}");
+        let name = JsName::new(name_str.clone());
+        let item = mk_fn_item(FnItemSpec {
+            name: &name_str,
+            crate_name: "big_crate",
+            debug_path: &format!("big_crate::fn_{i:02}"),
+            root: i == 0,
+            provider: AllocatorProvider::Default,
+            interns: Arc::clone(&interns),
+            semantic: BodySemantic::Ordinary,
+            refs: &[],
+            crate_id: 55,
+            local_hash: i + 1,
+        });
+        let func = mk_func(
+            i + 1,
+            vec![ValueId(0)],
+            vec![u32_ty],
+            u32_ty,
+            Vec::new(),
+            vec![ValueDef {
+                ty: u32_ty,
+                origin: NO_ORIGIN,
+                carrier: Carrier::Baseline,
+            }],
+            RTerm::Return(Some(ValueId(0))),
+        );
+        table.insert(name.clone(), item);
+        funcs.insert(name.clone(), Ok(func));
+        part_items.push(name);
+    }
+
+    let std_ids = BTreeSet::new();
+    let serial = scan_partition_heap_facts(&table, &funcs, &part_items, &std_ids, None);
+    let par_no_cache = scan_partition_heap_facts_with_cache(
+        &table,
+        &funcs,
+        &part_items,
+        &std_ids,
+        None,
+        true,
+        None,
+    );
+    assert_eq!(
+        par_no_cache, serial,
+        "intra-partition parallel heap scan must be bit-identical to serial scan"
+    );
+
+    let item_cache = crate::daemon::ItemHeapFactsMemCache::new();
+    let key_for = |name: &JsName, _item: &LinkItem| {
+        Some(crate::daemon::ItemHeapFactKey::from_hash(
+            mires_object::jir::hash::Hash128::of(name.as_str().as_bytes()),
+        ))
+    };
+    let cached_cold = scan_partition_heap_facts_with_cache(
+        &table,
+        &funcs,
+        &part_items,
+        &std_ids,
+        None,
+        true,
+        Some(ItemHeapCacheLookup {
+            cache: &item_cache,
+            key_fn: &key_for,
+        }),
+    );
+    assert_eq!(cached_cold, serial);
+    assert_eq!(item_cache.len(), 40);
+
+    let cached_warm = scan_partition_heap_facts_with_cache(
+        &table,
+        &funcs,
+        &part_items,
+        &std_ids,
+        None,
+        true,
+        Some(ItemHeapCacheLookup {
+            cache: &item_cache,
+            key_fn: &key_for,
+        }),
+    );
+    assert_eq!(
+        cached_warm, serial,
+        "per-item RAM cache warm hits must reconstruct bit-identical PartitionHeapFacts"
+    );
+}

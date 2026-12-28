@@ -3,12 +3,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::fast_hash::LookupSet;
 use crate::item::{JsName, LinkItem};
-use crate::jsast::{self, Expr, Stmt, Visit};
+use crate::jsast::{self, Expr, Stmt};
 use crate::jslex::{self, TokenKind};
 
-use super::tag_encode::collect_boundary_exclusions;
-use super::{par_chunks, HoistRow, LoweredEntry};
+use crate::link::compile::phase_c_cache::PhaseCAnalysesMemCache;
+
+use super::tag_encode::collect_boundary_exclusions_cached;
+use super::{par_chunks, HoistRow};
 
 pub(super) struct ProgramExclusions {
     pub(super) raw_tokens: BTreeSet<String>,
@@ -197,7 +200,9 @@ pub(super) fn collect_js_text_tokens_and_strings(
 ) {
     jslex::for_each_non_trivia_token(text, |tok, slice| match tok.kind {
         TokenKind::Ident => {
-            tokens.insert(slice.to_owned());
+            if !tokens.contains(slice) {
+                tokens.insert(slice.to_owned());
+            }
         }
         TokenKind::String => {
             let mut cursor = tok.start;
@@ -212,90 +217,303 @@ pub(super) fn collect_js_text_tokens_and_strings(
     });
 }
 
-fn collect_raw_from_stmt(
-    stmt: &Stmt,
-    tokens: &mut BTreeSet<String>,
-    strings: &mut BTreeSet<String>,
+fn collect_js_text_borrowed<'a>(
+    text: &'a str,
+    tokens: &mut LookupSet<&'a str>,
+    strings: &mut LookupSet<String>,
 ) {
-    struct V<'a> {
-        tokens: &'a mut BTreeSet<String>,
-        strings: &'a mut BTreeSet<String>,
-    }
-    impl Visit for V<'_> {
-        fn visit_expr(&mut self, expr: &Expr) {
-            if let Expr::Raw(text) = expr {
-                collect_js_text_tokens_and_strings(text, self.tokens, self.strings);
-                return;
-            }
-            jsast::walk_expr(self, expr);
+    jslex::for_each_non_trivia_token(text, |tok, slice| match tok.kind {
+        TokenKind::Ident => {
+            tokens.insert(slice);
         }
-    }
-    V { tokens, strings }.visit_stmt(stmt);
+        TokenKind::String => {
+            let mut cursor = tok.start;
+            if let Some((decoded, _)) = decode_js_quoted_string(text, &mut cursor) {
+                strings.insert(decoded);
+            }
+        }
+        TokenKind::TemplateNoSub => {
+            strings.insert(decode_js_template_no_sub(slice));
+        }
+        _ => {}
+    });
 }
 
+fn collect_raw_from_stmt<'a>(
+    stmt: &'a Stmt,
+    tokens: &mut LookupSet<&'a str>,
+    strings: &mut LookupSet<String>,
+) {
+    struct V<'a, 'b> {
+        tokens: &'b mut LookupSet<&'a str>,
+        strings: &'b mut LookupSet<String>,
+    }
+    impl<'a> V<'a, '_> {
+        fn scan_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::ExprStmt(e) | Stmt::Const(_, e) | Stmt::Throw(e) => self.scan_expr(e),
+                Stmt::Let(_, Some(e)) | Stmt::Return(Some(e)) => self.scan_expr(e),
+                Stmt::Lets(decls) => {
+                    for (_, init) in decls {
+                        if let Some(e) = init {
+                            self.scan_expr(e);
+                        }
+                    }
+                }
+                Stmt::If(c, tb, eb) => {
+                    self.scan_expr(c);
+                    for s in tb {
+                        self.scan_stmt(s);
+                    }
+                    if let Some(eb) = eb {
+                        for s in eb {
+                            self.scan_stmt(s);
+                        }
+                    }
+                }
+                Stmt::Switch(d, cases) => {
+                    self.scan_expr(d);
+                    for c in cases {
+                        for t in c.tests() {
+                            self.scan_expr(t);
+                        }
+                        for s in c.body() {
+                            self.scan_stmt(s);
+                        }
+                    }
+                }
+                Stmt::Labeled(_, inner) => self.scan_stmt(inner),
+                Stmt::LoopForever(b) | Stmt::Block(b) | Stmt::FunctionDecl { body: b, .. } => {
+                    for s in b {
+                        self.scan_stmt(s);
+                    }
+                }
+                Stmt::While(c, b) => {
+                    self.scan_expr(c);
+                    for s in b {
+                        self.scan_stmt(s);
+                    }
+                }
+                Stmt::TryCatch { body, handler, .. } => {
+                    for s in body {
+                        self.scan_stmt(s);
+                    }
+                    for s in handler {
+                        self.scan_stmt(s);
+                    }
+                }
+                Stmt::Let(_, None)
+                | Stmt::Return(None)
+                | Stmt::Continue(_)
+                | Stmt::Break(_)
+                | Stmt::Comment(_)
+                | Stmt::Loc(_)
+                | Stmt::Import { .. } => {}
+            }
+        }
+
+        fn scan_assign_target(&mut self, target: &'a jsast::AssignTarget) {
+            match target {
+                jsast::AssignTarget::Ident(_) => {}
+                jsast::AssignTarget::Member { object, .. } => self.scan_expr(object),
+                jsast::AssignTarget::Index(obj, idx) => {
+                    self.scan_expr(obj);
+                    self.scan_expr(idx);
+                }
+            }
+        }
+
+        fn scan_arg_or_elem(&mut self, item: &'a jsast::ArgOrElem) {
+            match item {
+                jsast::ArgOrElem::Value(e) | jsast::ArgOrElem::Spread(e) => self.scan_expr(e),
+            }
+        }
+
+        fn scan_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Raw(text) => collect_js_text_borrowed(text, self.tokens, self.strings),
+                Expr::Member(obj, _) | Expr::Unary(_, obj) => self.scan_expr(obj),
+                Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+                    self.scan_expr(a);
+                    self.scan_expr(b);
+                }
+                Expr::Call(c, args) | Expr::New(c, args) => {
+                    self.scan_expr(c);
+                    for a in args {
+                        self.scan_arg_or_elem(a);
+                    }
+                }
+                Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
+                    self.scan_assign_target(lhs);
+                    self.scan_expr(rhs);
+                }
+                Expr::Cond(c, t, f) => {
+                    self.scan_expr(c);
+                    self.scan_expr(t);
+                    self.scan_expr(f);
+                }
+                Expr::Object(entries) => {
+                    for (_, v) in entries {
+                        self.scan_expr(v);
+                    }
+                }
+                Expr::Array(elems) => {
+                    for e in elems {
+                        self.scan_arg_or_elem(e);
+                    }
+                }
+                Expr::Arrow(_, jsast::ArrowBody::Expr(e)) => self.scan_expr(e),
+                Expr::Arrow(_, jsast::ArrowBody::Block(stmts)) => {
+                    for s in stmts {
+                        self.scan_stmt(s);
+                    }
+                }
+                Expr::Seq(es) => {
+                    for e in es {
+                        self.scan_expr(e);
+                    }
+                }
+                Expr::Ident(_)
+                | Expr::Num(_)
+                | Expr::Str(_)
+                | Expr::Bool(_)
+                | Expr::Null
+                | Expr::Undefined
+                | Expr::BigInt(_) => {}
+            }
+        }
+    }
+    V { tokens, strings }.scan_stmt(stmt);
+}
+
+pub(super) fn scan_raw_from_stmt(stmt: &Stmt) -> (Vec<String>, Vec<String>) {
+    let mut tokens: LookupSet<&str> = LookupSet::new();
+    let mut strings: LookupSet<String> = LookupSet::new();
+    collect_raw_from_stmt(stmt, &mut tokens, &mut strings);
+    (
+        tokens
+            .into_sorted_vec()
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        strings.into_sorted_vec(),
+    )
+}
+
+#[cfg(test)]
 pub(super) fn collect_program_exclusions<R: HoistRow>(
     table: &BTreeMap<JsName, LinkItem>,
     lowered: &[R],
     live: &BTreeSet<JsName>,
 ) -> ProgramExclusions {
-    let lowered_ok: BTreeSet<&JsName> = lowered
-        .iter()
-        .map(HoistRow::entry)
-        .filter(|entry| entry.is_lowered_ok())
-        .map(LoweredEntry::name)
-        .collect();
-    let lowered_dts: BTreeSet<&JsName> = lowered
-        .iter()
-        .map(HoistRow::entry)
-        .filter(|entry| entry.has_dts())
-        .map(LoweredEntry::name)
-        .collect();
+    collect_program_exclusions_cached(table, lowered, live, None)
+}
+
+pub(super) fn collect_program_exclusions_cached<R: HoistRow>(
+    table: &BTreeMap<JsName, LinkItem>,
+    lowered: &[R],
+    live: &BTreeSet<JsName>,
+    phase_c_cache: Option<&PhaseCAnalysesMemCache>,
+) -> ProgramExclusions {
+    let mut lowered_ok: LookupSet<&str> = LookupSet::with_capacity(lowered.len());
+    let mut lowered_dts: LookupSet<&str> = LookupSet::new();
+    for row in lowered {
+        let entry = row.entry();
+        if entry.is_lowered_ok() {
+            lowered_ok.insert(entry.name().as_str());
+        }
+        if entry.has_dts() {
+            lowered_dts.insert(entry.name().as_str());
+        }
+    }
 
     let mut raw_tokens = BTreeSet::new();
     let mut raw_strings = BTreeSet::new();
 
-    let non_lowered_live: Vec<&LinkItem> = table
-        .values()
-        .filter(|item| live.contains(&item.name) && !lowered_ok.contains(&item.name))
+    let non_lowered_live: Vec<&LinkItem> = live
+        .iter()
+        .filter(|name| !lowered_ok.contains(name.as_str()))
+        .filter_map(|name| table.get(name))
+        .filter(|item| !item.js.is_empty())
         .collect();
     if !non_lowered_live.is_empty() {
         let chunks = par_chunks(non_lowered_live.len());
-        let partials: Vec<(BTreeSet<String>, BTreeSet<String>)> =
-            crate::par::map(&chunks, |range| {
-                let mut tokens = BTreeSet::new();
-                let mut strings = BTreeSet::new();
-                for &item in &non_lowered_live[range.clone()] {
-                    collect_js_text_tokens_and_strings(&item.js, &mut tokens, &mut strings);
-                }
-                (tokens, strings)
-            });
+        let partials: Vec<(Vec<&str>, Vec<String>)> = crate::par::map(&chunks, |range| {
+            let mut tokens = LookupSet::new();
+            let mut strings = LookupSet::new();
+            for &item in &non_lowered_live[range.clone()] {
+                collect_js_text_borrowed(&item.js, &mut tokens, &mut strings);
+            }
+            (tokens.into_sorted_vec(), strings.into_sorted_vec())
+        });
         for (tokens, strings) in partials {
-            raw_tokens.extend(tokens);
+            for t in tokens {
+                if !raw_tokens.contains(t) {
+                    raw_tokens.insert(t.to_owned());
+                }
+            }
             raw_strings.extend(strings);
         }
     }
 
     if !lowered.is_empty() {
         let chunks = par_chunks(lowered.len());
-        let partials: Vec<(BTreeSet<String>, BTreeSet<String>)> =
-            crate::par::map(&chunks, |range| {
-                let mut tokens = BTreeSet::new();
-                let mut strings = BTreeSet::new();
-                for row in &lowered[range.clone()] {
-                    if let Some(item) = row.entry().item() {
-                        collect_raw_from_stmt(item.decl, &mut tokens, &mut strings);
+        let partials: Vec<(Vec<&str>, Vec<String>, usize)> = crate::par::map(&chunks, |range| {
+            let mut tokens: LookupSet<&str> = LookupSet::new();
+            let mut borrowed_strings: LookupSet<&str> = LookupSet::new();
+            let mut owned_strings: LookupSet<String> = LookupSet::new();
+            let mut hits = 0usize;
+            for row in &lowered[range.clone()] {
+                if let Some(item) = row.entry().item() {
+                    if let Some(cached) = item.cached_scan() {
+                        hits += 1;
+                        for t in &cached.raw_tokens {
+                            tokens.insert(t.as_str());
+                        }
+                        for s in &cached.raw_strings {
+                            borrowed_strings.insert(s.as_str());
+                        }
+                    } else {
+                        collect_raw_from_stmt(item.decl, &mut tokens, &mut owned_strings);
                     }
                 }
-                (tokens, strings)
-            });
-        for (tokens, strings) in partials {
-            raw_tokens.extend(tokens);
+            }
+            for s in borrowed_strings.into_sorted_vec() {
+                if !owned_strings.contains(s) {
+                    owned_strings.insert(s.to_owned());
+                }
+            }
+            (
+                tokens.into_sorted_vec(),
+                owned_strings.into_sorted_vec(),
+                hits,
+            )
+        });
+        let mut total_hits = 0usize;
+        for (tokens, strings, hits) in partials {
+            total_hits += hits;
+            for t in tokens {
+                if !raw_tokens.contains(t) {
+                    raw_tokens.insert(t.to_owned());
+                }
+            }
             raw_strings.extend(strings);
+        }
+        for _ in 0..total_hits {
+            crate::daemon::record_daemon_profile_hit("daemon.phase_c_hoist_scan_hit");
         }
     }
 
     let (boundary_fields, boundary_variants) =
-        collect_boundary_exclusions(table, &lowered_ok, &lowered_dts, live);
+        crate::profile::time("hoist.exclusions.boundary", || {
+            collect_boundary_exclusions_cached(
+                table,
+                &lowered_ok,
+                &lowered_dts,
+                live,
+                phase_c_cache,
+            )
+        });
 
     ProgramExclusions {
         raw_tokens,

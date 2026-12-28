@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use mires_marker_abi::export::{
     parse_export_schema, ExportSchemaWire, EXPORT_SCHEMA_CONST_NAME, FROM_JS_SCHEMA_CONST_NAME,
@@ -25,6 +26,7 @@ use rustc_middle::mir::ConstValue;
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, ExistentialTraitRef, Instance, Ty, TyCtxt};
 
+use crate::cgu::CrateCaches;
 use crate::item::{JsName, Linkage};
 
 /// Where an ADT's unified export/codec schema originated.
@@ -47,25 +49,45 @@ pub(crate) struct Namer<'tcx> {
     tcx: TyCtxt<'tcx>,
     /// Per-ADT cache of evaluated unified export/codec schemas so `tcx.const_eval_poly` runs at
     /// most once per ADT across the codegen unit instead of once per field.
-    export_schemas: RefCell<FxHashMap<DefId, Option<LoadedExportSchema>>>,
+    export_schemas: RefCell<FxHashMap<DefId, Option<Arc<LoadedExportSchema>>>>,
+    /// Per-CGU cache of `fn_name(instance)` avoiding repeated `symbol_name`, `def_path`, and
+    /// `StableHasher` runs across repeated call sites, vtable entries, and `FnDef` descriptors.
+    fn_names: RefCell<FxHashMap<Instance<'tcx>, JsName>>,
+    /// Per-CGU cache of `vtable_name(ty, trait_ref)`.
+    vtable_names: RefCell<FxHashMap<(Ty<'tcx>, Option<ExistentialTraitRef<'tcx>>), JsName>>,
+    /// Per-CGU L1 cache of crate-qualified `DefPath` stems.
+    stems: RefCell<FxHashMap<DefId, Arc<str>>>,
+    /// Optional cross-CGU L2 cache shared across codegen units in non-incremental builds.
+    shared_caches: Option<Arc<CrateCaches>>,
 }
 
 impl<'tcx> Namer<'tcx> {
-    pub(crate) fn new(tcx: TyCtxt<'tcx>) -> Namer<'tcx> {
+    pub(crate) fn new(tcx: TyCtxt<'tcx>, shared_caches: Option<Arc<CrateCaches>>) -> Namer<'tcx> {
         Namer {
             tcx,
             export_schemas: RefCell::new(FxHashMap::default()),
+            fn_names: RefCell::new(FxHashMap::default()),
+            vtable_names: RefCell::new(FxHashMap::default()),
+            stems: RefCell::new(FxHashMap::default()),
+            shared_caches,
         }
     }
 
     /// The name of a monomorphized function.
     pub(crate) fn fn_name(&self, instance: Instance<'tcx>) -> JsName {
+        if let Some(cached) = self.fn_names.borrow().get(&instance) {
+            return cached.clone();
+        }
         let def_id = instance.def_id();
         let symbol = self.tcx.symbol_name(instance).name;
-        if let Some(exact) = self.exact_name(def_id, symbol) {
-            return exact;
-        }
-        JsName::new(readable_ident(&self.stem(def_id), &self.hash_key(instance)))
+        let name = if let Some(exact) = self.exact_name(def_id, symbol) {
+            exact
+        } else {
+            let stem = self.stem(def_id);
+            JsName::new(readable_ident(&stem, &self.hash_key(instance)))
+        };
+        self.fn_names.borrow_mut().insert(instance, name.clone());
+        name
     }
 
     // rustc's symbol can include the instantiating crate. The linker needs the
@@ -103,6 +125,10 @@ impl<'tcx> Namer<'tcx> {
         let normalized = self
             .tcx
             .normalize_erasing_regions(crate::value::typing_env(), ty::Unnormalized::new_wip(ty));
+        let cache_key = (normalized, trait_ref);
+        if let Some(cached) = self.vtable_names.borrow().get(&cache_key) {
+            return cached.clone();
+        }
         let type_hash = self.tcx.type_id_hash(normalized).as_u128();
         let ty = self.stable_ty(normalized);
         let (path, key) = match trait_ref {
@@ -118,7 +144,11 @@ impl<'tcx> Namer<'tcx> {
                 format!("vtable\u{1}{type_hash:032x}\u{1}{ty}"),
             ),
         };
-        JsName::new(readable_ident(&path, &key))
+        let name = JsName::new(readable_ident(&path, &key));
+        self.vtable_names
+            .borrow_mut()
+            .insert(cache_key, name.clone());
+        name
     }
 
     fn stable_const(&self, c: ty::Const<'tcx>) -> String {
@@ -165,7 +195,7 @@ impl<'tcx> Namer<'tcx> {
                     self.stable_generic_args(generics)
                 )
             }
-            ty::Foreign(def_id) => self.stem(def_id),
+            ty::Foreign(def_id) => self.stem(def_id).to_string(),
             ty::Closure(def_id, generics) => {
                 format!(
                     "{}{}",
@@ -269,13 +299,44 @@ impl<'tcx> Namer<'tcx> {
     }
 
     /// Returns the cached unified export/codec schema for `def_id`, evaluating the inherent consts
-    /// at most once per ADT per codegen unit.
-    pub(crate) fn export_schema_loaded(&self, def_id: DefId) -> Option<LoadedExportSchema> {
-        let mut cache = self.export_schemas.borrow_mut();
-        cache
-            .entry(def_id)
-            .or_insert_with(|| load_export_schema(self.tcx, def_id))
-            .clone()
+    /// at most once per ADT (shared across CGUs when incremental dep-graph tracking is off).
+    pub(crate) fn export_schema_loaded(&self, def_id: DefId) -> Option<Arc<LoadedExportSchema>> {
+        if let Some(cached) = self.export_schemas.borrow().get(&def_id) {
+            return cached.clone();
+        }
+        let loaded = if let Some(shared) = &self.shared_caches {
+            let hit = shared
+                .export_schemas
+                .read()
+                .expect("CrateCaches export_schemas RwLock poisoned")
+                .get(&def_id)
+                .cloned();
+            if let Some(hit) = hit {
+                hit
+            } else {
+                let computed = load_export_schema(self.tcx, def_id).map(Arc::new);
+                shared
+                    .export_schemas
+                    .write()
+                    .expect("CrateCaches export_schemas RwLock poisoned")
+                    .insert(def_id, computed.clone());
+                computed
+            }
+        } else {
+            load_export_schema(self.tcx, def_id).map(Arc::new)
+        };
+        self.export_schemas
+            .borrow_mut()
+            .insert(def_id, loaded.clone());
+        loaded
+    }
+
+    /// Cached lookup of an explicit JS discriminant property name for enum `def_id`, returning
+    /// `None` when absent, empty, or equal to the default internal discriminant key `"TAG"`.
+    pub(crate) fn export_enum_tag(&self, def_id: DefId) -> Option<String> {
+        let loaded = self.export_schema_loaded(def_id)?;
+        let tag = loaded.schema.tag()?.to_owned();
+        normalize_export_enum_tag(tag)
     }
 
     /// Looks up a safe internal JS property rename for `field` of `def_id`, memoizing the
@@ -293,11 +354,7 @@ impl<'tcx> Namer<'tcx> {
         variant: &ty::VariantDef,
         field: FieldIdx,
     ) -> Option<String> {
-        let mut cache = self.export_schemas.borrow_mut();
-        let loaded = cache
-            .entry(def_id)
-            .or_insert_with(|| load_export_schema(self.tcx, def_id))
-            .as_ref()?;
+        let loaded = self.export_schema_loaded(def_id)?;
         if loaded.source != ExportSchemaSource::JsExport {
             return None;
         }
@@ -357,21 +414,19 @@ impl<'tcx> Namer<'tcx> {
     ///   `#[panic_handler]` sets an explicit symbol name; `__rust_alloc` is the case that needs
     ///   this arm.
     fn has_fixed_name(&self, def_id: DefId) -> bool {
-        self.is_exported(def_id) || self.is_std_internal_symbol(def_id)
-    }
-
-    /// Whether the item carries `#[rustc_std_internal_symbol]`.
-    fn is_std_internal_symbol(&self, def_id: DefId) -> bool {
         if !matches!(
             self.tcx.def_kind(def_id),
             DefKind::Fn | DefKind::AssocFn | DefKind::Static { .. }
         ) {
             return false;
         }
-        self.tcx
-            .codegen_fn_attrs(def_id)
-            .flags
-            .contains(CodegenFnAttrFlags::RUSTC_STD_INTERNAL_SYMBOL)
+        let attrs = self.tcx.codegen_fn_attrs(def_id);
+        attrs.symbol_name.is_some()
+            || attrs.flags.intersects(
+                CodegenFnAttrFlags::USED_COMPILER
+                    | CodegenFnAttrFlags::USED_LINKER
+                    | CodegenFnAttrFlags::RUSTC_STD_INTERNAL_SYMBOL,
+            )
     }
 
     /// Whether the item is visible from outside the program.
@@ -629,15 +684,6 @@ pub(crate) fn raw_internal_field_rename(
     safe_internal_field_rename(&loaded.schema, is_enum, variant, field)
 }
 
-/// Looks up an explicit JS discriminant property name for an enum `def_id` from its unified export
-/// or codec schema (`#[js_export(tag = "..")]` / `#[js(tag = "..")]`).
-///
-/// Returns `None` when absent, empty, or equal to the default internal discriminant key `"TAG"`.
-pub(crate) fn export_enum_tag(tcx: TyCtxt<'_>, def_id: DefId) -> Option<String> {
-    let tag = export_schema(tcx, def_id)?.tag()?.to_owned();
-    normalize_export_enum_tag(tag)
-}
-
 fn normalize_export_enum_tag(tag: String) -> Option<String> {
     if tag.is_empty() || tag == crate::value::TAG {
         None
@@ -669,10 +715,37 @@ fn const_value_str(tcx: TyCtxt<'_>, value: ConstValue) -> Option<String> {
 /// would not resolve to the definition in the other. `DefPath` is structural and crate-relative,
 /// so prefixing it with the crate name gives a spelling that only depends on the item.
 impl<'tcx> Namer<'tcx> {
-    fn stem(&self, def_id: DefId) -> String {
-        let mut out = self.tcx.crate_name(def_id.krate).to_string();
-        out.push_str(&self.tcx.def_path(def_id).to_string_no_crate_verbose());
-        out
+    fn stem(&self, def_id: DefId) -> Arc<str> {
+        if let Some(cached) = self.stems.borrow().get(&def_id) {
+            return Arc::clone(cached);
+        }
+        let stem = if let Some(shared) = &self.shared_caches {
+            let hit = shared
+                .stems
+                .read()
+                .expect("CrateCaches stems RwLock poisoned")
+                .get(&def_id)
+                .cloned();
+            if let Some(hit) = hit {
+                hit
+            } else {
+                let mut out = self.tcx.crate_name(def_id.krate).to_string();
+                out.push_str(&self.tcx.def_path(def_id).to_string_no_crate_verbose());
+                let arc: Arc<str> = Arc::from(out);
+                shared
+                    .stems
+                    .write()
+                    .expect("CrateCaches stems RwLock poisoned")
+                    .insert(def_id, Arc::clone(&arc));
+                arc
+            }
+        } else {
+            let mut out = self.tcx.crate_name(def_id.krate).to_string();
+            out.push_str(&self.tcx.def_path(def_id).to_string_no_crate_verbose());
+            Arc::from(out)
+        };
+        self.stems.borrow_mut().insert(def_id, Arc::clone(&stem));
+        stem
     }
 }
 

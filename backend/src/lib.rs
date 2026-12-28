@@ -632,7 +632,7 @@ impl CodegenBackend for JsCodegenBackend {
             identity::init(tcx.sess);
         }
         Box::new(rustc_codegen_ssa::base::codegen_crate(
-            driver::JsDriver,
+            driver::JsDriver::new(tcx),
             tcx,
         ))
     }

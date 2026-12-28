@@ -1450,7 +1450,7 @@ pub(super) fn o_group_with_cache(
             range_comparisons: 0,
         },
     };
-    let max_rounds = if speed_post_repr && ocx.passes.inline() {
+    let max_rounds = if speed_post_repr && ocx.passes.inline() && passes.multi_round_inline() {
         2
     } else {
         1

@@ -29,6 +29,7 @@ use super::super::copy_elide::{
     is_disjoint_field_aggregate_ty, is_immutable_ref_ty, is_ptr_or_ref, is_pure_op_no_memory_write,
     trace_ownership_root, RefTypeCache,
 };
+use super::slice_sink::DefUseCache;
 use super::{substitute_dense, PeaPresence};
 
 /// Per-`ValueId` 2-bit memoization table for [`root_has_disjoint_fields`] across `depth in 1..=4`.
@@ -297,10 +298,9 @@ impl DomLoopInfo {
     }
 }
 
-/// Lazily computed per-function SSA/use/freshness cache invalidated only when a sub-pass mutates
-/// `func`.
+/// Lazily computed per-function use/freshness cache invalidated only when a sub-pass mutates
+/// `func`. Shares [`DefUse`] through the caller's [`DefUseCache`].
 pub(super) struct CopyElideCache {
-    du: Option<DefUse>,
     sites: Option<IndexVec<ValueId, Vec<UseLoc>>>,
     fresh: Option<IndexVec<ValueId, bool>>,
     disjoint: Option<DisjointFieldsCache>,
@@ -321,7 +321,6 @@ type IncomingEdges<'f> = IndexVec<RBlockId, Vec<(RBlockId, &'f [ValueId])>>;
 impl CopyElideCache {
     pub(super) fn new() -> Self {
         Self {
-            du: None,
             sites: None,
             fresh: None,
             disjoint: None,
@@ -329,15 +328,11 @@ impl CopyElideCache {
         }
     }
 
-    fn invalidate(&mut self) {
-        self.du = None;
+    fn invalidate(&mut self, du_cache: &mut DefUseCache) {
+        du_cache.invalidate();
         self.sites = None;
         self.fresh = None;
         self.disjoint = None;
-    }
-
-    fn du(&mut self, func: &Func) -> &DefUse {
-        self.du.get_or_insert_with(|| DefUse::of(func))
     }
 
     fn sites(&mut self, func: &Func) -> &IndexVec<ValueId, Vec<UseLoc>> {
@@ -345,24 +340,33 @@ impl CopyElideCache {
             .get_or_insert_with(|| build_use_sites(func).into())
     }
 
-    fn du_and_sites(&mut self, func: &Func) -> (&DefUse, &IndexVec<ValueId, Vec<UseLoc>>) {
-        let du = self.du.get_or_insert_with(|| DefUse::of(func));
+    fn du_and_sites<'a>(
+        &'a mut self,
+        du_cache: &'a mut DefUseCache,
+        func: &Func,
+    ) -> (&'a DefUse, &'a IndexVec<ValueId, Vec<UseLoc>>) {
+        let du = du_cache.get(func);
         let sites = self
             .sites
             .get_or_insert_with(|| build_use_sites(func).into());
         (du, sites)
     }
 
-    fn ensure_fresh_with_incoming<'cfg>(
-        &mut self,
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shares DefUseCache, CfgReach, RefTypeCache, and optional prebuilt incoming edges"
+    )]
+    fn ensure_fresh_with_incoming<'a, 'cfg>(
+        &'a mut self,
+        du_cache: &'a mut DefUseCache,
         func: &Func,
         table: &TypeTable,
         cfg: &'cfg Cfg,
         reach_cache: &mut Option<CfgReach<'cfg>>,
         ref_cache: &mut RefTypeCache,
         prebuilt_incoming: Option<&IncomingEdges<'_>>,
-    ) -> FreshView<'_> {
-        let du = self.du.get_or_insert_with(|| DefUse::of(func));
+    ) -> FreshView<'a> {
+        let du = du_cache.get(func);
         let sites = self
             .sites
             .get_or_insert_with(|| build_use_sites(func).into());
@@ -412,7 +416,12 @@ struct FreshView<'a> {
 
 /// Deduplicates non-mutated block parameters that receive identical incoming arguments on every
 /// edge targeting the block.
-fn dedup_block_params(func: &mut FuncMut<'_>, cfg: &Cfg, cache: &mut CopyElideCache) -> bool {
+fn dedup_block_params(
+    func: &mut FuncMut<'_>,
+    cfg: &Cfg,
+    cache: &mut CopyElideCache,
+    du_cache: &mut DefUseCache,
+) -> bool {
     if func.blocks.len() <= 1
         || !func
             .blocks
@@ -625,7 +634,7 @@ fn dedup_block_params(func: &mut FuncMut<'_>, cfg: &Cfg, cache: &mut CopyElideCa
     // Rewrite every operand use of merged params across the function, leaving the now-unused
     // duplicate parameter definitions in place so `Func::verify` stays valid until `dce` compacts.
     substitute_dense(func.raw_mut(), &replace_val);
-    cache.invalidate();
+    cache.invalidate(du_cache);
     true
 }
 
@@ -1810,6 +1819,7 @@ fn elide_readonly_copies<'cfg>(
     reach_cache: &mut Option<CfgReach<'cfg>>,
     ref_cache: &mut RefTypeCache,
     cache: &mut CopyElideCache,
+    du_cache: &mut DefUseCache,
 ) -> bool {
     if !has_candidate_clone_copy(func, table, cfg) {
         return false;
@@ -1868,7 +1878,15 @@ fn elide_readonly_copies<'cfg>(
     if !pending_fresh.is_empty() {
         let FreshView {
             du, sites, fresh, ..
-        } = cache.ensure_fresh_with_incoming(func, table, cfg, reach_cache, ref_cache, None);
+        } = cache.ensure_fresh_with_incoming(
+            du_cache,
+            func,
+            table,
+            cfg,
+            reach_cache,
+            ref_cache,
+            None,
+        );
         let reach = reach_cache.get_or_insert_with(|| CfgReach::new(cfg));
         for PendingFreshCopy {
             bb,
@@ -1949,7 +1967,7 @@ fn elide_readonly_copies<'cfg>(
     } else {
         substitute_dense(func.raw_mut(), &rewrites);
     }
-    cache.invalidate();
+    cache.invalidate(du_cache);
     true
 }
 
@@ -1959,6 +1977,10 @@ fn elide_readonly_copies<'cfg>(
 /// When `only_non_scalarizable` is `true`, skips `Copy` ops whose type PEA can directly scalarize
 /// (`candidates::shape` + `candidates::shape_survives_copy`) so pre-PEA elision never inhibits
 /// scalarization of copy-safe structs like `{ i32, i32 }`. Returns `(changed, skipped_scalarizable)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares caller-managed CfgReach, RefTypeCache, CopyElideCache, and DefUseCache"
+)]
 fn elide_dead_copies_filtered<'cfg>(
     func: &mut FuncMut<'_>,
     table: &TypeTable,
@@ -1966,6 +1988,7 @@ fn elide_dead_copies_filtered<'cfg>(
     reach_cache: &mut Option<CfgReach<'cfg>>,
     ref_cache: &mut RefTypeCache,
     cache: &mut CopyElideCache,
+    du_cache: &mut DefUseCache,
     only_non_scalarizable: bool,
 ) -> (bool, bool) {
     let mut candidates: Vec<(RBlockId, usize, ValueId)> = Vec::new();
@@ -1997,7 +2020,7 @@ fn elide_dead_copies_filtered<'cfg>(
         return (false, skipped_scalarizable);
     }
     {
-        let du = cache.du(func);
+        let du = du_cache.get(func);
         candidates.retain(|&(_, _, src)| could_ever_be_fresh_src(func, table, du, src));
     }
     if candidates.is_empty() {
@@ -2012,6 +2035,7 @@ fn elide_dead_copies_filtered<'cfg>(
             disjoint: disjoint_cache,
             dom_loop,
         } = cache.ensure_fresh_with_incoming(
+            du_cache,
             func,
             table,
             cfg,
@@ -2064,7 +2088,7 @@ fn elide_dead_copies_filtered<'cfg>(
             func.plain_ops_mut(bb)[oi].kind = OpKind::Move(src);
         }
     }
-    cache.invalidate();
+    cache.invalidate(du_cache);
     (true, skipped_scalarizable)
 }
 
@@ -2443,9 +2467,10 @@ fn elide_replace_take_copies(
     table: &TypeTable,
     cfg: &Cfg,
     cache: &mut CopyElideCache,
+    du_cache: &mut DefUseCache,
 ) -> bool {
     let (materialize_none, to_move, dead_drops) = {
-        let (du, sites) = cache.du_and_sites(func);
+        let (du, sites) = cache.du_and_sites(du_cache, func);
 
         let mut materialize_none: Vec<(RBlockId, usize, TypeId, u32, Option<u32>)> = Vec::new();
         let mut to_move: Vec<(RBlockId, usize)> = Vec::new();
@@ -2631,7 +2656,7 @@ fn elide_replace_take_copies(
             }
         }
     }
-    cache.invalidate();
+    cache.invalidate(du_cache);
     true
 }
 
@@ -2653,6 +2678,10 @@ struct CopyElideRun {
     opts: CopyElideOpts,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares caller-managed CfgReach, RefTypeCache, CopyElideCache, and DefUseCache"
+)]
 fn run_copy_elide_fixpoint<'cfg>(
     func: &mut FuncMut<'_>,
     table: &TypeTable,
@@ -2660,6 +2689,7 @@ fn run_copy_elide_fixpoint<'cfg>(
     reach_cache: &mut Option<CfgReach<'cfg>>,
     ref_cache: &mut RefTypeCache,
     cache: &mut CopyElideCache,
+    du_cache: &mut DefUseCache,
     run: CopyElideRun,
 ) -> CopyElideOutcome {
     let CopyElideRun { scope, opts } = run;
@@ -2670,7 +2700,7 @@ fn run_copy_elide_fixpoint<'cfg>(
     let mut changed = if !post_clean_only_dead_copies
         && presence.is_none_or(|p| p.has(PeaPresence::DEDUP_PARAM))
     {
-        dedup_block_params(func, cfg, cache)
+        dedup_block_params(func, cfg, cache, du_cache)
     } else {
         false
     };
@@ -2692,12 +2722,12 @@ fn run_copy_elide_fixpoint<'cfg>(
     for iter_idx in 0..max_iters {
         let mut iter_changed = false;
         let skip_already_clean = post_clean_only_dead_copies && iter_idx == 0;
-        if !skip_already_clean && elide_replace_take_copies(func, table, cfg, cache) {
+        if !skip_already_clean && elide_replace_take_copies(func, table, cfg, cache, du_cache) {
             iter_changed = true;
             changed = true;
         }
         if !skip_already_clean
-            && elide_readonly_copies(func, table, cfg, reach_cache, ref_cache, cache)
+            && elide_readonly_copies(func, table, cfg, reach_cache, ref_cache, cache, du_cache)
         {
             iter_changed = true;
             changed = true;
@@ -2709,6 +2739,7 @@ fn run_copy_elide_fixpoint<'cfg>(
             reach_cache,
             ref_cache,
             cache,
+            du_cache,
             only_non_scalarizable,
         );
         skipped_scalarizable |= skipped;
@@ -2729,6 +2760,10 @@ fn run_copy_elide_fixpoint<'cfg>(
 /// Pre-PEA pass: promotes `Copy(src)` -> `Move(src)` ONLY for types whose `Copy` PEA cannot
 /// scalarize (types containing `needs_clone` fields such as `(&[u8], &[u8])` or `Option<Token>`),
 /// so `Analysis::of` sees `Move` instead of escaping both `src` and `copy_res`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares caller-managed CfgReach, RefTypeCache, CopyElideCache, and DefUseCache"
+)]
 pub(super) fn elide_non_scalarizable_copies<'cfg>(
     func: &mut FuncMut<'_>,
     table: &TypeTable,
@@ -2736,6 +2771,7 @@ pub(super) fn elide_non_scalarizable_copies<'cfg>(
     reach_cache: &mut Option<CfgReach<'cfg>>,
     ref_cache: &mut RefTypeCache,
     cache: &mut CopyElideCache,
+    du_cache: &mut DefUseCache,
     presence: Option<PeaPresence>,
 ) -> CopyElideOutcome {
     run_copy_elide_fixpoint(
@@ -2745,6 +2781,7 @@ pub(super) fn elide_non_scalarizable_copies<'cfg>(
         reach_cache,
         ref_cache,
         cache,
+        du_cache,
         CopyElideRun {
             scope: CopyElideScope::NonScalarizable,
             opts: CopyElideOpts {
@@ -2757,6 +2794,10 @@ pub(super) fn elide_non_scalarizable_copies<'cfg>(
 
 /// Runs duplicate-parameter elimination, read-only `Copy` forwarding, `Option::take` /
 /// `mem::replace` clone elision, and cross-block dead `Copy` -> `Move` elision to a short fixpoint.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares caller-managed CfgReach, RefTypeCache, CopyElideCache, and DefUseCache"
+)]
 pub(super) fn elide_cross_block_copies<'cfg>(
     func: &mut FuncMut<'_>,
     table: &TypeTable,
@@ -2764,6 +2805,7 @@ pub(super) fn elide_cross_block_copies<'cfg>(
     reach_cache: &mut Option<CfgReach<'cfg>>,
     ref_cache: &mut RefTypeCache,
     cache: &mut CopyElideCache,
+    du_cache: &mut DefUseCache,
     opts: CopyElideOpts,
 ) -> bool {
     run_copy_elide_fixpoint(
@@ -2773,6 +2815,7 @@ pub(super) fn elide_cross_block_copies<'cfg>(
         reach_cache,
         ref_cache,
         cache,
+        du_cache,
         CopyElideRun {
             scope: CopyElideScope::CrossBlock,
             opts,
@@ -3101,6 +3144,7 @@ mod tests {
             let mut reach = None;
             let mut ref_cache = RefTypeCache::default();
             let mut cache = CopyElideCache::new();
+            let mut du_cache = DefUseCache::new();
             let (changed, _) = FuncMut::track(&mut func, |fm| {
                 elide_dead_copies_filtered(
                     fm,
@@ -3109,6 +3153,7 @@ mod tests {
                     &mut reach,
                     &mut ref_cache,
                     &mut cache,
+                    &mut du_cache,
                     false,
                 )
                 .0
@@ -3174,6 +3219,7 @@ mod tests {
             let mut reach = None;
             let mut ref_cache = RefTypeCache::default();
             let mut cache = CopyElideCache::new();
+            let mut du_cache = DefUseCache::new();
             let (changed, _) = FuncMut::track(&mut func, |fm| {
                 elide_dead_copies_filtered(
                     fm,
@@ -3182,6 +3228,7 @@ mod tests {
                     &mut reach,
                     &mut ref_cache,
                     &mut cache,
+                    &mut du_cache,
                     false,
                 )
                 .0
@@ -3239,8 +3286,17 @@ mod tests {
             let mut reach = None;
             let mut ref_cache = RefTypeCache::default();
             let mut cache = CopyElideCache::new();
+            let mut du_cache = DefUseCache::new();
             let (changed, _) = FuncMut::track(&mut func, |fm| {
-                elide_readonly_copies(fm, &table, &cfg, &mut reach, &mut ref_cache, &mut cache)
+                elide_readonly_copies(
+                    fm,
+                    &table,
+                    &cfg,
+                    &mut reach,
+                    &mut ref_cache,
+                    &mut cache,
+                    &mut du_cache,
+                )
             });
             assert!(
                 changed,

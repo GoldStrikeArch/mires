@@ -345,7 +345,7 @@ impl<'a> LocalAbiScreener<'a> {
 /// handle so analytical ABI screening clones never duplicate `ItemSummary`, `OriginTable`,
 /// `FnBodyHeader`, `refs`, or baseline `js`.
 pub(super) fn interns_shell_link_item(source: &LinkItem) -> LinkItem {
-    let summary = Box::new(
+    let summary = Arc::new(
         mires_object::jir::summary::ItemSummary::synthetic_available(
             JsName::new(String::new()),
             None,

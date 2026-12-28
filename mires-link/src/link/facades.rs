@@ -696,7 +696,7 @@ mod tests {
         });
         let summary = ItemSummary::synthetic_available(js_name.clone(), Some(item_id));
         let jir = LinkJir::Decoded {
-            summary: Box::new(summary),
+            summary: Arc::new(summary),
             object: None,
             linked_interns: Some(Arc::new(interns)),
             body: Box::new(body),

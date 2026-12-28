@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use crate::cli::{CfgSpec, PanicMode, Sha256Hex};
 use crate::sysroot::TargetSpec;
 
-use super::rewrite::{has_cfg, rewrite_args, TEST_MAIN_ROOT_SENTINEL};
+use super::rewrite::{
+    has_cfg, predict_dep_info_path, resolve_rustc_threads, rewrite_args, rewrite_args_with_threads,
+    TEST_MAIN_ROOT_SENTINEL,
+};
 use super::*;
 
 fn sample_codegen() -> CodegenConfig {
@@ -35,6 +38,7 @@ fn sample_config(mode: WrapperMode) -> WrapperConfig {
         panic: PanicMode::Unwind,
         cfgs: Vec::new(),
         verbose: false,
+        parent_env: None,
     }
 }
 
@@ -525,6 +529,7 @@ fn wrapper_config_json_round_trips_special_chars_and_validates_modes() {
         panic: PanicMode::Abort,
         cfgs: vec![CfgSpec::parse("foo").unwrap()],
         verbose: false,
+        parent_env: None,
     };
     let check_json = check_cfg.to_env_json().unwrap();
     assert_eq!(
@@ -654,4 +659,390 @@ fn codegen_config_json_defaults_missing_codegen_units_to_one() {
         .remove("codegen_units");
     let parsed = WrapperConfig::from_env_json(&value.to_string()).unwrap();
     assert_eq!(parsed.mode.codegen().unwrap().codegen_units, 1);
+}
+
+#[test]
+fn adaptive_z_threads_selects_primary_and_dep_counts_and_respects_overrides() {
+    let primary_args = strs(&[
+        "--crate-name",
+        "my_app",
+        "--crate-type",
+        "cdylib",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "src/lib.rs",
+    ]);
+    let dep_split_args = strs(&[
+        "--crate-name",
+        "serde",
+        "--crate-type",
+        "lib",
+        "--cap-lints",
+        "allow",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "src/lib.rs",
+    ]);
+    let dep_inline_args = strs(&[
+        "--crate-name",
+        "serde",
+        "--crate-type",
+        "lib",
+        "--cap-lints=allow",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "src/lib.rs",
+    ]);
+
+    // Single-core hosts omit `-Zthreads`.
+    assert_eq!(resolve_rustc_threads(&primary_args, None, 1), None);
+    assert_eq!(resolve_rustc_threads(&dep_split_args, None, 1), None);
+
+    // Primary / local workspace crates scale up to `cpus.min(8)`.
+    assert_eq!(resolve_rustc_threads(&primary_args, None, 2), Some(2));
+    assert_eq!(resolve_rustc_threads(&primary_args, None, 6), Some(6));
+    assert_eq!(resolve_rustc_threads(&primary_args, None, 12), Some(8));
+
+    // Dependency crates (`--cap-lints=allow` or `--cap-lints allow`) clamp to `(cpus / 2).clamp(2, 4)`.
+    assert_eq!(resolve_rustc_threads(&dep_split_args, None, 2), Some(2));
+    assert_eq!(resolve_rustc_threads(&dep_split_args, None, 4), Some(2));
+    assert_eq!(resolve_rustc_threads(&dep_split_args, None, 6), Some(3));
+    assert_eq!(resolve_rustc_threads(&dep_split_args, None, 12), Some(4));
+    assert_eq!(resolve_rustc_threads(&dep_inline_args, None, 12), Some(4));
+
+    // `MIRES_RUSTC_THREADS` overrides: `0`, `1`, and falsy disable; `>= 2` forces exact count.
+    for disabled in ["0", "1", "false", "off", "no", " 0 ", "FALSE"] {
+        assert_eq!(
+            resolve_rustc_threads(&primary_args, Some(disabled), 12),
+            None,
+            "override={disabled:?}"
+        );
+        assert_eq!(
+            resolve_rustc_threads(&dep_split_args, Some(disabled), 12),
+            None,
+            "override={disabled:?}"
+        );
+    }
+    assert_eq!(resolve_rustc_threads(&primary_args, Some("4"), 12), Some(4));
+    assert_eq!(
+        resolve_rustc_threads(&dep_split_args, Some("4"), 12),
+        Some(4)
+    );
+
+    // Target build and check invocations inject `-Zthreads=<N>`.
+    let build_cfg = sample_build_config();
+    let build_primary = rewrite_args_with_threads(&primary_args, &build_cfg, None, 12);
+    assert!(build_primary.args().contains(&"-Zthreads=8".to_owned()));
+
+    let build_dep = rewrite_args_with_threads(&dep_split_args, &build_cfg, None, 12);
+    assert!(build_dep.args().contains(&"-Zthreads=4".to_owned()));
+
+    let build_disabled = rewrite_args_with_threads(&primary_args, &build_cfg, Some("0"), 12);
+    assert!(!build_disabled
+        .args()
+        .iter()
+        .any(|a| a.starts_with("-Zthreads")));
+
+    let build_override = rewrite_args_with_threads(&primary_args, &build_cfg, Some("4"), 12);
+    assert!(build_override.args().contains(&"-Zthreads=4".to_owned()));
+
+    let check_cfg = sample_config(WrapperMode::Check);
+    let check_primary = rewrite_args_with_threads(&primary_args, &check_cfg, None, 12);
+    assert!(check_primary.args().contains(&"-Zthreads=8".to_owned()));
+
+    // Explicit user `-Zthreads=...` or `-Z threads=...` is preserved without duplicating.
+    let explicit_inline = strs(&[
+        "--crate-name",
+        "my_app",
+        "--crate-type",
+        "cdylib",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "-Zthreads=3",
+        "src/lib.rs",
+    ]);
+    let res_inline = rewrite_args_with_threads(&explicit_inline, &build_cfg, None, 12);
+    assert_eq!(
+        res_inline
+            .args()
+            .iter()
+            .filter(|a| a.starts_with("-Zthreads"))
+            .count(),
+        1
+    );
+    assert!(res_inline.args().contains(&"-Zthreads=3".to_owned()));
+
+    let explicit_split = strs(&[
+        "--crate-name",
+        "my_app",
+        "--crate-type",
+        "cdylib",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "-Z",
+        "threads=5",
+        "src/lib.rs",
+    ]);
+    let res_split = rewrite_args_with_threads(&explicit_split, &build_cfg, Some("4"), 12);
+    assert!(!res_split.args().iter().any(|a| a.starts_with("-Zthreads")));
+    assert!(res_split
+        .args()
+        .windows(2)
+        .any(|w| w == ["-Z", "threads=5"]));
+
+    // Host proc-macros and probes NEVER receive `-Zthreads`.
+    let host_args = strs(&[
+        "--crate-name",
+        "serde_derive",
+        "--crate-type",
+        "proc-macro",
+        "src/lib.rs",
+    ]);
+    let host_res = rewrite_args_with_threads(&host_args, &build_cfg, Some("4"), 12);
+    assert!(!host_res.args().iter().any(|a| a.starts_with("-Zthreads")));
+
+    let probe_args = strs(&[
+        "-",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "--print=cfg",
+    ]);
+    let probe_res = rewrite_args_with_threads(&probe_args, &build_cfg, Some("4"), 12);
+    assert!(!probe_res.args().iter().any(|a| a.starts_with("-Zthreads")));
+}
+
+#[test]
+fn bridge_program_output_hard_links_and_overwrites_existing_cargo_expected() {
+    let dir =
+        crate::util::TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-bridge").unwrap();
+    let raw = dir.path().join("my_app-1234");
+    let expected = dir.path().join("my_app-1234.wasm");
+    fs::write(&raw, b"v1-js").unwrap();
+    fs::write(&expected, b"stale-js").unwrap();
+
+    let paths = ProgramOutputPaths {
+        raw_output: raw.clone(),
+        cargo_expected: expected.clone(),
+    };
+    let bridged = bridge_program_output(&paths);
+    assert_eq!(bridged, Some(raw));
+    assert_eq!(fs::read(&expected).unwrap(), b"v1-js");
+}
+
+#[test]
+fn predicts_dep_info_paths_for_out_dir_explicit_emit_and_dash_o() {
+    let out_dir_paths = ProgramOutputPaths {
+        raw_output: PathBuf::from("/t/deps/my_app-99aa"),
+        cargo_expected: PathBuf::from("/t/deps/my_app-99aa.wasm"),
+    };
+    assert_eq!(
+        predict_dep_info_path(&strs(&["--emit=dep-info,link"]), &out_dir_paths),
+        Some(PathBuf::from("/t/deps/my_app-99aa.d"))
+    );
+    assert_eq!(
+        predict_dep_info_path(
+            &strs(&["--emit", "dep-info=/custom/out.d,link"]),
+            &out_dir_paths
+        ),
+        Some(PathBuf::from("/custom/out.d"))
+    );
+    assert_eq!(
+        predict_dep_info_path(&strs(&["--emit=link"]), &out_dir_paths),
+        None
+    );
+
+    let dash_o_paths = ProgramOutputPaths {
+        raw_output: PathBuf::from("/t/out/app.mjs"),
+        cargo_expected: PathBuf::from("/t/out/app.mjs"),
+    };
+    assert_eq!(
+        predict_dep_info_path(&strs(&["--emit=dep-info,link"]), &dash_o_paths),
+        Some(PathBuf::from("/t/out/app.d"))
+    );
+}
+
+#[test]
+fn captured_env_blocks_cargo_secrets_and_preserves_cargo_injected_config_env() {
+    let parent_vars = vec![
+        (
+            OsString::from("CARGO_REGISTRY_TOKEN"),
+            OsString::from("super-secret-crates-io-token"),
+        ),
+        (
+            OsString::from("CARGO_REGISTRIES_PRIVATE_TOKEN"),
+            OsString::from("super-secret-private-token"),
+        ),
+        (
+            OsString::from("CARGO_HTTP_PROXY"),
+            OsString::from("http://alice:hunter2@proxy.internal:8080"),
+        ),
+        (OsString::from("CARGO_NET_OFFLINE"), OsString::from("true")),
+        (OsString::from("USER_SHELL_VAR"), OsString::from("outer")),
+        (OsString::from("FORCED_ENV"), OsString::from("from_shell")),
+        (OsString::from("PATH"), OsString::from("/usr/bin")),
+    ];
+    let parent_snap = ParentEnvSnapshot::from_os_vars("test-salt-123".to_owned(), parent_vars);
+
+    // Ensure ParentEnvSnapshot JSON contains ZERO plaintext outer secrets or keys.
+    let snap_json = serde_json::to_string(&parent_snap).unwrap();
+    for secret in [
+        "super-secret-crates-io-token",
+        "super-secret-private-token",
+        "hunter2",
+        "CARGO_REGISTRY_TOKEN",
+        "CARGO_REGISTRIES_PRIVATE_TOKEN",
+    ] {
+        assert!(
+            !snap_json.contains(secret),
+            "ParentEnvSnapshot must never contain plaintext `{secret}`: {snap_json}"
+        );
+    }
+
+    // Child environment seen by RUSTC_WRAPPER after Cargo injected package vars + `.cargo/config.toml` `[env]`.
+    let wrapper_vars = vec![
+        (
+            OsString::from("CARGO_REGISTRY_TOKEN"),
+            OsString::from("super-secret-crates-io-token"),
+        ),
+        (
+            OsString::from("CARGO_REGISTRIES_PRIVATE_TOKEN"),
+            OsString::from("super-secret-private-token"),
+        ),
+        (
+            OsString::from("CARGO_HTTP_PROXY"),
+            OsString::from("http://alice:hunter2@proxy.internal:8080"),
+        ),
+        (OsString::from("CARGO_NET_OFFLINE"), OsString::from("true")),
+        (OsString::from("USER_SHELL_VAR"), OsString::from("outer")),
+        // Overridden by Cargo `[env] FORCED_ENV = { value = "from_config", force = true }`
+        (OsString::from("FORCED_ENV"), OsString::from("from_config")),
+        // Added by Cargo `[env] API_BASE = "https://api.example"`
+        (
+            OsString::from("API_BASE"),
+            OsString::from("https://api.example"),
+        ),
+        // Runtime/loader var mutated by Cargo (must NOT be captured as `[env]`)
+        (
+            OsString::from("PATH"),
+            OsString::from("/cargo/bin:/usr/bin"),
+        ),
+        (
+            OsString::from("DYLD_FALLBACK_LIBRARY_PATH"),
+            OsString::from("/ws/target/debug/deps"),
+        ),
+        // Standard non-secret Cargo build-time vars
+        (OsString::from("CARGO"), OsString::from("/usr/bin/cargo")),
+        (OsString::from("CARGO_PKG_NAME"), OsString::from("demo")),
+        (OsString::from("CARGO_CRATE_NAME"), OsString::from("demo")),
+        (
+            OsString::from("CARGO_MANIFEST_DIR"),
+            OsString::from("/ws/demo"),
+        ),
+        (OsString::from("CARGO_FEATURE_JSON"), OsString::from("1")),
+        (OsString::from("MIRES_CACHE_DIR"), OsString::from("/cache")),
+        (OsString::from("CARGO_MAKEFLAGS"), OsString::from("-j8")),
+    ];
+
+    let captured = collect_captured_rustc_env_from(
+        Path::new("/bin/mires-link"),
+        Some(&parent_snap),
+        wrapper_vars,
+    )
+    .expect("capture should succeed");
+
+    // Secrets & control vars MUST NEVER appear in captured env.
+    for forbidden in [
+        "CARGO_REGISTRY_TOKEN",
+        "CARGO_REGISTRIES_PRIVATE_TOKEN",
+        "CARGO_HTTP_PROXY",
+        "CARGO_NET_OFFLINE",
+        "CARGO_MAKEFLAGS",
+        "USER_SHELL_VAR",
+        "PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+    ] {
+        assert!(
+            !captured.env.contains_key(forbidden),
+            "forbidden var `{forbidden}` leaked into captured env: {:?}",
+            captured.env
+        );
+    }
+
+    // Standard allowlisted build vars are preserved.
+    assert_eq!(
+        captured.env.get("CARGO_PKG_NAME").map(String::as_str),
+        Some("demo")
+    );
+    assert_eq!(
+        captured.env.get("CARGO_FEATURE_JSON").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        captured.env.get("MIRES_CACHE_DIR").map(String::as_str),
+        Some("/cache")
+    );
+    assert_eq!(
+        captured.env.get("MIRES_LINK_BIN").map(String::as_str),
+        Some("/bin/mires-link")
+    );
+
+    // Cargo-injected `[env]` vars are captured AND tracked in `cargo_injected_keys`.
+    assert_eq!(
+        captured.env.get("API_BASE").map(String::as_str),
+        Some("https://api.example")
+    );
+    assert_eq!(
+        captured.env.get("FORCED_ENV").map(String::as_str),
+        Some("from_config")
+    );
+    assert_eq!(
+        captured.cargo_injected_keys,
+        vec!["API_BASE".to_owned(), "FORCED_ENV".to_owned()]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn captured_env_ignores_unrelated_non_utf8_and_fails_closed_on_injected_non_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let bad_val = OsStr::from_bytes(b"raw-\xff-bytes").to_os_string();
+    let bad_key = OsStr::from_bytes(b"RAW_KEY_\xfe").to_os_string();
+
+    let parent_snap = ParentEnvSnapshot::from_os_vars(
+        "salt-non-utf8".to_owned(),
+        vec![
+            (OsString::from("BAD_OUTER"), bad_val.clone()),
+            (bad_key.clone(), OsString::from("outer")),
+        ],
+    );
+
+    // 1. Unrelated non-UTF-8 outer env vars do NOT panic or block capture.
+    let ok = collect_captured_rustc_env_from(
+        Path::new("/bin/mires-link"),
+        Some(&parent_snap),
+        vec![
+            (OsString::from("BAD_OUTER"), bad_val.clone()),
+            (bad_key, OsString::from("outer")),
+            (OsString::from("CARGO_PKG_NAME"), OsString::from("demo")),
+            (OsString::from("PATH"), bad_val.clone()),
+        ],
+    )
+    .expect("unrelated non-UTF-8 vars must not fail capture");
+    assert_eq!(
+        ok.env.get("CARGO_PKG_NAME").map(String::as_str),
+        Some("demo")
+    );
+    assert!(!ok.env.contains_key("BAD_OUTER"));
+
+    // 2. Non-UTF-8 value injected by Cargo `[env]` MUST fail closed (`None`).
+    let injected_non_utf8 = collect_captured_rustc_env_from(
+        Path::new("/bin/mires-link"),
+        Some(&parent_snap),
+        vec![(OsString::from("INJECTED_NON_UTF8"), bad_val)],
+    );
+    assert!(
+        injected_non_utf8.is_none(),
+        "Cargo-injected non-UTF-8 env var must fail closed"
+    );
 }

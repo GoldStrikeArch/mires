@@ -447,6 +447,557 @@ pub fn compute_with_options<F: std::borrow::Borrow<Func>>(
     Summaries { by_name }
 }
 
+/// Pure, self-contained local effect summary extracted from one function body without inspecting
+/// any other function in the program.
+///
+/// Cacheable per `(func_digest, EffectsOptions)` and combined across the program via
+/// [`compute_from_local_summaries`] to produce summaries bit-identical to
+/// `callgraph::build` + [`compute_with_options`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LocalEffectsSummary {
+    pub(crate) item: ItemId,
+    pub(crate) base_summary: Summary,
+    /// Direct callees (and direct drop glues) whose summaries contribute to this function's
+    /// effects transfer (also edges in the callgraph).
+    pub(crate) direct_deps: Vec<JsName>,
+    /// Direct-callee names that add callgraph edges without participating in the effects transfer
+    /// (e.g. `Host` / `GlobalAllocator` / `FormatArgsToString` direct calls).
+    pub(crate) extra_graph_callees: Vec<JsName>,
+    /// Indirect call signature types participating in both effects transfer and callgraph edges.
+    pub(crate) indirect_sig_tys: Vec<TypeId>,
+    /// Indirect call signature types participating only in callgraph edges.
+    pub(crate) extra_graph_indirect_sigs: Vec<TypeId>,
+    /// Reified `(fn_ptr_ty, target_item)` pairs produced by `OpKind::Cast`.
+    pub(crate) reified_fn_ptrs: Vec<(TypeId, ItemId)>,
+    /// `true` when this function alone forces `indirect_unclosed = true`.
+    pub(crate) always_unclosed_fn_ptr: bool,
+    /// Closed `FnDef`/`Closure` cast target `FnPtr` types whose targets must all be present in
+    /// `by_item` for indirect calls to stay closed-world.
+    pub(crate) reified_cast_fn_ptr_tys: Vec<TypeId>,
+}
+
+/// Extracts [`LocalEffectsSummary`] for a single function in one pass (including local-storage
+/// provenance, callgraph edges, fn-pointer closure checks, and non-interprocedural effects).
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive single-pass local effect and callgraph-edge extractor over OpKind"
+)]
+pub(crate) fn extract_local_effects(
+    func: &Func,
+    interns: Option<&Interns>,
+    options: EffectsOptions,
+) -> LocalEffectsSummary {
+    let types = interns.map(|i| &i.types);
+    let (local_ptrs, local_vals) = compute_local_storage(func, types);
+
+    let mut always_unclosed_fn_ptr = func
+        .sig
+        .arguments
+        .iter()
+        .any(|ty| types.is_none_or(|t| type_has_fn_ptr(*ty, t)));
+    let mut reified_fn_ptrs: Vec<(TypeId, ItemId)> = Vec::new();
+    let mut reified_cast_fn_ptr_tys: Vec<TypeId> = Vec::new();
+    let mut direct_deps: Vec<JsName> = Vec::new();
+    let mut extra_graph_callees: Vec<JsName> = Vec::new();
+    let mut indirect_sig_tys: Vec<TypeId> = Vec::new();
+    let mut extra_graph_indirect_sigs: Vec<TypeId> = Vec::new();
+
+    let mut summary = Summary::bottom();
+    let record_panic = |s: &mut Summary| {
+        if options.has_unwinding_panic {
+            s.may_unwind = true;
+        } else {
+            s.may_abort = true;
+        }
+    };
+    let set_opaque = |s: &mut Summary| {
+        *s = Summary::top();
+    };
+
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            // 1. Fn-pointer closure and reification scan (mirrors `has_unclosed_fn_ptrs` + `refs::scan_op`).
+            match &op.kind {
+                OpKind::Const(tree)
+                    if !always_unclosed_fn_ptr
+                        && op_const_has_fn_ptr(tree, op.result.and_then(|r| func.ty(r)), types) =>
+                {
+                    always_unclosed_fn_ptr = true;
+                }
+                OpKind::Cast { from, to, .. } => {
+                    if let Some(t) = types {
+                        let to_peeled = t.peeled(*to);
+                        let from_peeled = t.peeled(*from);
+                        let target_item = match t.get(from_peeled).map(|d| &d.kind) {
+                            Some(TypeKind::FnDef {
+                                instance: Some(instance),
+                                ..
+                            }) => Some(instance.item),
+                            Some(TypeKind::Closure {
+                                fn_pointer_shim: Some(shim),
+                                ..
+                            }) => Some(shim.item),
+                            _ => None,
+                        };
+                        let to_is_fn_ptr = matches!(
+                            t.get(to_peeled).map(|d| &d.kind),
+                            Some(TypeKind::FnPtr { .. })
+                        );
+                        if to_is_fn_ptr {
+                            if let Some(target) = target_item {
+                                reified_fn_ptrs.push((to_peeled, target));
+                            }
+                        }
+                        if !always_unclosed_fn_ptr && type_has_fn_ptr(*to, t) {
+                            if to_is_fn_ptr && target_item.is_some() {
+                                reified_cast_fn_ptr_tys.push(to_peeled);
+                            } else {
+                                always_unclosed_fn_ptr = true;
+                            }
+                        }
+                    } else {
+                        always_unclosed_fn_ptr = true;
+                    }
+                }
+                OpKind::Host { args, .. }
+                | OpKind::Intrinsic { args, .. }
+                | OpKind::Call {
+                    semantic: CallSemantic::Host(_),
+                    args,
+                    ..
+                }
+                | OpKind::Call {
+                    callee:
+                        RCallee::Foreign { .. } | RCallee::Runtime { .. } | RCallee::Virtual { .. },
+                    args,
+                    ..
+                } if !always_unclosed_fn_ptr => {
+                    let touches_fn_ptr = |val: ValueId| {
+                        let Some(ty) = func.ty(val) else {
+                            return true;
+                        };
+                        types.is_none_or(|t| type_has_fn_ptr(ty, t))
+                    };
+                    if op.result.is_some_and(touches_fn_ptr)
+                        || args.iter().copied().any(touches_fn_ptr)
+                    {
+                        always_unclosed_fn_ptr = true;
+                    }
+                }
+                _ => {}
+            }
+
+            // 2. Local effect summary & callgraph edge collection.
+            match &op.kind {
+                OpKind::Deref(ptr) => {
+                    if !local_ptrs[*ptr] {
+                        summary.purity = summary.purity.max(Purity::Read);
+                    }
+                }
+                OpKind::StoreThrough { ptr, .. } => {
+                    if !local_ptrs[*ptr] {
+                        summary.purity = summary.purity.max(Purity::Effect);
+                    }
+                }
+                OpKind::SetDiscriminant { base, .. } | OpKind::SetField { base, .. } => {
+                    if !local_vals[*base] {
+                        summary.purity = summary.purity.max(Purity::Effect);
+                    }
+                }
+                OpKind::Assert { .. } => record_panic(&mut summary),
+                OpKind::SpillRead(_) => {
+                    summary.purity = summary.purity.max(Purity::Read);
+                }
+                OpKind::SpillWrite { .. } => {
+                    summary.purity = summary.purity.max(Purity::Effect);
+                }
+                OpKind::NativeMap(nm) => {
+                    if nm.may_panic() {
+                        record_panic(&mut summary);
+                    }
+                    if nm.action.is_pure_no_heap() || nm.action.is_alloc() {
+                    } else if nm.action.is_read_only() {
+                        let is_local = nm
+                            .action
+                            .map_operand()
+                            .is_some_and(|m| local_vals[m] || local_ptrs[m]);
+                        if !is_local {
+                            summary.purity = summary.purity.max(Purity::Read);
+                        }
+                    } else {
+                        let is_local = nm
+                            .action
+                            .map_operand()
+                            .is_some_and(|m| local_vals[m] || local_ptrs[m]);
+                        if !is_local {
+                            summary.purity = summary.purity.max(Purity::Effect);
+                        }
+                    }
+                }
+                OpKind::Intrinsic { name, .. } => {
+                    if !interns
+                        .and_then(|i| i.str(*name))
+                        .is_some_and(is_pure_scalar_intrinsic)
+                    {
+                        set_opaque(&mut summary);
+                    }
+                }
+                OpKind::Host { .. } => set_opaque(&mut summary),
+                OpKind::Drop { glue, .. } => match glue {
+                    DropGlue::None => {}
+                    DropGlue::Direct(target) => match interns.and_then(|i| i.str(target.link_name))
+                    {
+                        Some(name) => direct_deps.push(JsName::new(name.to_owned())),
+                        None => set_opaque(&mut summary),
+                    },
+                    DropGlue::Dynamic => set_opaque(&mut summary),
+                },
+                OpKind::Call {
+                    callee,
+                    semantic,
+                    args,
+                    ..
+                } => {
+                    let mut handled_by_semantic = false;
+                    if let CallSemantic::Standard(operation) = semantic {
+                        if let Some(mask) =
+                            semantic_ops::call_effect_mask(*operation, types, func, op.result, args)
+                        {
+                            summary.purity = summary.purity.max(if mask.writes_heap() {
+                                Purity::Effect
+                            } else {
+                                Purity::Read
+                            });
+                            let allocates = !matches!(
+                                operation,
+                                StandardOperation::StrByteAt | StandardOperation::StrSliceUnchecked
+                            );
+                            summary.may_unwind |= (mask.may_throw() || mask.diverges())
+                                || (options.has_custom_allocator && allocates)
+                                || registry_drop_may_unwind(*operation, types, func, args);
+                            if let RCallee::Indirect { signature, .. } = callee {
+                                extra_graph_indirect_sigs.push(*signature);
+                            }
+                            handled_by_semantic = true;
+                        } else if *operation == StandardOperation::FormatArgsToString {
+                            set_opaque(&mut summary);
+                            match callee {
+                                RCallee::Direct { link_name, .. } => {
+                                    if let Some(name) = interns.and_then(|i| i.str(*link_name)) {
+                                        extra_graph_callees.push(JsName::new(name.to_owned()));
+                                    }
+                                }
+                                RCallee::Indirect { signature, .. } => {
+                                    extra_graph_indirect_sigs.push(*signature);
+                                }
+                                _ => {}
+                            }
+                            handled_by_semantic = true;
+                        }
+                    } else if matches!(semantic, CallSemantic::GlobalAllocator) {
+                        set_opaque(&mut summary);
+                        match callee {
+                            RCallee::Direct { link_name, .. } => {
+                                if let Some(name) = interns.and_then(|i| i.str(*link_name)) {
+                                    extra_graph_callees.push(JsName::new(name.to_owned()));
+                                }
+                            }
+                            RCallee::Indirect { signature, .. } => {
+                                extra_graph_indirect_sigs.push(*signature);
+                            }
+                            _ => {}
+                        }
+                        handled_by_semantic = true;
+                    } else if let CallSemantic::Host(host) = semantic {
+                        let pure_js_str = interns
+                            .zip(types)
+                            .and_then(|(i, t)| {
+                                classify_pure_js_string_op(func, t, i, semantic, args, op.result)
+                            })
+                            .is_some();
+                        if !pure_js_str {
+                            let descriptor = match host {
+                                HostPayload::Extern(bytes) => interns
+                                    .and_then(|i| i.bytes(*bytes))
+                                    .and_then(|b| std::str::from_utf8(b).ok())
+                                    .and_then(|text| Descriptor::decode(text).ok()),
+                                _ => None,
+                            };
+                            summary.purity = summary.purity.max(Purity::Effect);
+                            match descriptor {
+                                Some(desc) => {
+                                    summary.may_unwind |= desc.is_fallible()
+                                        || desc.slots.values().any(|facts| {
+                                            facts.has_observation(ObservationFact::Throws)
+                                        });
+                                }
+                                None => summary.may_unwind = true,
+                            }
+                        }
+                        match callee {
+                            RCallee::Direct { link_name, .. } => {
+                                if let Some(name) = interns.and_then(|i| i.str(*link_name)) {
+                                    extra_graph_callees.push(JsName::new(name.to_owned()));
+                                }
+                            }
+                            RCallee::Indirect { signature, .. } => {
+                                extra_graph_indirect_sigs.push(*signature);
+                            }
+                            _ => {}
+                        }
+                        handled_by_semantic = true;
+                    }
+
+                    if !handled_by_semantic {
+                        match callee {
+                            RCallee::Direct { link_name, .. } => {
+                                match interns.and_then(|i| i.str(*link_name)) {
+                                    Some(name) => direct_deps.push(JsName::new(name.to_owned())),
+                                    None => set_opaque(&mut summary),
+                                }
+                            }
+                            RCallee::Nop => {}
+                            RCallee::Indirect { signature, .. } => {
+                                indirect_sig_tys.push(*signature);
+                            }
+                            RCallee::Virtual { .. }
+                            | RCallee::Foreign { .. }
+                            | RCallee::Runtime { .. } => set_opaque(&mut summary),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        match &block.term {
+            RTerm::Throw(_) | RTerm::Invoke { .. } => summary.may_unwind = true,
+            RTerm::Return(_) | RTerm::Goto(..) | RTerm::Switch { .. } | RTerm::Unreachable => {}
+        }
+    }
+
+    direct_deps.sort();
+    direct_deps.dedup();
+    extra_graph_callees.sort();
+    extra_graph_callees.dedup();
+    indirect_sig_tys.sort_unstable();
+    indirect_sig_tys.dedup();
+    extra_graph_indirect_sigs.sort_unstable();
+    extra_graph_indirect_sigs.dedup();
+    reified_fn_ptrs.sort_unstable();
+    reified_fn_ptrs.dedup();
+    reified_cast_fn_ptr_tys.sort_unstable();
+    reified_cast_fn_ptr_tys.dedup();
+
+    LocalEffectsSummary {
+        item: func.item,
+        base_summary: summary,
+        direct_deps,
+        extra_graph_callees,
+        indirect_sig_tys,
+        extra_graph_indirect_sigs,
+        reified_fn_ptrs,
+        always_unclosed_fn_ptr,
+        reified_cast_fn_ptr_tys,
+    }
+}
+
+/// Solves whole-program effects summaries from pre-extracted [`LocalEffectsSummary`] entries
+/// sorted ascending by `JsName`, producing results bit-identical to `callgraph::build` +
+/// [`compute_with_options`].
+pub(crate) fn compute_from_local_summaries(
+    ordered_locals: &[(&JsName, &LocalEffectsSummary)],
+    has_declined: bool,
+) -> Summaries {
+    let n = ordered_locals.len();
+    if n == 0 {
+        return Summaries::default();
+    }
+
+    let mut name_to_idx: crate::fast_hash::LookupMap<&str, usize> =
+        crate::fast_hash::LookupMap::with_capacity(n);
+    let mut by_item: BTreeMap<ItemId, Vec<usize>> = BTreeMap::new();
+    let mut fn_pointer_targets: BTreeMap<TypeId, BTreeSet<ItemId>> = BTreeMap::new();
+
+    for (idx, &(name, local)) in ordered_locals.iter().enumerate() {
+        name_to_idx.insert(name.as_str(), idx);
+        by_item.entry(local.item).or_default().push(idx);
+        for &(ty, target) in &local.reified_fn_ptrs {
+            fn_pointer_targets.entry(ty).or_default().insert(target);
+        }
+    }
+
+    let indirect_unclosed = has_declined
+        || ordered_locals.iter().any(|(_, local)| {
+            local.always_unclosed_fn_ptr
+                || local.reified_cast_fn_ptr_tys.iter().any(|ty| {
+                    !fn_pointer_targets.get(ty).is_some_and(|targets| {
+                        !targets.is_empty() && targets.iter().all(|id| by_item.contains_key(id))
+                    })
+                })
+        });
+
+    let mut adj: Vec<Vec<usize>> = Vec::with_capacity(n);
+    let mut has_self_loop: Vec<bool> = vec![false; n];
+    for (idx, &(_, local)) in ordered_locals.iter().enumerate() {
+        let mut edges =
+            Vec::with_capacity(local.direct_deps.len() + local.extra_graph_callees.len());
+        for callee in local
+            .direct_deps
+            .iter()
+            .chain(local.extra_graph_callees.iter())
+        {
+            if let Some(&target_idx) = name_to_idx.get(callee.as_str()) {
+                edges.push(target_idx);
+            }
+        }
+        for sig in local
+            .indirect_sig_tys
+            .iter()
+            .chain(local.extra_graph_indirect_sigs.iter())
+        {
+            if let Some(targets) = fn_pointer_targets.get(sig) {
+                for target in targets {
+                    if let Some(target_idxs) = by_item.get(target) {
+                        edges.extend_from_slice(target_idxs);
+                    }
+                }
+            }
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        if edges.binary_search(&idx).is_ok() {
+            has_self_loop[idx] = true;
+        }
+        adj.push(edges);
+    }
+
+    let sccs = crate::analysis::graph::tarjan_scc(n, |v| adj[v].iter().copied());
+    let mut summaries: Vec<Option<Summary>> = vec![None; n];
+
+    let transfer = |idx: usize, cur: &[Option<Summary>]| -> Summary {
+        let local = ordered_locals[idx].1;
+        let mut s = local.base_summary;
+        if s.is_top() {
+            return s;
+        }
+        for callee in &local.direct_deps {
+            match name_to_idx.get(callee.as_str()).and_then(|&j| cur[j]) {
+                Some(cs) => s.join(&cs),
+                None => return Summary::top(),
+            }
+            if s.is_top() {
+                return s;
+            }
+        }
+        if !local.indirect_sig_tys.is_empty() {
+            if indirect_unclosed {
+                return Summary::top();
+            }
+            for sig in &local.indirect_sig_tys {
+                let Some(targets) = fn_pointer_targets.get(sig) else {
+                    return Summary::top();
+                };
+                if targets.is_empty() {
+                    return Summary::top();
+                }
+                for target in targets {
+                    let Some(target_idxs) = by_item.get(target) else {
+                        return Summary::top();
+                    };
+                    for &j in target_idxs {
+                        match cur[j] {
+                            Some(cs) => s.join(&cs),
+                            None => return Summary::top(),
+                        }
+                        if s.is_top() {
+                            return s;
+                        }
+                    }
+                }
+            }
+        }
+        s
+    };
+
+    for mut members in sccs {
+        let recursive = members.len() > 1 || (members.len() == 1 && has_self_loop[members[0]]);
+        if !recursive {
+            let idx = members[0];
+            summaries[idx] = Some(transfer(idx, &summaries));
+            continue;
+        }
+        members.sort_unstable();
+        for &idx in &members {
+            summaries[idx] = Some(Summary::bottom());
+        }
+        let mut converged = false;
+        for _ in 0..SCC_ROUNDS {
+            let mut changed = false;
+            for &idx in &members {
+                let next = transfer(idx, &summaries);
+                if Lattice::join(
+                    summaries[idx]
+                        .as_mut()
+                        .expect("SCC member was seeded before fixpoint iteration"),
+                    &next,
+                ) {
+                    changed = true;
+                }
+            }
+            if !changed {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            for &idx in &members {
+                summaries[idx] = Some(Summary::top());
+            }
+        }
+    }
+
+    let mut by_name = BTreeMap::new();
+    for (idx, &(name, _)) in ordered_locals.iter().enumerate() {
+        if let Some(summary) = summaries[idx] {
+            by_name.insert(name.clone(), SummaryState::from_summary(summary));
+        }
+    }
+    Summaries { by_name }
+}
+
+/// Computes whole-program effects summaries in parallel (cold uncached path), extracting
+/// [`LocalEffectsSummary`] across worker threads and solving SCCs deterministically.
+pub(crate) fn compute_parallel_with_options<F: std::borrow::Borrow<Func> + Sync>(
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    interns: &BTreeMap<JsName, &Interns>,
+    options: EffectsOptions,
+) -> Summaries {
+    let ok_items: Vec<(&JsName, &Func, Option<&Interns>)> = funcs
+        .iter()
+        .filter_map(|(name, res)| {
+            let func = res.as_ref().ok()?.borrow();
+            Some((name, func, interns.get(name).copied()))
+        })
+        .collect();
+    let has_declined = funcs.len() != ok_items.len();
+    let locals: Vec<LocalEffectsSummary> = if ok_items.len() > 64 && crate::par::num_threads() > 1 {
+        crate::par::map(&ok_items, |&(_, func, intern)| {
+            extract_local_effects(func, intern, options)
+        })
+    } else {
+        ok_items
+            .iter()
+            .map(|&(_, func, intern)| extract_local_effects(func, intern, options))
+            .collect()
+    };
+    let ordered: Vec<(&JsName, &LocalEffectsSummary)> = ok_items
+        .iter()
+        .zip(locals.iter())
+        .map(|(&(name, _, _), local)| (name, local))
+        .collect();
+    compute_from_local_summaries(&ordered, has_declined)
+}
+
 /// Computes summaries and prints coverage under `MIRES_SUMMARY_REPORT=1`.
 pub fn print_report<F: std::borrow::Borrow<Func> + Sync>(
     table: &BTreeMap<JsName, LinkItem>,

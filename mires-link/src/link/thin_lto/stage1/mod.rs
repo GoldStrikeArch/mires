@@ -18,6 +18,7 @@ mod summary;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{PreAbi, VerifiedFunc};
@@ -31,10 +32,11 @@ use crate::analysis::heap::partition_facts::{self as heap_partition_facts, Parti
 use crate::analysis::heap::HeapPlan;
 use crate::analysis::str_provenance::{self, StrProvenanceMode};
 use crate::diag::Sink;
+use crate::fast_hash::LookupMap;
 use crate::item::{JsName, LinkItem};
 use crate::link::compile::StrProvState;
-use crate::link::partition::cache::{ContentKey, FullKey, PartitionCache};
-use crate::link::partition::{self, needs_origins, CguPartitionMap, PartitionId};
+use crate::link::partition::cache::{ContentKey, FullKey, PartitionCache, ReprFactsKey};
+use crate::link::partition::{self, CguPartitionMap, PartitionId};
 use crate::lower::js::ptr::cast_partition_facts::{
     self as ecast_partition_facts, PartitionErasedCastFacts,
 };
@@ -43,22 +45,28 @@ use crate::opt::devirtualize::ChaTargets;
 use crate::opt::pass_config::PassConfig;
 use crate::opts::{EcmaTarget, Opts};
 use crate::plan::abi_flat::AbiPlan;
-use crate::plan::enum_repr::partition_facts::PartitionReprFacts;
+use crate::plan::enum_repr::partition_facts::{self as repr_partition_facts, PartitionReprFacts};
 use crate::plan::enum_repr::EnumReprPlan;
 use crate::plan::pod_flat::PodFlatPlan;
 
 use super::stage2::ThinLtoLowerer;
 
+use self::buckets::{
+    build_reach_index_from_sorted, build_sorted_reachable_names, collect_entries_from_sorted,
+    is_react_import_item, partition_dense_entries_with_limit,
+};
+#[cfg(test)]
 use self::buckets::{build_reachable_index, partition_dense_entries};
 use self::heap_probe::{
     build_stage1_item_id_map, compute_heap_iso_key, finish_heap_facts_with_misses,
-    probe_partition_heap_facts_s2, run_stage1_tier_a_isolation,
-    solve_stage1_erased_cast_facts_with_table, HeapFactsProbeCtx, HeapMissCtx, TierAIsoInput,
+    probe_partition_heap_facts_s2, resolve_ecast_content_hashes, resolve_heap_content_hashes,
+    run_stage1_tier_a_isolation, solve_stage1_erased_cast_facts_with_table, HeapFactsProbeCtx,
+    HeapMissCtx, PartitionHeapAndEcastFacts, PendingStage1cDiskWrites, TierAIsoInput,
 };
 use self::keys::hash_bytes;
 use self::repr_probe::{
-    finish_repr_plans_with_misses, is_panic_has_custom_hook, probe_partition_repr_facts_s2,
-    solve_repr_plans_from_all_hits,
+    compute_enum_repr_plan_digest, finish_repr_plans_with_misses, hash_allocator_provider,
+    is_panic_has_custom_hook, probe_partition_repr_facts_s2, solve_repr_plans_from_all_hits,
 };
 use self::slices::{
     collect_partition_pre_slice, compute_externally_exposed_by_inline, finish_partition_slice,
@@ -72,18 +80,19 @@ use self::str_prov::{
 use self::summary::build_sole_callers_map;
 use self::summary::{
     compute_all_cha_digests, compute_sole_callers_dense, scan_summaries_dense, solve_globals,
-    ChaDigestInput, GlobalDecisionFlags, GlobalDecisions, SummaryScan, NO_SOLE_CALLER,
+    ChaDigestInput, GlobalDecisions, SummaryScan, NO_SOLE_CALLER,
 };
 
 pub(crate) use self::buckets::{FastStrBuildHasher, FastStrMap};
 pub(crate) use self::repr_probe::specialize_enum_subset_once;
+pub(crate) use self::summary::GlobalDecisionFlags;
 
 /// Domain-separation tag for Stage 2 ThinLTO partition cache keys.
-pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v24\0";
+pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v30\0";
 
-/// Soft item cap per partition before oversized CGU partitions are deterministically sub-split
+/// Soft item cap per partition before oversized crate partitions are deterministically sub-split
 /// into balanced module-aligned sub-partitions for multi-core scaling.
-pub(super) const MAX_PARTITION_ITEMS: usize = 2_048;
+pub(super) const MAX_PARTITION_ITEMS: usize = 4_096;
 
 /// Maximum reachable item count eligible for exact whole-program Stage 1 `str_provenance`,
 /// exact Tier-A isolation, and bounded whole-program B1 passes (`native_types`, `FatStrRegion`,
@@ -155,7 +164,6 @@ impl ThinLtoB1Plan {
         matches!(self, Self::WholeProgram { passes, .. } if passes.native_types)
     }
 
-    #[cfg(test)]
     #[inline]
     pub(crate) const fn may_run_fat_region(self) -> bool {
         matches!(self, Self::WholeProgram { passes, .. } if passes.may_run_fat_region())
@@ -230,6 +238,11 @@ impl ImportThresholds {
         max_deep_hop_imports_per_partition: 64,
     };
 
+    const FAST: Self = Self {
+        max_imports_per_partition: 1_024,
+        ..Self::COMPACT
+    };
+
     const SIZE: Self = Self {
         always_max_bytes: 768,
         inline_hint_max_bytes: 768,
@@ -247,8 +260,20 @@ impl ImportThresholds {
     const fn for_profile(profile: Option<crate::opts::Profile>) -> Self {
         match profile {
             Some(crate::opts::Profile::ReleaseSpeed) => Self::SPEED,
+            Some(crate::opts::Profile::ReleaseFast) => Self::FAST,
             Some(crate::opts::Profile::ReleaseSize) => Self::SIZE,
             _ => Self::COMPACT,
+        }
+    }
+
+    /// Scales the per-partition import cap for large sub-split partitions (`> 1_024` items) so
+    /// coalesced crates in `ReleaseSize` do not starve cross-sub-partition inlining at 192 slots.
+    #[inline]
+    pub(super) const fn effective_max_imports(self, part_items_len: usize) -> usize {
+        if self.max_imports_per_partition < 384 && part_items_len > 1_024 {
+            384
+        } else {
+            self.max_imports_per_partition
         }
     }
 }
@@ -286,9 +311,27 @@ pub(crate) struct ThinLtoPartitionSlice {
     /// Partition-local private callees whose EVERY live referrer lies inside `partition`
     /// (eligible for zero-retry partition-local sole-caller inlining / private ABI).
     pub(crate) local_only_callees: BTreeSet<JsName>,
+    /// Narrow per-partition cache key covering sections 1..=7c and 9 WITHOUT `program_b1_key`
+    /// (for Phase-O in-memory reuse across unrelated-crate edits in `WholeProgram` B1 builds).
+    pub(crate) narrow_key: FullKey,
     /// Deterministic narrow cache key covering
-    /// `(exe_fp, opts_hash, global_flags, items, inline_imports, imported_sole_callers, external_deps, relevant_cha, local_only_callees)`.
+    /// `(narrow_key, program_b1_key)`.
     pub(crate) full_key: FullKey,
+}
+
+/// Shared `Arc`-backed collection of per-partition [`PartitionHeapFacts`] avoiding deep clones
+/// across daemon RAM cache hits while exposing `&PartitionHeapFacts` references via `.iter()`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PartHeapFactsVec(Vec<Arc<PartitionHeapFacts>>);
+
+impl PartHeapFactsVec {
+    pub(crate) fn new(inner: Vec<Arc<PartitionHeapFacts>>) -> Self {
+        Self(inner)
+    }
+
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &PartitionHeapFacts> {
+        self.0.iter().map(Arc::as_ref)
+    }
 }
 
 /// Whole-program Stage 1 ThinLTO plan solved solely over S2 summaries (zero body decoding).
@@ -314,7 +357,7 @@ pub(crate) struct ThinLtoPlan {
     pub(crate) hook_install_reachable: bool,
     pub(crate) unused_custom_panic_hook_names: BTreeSet<JsName>,
     pub(crate) allocator_provider: AllocatorProvider,
-    pub(crate) part_heap_facts: Option<Vec<PartitionHeapFacts>>,
+    pub(crate) part_heap_facts: Option<PartHeapFactsVec>,
     pub(crate) heap_iso_override: Option<(bool, bool)>,
     /// Stage 1 enum-specialized `VerifiedFunc<PreAbi>` bodies cached for direct Stage 2 reuse
     /// (zero duplicate `build_funcs` across Stage 1b/1c and Stage 2).
@@ -322,6 +365,9 @@ pub(crate) struct ThinLtoPlan {
     /// Items already specialized by `apply_enum_plan_to_subset` in Stage 1 so Stage 2 never
     /// double-specializes `TypeTable`s or `ConstTree`s.
     pub(crate) specialized_items: BTreeSet<JsName>,
+    /// Stage 1 `PreAbiFuncMemCache` hits installed as `LinkJir::EvictedFn` on `table` so Stage 2
+    /// finalizes their `boundary_call_tys` headers and honors `vec_oob_skip_set` / scoped decode.
+    pub(crate) stage1_pre_abi_hits: BTreeMap<JsName, Arc<crate::daemon::CachedPreAbiFn>>,
     /// Whole-program B1 eligibility, cache key, and pass set (`PartitionOnly` vs `WholeProgram`).
     pub(crate) b1_plan: ThinLtoB1Plan,
     pub(crate) host_str_mode: crate::link::compile::LaneHostStrMode,
@@ -402,6 +448,7 @@ pub(crate) struct Stage1RunInput<'a> {
     pub(crate) bigint_prefix: Option<&'a str>,
     pub(crate) cgu_map: &'a CguPartitionMap,
     pub(crate) cache: Option<&'a PartitionCache>,
+    pub(crate) ram_caches: Option<&'a crate::daemon::LinkCaches>,
 }
 
 /// Shared read-only Stage 1 program partition index borrowed across S2 key/probe helpers.
@@ -419,6 +466,7 @@ pub(super) struct Stage1ProgramView<'a> {
 pub(super) struct Stage1PrebuiltState {
     pub(super) specialized_items: BTreeSet<JsName>,
     pub(super) prebuilt_funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    pub(super) stage1_pre_abi_hits: BTreeMap<JsName, Arc<crate::daemon::CachedPreAbiFn>>,
 }
 
 /// Full Stage 1 entry point using CGU-aligned partitioning, disk-cached/parallel
@@ -494,7 +542,7 @@ pub(super) fn solve_stage1_summary_only_with_str_prov_mode_and_cgu(
     let _scope = crate::profile::scope("thin_lto.stage1");
 
     let (entries, reach_index, has_missing_table_item) = build_reachable_index(table, reachable);
-    let (part_ids, part_items, item_part) = partition_dense_entries(&entries, cgu_map);
+    let (part_ids, part_items, item_part) = partition_dense_entries(&entries, opts, cgu_map);
     let core_and_alloc_ids = partition::discover_core_and_alloc_crate_ids(table);
     let scan = scan_summaries_dense(
         table,
@@ -533,11 +581,13 @@ pub(super) fn solve_stage1_summary_only_with_str_prov_mode_and_cgu(
         erased_cast_facts: None,
         had_disqualified_erased_adt_candidate: false,
         part_facts: None,
+        part_repr_slice_hashes: None,
         part_heap_facts: None,
         heap_iso_override: None,
         allocator_provider,
         prebuilt_funcs: BTreeMap::new(),
         specialized_items: BTreeSet::new(),
+        stage1_pre_abi_hits: BTreeMap::new(),
         all_custom_panic_hook_names: BTreeSet::new(),
         b1_plan: ThinLtoB1Plan::PartitionOnly,
         has_missing_table_item,
@@ -556,33 +606,139 @@ struct Stage1PartitionLayout {
 }
 
 struct Stage1cHeapOutcome {
-    part_heap_facts: Option<Vec<PartitionHeapFacts>>,
+    part_heap_facts: Option<Vec<Arc<PartitionHeapFacts>>>,
     heap_iso_override: Option<(bool, bool)>,
     erased_cast_facts: Option<ErasedCastFacts>,
     had_disqualified_erased_adt_candidate: bool,
 }
 
+fn precompute_part_repr_slice_hashes(
+    part_facts: &[Arc<PartitionReprFacts>],
+    enum_repr: &EnumReprPlan,
+    pod_flat: &PodFlatPlan,
+) -> Vec<Hash128> {
+    let hash_one = |rf: &Arc<PartitionReprFacts>| {
+        let mut h = Hasher128::new();
+        repr_partition_facts::hash_partition_repr_slice(&mut h, rf, enum_repr, pod_flat);
+        h.finish()
+    };
+    if part_facts.len() > 1 && crate::par::num_threads() > 1 {
+        crate::par::map(part_facts, hash_one)
+    } else {
+        part_facts.iter().map(hash_one).collect()
+    }
+}
+
+fn precompute_part_ecast_slice_hashes(
+    part_facts: &[Arc<PartitionReprFacts>],
+    erased_cast_facts: Option<&ErasedCastFacts>,
+) -> Vec<Hash128> {
+    let hash_one = |rf: &Arc<PartitionReprFacts>| {
+        let mut h = Hasher128::new();
+        ecast_partition_facts::hash_partition_erased_cast_slice(&mut h, rf, erased_cast_facts);
+        h.finish()
+    };
+    if part_facts.len() > 1 && crate::par::num_threads() > 1 {
+        crate::par::map(part_facts, hash_one)
+    } else {
+        part_facts.iter().map(hash_one).collect()
+    }
+}
+
+fn precompute_part_heap_slice_hashes(
+    part_heap_facts: &[Arc<PartitionHeapFacts>],
+    globals: &GlobalDecisions,
+) -> Vec<Hash128> {
+    let plain_box_only = globals.plain_box_only();
+    let has_int_to_ptr = globals.has_int_to_ptr();
+    let hash_one = |hf: &Arc<PartitionHeapFacts>| {
+        let mut h = Hasher128::new();
+        heap_partition_facts::hash_partition_heap_slice(
+            &mut h,
+            hf,
+            &globals.heap,
+            globals.byte_views,
+            plain_box_only,
+            has_int_to_ptr,
+        );
+        h.finish()
+    };
+    if part_heap_facts.len() > 1 && crate::par::num_threads() > 1 {
+        crate::par::map(part_heap_facts, hash_one)
+    } else {
+        part_heap_facts.iter().map(hash_one).collect()
+    }
+}
+
+fn compute_stage1_heap_solve_key(
+    heap_opts_digest: Hash128,
+    opts_digest: Hash128,
+    allocator_provider: AllocatorProvider,
+    str_prov: StrProvState,
+    heap_content_hashes: &[Hash128],
+    iso_override: Option<(bool, bool)>,
+) -> Hash128 {
+    let mut h = Hasher128::new();
+    h.write(b"mires.thin_lto.stage1_heap_solve.v2\0");
+    h.write(&heap_opts_digest.to_bytes());
+    h.write(&opts_digest.to_bytes());
+    hash_allocator_provider(&mut h, allocator_provider);
+    let str_tag = match str_prov {
+        StrProvState::Primitive => 0u8,
+        StrProvState::FatDecoupled => 1u8,
+        StrProvState::FatObserved => 2u8,
+    };
+    h.write(&[str_tag]);
+    match iso_override {
+        Some((non_rc, retype)) => h.write(&[1, u8::from(non_rc), u8::from(retype)]),
+        None => h.write(&[0]),
+    }
+    h.write(&(heap_content_hashes.len() as u64).to_le_bytes());
+    for hash in heap_content_hashes {
+        h.write(&hash.to_bytes());
+    }
+    h.finish()
+}
+
+fn compute_stage1_ecast_solve_key(ecast_content_hashes: &[Hash128], optimized: bool) -> Hash128 {
+    let mut h = Hasher128::new();
+    h.write(b"mires.thin_lto.stage1_ecast_solve.v2\0");
+    h.write(&[u8::from(optimized)]);
+    h.write(&(ecast_content_hashes.len() as u64).to_le_bytes());
+    for hash in ecast_content_hashes {
+        h.write(&hash.to_bytes());
+    }
+    h.finish()
+}
+
 fn solve_stage1a_repr(
     table: &mut BTreeMap<JsName, LinkItem>,
+    sorted_names: &[JsName],
+    reach_index: &FastStrMap<'_, u32>,
     input: &Stage1RunInput<'_>,
     layout: &Stage1PartitionLayout,
     need_repr: bool,
-) -> (EnumReprPlan, PodFlatPlan, Option<Vec<PartitionReprFacts>>) {
+    pending_disk_writes: Option<&mut Vec<(ReprFactsKey, Vec<u8>)>>,
+) -> (
+    EnumReprPlan,
+    PodFlatPlan,
+    Option<Vec<Arc<PartitionReprFacts>>>,
+) {
     if !need_repr {
         return (EnumReprPlan::default(), PodFlatPlan::default(), None);
     }
     let probe = crate::profile::time("thin_lto.stage1_repr", || {
-        let (entries, reach_index, _) = build_reachable_index(table, input.reachable);
+        let entries = collect_entries_from_sorted(table, sorted_names);
         let view = Stage1ProgramView {
             table,
             entries: &entries,
-            reach_index: &reach_index,
+            reach_index,
             part_ids: &layout.part_ids,
             part_items: &layout.part_items,
             item_part: &layout.item_part,
             opts: input.opts,
         };
-        probe_partition_repr_facts_s2(&view, input.cache)
+        probe_partition_repr_facts_s2(&view, input.cache, input.ram_caches)
     });
     if !probe.miss_parts.is_empty() {
         crate::profile::time("thin_lto.stage1_repr", || {
@@ -593,11 +749,13 @@ fn solve_stage1a_repr(
                 probe,
                 input.opts,
                 input.cache,
+                input.ram_caches,
+                pending_disk_writes,
             )
         })
     } else {
         crate::profile::time("thin_lto.stage1_repr", || {
-            solve_repr_plans_from_all_hits(probe, input.opts)
+            solve_repr_plans_from_all_hits(probe, input.opts, input.ram_caches)
         })
     }
 }
@@ -608,12 +766,15 @@ struct Stage1bStrProvCtx<'a> {
     core_and_alloc_ids: &'a BTreeSet<u64>,
     scan: &'a SummaryScan,
     enum_repr: &'a EnumReprPlan,
+    enum_repr_digest: Hash128,
     str_prov_mode: StrProvenanceMode,
     max_full_strprov_items: usize,
 }
 
 fn solve_stage1b_strprov(
     table: &mut BTreeMap<JsName, LinkItem>,
+    sorted_names: &[JsName],
+    reach_index: &FastStrMap<'_, u32>,
     ctx: &Stage1bStrProvCtx<'_>,
     prebuilt: &mut Stage1PrebuiltState,
     runner: &dyn ThinLtoLowerer,
@@ -625,11 +786,11 @@ fn solve_stage1b_strprov(
         return (None, false, None);
     }
     let probe = crate::profile::time("thin_lto.stage1_strprov", || {
-        let (entries, reach_index, _) = build_reachable_index(table, ctx.input.reachable);
+        let entries = collect_entries_from_sorted(table, sorted_names);
         let view = Stage1ProgramView {
             table,
             entries: &entries,
-            reach_index: &reach_index,
+            reach_index,
             part_ids: &ctx.layout.part_ids,
             part_items: &ctx.layout.part_items,
             item_part: &ctx.layout.item_part,
@@ -653,6 +814,7 @@ fn solve_stage1b_strprov(
             Stage1StrProvMissInput {
                 dcx: ctx.input.dcx,
                 reachable: ctx.input.reachable,
+                sorted_names,
                 entries_len: ctx.layout.entries_len,
                 max_full_strprov_items: ctx.max_full_strprov_items,
                 probe,
@@ -661,8 +823,10 @@ fn solve_stage1b_strprov(
                 core_and_alloc_ids: ctx.core_and_alloc_ids,
                 scan: ctx.scan,
                 enum_repr: ctx.enum_repr,
+                enum_repr_digest: ctx.enum_repr_digest,
                 opts: ctx.input.opts,
                 cache: ctx.input.cache,
+                ram_caches: ctx.input.ram_caches,
             },
             prebuilt,
             runner,
@@ -677,18 +841,27 @@ struct Stage1cHeapCtx<'a> {
     core_and_alloc_ids: &'a BTreeSet<u64>,
     scan: &'a SummaryScan,
     all_custom_panic_hook_names: &'a BTreeSet<JsName>,
-    part_facts: Option<&'a [PartitionReprFacts]>,
+    part_repr_slice_hashes: Option<&'a [Hash128]>,
     enum_repr: &'a EnumReprPlan,
+    enum_repr_digest: Hash128,
     pod_flat: &'a PodFlatPlan,
     allocator_provider: AllocatorProvider,
     max_full_strprov_items: usize,
+    opts_digest: Hash128,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Stage 1c heap and erased-cast solver coordinating S2 probes, Tier-A isolation, and RAM solve caches"
+)]
 fn solve_stage1c_heap_and_ecast(
     table: &mut BTreeMap<JsName, LinkItem>,
+    sorted_names: &[JsName],
+    reach_index: &FastStrMap<'_, u32>,
     ctx: &Stage1cHeapCtx<'_>,
     globals: &mut GlobalDecisions,
     prebuilt: &mut Stage1PrebuiltState,
+    pending_disk_writes: Option<&mut PendingStage1cDiskWrites>,
 ) -> Stage1cHeapOutcome {
     let mut outcome = Stage1cHeapOutcome {
         part_heap_facts: None,
@@ -704,11 +877,11 @@ fn solve_stage1c_heap_and_ecast(
     }
 
     let heap_probe = crate::profile::time("thin_lto.stage1_heap", || {
-        let (entries, reach_index, _) = build_reachable_index(table, ctx.input.reachable);
+        let entries = collect_entries_from_sorted(table, sorted_names);
         let view = Stage1ProgramView {
             table,
             entries: &entries,
-            reach_index: &reach_index,
+            reach_index,
             part_ids: &ctx.layout.part_ids,
             part_items: &ctx.layout.part_items,
             item_part: &ctx.layout.item_part,
@@ -717,60 +890,131 @@ fn solve_stage1c_heap_and_ecast(
         let probe_ctx = HeapFactsProbeCtx {
             scan: ctx.scan,
             all_custom_panic_hook_names: ctx.all_custom_panic_hook_names,
-            part_repr_facts: ctx.part_facts,
-            enum_repr: ctx.enum_repr,
-            pod_flat: ctx.pod_flat,
+            part_repr_slice_hashes: ctx.part_repr_slice_hashes,
         };
-        probe_partition_heap_facts_s2(&view, ctx.core_and_alloc_ids, &probe_ctx, ctx.input.cache)
+        probe_partition_heap_facts_s2(
+            &view,
+            ctx.core_and_alloc_ids,
+            &probe_ctx,
+            ctx.input.cache,
+            ctx.input.ram_caches,
+        )
     });
     let heap_keys = heap_probe.part_keys.clone();
+    let ecast_keys = heap_probe.ecast_keys.clone();
+    let part_cacheable = heap_probe.part_cacheable.clone();
+    let heap_opts_digest = heap_probe.heap_opts_digest;
     let heap_miss_count = heap_probe.miss_parts.len();
     let heap_hit_count = ctx.layout.part_ids.len().saturating_sub(heap_miss_count);
     let miss_ctx = HeapMissCtx {
         dcx: ctx.input.dcx,
+        part_ids: &ctx.layout.part_ids,
         std_crate_ids: ctx.core_and_alloc_ids,
         scan: ctx.scan,
         all_custom_panic_hook_names: ctx.all_custom_panic_hook_names,
         enum_repr: ctx.enum_repr,
+        enum_repr_digest: ctx.enum_repr_digest,
         pod_flat: ctx.pod_flat,
         opts: ctx.input.opts,
+        opts_digest: ctx.opts_digest,
         cache: ctx.input.cache,
+        ram_caches: ctx.input.ram_caches,
     };
     let built_stage1c = if !heap_probe.miss_parts.is_empty() {
         crate::profile::time("thin_lto.stage1_heap", || {
-            finish_heap_facts_with_misses(table, heap_probe, &miss_ctx, prebuilt)
+            finish_heap_facts_with_misses(
+                table,
+                heap_probe,
+                &miss_ctx,
+                prebuilt,
+                pending_disk_writes,
+            )
         })
     } else {
         let all_heap = heap_probe
             .hits
             .into_iter()
             .map(|slot| slot.expect("invariant: all heap partitions hit cache"))
-            .collect::<Vec<PartitionHeapFacts>>();
+            .collect::<Vec<Arc<PartitionHeapFacts>>>();
         let all_ecast = heap_probe
             .ecast_hits
             .into_iter()
             .map(|slot| slot.expect("invariant: all ecast partitions hit cache"))
-            .collect::<Vec<PartitionErasedCastFacts>>();
-        Some((all_heap, all_ecast))
+            .collect::<Vec<Arc<PartitionErasedCastFacts>>>();
+        Some(PartitionHeapAndEcastFacts {
+            heap_facts: all_heap,
+            ecast_facts: all_ecast,
+            heap_content_hashes: heap_probe.heap_content_hashes,
+            ecast_content_hashes: heap_probe.ecast_content_hashes,
+            ecast_sharded_hashes: None,
+        })
     };
 
-    let Some((all_heap_facts, all_ecast_facts)) = built_stage1c else {
+    let Some(PartitionHeapAndEcastFacts {
+        heap_facts: all_heap_facts,
+        ecast_facts: all_ecast_facts,
+        heap_content_hashes: raw_heap_content_hashes,
+        ecast_content_hashes: raw_ecast_content_hashes,
+        ecast_sharded_hashes,
+    }) = built_stage1c
+    else {
         return outcome;
     };
 
-    let empty_native_bodies = BTreeMap::new();
-    let heap_fact_refs: Vec<&PartitionHeapFacts> = all_heap_facts.iter().collect();
-    let mut heap_res = crate::profile::time("thin_lto.stage1_heap", || {
-        heap_partition_facts::solve_heap_and_byte_views_from_partition_facts_with_allocator(
-            &heap_fact_refs,
-            ctx.allocator_provider,
-            ctx.input.opts,
-            globals.str_prov.is_fat(),
-            globals.str_prov.string_observed(),
-            &empty_native_bodies,
-            None,
+    let solve_cache = ctx
+        .input
+        .ram_caches
+        .filter(|_| crate::daemon::ram_ir_cache_enabled(ctx.input.opts))
+        .map(|c| &c.phase_c_analyses);
+
+    let resolved_heap_content_hashes = solve_cache.map(|cache| {
+        resolve_heap_content_hashes(
+            &ctx.layout.part_ids,
+            &heap_keys,
+            &part_cacheable,
+            raw_heap_content_hashes,
+            &all_heap_facts,
+            cache,
         )
     });
+
+    let empty_native_bodies = BTreeMap::new();
+    let solve_heap_cached = |iso_override: Option<(bool, bool)>| {
+        let solve_key = resolved_heap_content_hashes.as_deref().map(|hashes| {
+            compute_stage1_heap_solve_key(
+                heap_opts_digest,
+                ctx.opts_digest,
+                ctx.allocator_provider,
+                globals.str_prov,
+                hashes,
+                iso_override,
+            )
+        });
+        if let (Some(cache), Some(key)) = (solve_cache, solve_key) {
+            if let Some(hit) = cache.get_stage1_heap_solve(key) {
+                return (*hit).clone();
+            }
+        }
+        let heap_fact_refs: Vec<&PartitionHeapFacts> =
+            all_heap_facts.iter().map(Arc::as_ref).collect();
+        let res = crate::profile::time("thin_lto.stage1_heap", || {
+            heap_partition_facts::solve_heap_and_byte_views_from_partition_facts_with_allocator(
+                &heap_fact_refs,
+                ctx.allocator_provider,
+                ctx.input.opts,
+                globals.str_prov.is_fat(),
+                globals.str_prov.string_observed(),
+                &empty_native_bodies,
+                iso_override,
+            )
+        });
+        if let (Some(cache), Some(key)) = (solve_cache, solve_key) {
+            cache.insert_stage1_heap_solve(key, Arc::new(res.clone()));
+        }
+        res
+    };
+
+    let mut heap_res = solve_heap_cached(None);
 
     if heap_res.needs_tier_a_isolation {
         let iso_key = compute_heap_iso_key(
@@ -807,18 +1051,7 @@ fn solve_stage1c_heap_and_ecast(
         }
         if let Some(iso) = iso_val {
             outcome.heap_iso_override = Some(iso);
-            let fact_refs_again: Vec<&PartitionHeapFacts> = all_heap_facts.iter().collect();
-            heap_res = crate::profile::time("thin_lto.stage1_heap", || {
-                heap_partition_facts::solve_heap_and_byte_views_from_partition_facts_with_allocator(
-                    &fact_refs_again,
-                    ctx.allocator_provider,
-                    ctx.input.opts,
-                    globals.str_prov.is_fat(),
-                    globals.str_prov.string_observed(),
-                    &empty_native_bodies,
-                    Some(iso),
-                )
-            });
+            heap_res = solve_heap_cached(Some(iso));
         }
     }
 
@@ -841,12 +1074,10 @@ fn solve_stage1c_heap_and_ecast(
     }
     outcome.part_heap_facts = Some(all_heap_facts);
 
-    let any_recorded_callees = all_ecast_facts
-        .iter()
-        .any(PartitionErasedCastFacts::has_recorded_callees);
+    let any_recorded_callees = all_ecast_facts.iter().any(|f| f.has_recorded_callees());
     let ecast_solved = if any_recorded_callees {
         let item_id_to_name = {
-            let (entries, _, _) = build_reachable_index(table, ctx.input.reachable);
+            let entries = collect_entries_from_sorted(table, sorted_names);
             build_stage1_item_id_map(&entries, &prebuilt.prebuilt_funcs)
         };
         crate::profile::time("thin_lto.stage1_ecast", || {
@@ -859,14 +1090,45 @@ fn solve_stage1c_heap_and_ecast(
             )
         })
     } else {
-        crate::profile::time("thin_lto.stage1_ecast", || {
-            let refs: Vec<&PartitionErasedCastFacts> = all_ecast_facts.iter().collect();
-            ecast_partition_facts::solve_erased_cast_facts_with_loader(
-                &refs,
-                ctx.input.opts.is_optimized(),
-                |_, _| {},
-            )
-        })
+        let ecast_solve_key = solve_cache.map(|cache| {
+            let ecast_hashes = ecast_sharded_hashes.unwrap_or_else(|| {
+                resolve_ecast_content_hashes(
+                    &ecast_keys,
+                    &part_cacheable,
+                    raw_ecast_content_hashes,
+                    &all_ecast_facts,
+                    cache,
+                )
+            });
+            compute_stage1_ecast_solve_key(&ecast_hashes, ctx.input.opts.is_optimized())
+        });
+        if let (Some(cache), Some(key)) = (solve_cache, ecast_solve_key) {
+            if let Some(hit) = cache.get_stage1_ecast_solve(key) {
+                (*hit).clone()
+            } else {
+                let computed = crate::profile::time("thin_lto.stage1_ecast", || {
+                    let refs: Vec<&PartitionErasedCastFacts> =
+                        all_ecast_facts.iter().map(Arc::as_ref).collect();
+                    ecast_partition_facts::solve_erased_cast_facts_with_loader(
+                        &refs,
+                        ctx.input.opts.is_optimized(),
+                        |_, _| {},
+                    )
+                });
+                cache.insert_stage1_ecast_solve(key, Arc::new(computed.clone()));
+                computed
+            }
+        } else {
+            crate::profile::time("thin_lto.stage1_ecast", || {
+                let refs: Vec<&PartitionErasedCastFacts> =
+                    all_ecast_facts.iter().map(Arc::as_ref).collect();
+                ecast_partition_facts::solve_erased_cast_facts_with_loader(
+                    &refs,
+                    ctx.input.opts.is_optimized(),
+                    |_, _| {},
+                )
+            })
+        }
     };
     if let Some(solved) = ecast_solved {
         outcome.erased_cast_facts = Some(solved.facts);
@@ -879,12 +1141,13 @@ fn select_stage1_b1_plan(
     entries: &[(&JsName, &LinkItem)],
     layout: &Stage1PartitionLayout,
     globals: &GlobalDecisions,
-    part_heap_facts: Option<&[PartitionHeapFacts]>,
+    part_heap_facts: Option<&[Arc<PartitionHeapFacts>]>,
     cached_part_strprov_keys: Option<Vec<ContentKey>>,
     input: &Stage1RunInput<'_>,
     b1_eligible: bool,
 ) -> ThinLtoB1Plan {
     let opts = input.opts;
+    let has_react_imports = entries.iter().any(|&(_, item)| is_react_import_item(item));
     let passes = PassConfig::from_opts(opts);
     let may_run_native_types = passes.native_representations()
         && part_heap_facts.is_some_and(|facts| facts.iter().any(|f| f.has_native_type_candidate));
@@ -915,7 +1178,8 @@ fn select_stage1_b1_plan(
         && (b1_passes.native_types
             || b1_passes.may_run_fat_region()
             || b1_passes.soa
-            || full_release_profile);
+            || full_release_profile
+            || has_react_imports);
     if whole_program_b1_active {
         let part_keys = cached_part_strprov_keys.unwrap_or_else(|| {
             compute_all_part_strprov_keys(entries, &layout.part_ids, &layout.part_items, opts)
@@ -929,6 +1193,10 @@ fn select_stage1_b1_plan(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Stage 1 top-level driver sequencing partition layout, repr/heap/ecast probes, str_prov, and finalize"
+)]
 pub(super) fn solve_stage1_full_with_mode(
     table: &mut BTreeMap<JsName, LinkItem>,
     input: Stage1RunInput<'_>,
@@ -938,31 +1206,59 @@ pub(super) fn solve_stage1_full_with_mode(
 ) -> ThinLtoPlan {
     let _scope = crate::profile::scope("thin_lto.stage1");
 
-    let core_and_alloc_ids = partition::discover_core_and_alloc_crate_ids(table);
-    let allocator_provider = table
-        .values()
-        .fold(AllocatorProvider::Unknown, |acc, item| {
-            acc.merge(item.allocator_provider)
+    let (core_and_alloc_ids, allocator_provider, sorted_names, has_missing_table_item, opts_digest) =
+        crate::profile::time("thin_lto.stage1.setup", || {
+            let core_and_alloc_ids = partition::discover_core_and_alloc_crate_ids(table);
+            let allocator_provider = table
+                .values()
+                .fold(AllocatorProvider::Unknown, |acc, item| {
+                    acc.merge(item.allocator_provider)
+                });
+            let (sorted_names, has_missing_table_item) =
+                build_sorted_reachable_names(table, input.reachable);
+            let opts_digest = thin_lto_opts_hash_for_policy(input.opts, input.devirt_policy);
+            (
+                core_and_alloc_ids,
+                allocator_provider,
+                sorted_names,
+                has_missing_table_item,
+                opts_digest,
+            )
         });
+    let reach_index = crate::profile::time("thin_lto.stage1.setup", || {
+        build_reach_index_from_sorted(&sorted_names)
+    });
 
     let (layout, scan, all_custom_panic_hook_names) = {
-        let (entries, reach_index, has_missing_table_item) =
-            build_reachable_index(table, input.reachable);
+        let (entries, part_ids, part_items, item_part) =
+            crate::profile::time("thin_lto.stage1.buckets", || {
+                let entries = collect_entries_from_sorted(table, &sorted_names);
+                let (part_ids, part_items, item_part) = partition_dense_entries_with_limit(
+                    &entries,
+                    input.opts,
+                    input.cgu_map,
+                    max_full_strprov_items,
+                );
+                (entries, part_ids, part_items, item_part)
+            });
         let entries_len = entries.len();
-        let (part_ids, part_items, item_part) = partition_dense_entries(&entries, input.cgu_map);
-        let scan = scan_summaries_dense(
-            table,
-            &entries,
-            &reach_index,
-            &item_part,
-            &core_and_alloc_ids,
-            has_missing_table_item,
-        );
-        let all_custom_panic_hook_names: BTreeSet<JsName> = entries
-            .iter()
-            .filter(|&&(_, item)| is_panic_has_custom_hook(item))
-            .map(|&(name, _)| name.clone())
-            .collect();
+        let (scan, all_custom_panic_hook_names) =
+            crate::profile::time("thin_lto.stage1.scan", || {
+                let scan = scan_summaries_dense(
+                    table,
+                    &entries,
+                    &reach_index,
+                    &item_part,
+                    &core_and_alloc_ids,
+                    has_missing_table_item,
+                );
+                let all_custom_panic_hook_names: BTreeSet<JsName> = entries
+                    .iter()
+                    .filter(|&&(_, item)| is_panic_has_custom_hook(item))
+                    .map(|&(name, _)| name.clone())
+                    .collect();
+                (scan, all_custom_panic_hook_names)
+            });
         (
             Stage1PartitionLayout {
                 part_ids,
@@ -979,20 +1275,39 @@ pub(super) fn solve_stage1_full_with_mode(
     let passes = PassConfig::from_opts(input.opts);
     let need_repr =
         passes.enum_repr() && !layout.has_missing_table_item && !scan.flags.any_missing_summary();
-    let (enum_repr, pod_flat, part_facts) = solve_stage1a_repr(table, &input, &layout, need_repr);
+    let mut pending_repr_writes: Vec<(ReprFactsKey, Vec<u8>)> = Vec::new();
+    let (enum_repr, pod_flat, part_facts) = solve_stage1a_repr(
+        table,
+        &sorted_names,
+        &reach_index,
+        &input,
+        &layout,
+        need_repr,
+        input.cache.is_some().then_some(&mut pending_repr_writes),
+    );
+    let enum_repr_digest = compute_enum_repr_plan_digest(&enum_repr);
+    let part_repr_slice_hashes = part_facts.as_deref().map(|facts| {
+        crate::profile::time("thin_lto.stage1.repr_slices", || {
+            precompute_part_repr_slice_hashes(facts, &enum_repr, &pod_flat)
+        })
+    });
 
     let mut prebuilt = Stage1PrebuiltState {
         specialized_items: BTreeSet::new(),
         prebuilt_funcs: BTreeMap::new(),
+        stage1_pre_abi_hits: BTreeMap::new(),
     };
     let (resolved_str_prov, exact_strprov_ran, cached_part_strprov_keys) = solve_stage1b_strprov(
         table,
+        &sorted_names,
+        &reach_index,
         &Stage1bStrProvCtx {
             input: &input,
             layout: &layout,
             core_and_alloc_ids: &core_and_alloc_ids,
             scan: &scan,
             enum_repr: &enum_repr,
+            enum_repr_digest,
             str_prov_mode,
             max_full_strprov_items,
         },
@@ -1000,8 +1315,28 @@ pub(super) fn solve_stage1_full_with_mode(
         runner,
     );
 
-    let mut globals = {
-        let (entries, _, _) = build_reachable_index(table, input.reachable);
+    let b1_eligible = layout.entries_len <= max_full_strprov_items
+        && input.opts.is_optimized()
+        && !layout.has_missing_table_item
+        && !scan.flags.any_missing_summary();
+
+    // Fail closed: `StrProvState::FatDecoupled` allows `NativeString` (`{ s, cap }`) to coexist
+    // with `fat_str = true` ONLY when Stage 2 runs whole-program `FatRegion` to separate fat-str
+    // callers from primitive-str `String` items and bridge boundaries. Whenever Stage 2 cannot
+    // run `FatRegion` (e.g., `!b1_eligible` above `max_full_strprov_items`, unoptimized builds,
+    // or `MIRES_DISABLE_PASSES=bstr_opt`), promote `FatDecoupled -> FatObserved` BEFORE
+    // `solve_globals` and Stage 1c `HeapPlan` so `NativeString` is cleanly disabled instead of
+    // pairing `NativeString` with uniform `fat_str = true`.
+    let resolved_str_prov = resolved_str_prov.map(|state| {
+        if state.is_fat_decoupled() && !(b1_eligible && passes.bstr_opt()) {
+            StrProvState::FatObserved
+        } else {
+            state
+        }
+    });
+
+    let mut globals = crate::profile::time("thin_lto.stage1.globals", || {
+        let entries = collect_entries_from_sorted(table, &sorted_names);
         assert_eq!(
             entries.len(),
             layout.entries_len,
@@ -1016,7 +1351,7 @@ pub(super) fn solve_stage1_full_with_mode(
             resolved_str_prov,
             allocator_provider,
         )
-    };
+    });
     if !exact_strprov_ran && crate::env::knob_enabled(crate::env::EnvKnob::StrProvDebug) {
         eprintln!(
             "[str-prov] result: fat_str={} string_prov={} triggers=0/0",
@@ -1025,22 +1360,28 @@ pub(super) fn solve_stage1_full_with_mode(
         );
     }
 
+    let mut pending_stage1c_writes = PendingStage1cDiskWrites::default();
     let heap_out = solve_stage1c_heap_and_ecast(
         table,
+        &sorted_names,
+        &reach_index,
         &Stage1cHeapCtx {
             input: &input,
             layout: &layout,
             core_and_alloc_ids: &core_and_alloc_ids,
             scan: &scan,
             all_custom_panic_hook_names: &all_custom_panic_hook_names,
-            part_facts: part_facts.as_deref(),
+            part_repr_slice_hashes: part_repr_slice_hashes.as_deref(),
             enum_repr: &enum_repr,
+            enum_repr_digest,
             pod_flat: &pod_flat,
             allocator_provider,
             max_full_strprov_items,
+            opts_digest,
         },
         &mut globals,
         &mut prebuilt,
+        input.cache.is_some().then_some(&mut pending_stage1c_writes),
     );
 
     if globals.byte_views.mode() != ByteViewMode::RawByteDerefs {
@@ -1052,27 +1393,34 @@ pub(super) fn solve_stage1_full_with_mode(
             .set_split_i64_fields(enum_repr.split_i64_fields.clone());
     }
 
-    let (entries, reach_index, _) = build_reachable_index(table, input.reachable);
-    assert_eq!(
-        entries.len(),
-        layout.entries_len,
-        "invariant: Stage 1c decoding must not alter reachable table key set"
-    );
-    let b1_eligible = layout.entries_len <= max_full_strprov_items
-        && input.opts.is_optimized()
-        && !layout.has_missing_table_item
-        && !scan.flags.any_missing_summary();
-    let b1_plan = select_stage1_b1_plan(
-        &entries,
-        &layout,
-        &globals,
-        heap_out.part_heap_facts.as_deref(),
-        cached_part_strprov_keys,
-        &input,
-        b1_eligible,
+    let (entries, b1_plan) = crate::profile::time("thin_lto.stage1.b1_plan", || {
+        let entries = collect_entries_from_sorted(table, &sorted_names);
+        assert_eq!(
+            entries.len(),
+            layout.entries_len,
+            "invariant: Stage 1c decoding must not alter reachable table key set"
+        );
+        let b1_plan = select_stage1_b1_plan(
+            &entries,
+            &layout,
+            &globals,
+            heap_out.part_heap_facts.as_deref(),
+            cached_part_strprov_keys,
+            &input,
+            b1_eligible,
+        );
+        (entries, b1_plan)
+    });
+    if !b1_plan.may_run_fat_region() && globals.str_prov.is_fat_decoupled() {
+        globals.str_prov = StrProvState::FatObserved;
+        globals.heap.disable_native_string();
+    }
+    debug_assert!(
+        !globals.str_prov.is_fat_decoupled() || b1_plan.may_run_fat_region(),
+        "invariant: StrProvState::FatDecoupled requires WholeProgram FatRegion in Stage 2"
     );
 
-    finalize_stage1_plan(Stage1FinalizeInput {
+    let finalize_input = Stage1FinalizeInput {
         table,
         entries: &entries,
         reach_index: &reach_index,
@@ -1087,18 +1435,80 @@ pub(super) fn solve_stage1_full_with_mode(
         erased_cast_facts: heap_out.erased_cast_facts,
         had_disqualified_erased_adt_candidate: heap_out.had_disqualified_erased_adt_candidate,
         part_facts,
+        part_repr_slice_hashes,
         part_heap_facts: heap_out.part_heap_facts,
         heap_iso_override: heap_out.heap_iso_override,
         allocator_provider,
         prebuilt_funcs: prebuilt.prebuilt_funcs,
         specialized_items: prebuilt.specialized_items,
+        stage1_pre_abi_hits: prebuilt.stage1_pre_abi_hits,
         all_custom_panic_hook_names,
         b1_plan,
         has_missing_table_item: layout.has_missing_table_item,
         opts: input.opts,
         devirt_policy: input.devirt_policy,
         bigint_prefix: input.bigint_prefix,
-    })
+    };
+
+    let has_pending_disk_writes =
+        !pending_repr_writes.is_empty() || !pending_stage1c_writes.is_empty();
+    if let (Some(cache), true) = (input.cache, has_pending_disk_writes) {
+        if crate::par::num_threads() > 1 {
+            std::thread::scope(|s| {
+                let io_h = s.spawn(move || {
+                    for (key, bytes) in pending_repr_writes {
+                        if cache.write_repr_facts(key, &bytes).is_err() {
+                            // Non-fatal cache write error; next link recomputes cleanly.
+                        }
+                    }
+                    for (key, bytes) in pending_stage1c_writes.heap {
+                        if cache.write_heap_facts(key, &bytes).is_err() {
+                            // Non-fatal cache write error; next link recomputes cleanly.
+                        }
+                    }
+                    for (key, facts) in pending_stage1c_writes.heap_facts {
+                        let bytes = facts.to_wire_bytes();
+                        if cache.write_heap_facts(key, &bytes).is_err() {
+                            // Non-fatal cache write error; next link recomputes cleanly.
+                        }
+                    }
+                    for (key, bytes) in pending_stage1c_writes.ecast {
+                        if cache.write_erased_cast_facts(key, &bytes).is_err() {
+                            // Non-fatal cache write error; next link recomputes cleanly.
+                        }
+                    }
+                });
+                let plan = finalize_stage1_plan(finalize_input);
+                io_h.join().expect("stage1 disk cache writer panicked");
+                plan
+            })
+        } else {
+            for (key, bytes) in pending_repr_writes {
+                if cache.write_repr_facts(key, &bytes).is_err() {
+                    // Non-fatal cache write error; next link recomputes cleanly.
+                }
+            }
+            for (key, bytes) in pending_stage1c_writes.heap {
+                if cache.write_heap_facts(key, &bytes).is_err() {
+                    // Non-fatal cache write error; next link recomputes cleanly.
+                }
+            }
+            for (key, facts) in pending_stage1c_writes.heap_facts {
+                let bytes = facts.to_wire_bytes();
+                if cache.write_heap_facts(key, &bytes).is_err() {
+                    // Non-fatal cache write error; next link recomputes cleanly.
+                }
+            }
+            for (key, bytes) in pending_stage1c_writes.ecast {
+                if cache.write_erased_cast_facts(key, &bytes).is_err() {
+                    // Non-fatal cache write error; next link recomputes cleanly.
+                }
+            }
+            finalize_stage1_plan(finalize_input)
+        }
+    } else {
+        finalize_stage1_plan(finalize_input)
+    }
 }
 
 struct Stage1FinalizeInput<'a> {
@@ -1115,12 +1525,14 @@ struct Stage1FinalizeInput<'a> {
     pod_flat: PodFlatPlan,
     erased_cast_facts: Option<ErasedCastFacts>,
     had_disqualified_erased_adt_candidate: bool,
-    part_facts: Option<Vec<PartitionReprFacts>>,
-    part_heap_facts: Option<Vec<PartitionHeapFacts>>,
+    part_facts: Option<Vec<Arc<PartitionReprFacts>>>,
+    part_repr_slice_hashes: Option<Vec<Hash128>>,
+    part_heap_facts: Option<Vec<Arc<PartitionHeapFacts>>>,
     heap_iso_override: Option<(bool, bool)>,
     allocator_provider: AllocatorProvider,
     prebuilt_funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     specialized_items: BTreeSet<JsName>,
+    stage1_pre_abi_hits: BTreeMap<JsName, Arc<crate::daemon::CachedPreAbiFn>>,
     all_custom_panic_hook_names: BTreeSet<JsName>,
     b1_plan: ThinLtoB1Plan,
     has_missing_table_item: bool,
@@ -1129,7 +1541,12 @@ struct Stage1FinalizeInput<'a> {
     bigint_prefix: Option<&'a str>,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Stage 1 finalization orchestrating parallel per-partition slice hash precomputation, pre-slicing, and narrow key assembly"
+)]
 fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
+    let _scope = crate::profile::scope("thin_lto.stage1.finalize");
     let Stage1FinalizeInput {
         table,
         entries,
@@ -1145,11 +1562,13 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
         erased_cast_facts,
         had_disqualified_erased_adt_candidate,
         part_facts,
+        part_repr_slice_hashes,
         part_heap_facts,
         heap_iso_override,
         allocator_provider,
         prebuilt_funcs,
         specialized_items,
+        stage1_pre_abi_hits,
         all_custom_panic_hook_names,
         b1_plan,
         has_missing_table_item,
@@ -1159,30 +1578,106 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
     } = input;
 
     let extra_roots: BTreeSet<&str> = opts.roots().iter().map(String::as_str).collect();
-    let sole_caller_of = if has_missing_table_item {
-        vec![NO_SOLE_CALLER; entries.len()]
+    // Overlap serial `sole` (`compute_sole_callers_dense` + spill/sentinel allocation) with
+    // per-partition `slice_hashes` (repr, erased-cast, and heap slice digests).
+    let (
+        (sole_caller_of, spill_prefix, sentinel_err, opts_digest),
+        (part_repr_slice_hashes, part_ecast_slice_hashes, part_heap_slice_hashes),
+    ) = if crate::par::num_threads() > 1 {
+        std::thread::scope(|s| {
+            let sole_h = s.spawn(|| {
+                crate::profile::time("thin_lto.stage1.sole", || {
+                    let sole_caller_of = if has_missing_table_item {
+                        vec![NO_SOLE_CALLER; entries.len()]
+                    } else {
+                        compute_sole_callers_dense(entries, &extra_roots, &scan)
+                    };
+                    let (spill_prefix, sentinel_err) =
+                        AbiPlan::allocate_global_spill_and_sentinel(table);
+                    let opts_digest = thin_lto_opts_hash_for_policy(opts, devirt_policy);
+                    (sole_caller_of, spill_prefix, sentinel_err, opts_digest)
+                })
+            });
+            let hashes = crate::profile::time("thin_lto.stage1.slice_hashes", || {
+                let part_repr_slice_hashes = part_repr_slice_hashes.or_else(|| {
+                    part_facts.as_deref().map(|facts| {
+                        precompute_part_repr_slice_hashes(facts, &enum_repr, &pod_flat)
+                    })
+                });
+                let (part_ecast_slice_hashes, part_heap_slice_hashes) = std::thread::scope(|s2| {
+                    let ecast_h = s2.spawn(|| {
+                        part_facts.as_deref().map(|facts| {
+                            precompute_part_ecast_slice_hashes(facts, erased_cast_facts.as_ref())
+                        })
+                    });
+                    let heap_h = part_heap_facts
+                        .as_deref()
+                        .map(|facts| precompute_part_heap_slice_hashes(facts, &globals));
+                    (
+                        ecast_h
+                            .join()
+                            .expect("stage1 ecast slice hashes worker panicked"),
+                        heap_h,
+                    )
+                });
+                (
+                    part_repr_slice_hashes,
+                    part_ecast_slice_hashes,
+                    part_heap_slice_hashes,
+                )
+            });
+            (
+                sole_h.join().expect("stage1 sole callers worker panicked"),
+                hashes,
+            )
+        })
     } else {
-        compute_sole_callers_dense(entries, &extra_roots, &scan)
+        let sole = crate::profile::time("thin_lto.stage1.sole", || {
+            let sole_caller_of = if has_missing_table_item {
+                vec![NO_SOLE_CALLER; entries.len()]
+            } else {
+                compute_sole_callers_dense(entries, &extra_roots, &scan)
+            };
+            let (spill_prefix, sentinel_err) = AbiPlan::allocate_global_spill_and_sentinel(table);
+            let opts_digest = thin_lto_opts_hash_for_policy(opts, devirt_policy);
+            (sole_caller_of, spill_prefix, sentinel_err, opts_digest)
+        });
+        let hashes = crate::profile::time("thin_lto.stage1.slice_hashes", || {
+            let part_repr_slice_hashes = part_repr_slice_hashes.or_else(|| {
+                part_facts
+                    .as_deref()
+                    .map(|facts| precompute_part_repr_slice_hashes(facts, &enum_repr, &pod_flat))
+            });
+            let part_ecast_slice_hashes = part_facts
+                .as_deref()
+                .map(|facts| precompute_part_ecast_slice_hashes(facts, erased_cast_facts.as_ref()));
+            let part_heap_slice_hashes = part_heap_facts
+                .as_deref()
+                .map(|facts| precompute_part_heap_slice_hashes(facts, &globals));
+            (
+                part_repr_slice_hashes,
+                part_ecast_slice_hashes,
+                part_heap_slice_hashes,
+            )
+        });
+        (sole, hashes)
     };
 
-    let (spill_prefix, sentinel_err) = AbiPlan::allocate_global_spill_and_sentinel(table);
-    let opts_digest = thin_lto_opts_hash_for_policy(opts, devirt_policy);
     let (cha_digest, cha_repr_digest, cha_heap_digest, cha_erased_cast_digest) =
-        compute_all_cha_digests(ChaDigestInput {
-            table,
-            entries,
-            reach_index,
-            item_part,
-            globals: &globals,
-            drop_glue_from_summary: &scan.drop_glue_from_summary,
-            enum_repr: &enum_repr,
-            pod_flat: &pod_flat,
-            erased_cast_facts: erased_cast_facts.as_ref(),
-            part_facts: part_facts.as_deref(),
-            part_heap_facts: part_heap_facts.as_deref(),
+        crate::profile::time("thin_lto.stage1.cha", || {
+            compute_all_cha_digests(ChaDigestInput {
+                table,
+                entries,
+                reach_index,
+                item_part,
+                globals: &globals,
+                drop_glue_from_summary: &scan.drop_glue_from_summary,
+                part_repr_slice_hashes: part_repr_slice_hashes.as_deref(),
+                part_ecast_slice_hashes: part_ecast_slice_hashes.as_deref(),
+                part_heap_facts: part_heap_facts.as_deref(),
+            })
         });
-    let load_origins = needs_origins(opts);
-    let slice_ctx = SliceBuildCtx {
+    let mut slice_ctx = SliceBuildCtx {
         table,
         entries,
         reach_index,
@@ -1200,11 +1695,11 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
         has_missing_table_item,
         globals: &globals,
         drop_glue_from_summary: &scan.drop_glue_from_summary,
-        enum_repr: &enum_repr,
-        pod_flat: &pod_flat,
         erased_cast_facts: erased_cast_facts.as_ref(),
-        part_facts: part_facts.as_deref(),
-        part_heap_facts: part_heap_facts.as_deref(),
+        part_repr_slice_hashes: part_repr_slice_hashes.as_deref(),
+        part_ecast_slice_hashes: part_ecast_slice_hashes.as_deref(),
+        part_heap_slice_hashes: part_heap_slice_hashes.as_deref(),
+        filtered_heap_slice_hashes: None,
         cha_digest,
         cha_repr_digest,
         cha_heap_digest,
@@ -1212,89 +1707,150 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
         program_b1_key: b1_plan.program_key(),
         all_custom_panic_hook_names: &all_custom_panic_hook_names,
         hook_install_reachable: scan.flags.hook_install_reachable(),
-        load_origins,
     };
 
     let mut part_order: Vec<usize> = (0..part_ids.len()).collect();
-    let use_par = part_order.len() > 4 && crate::par::num_threads() > 1;
+    let use_par = part_order.len() > 1 && crate::par::num_threads() > 1;
     if use_par {
         // Schedule largest partitions first (LPT) so multi-thousand-item buckets never create
         // tail-straggler stalls while preserving exact deterministic BTreeMap collection.
         part_order.sort_unstable_by_key(|&p| (std::cmp::Reverse(part_items[p].len()), p));
     }
 
-    // Step 1: Collect cross-partition external deps, inline imports, and CHA need per partition.
-    let pre_slices_ordered: Vec<(usize, PartitionPreSlice<'_>)> = if use_par {
-        crate::par::map(&part_order, |&p_idx| {
-            (
-                p_idx,
-                collect_partition_pre_slice(&slice_ctx, p_idx as u32, &part_items[p_idx]),
-            )
-        })
-    } else {
-        part_order
-            .iter()
-            .map(|&p_idx| {
-                (
-                    p_idx,
-                    collect_partition_pre_slice(&slice_ctx, p_idx as u32, &part_items[p_idx]),
-                )
-            })
-            .collect()
-    };
-    let mut pre_slices: Vec<Option<PartitionPreSlice<'_>>> =
-        (0..part_ids.len()).map(|_| None).collect();
-    for (p_idx, pre) in pre_slices_ordered {
-        pre_slices[p_idx] = Some(pre);
-    }
+    // Step 1 + 2: Collect cross-partition external deps, inline imports, CHA need, and
+    // externally-exposed callees.
+    let (pre_slices, exposed_by_inline) =
+        crate::profile::time("thin_lto.stage1.pre_slices", || {
+            let pre_slices_ordered: Vec<(usize, PartitionPreSlice<'_>)> = if use_par {
+                crate::par::map(&part_order, |&p_idx| {
+                    (
+                        p_idx,
+                        collect_partition_pre_slice(&slice_ctx, p_idx as u32, &part_items[p_idx]),
+                    )
+                })
+            } else {
+                part_order
+                    .iter()
+                    .map(|&p_idx| {
+                        (
+                            p_idx,
+                            collect_partition_pre_slice(
+                                &slice_ctx,
+                                p_idx as u32,
+                                &part_items[p_idx],
+                            ),
+                        )
+                    })
+                    .collect()
+            };
+            let mut pre_slices: Vec<Option<PartitionPreSlice<'_>>> =
+                (0..part_ids.len()).map(|_| None).collect();
+            for (p_idx, pre) in pre_slices_ordered {
+                pre_slices[p_idx] = Some(pre);
+            }
+            // Any callee referenced by a function imported (or CHA-devirtualized) into another
+            // partition `B` can gain a post-inline cross-partition caller in `B` expecting baseline
+            // ABI, so it MUST NOT be classified as `local_only` in its home partition `A`.
+            let exposed_by_inline = compute_externally_exposed_by_inline(&slice_ctx, &pre_slices);
+            (pre_slices, exposed_by_inline)
+        });
 
-    // Step 2: Any callee referenced by a function imported (or CHA-devirtualized) into another
-    // partition `B` can gain a post-inline cross-partition caller in `B` expecting baseline ABI,
-    // so it MUST NOT be classified as `local_only` in its home partition `A`.
-    let exposed_by_inline = compute_externally_exposed_by_inline(&slice_ctx, &pre_slices);
+    // Step 2b: Deduplicate unique `(imp_part, imp_item_indices)` filtered heap-slice queries
+    // across all partitions and precompute their digests once in parallel.
+    let filtered_heap_slice_hashes: Option<LookupMap<(u32, Vec<u32>), Hash128>> =
+        crate::profile::time("thin_lto.stage1.filtered_heap", || {
+            part_heap_facts.as_deref().map(|all_heap_facts| {
+                let mut unique_pairs: BTreeSet<(u32, Vec<u32>)> = BTreeSet::new();
+                for (p_idx, pre_opt) in pre_slices.iter().enumerate() {
+                    let Some(pre) = pre_opt.as_ref() else {
+                        continue;
+                    };
+                    let mut by_part: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+                    for &callee_idx in &pre.import_indices {
+                        let imp_part = item_part[callee_idx as usize];
+                        if imp_part != p_idx as u32 {
+                            by_part.entry(imp_part).or_default().push(callee_idx);
+                        }
+                    }
+                    for pair in by_part {
+                        unique_pairs.insert(pair);
+                    }
+                }
+                let pairs_vec: Vec<(u32, Vec<u32>)> = unique_pairs.into_iter().collect();
+                let plain_box_only = globals.plain_box_only();
+                let has_int_to_ptr = globals.has_int_to_ptr();
+                let hash_pair = |(imp_part, imp_idxs): (u32, Vec<u32>)| {
+                    let imp_names: BTreeSet<&str> = imp_idxs
+                        .iter()
+                        .map(|&idx| entries[idx as usize].0.as_str())
+                        .collect();
+                    let mut h = Hasher128::new();
+                    heap_partition_facts::hash_partition_heap_slice_filtered(
+                        &mut h,
+                        &all_heap_facts[imp_part as usize],
+                        Some(&imp_names),
+                        &globals.heap,
+                        globals.byte_views,
+                        plain_box_only,
+                        has_int_to_ptr,
+                    );
+                    ((imp_part, imp_idxs), h.finish())
+                };
+                let hashed = if pairs_vec.len() > 2 && crate::par::num_threads() > 1 {
+                    crate::par::map_owned(pairs_vec, hash_pair)
+                } else {
+                    pairs_vec.into_iter().map(hash_pair).collect()
+                };
+                hashed.into_iter().collect()
+            })
+        });
+    slice_ctx.filtered_heap_slice_hashes = filtered_heap_slice_hashes.as_ref();
 
     // Step 3: Build final slices & narrow cache keys with post-inline-sound `local_only_callees`.
-    let built_slices: Vec<(PartitionId, ThinLtoPartitionSlice)> = if use_par {
-        crate::par::map(&part_order, |&p_idx| {
-            let pid = &part_ids[p_idx];
-            let pre = pre_slices[p_idx]
-                .as_ref()
-                .expect("invariant: pre-slice built for every partition");
-            (
-                pid.clone(),
-                finish_partition_slice(
-                    &slice_ctx,
-                    p_idx as u32,
-                    pid,
-                    &part_items[p_idx],
-                    pre,
-                    &exposed_by_inline,
-                ),
-            )
-        })
-    } else {
-        part_order
-            .into_iter()
-            .map(|p_idx| {
-                let pid = &part_ids[p_idx];
-                let pre = pre_slices[p_idx]
-                    .as_ref()
-                    .expect("invariant: pre-slice built for every partition");
-                (
-                    pid.clone(),
-                    finish_partition_slice(
-                        &slice_ctx,
-                        p_idx as u32,
-                        pid,
-                        &part_items[p_idx],
-                        pre,
-                        &exposed_by_inline,
-                    ),
-                )
-            })
-            .collect()
-    };
-    let slices: BTreeMap<PartitionId, ThinLtoPartitionSlice> = built_slices.into_iter().collect();
+    let slices: BTreeMap<PartitionId, ThinLtoPartitionSlice> =
+        crate::profile::time("thin_lto.stage1.keys", || {
+            let built_slices: Vec<(PartitionId, ThinLtoPartitionSlice)> = if use_par {
+                crate::par::map(&part_order, |&p_idx| {
+                    let pid = &part_ids[p_idx];
+                    let pre = pre_slices[p_idx]
+                        .as_ref()
+                        .expect("invariant: pre-slice built for every partition");
+                    (
+                        pid.clone(),
+                        finish_partition_slice(
+                            &slice_ctx,
+                            p_idx as u32,
+                            pid,
+                            &part_items[p_idx],
+                            pre,
+                            &exposed_by_inline,
+                        ),
+                    )
+                })
+            } else {
+                part_order
+                    .into_iter()
+                    .map(|p_idx| {
+                        let pid = &part_ids[p_idx];
+                        let pre = pre_slices[p_idx]
+                            .as_ref()
+                            .expect("invariant: pre-slice built for every partition");
+                        (
+                            pid.clone(),
+                            finish_partition_slice(
+                                &slice_ctx,
+                                p_idx as u32,
+                                pid,
+                                &part_items[p_idx],
+                                pre,
+                                &exposed_by_inline,
+                            ),
+                        )
+                    })
+                    .collect()
+            };
+            built_slices.into_iter().collect()
+        });
 
     #[cfg(test)]
     let partitions: BTreeMap<PartitionId, Vec<JsName>> = part_ids
@@ -1358,10 +1914,11 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
         hook_install_reachable: scan.flags.hook_install_reachable(),
         unused_custom_panic_hook_names,
         allocator_provider,
-        part_heap_facts,
+        part_heap_facts: part_heap_facts.map(PartHeapFactsVec::new),
         heap_iso_override,
         prebuilt_funcs,
         specialized_items,
+        stage1_pre_abi_hits,
         b1_plan,
         host_str_mode: crate::link::compile::LaneHostStrMode::Off,
         cha_targets: globals.cha_targets,
@@ -1403,7 +1960,7 @@ pub(crate) fn thin_lto_opts_hash_with_env_and_policy(
     devirt_policy: crate::link::DevirtWorldPolicy,
 ) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.thin_lto.opts.v7\0");
+    hasher.write(b"mires.thin_lto.opts.v9\0");
     hasher.write(&partition::opts_hash_with_env(opts, env).to_bytes());
     let ecma_tag = match opts.ecma_target() {
         EcmaTarget::Es2018 => 0u8,

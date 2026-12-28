@@ -20,15 +20,90 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-/// Whether `MIRES_COST_PROFILE=1` is set. Read once per process.
+/// Tri-state cache for `MIRES_COST_PROFILE`: `0` = uninitialized, `1` = off, `2` = on.
+///
+/// Refreshed at the start of every link ([`begin_link`]) and when daemon request env guards drop
+/// ([`refresh_from_env`]) so `MIRES_COST_PROFILE` behaves as [`mires_config::EnvScope::PerLink`]
+/// while keeping hot-path checks to one relaxed atomic load.
+static ENABLED_STATE: AtomicU8 = AtomicU8::new(0);
+
+/// Refreshes the cached `MIRES_COST_PROFILE` flag from the current process environment.
+pub(crate) fn refresh_from_env() -> bool {
+    let on = crate::env::read_bool_knob(crate::env::EnvKnob::CostProfile) == Some(true);
+    ENABLED_STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+/// Whether `MIRES_COST_PROFILE=1` is currently active.
+#[inline]
 pub(crate) fn enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED
-        .get_or_init(|| crate::env::read_bool_knob(crate::env::EnvKnob::CostProfile) == Some(true))
+    match ENABLED_STATE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => refresh_from_env(),
+    }
+}
+
+/// Baseline snapshot taken at the start of a profiled link so per-link reports emit exact deltas
+/// across consecutive daemon links without clearing shared thread registries.
+pub(crate) struct LinkProfileSession {
+    baseline: Option<ProfileSnapshot>,
+}
+
+struct ProfileSnapshot {
+    phases: BTreeMap<&'static str, (u64, u64)>,
+    counts: [u64; KEYS.len()],
+    shim_members: u64,
+    shim_closures: u64,
+}
+
+/// Refreshes `MIRES_COST_PROFILE` from the environment and captures a per-link baseline snapshot
+/// when profiling is active.
+pub(crate) fn begin_link() -> LinkProfileSession {
+    if !refresh_from_env() {
+        return LinkProfileSession { baseline: None };
+    }
+    let phases = aggregate_phases();
+    let mut counts = [0u64; KEYS.len()];
+    for (slot, counter) in counts.iter_mut().zip(&COUNTS) {
+        *slot = counter.load(Ordering::Relaxed);
+    }
+    let (shim_members, shim_closures) = crate::runtime_shim::shim_counts();
+    LinkProfileSession {
+        baseline: Some(ProfileSnapshot {
+            phases,
+            counts,
+            shim_members,
+            shim_closures,
+        }),
+    }
+}
+
+impl LinkProfileSession {
+    /// Formats this link's delta profile as `mires-cost-profile: key=value\n` lines, or an empty
+    /// string when profiling was disabled at [`begin_link`].
+    pub(crate) fn finish_report(self) -> String {
+        let Some(baseline) = self.baseline else {
+            return String::new();
+        };
+        let mut out = String::new();
+        for (key, value) in figures_since(&baseline) {
+            let _ = writeln!(out, "mires-cost-profile: {key}={value}");
+        }
+        out
+    }
+
+    /// Writes this link's delta profile to stderr when profiling was active at [`begin_link`].
+    pub(crate) fn finish_and_dump(self) {
+        let report = self.finish_report();
+        if !report.is_empty() {
+            eprint!("{report}");
+        }
+    }
 }
 
 macro_rules! counters {
@@ -172,6 +247,45 @@ fn figures() -> Vec<(String, String)> {
     figures
 }
 
+/// Per-link delta figures relative to `baseline`.
+fn figures_since(baseline: &ProfileSnapshot) -> Vec<(String, String)> {
+    let mut figures = Vec::new();
+    for (name, (nanos, entries)) in aggregate_phases() {
+        let (base_nanos, base_entries) = baseline.phases.get(name).copied().unwrap_or((0, 0));
+        let delta_entries = entries.saturating_sub(base_entries);
+        if delta_entries == 0 {
+            continue;
+        }
+        let delta_nanos = nanos.saturating_sub(base_nanos);
+        figures.push((
+            format!("phase.{name}.ms"),
+            format!("{:.3}", delta_nanos as f64 / 1e6),
+        ));
+        figures.push((format!("phase.{name}.calls"), delta_entries.to_string()));
+    }
+    for ((key, count), &base) in KEYS.iter().zip(&COUNTS).zip(&baseline.counts) {
+        let delta = count.load(Ordering::Relaxed).saturating_sub(base);
+        figures.push(((*key).to_owned(), delta.to_string()));
+    }
+    let (shim_members, shim_closures) = crate::runtime_shim::shim_counts();
+    figures.push((
+        "shim.members_parses".to_owned(),
+        shim_members
+            .saturating_sub(baseline.shim_members)
+            .to_string(),
+    ));
+    figures.push((
+        "shim.closure_calls".to_owned(),
+        shim_closures
+            .saturating_sub(baseline.shim_closures)
+            .to_string(),
+    ));
+    if let Some((key, kib)) = resident_kib() {
+        figures.push((key.to_owned(), kib.to_string()));
+    }
+    figures
+}
+
 /// Peak resident memory where the OS reports it without `unsafe` (Linux), else the current
 /// resident size from `ps`. `None` when neither is available.
 fn resident_kib() -> Option<(&'static str, u64)> {
@@ -203,19 +317,6 @@ pub(crate) fn json() -> String {
     }
     out.push('}');
     out
-}
-
-/// Writes every figure to stderr, one `mires-cost-profile: key=value` line each. A no-op unless
-/// profiling is enabled.
-pub(crate) fn dump() {
-    if !enabled() {
-        return;
-    }
-    let mut out = String::new();
-    for (key, value) in figures() {
-        let _ = writeln!(out, "mires-cost-profile: {key}={value}");
-    }
-    eprint!("{out}");
 }
 
 #[cfg(test)]
