@@ -178,7 +178,8 @@ pub(crate) fn persistent_daemon_socket_path(
     let uid = current_unix_uid()?;
     let xdg = env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
     Some(persistent_daemon_socket_path_with(
         target_dir,
         mires_link_sha256,

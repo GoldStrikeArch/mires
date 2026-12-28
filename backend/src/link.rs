@@ -310,6 +310,13 @@ enum DaemonResponse {
 }
 
 /// Outcome of attempting to link directly through `MIRES_DAEMON_SOCK`.
+#[cfg_attr(
+    not(any(unix, test)),
+    expect(
+        dead_code,
+        reason = "Handled and Fallback are only constructed on Unix socket daemon path and tests"
+    )
+)]
 #[derive(Debug, Eq, PartialEq)]
 enum DaemonAttempt {
     Handled {

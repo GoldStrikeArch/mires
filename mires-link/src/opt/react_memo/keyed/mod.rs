@@ -309,6 +309,15 @@ pub(super) fn memoize_keyed_lists_with_counts(
     state.run()
 }
 
+/// Mutable cross-round tracking state for keyed-site instrumentation and atomic `InlineLoop`
+/// rollback.
+#[derive(Default)]
+struct KeyedRoundState {
+    instrumented_site_fns: BTreeSet<JsName>,
+    committed_outer_with_box: BTreeSet<JsName>,
+    r1_inline_nested_snapshots: BTreeMap<JsName, (VerifiedFunc<PreAbi>, Interns, bool)>,
+}
+
 struct KeyedPassState<'a> {
     table: &'a mut BTreeMap<JsName, LinkItem>,
     funcs: &'a mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
@@ -410,12 +419,10 @@ impl<'a> KeyedPassState<'a> {
         }
 
         // Snapshot pre-Round-1 IR for candidate `InlineLoop` nested components attempted in Round 1
-        // so that if post-Round-1 nested re-discovery ever fails closed, we roll back the inner
-        // `$kc[0]` instrumentation cleanly (preventing outer/inner `$kc[0]` frame collisions).
-        let mut r1_inline_nested_snapshots: BTreeMap<
-            JsName,
-            (VerifiedFunc<PreAbi>, Interns, bool),
-        > = BTreeMap::new();
+        // so that if post-Round-1 nested re-discovery or outer/Step-7 application fails closed, we
+        // roll back the inner `$kc[0]` instrumentation cleanly (preventing outer/inner `$kc[0]`
+        // frame collisions).
+        let mut round_state = KeyedRoundState::default();
         for (fname, plan) in &cand_callee_plans {
             if matches!(
                 plan.nested,
@@ -430,7 +437,7 @@ impl<'a> KeyedPassState<'a> {
                     self.funcs.get(fname),
                     self.table.get(fname).and_then(|it| it.jir.interns()),
                 ) {
-                    r1_inline_nested_snapshots.insert(
+                    round_state.r1_inline_nested_snapshots.insert(
                         fname.clone(),
                         (vf.clone(), interns.clone(), self.touched.contains(fname)),
                     );
@@ -440,9 +447,7 @@ impl<'a> KeyedPassState<'a> {
 
         // 6A. Round 1: Instrument inner/leaf keyed site functions (those NOT strictly calling any
         //     candidate `NestedListPlan`) FIRST so we know which nested list targets succeeded.
-        let mut instrumented_site_fns = BTreeSet::new();
         let mut attempted_site_fns = BTreeSet::new();
-        let mut committed_outer_with_box = BTreeSet::new();
         for fn_name in &all_site_targets {
             if strict_calls_cand_nested_after.contains(fn_name) {
                 continue;
@@ -452,20 +457,19 @@ impl<'a> KeyedPassState<'a> {
                 fn_name,
                 &keyed_wrappers,
                 &r1_slot_box_len,
-                &mut instrumented_site_fns,
-                &mut committed_outer_with_box,
+                &mut round_state,
             );
         }
 
         // Compute `reaches_instrumented` bottom-up from Round 1 sites and PRUNE any candidate
         // `NestedListPlan` whose inner list did NOT reach an instrumented inner site so we never
         // emit empty nested-Map frames! Also refresh post-Round-1 `InlineLoop` block sets.
-        let callee_cache_plans = self.prune_and_layout_callee_plans(
+        let mut callee_cache_plans = self.prune_and_layout_callee_plans(
             cand_callee_plans,
             &reachable_site_callees,
             &keyed_wrappers,
-            &mut instrumented_site_fns,
-            &mut r1_inline_nested_snapshots,
+            &strict_calls_cand_nested_after,
+            &mut round_state,
         );
 
         // Propagate exact `slot_box_len` bottom-up from surviving `callee_cache_plans` to wrappers
@@ -489,23 +493,87 @@ impl<'a> KeyedPassState<'a> {
                 fn_name,
                 &keyed_wrappers,
                 &callee_slot_box_len,
-                &mut instrumented_site_fns,
-                &mut committed_outer_with_box,
+                &mut round_state,
             );
         }
 
-        if instrumented_site_fns.is_empty() {
+        // 7A. Roll back any Round-1 self-instrumented `InlineLoop` callee whose outer caller
+        //     declined in Round 2 (absent from `active_callee_plans`), then commit surviving
+        //     `InlineLoop` nested frame pushes BEFORE applying any other callee cache plans so a
+        //     declined `InlineLoop` never leaks unframed `$kc[0]` lookups or orphaned downstream
+        //     `sub_scopes` pops.
+        let mut active_callee_plans =
+            self.prune_unreachable_inline_nested(&mut callee_cache_plans, &mut round_state);
+
+        let inline_targets: Vec<JsName> = callee_cache_plans
+            .iter()
+            .filter(|(fname, plan)| {
+                active_callee_plans.contains(*fname)
+                    && matches!(
+                        plan.nested,
+                        Some(NestedListPlan {
+                            kind: NestedListKind::InlineLoop { .. },
+                            ..
+                        })
+                    )
+            })
+            .map(|(fname, _)| fname.clone())
+            .collect();
+        let mut applied_inline_nested = BTreeSet::new();
+        let mut any_inline_step7_declined = false;
+        for fn_name in inline_targets {
+            let Some(plan) = callee_cache_plans.remove(&fn_name) else {
+                continue;
+            };
+            if self.apply_one_callee_cache_plan(&fn_name, &plan) {
+                applied_inline_nested.insert(fn_name);
+            } else {
+                // Step 7 declined: roll back Round-1 `$kc[0]` instrumentation atomically.
+                if let Some(snap) = round_state.r1_inline_nested_snapshots.remove(&fn_name) {
+                    self.rollback_inline_nested_fn(&fn_name, snap, &mut round_state);
+                }
+                any_inline_step7_declined = true;
+            }
+        }
+        if any_inline_step7_declined {
+            active_callee_plans =
+                self.prune_unreachable_inline_nested(&mut callee_cache_plans, &mut round_state);
+        }
+        // Fail-closed invariant: no Round-1 self-instrumented `InlineLoop` may remain active
+        // unless its nested `$kc[0]` frame push committed above.
+        let unapplied_inline: Vec<JsName> = round_state
+            .r1_inline_nested_snapshots
+            .keys()
+            .filter(|fname| !applied_inline_nested.contains(*fname))
+            .cloned()
+            .collect();
+        if !unapplied_inline.is_empty() {
+            for fname in unapplied_inline {
+                if let Some(snap) = round_state.r1_inline_nested_snapshots.remove(&fname) {
+                    self.rollback_inline_nested_fn(&fname, snap, &mut round_state);
+                }
+                callee_cache_plans.remove(&fname);
+            }
+            active_callee_plans =
+                collect_reachable_from_set(&self.env(), &round_state.committed_outer_with_box);
+        }
+
+        // 7B. Instrument remaining surviving keyed callees (`CalleeCall` nested lists and
+        //     prop-subset sub-scopes) whose outer slot-box pusher is still active.
+        self.apply_callee_cache_plans(
+            &callee_cache_plans,
+            &active_callee_plans,
+            &applied_inline_nested,
+        );
+
+        if round_state.instrumented_site_fns.is_empty() {
             return (self.touched, self.owner_counts);
         }
 
+        // Compute `reaches_instrumented` AFTER Step 7 and any `InlineLoop` rollbacks so Step 8
+        // never wraps an outer component whose inner `InlineLoop` callee rolled back.
         let reaches_instrumented =
-            propagate_reaches_keyed_site(&self.env(), &instrumented_site_fns);
-        let active_callee_plans =
-            collect_reachable_from_set(&self.env(), &committed_outer_with_box);
-
-        // 7. Instrument surviving keyed callees (`Group`, `SheetRow`, `Line`, etc.): pop `$kc[1]`,
-        //    apply nested-list generation-stamped `Map` + retention, and apply prop-subset sub-scopes.
-        self.apply_callee_cache_plans(&callee_cache_plans, &active_callee_plans);
+            propagate_reaches_keyed_site(&self.env(), &round_state.instrumented_site_fns);
 
         // 8. Wrap list owner sites inside each `c(N)` component, pruned strictly to owners that
         //    actually reach `instrumented_site_fns` (never emit empty `new Map()` frames!).
@@ -786,15 +854,62 @@ impl<'a> KeyedPassState<'a> {
         propagate_slot_box_lens(&self.env(), r1_initial_lens)
     }
 
+    fn rollback_inline_nested_fn(
+        &mut self,
+        fname: &JsName,
+        snapshot: (VerifiedFunc<PreAbi>, Interns, bool),
+        round_state: &mut KeyedRoundState,
+    ) -> bool {
+        let (orig_func, orig_interns, was_touched) = snapshot;
+        if let Some(slot) = self.funcs.get_mut(fname) {
+            *slot = Ok(orig_func);
+        }
+        if let Some(item) = self.table.get_mut(fname) {
+            item.jir.use_interns(orig_interns);
+        }
+        round_state.committed_outer_with_box.remove(fname);
+        if !was_touched {
+            self.touched.remove(fname);
+        }
+        round_state.instrumented_site_fns.remove(fname)
+    }
+
+    fn prune_unreachable_inline_nested(
+        &mut self,
+        callee_cache_plans: &mut BTreeMap<JsName, KeyedCalleeCachePlan>,
+        round_state: &mut KeyedRoundState,
+    ) -> BTreeSet<JsName> {
+        loop {
+            let active =
+                collect_reachable_from_set(&self.env(), &round_state.committed_outer_with_box);
+            let stale: Vec<JsName> = round_state
+                .r1_inline_nested_snapshots
+                .keys()
+                .filter(|fname| !active.contains(*fname))
+                .cloned()
+                .collect();
+            if stale.is_empty() {
+                return active;
+            }
+            for fname in stale {
+                if let Some(snap) = round_state.r1_inline_nested_snapshots.remove(&fname) {
+                    self.rollback_inline_nested_fn(&fname, snap, round_state);
+                }
+                callee_cache_plans.remove(&fname);
+            }
+        }
+    }
+
     fn prune_and_layout_callee_plans(
         &mut self,
         mut cand_callee_plans: BTreeMap<JsName, KeyedCalleeCachePlan>,
         reachable_site_callees: &BTreeSet<JsName>,
         keyed_wrappers: &BTreeMap<JsName, KeyedWrapperInfo>,
-        instrumented_site_fns: &mut BTreeSet<JsName>,
-        r1_inline_nested_snapshots: &mut BTreeMap<JsName, (VerifiedFunc<PreAbi>, Interns, bool)>,
+        strict_calls_cand_nested_after: &BTreeSet<JsName>,
+        round_state: &mut KeyedRoundState,
     ) -> BTreeMap<JsName, KeyedCalleeCachePlan> {
-        let mut reaches_after_r1 = propagate_reaches_keyed_site(&self.env(), instrumented_site_fns);
+        let mut reaches_after_r1 =
+            propagate_reaches_keyed_site(&self.env(), &round_state.instrumented_site_fns);
 
         // First validate & refresh `InlineLoop` nested plans on post-Round-1 IR, rolling back any
         // failed inline-loop instrumentation before propagating `reaches_after_r1` to `CalleeCall`
@@ -814,13 +929,19 @@ impl<'a> KeyedPassState<'a> {
             .collect();
         let mut any_rolled_back = false;
         for fname in inline_names {
-            let refreshed = detect_nested_inline_loop_plan_post_r1(
-                &self.env(),
-                &fname,
-                instrumented_site_fns,
-                keyed_wrappers,
-                &reaches_after_r1,
-            );
+            // Fail closed on 3-level `InlineLoop` functions deferred to Round 2: Round 2 will
+            // split their loop blocks AFTER this point, which would invalidate cached `loop_blocks`.
+            let refreshed = if strict_calls_cand_nested_after.contains(&fname) {
+                None
+            } else {
+                detect_nested_inline_loop_plan_post_r1(
+                    &self.env(),
+                    &fname,
+                    &round_state.instrumented_site_fns,
+                    keyed_wrappers,
+                    &reaches_after_r1,
+                )
+            };
             if let Some(fresh_np) = refreshed {
                 if let Some(plan) = cand_callee_plans.get_mut(&fname) {
                     plan.nested = Some(fresh_np);
@@ -831,20 +952,9 @@ impl<'a> KeyedPassState<'a> {
                     }
                 }
             } else {
-                if let Some((orig_func, orig_interns, was_touched)) =
-                    r1_inline_nested_snapshots.remove(&fname)
-                {
-                    if let Some(slot) = self.funcs.get_mut(&fname) {
-                        *slot = Ok(orig_func);
-                    }
-                    if let Some(item) = self.table.get_mut(&fname) {
-                        item.jir.use_interns(orig_interns);
-                    }
-                    if instrumented_site_fns.remove(&fname) {
+                if let Some(snap) = round_state.r1_inline_nested_snapshots.remove(&fname) {
+                    if self.rollback_inline_nested_fn(&fname, snap, round_state) {
                         any_rolled_back = true;
-                    }
-                    if !was_touched {
-                        self.touched.remove(&fname);
                     }
                 }
                 if let Some(plan) = cand_callee_plans.get_mut(&fname) {
@@ -857,7 +967,8 @@ impl<'a> KeyedPassState<'a> {
             }
         }
         if any_rolled_back {
-            reaches_after_r1 = propagate_reaches_keyed_site(&self.env(), instrumented_site_fns);
+            reaches_after_r1 =
+                propagate_reaches_keyed_site(&self.env(), &round_state.instrumented_site_fns);
         }
 
         let env = self.env();
@@ -915,16 +1026,15 @@ impl<'a> KeyedPassState<'a> {
         fn_name: &JsName,
         keyed_wrappers: &BTreeMap<JsName, KeyedWrapperInfo>,
         callee_slot_box_len: &BTreeMap<JsName, u32>,
-        instrumented_site_fns: &mut BTreeSet<JsName>,
-        committed_outer_with_box: &mut BTreeSet<JsName>,
+        round_state: &mut KeyedRoundState,
     ) {
         if let Some(used_slot_box) =
             self.instrument_site_fn(fn_name, keyed_wrappers, callee_slot_box_len)
         {
             self.touched.insert(fn_name.clone());
-            instrumented_site_fns.insert(fn_name.clone());
+            round_state.instrumented_site_fns.insert(fn_name.clone());
             if used_slot_box {
-                committed_outer_with_box.insert(fn_name.clone());
+                round_state.committed_outer_with_box.insert(fn_name.clone());
             }
         }
     }
@@ -1020,43 +1130,54 @@ impl<'a> KeyedPassState<'a> {
         }
     }
 
+    fn apply_one_callee_cache_plan(
+        &mut self,
+        fn_name: &JsName,
+        plan: &KeyedCalleeCachePlan,
+    ) -> bool {
+        let Some(orig_interns) = self.table.get(fn_name).and_then(|it| it.jir.interns()) else {
+            return false;
+        };
+        let mut next_interns = orig_interns.clone();
+        let ids = ensure_synth_interns(&mut next_interns);
+        let Some(Ok(func_mut)) = self.funcs.get_mut(fn_name) else {
+            return false;
+        };
+        let heap = self.heap;
+        let rcfree = &self.facts.committed_rcfree;
+        let outcome = try_rewrite_func_with_interns(func_mut, &next_interns, |candidate| {
+            apply_keyed_callee_cache(candidate, &next_interns, heap, rcfree, &ids, plan).map(|()| {
+                (
+                    (),
+                    Evidence::StructuralOnly(
+                        "React keyed callee cache instrumentation; structural SSA transformation",
+                    ),
+                )
+            })
+        });
+        if let TxOutcome::Committed { func: updated, .. } = outcome {
+            if let Some(item) = self.table.get_mut(fn_name) {
+                item.jir.use_interns(next_interns);
+            }
+            *func_mut = updated;
+            self.touched.insert(fn_name.clone());
+            true
+        } else {
+            false
+        }
+    }
+
     fn apply_callee_cache_plans(
         &mut self,
         callee_cache_plans: &BTreeMap<JsName, KeyedCalleeCachePlan>,
         active_callee_plans: &BTreeSet<JsName>,
+        already_applied: &BTreeSet<JsName>,
     ) {
         for (fn_name, plan) in callee_cache_plans {
-            if !active_callee_plans.contains(fn_name) {
+            if !active_callee_plans.contains(fn_name) || already_applied.contains(fn_name) {
                 continue;
             }
-            let Some(orig_interns) = self.table.get(fn_name).and_then(|it| it.jir.interns()) else {
-                continue;
-            };
-            let mut next_interns = orig_interns.clone();
-            let ids = ensure_synth_interns(&mut next_interns);
-            let Some(Ok(func_mut)) = self.funcs.get_mut(fn_name) else {
-                continue;
-            };
-            let heap = self.heap;
-            let rcfree = &self.facts.committed_rcfree;
-            let outcome = try_rewrite_func_with_interns(func_mut, &next_interns, |candidate| {
-                apply_keyed_callee_cache(candidate, &next_interns, heap, rcfree, &ids, plan).map(
-                    |()| {
-                    (
-                        (),
-                        Evidence::StructuralOnly(
-                            "React keyed callee cache instrumentation; structural SSA transformation",
-                        ),
-                    )
-                })
-            });
-            if let TxOutcome::Committed { func: updated, .. } = outcome {
-                if let Some(item) = self.table.get_mut(fn_name) {
-                    item.jir.use_interns(next_interns);
-                }
-                *func_mut = updated;
-                self.touched.insert(fn_name.clone());
-            }
+            let _ = self.apply_one_callee_cache_plan(fn_name, plan);
         }
     }
 

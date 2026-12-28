@@ -1481,7 +1481,7 @@ impl PostOB1MemCache {
         self.react_host_ro_fn_scans.clear();
     }
 
-    /// Returns the total estimated resident bytes across all 48 post-Phase-O sub-caches so
+    /// Returns the total estimated resident bytes across all 47 post-Phase-O sub-caches so
     /// `LinkCaches::enforce_global_memory_budget` tracks and bounds `post_o_b1` accurately.
     pub(crate) fn estimated_bytes(&self) -> usize {
         let mut total = 0usize;

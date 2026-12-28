@@ -73,7 +73,7 @@ pub(super) fn propagate_callers_of(env: &KeyedProgramEnv<'_>, set: &mut BTreeSet
     if set.is_empty() {
         return;
     }
-    let rev = build_reverse_non_c0_callers(env, false);
+    let rev = build_reverse_callers(env, false, false);
     let mut queue: Vec<JsName> = set.iter().cloned().collect();
     while let Some(callee) = queue.pop() {
         if let Some(callers) = rev.get(&callee) {
@@ -86,8 +86,12 @@ pub(super) fn propagate_callers_of(env: &KeyedProgramEnv<'_>, set: &mut BTreeSet
     }
 }
 
-/// Computes every non-`c0` function that calls (directly or transitively) at least one function
+/// Computes every function (including `c0` components whose inline loop directly calls a nested
+/// callee) that calls (directly or transitively through non-`c0` helpers) at least one function
 /// in `seeds`, excluding members of `seeds` unless they themselves call a member of `seeds`.
+///
+/// Traversal stops at `c0` component boundaries because each `c0` component owns its own fiber
+/// cache and does not pass `$kc[1]` across React component boundaries.
 pub(super) fn propagate_strict_callers_of(
     env: &KeyedProgramEnv<'_>,
     seeds: &BTreeSet<JsName>,
@@ -96,12 +100,12 @@ pub(super) fn propagate_strict_callers_of(
     if seeds.is_empty() {
         return callers;
     }
-    let rev = build_reverse_non_c0_callers(env, false);
+    let rev = build_reverse_callers(env, false, true);
     let mut queue: Vec<JsName> = seeds.iter().cloned().collect();
     while let Some(callee) = queue.pop() {
         if let Some(cs) = rev.get(&callee) {
             for caller in cs {
-                if callers.insert(caller.clone()) {
+                if callers.insert(caller.clone()) && !env.facts.c0_anchors.contains_key(caller) {
                     queue.push(caller.clone());
                 }
             }
@@ -117,7 +121,7 @@ pub(super) fn propagate_slot_box_lens(
     if lens.is_empty() {
         return lens;
     }
-    let rev = build_reverse_non_c0_callers(env, false);
+    let rev = build_reverse_callers(env, false, false);
     let mut queue: Vec<JsName> = lens.keys().cloned().collect();
     while let Some(callee) = queue.pop() {
         let Some(&clen) = lens.get(&callee) else {
@@ -136,16 +140,18 @@ pub(super) fn propagate_slot_box_lens(
     lens
 }
 
-fn build_reverse_non_c0_callers<'a>(
+fn build_reverse_callers<'a>(
     env: &KeyedProgramEnv<'a>,
     exclude_hooks: bool,
+    include_c0: bool,
 ) -> BTreeMap<JsName, Vec<JsName>> {
     let work: Vec<(&'a JsName, &'a Func, &'a Interns)> = env
         .live
         .iter()
         .filter_map(|fn_name| {
-            if env.facts.c0_anchors.contains_key(fn_name)
-                || (exclude_hooks && env.facts.calls_react_hook.contains(fn_name))
+            let is_c0 = env.facts.c0_anchors.contains_key(fn_name);
+            if (is_c0 && !include_c0)
+                || (!is_c0 && exclude_hooks && env.facts.calls_react_hook.contains(fn_name))
             {
                 return None;
             }
@@ -1229,7 +1235,7 @@ pub(super) fn propagate_reaches_keyed_site(
     if reaches.is_empty() {
         return reaches;
     }
-    let rev = build_reverse_non_c0_callers(env, true);
+    let rev = build_reverse_callers(env, true, false);
     let mut queue: Vec<JsName> = reaches.iter().cloned().collect();
     while let Some(callee) = queue.pop() {
         if let Some(callers) = rev.get(&callee) {

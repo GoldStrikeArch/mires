@@ -4248,8 +4248,9 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
 
         let out_dir = root.join("out");
         fs::create_dir_all(&out_dir).unwrap();
-        let raw_output = out_dir.join("app_e2e");
-        let uplifted = out_dir.join("app_e2e_uplifted");
+        let exe_suffix = std::env::consts::EXE_SUFFIX;
+        let raw_output = out_dir.join(format!("app_e2e{exe_suffix}"));
+        let uplifted = out_dir.join(format!("app_e2e_uplifted{exe_suffix}"));
         let dep_info = out_dir.join("app_e2e.d");
         let src_rs = ctx.package.manifest_dir.join("src").join("main.rs");
         fs::write(&src_rs, "fn main() { println!(\"v1\"); }\n").unwrap();

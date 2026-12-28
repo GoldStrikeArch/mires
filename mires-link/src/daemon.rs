@@ -4074,8 +4074,8 @@ impl LinkCaches {
             self.item_heap_facts.clear();
             self.stage1_facts.clear();
             let keep_half = self.total_mem_budget_bytes / 2;
-            let _ = self.partitions.trim_to_bytes(keep_half / 2);
-            let _ = self.objects.trim_to_bytes(keep_half / 2);
+            let _freed_parts = self.partitions.trim_to_bytes(keep_half / 2);
+            let _freed_objs = self.objects.trim_to_bytes(keep_half / 2);
         }
     }
 
