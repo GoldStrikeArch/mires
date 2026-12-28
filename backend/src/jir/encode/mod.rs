@@ -14,6 +14,7 @@ mod origins;
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
+use std::sync::OnceLock;
 
 use rustc_abi::Size;
 use rustc_hir::def_id::DefId;
@@ -58,8 +59,12 @@ struct FinishedEncoded<'tcx> {
 
 /// Whether the debug-only self checks (postcard round trip of every body) run.
 fn self_check() -> bool {
-    cfg!(debug_assertions)
-        || std::env::var_os("MIRES_JIR_SELFCHECK").is_some_and(|value| value == "1")
+    if cfg!(debug_assertions) {
+        return true;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var_os("MIRES_JIR_SELFCHECK").is_some_and(|value| value == "1"))
 }
 
 fn flush_finished<'tcx>(cgu: &mut CguCx<'tcx>, finished: FinishedEncoded<'tcx>) -> EncodedJir {
@@ -158,11 +163,7 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
     }
 
     fn direct_item(&mut self, instance: Instance<'tcx>) -> DirectItemRef {
-        let name = self.types.namer.fn_name(instance);
-        DirectItemRef {
-            item: item_id(self.tcx(), instance),
-            link_name: self.types.str(name.as_str()),
-        }
+        self.types.direct_item(instance)
     }
 
     /// Normalizes an already-monomorphized type and interns its descriptor.
@@ -369,6 +370,10 @@ struct FnEncoder<'a, 'tcx> {
     core: EncodeCore<'a, 'tcx>,
     instance: Instance<'tcx>,
     mir: &'a rustc_mir::Body<'tcx>,
+    /// Pre-interned [`TypeId`] for each MIR local in `0..local_count`, avoiding repeated
+    /// monomorphization + `type_id_hash` queries on unprojected `Place`s and `Copy`/`Move`
+    /// `Operand`s.
+    local_tys: Vec<TypeId>,
 }
 
 impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
@@ -386,6 +391,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             core: EncodeCore::new(types, path, root),
             instance,
             mir,
+            local_tys: Vec::new(),
         }
     }
 

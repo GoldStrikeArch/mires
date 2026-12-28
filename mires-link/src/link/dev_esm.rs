@@ -17,7 +17,7 @@
 //! across incremental rebuilds.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
@@ -28,6 +28,7 @@ use mires_object::ident::write_js_string;
 use mires_object::jir::hash::{Hash128, Hasher128};
 
 use crate::diag::Sink;
+use crate::fast_hash::{LookupMap, LookupSet};
 use crate::item::{prologue, ItemKind, ItemMap, JsName, MapSegment};
 use crate::jslex::{self, Token, TokenKind};
 use crate::opts::{MinifyMode, Opts, RuntimeMode};
@@ -117,8 +118,39 @@ struct ModuleWriteJob<'a> {
 }
 
 struct PartsDirSnapshot {
-    existing: HashMap<String, bool>,
+    existing: LookupMap<String, bool>,
     managed_names: Vec<String>,
+}
+
+/// Lazy per-source-file hash & JSON-escaped content cache shared across all partition jobs so
+/// each referenced Rust source file is hashed at most once and JSON-escaped at most once even
+/// when 150+ partition `.map` files reference the same stdlib/crate source.
+struct SourceCacheEntry<'a> {
+    text: &'a str,
+    hash: OnceLock<Hash128>,
+    escaped_json: OnceLock<Vec<u8>>,
+}
+
+impl<'a> SourceCacheEntry<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            hash: OnceLock::new(),
+            escaped_json: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn hash(&self) -> Hash128 {
+        *self.hash.get_or_init(|| Hash128::of(self.text.as_bytes()))
+    }
+
+    #[inline]
+    fn escaped_json(&self) -> &[u8] {
+        self.escaped_json
+            .get_or_init(|| crate::sourcemap::escape_json_string_bytes(self.text))
+            .as_slice()
+    }
 }
 
 struct ModuleWriteCtx<'a> {
@@ -127,8 +159,9 @@ struct ModuleWriteCtx<'a> {
     source_items: &'a [SourceItem<'a>],
     scans: &'a [ItemScan<'a>],
     sources: &'a BTreeMap<String, String>,
-    source_hashes: &'a HashMap<&'a str, Hash128>,
-    existing: Option<&'a HashMap<String, bool>>,
+    source_cache: &'a LookupMap<&'a str, SourceCacheEntry<'a>>,
+    existing: Option<&'a LookupMap<String, bool>>,
+    dev_esm_written: Option<&'a crate::daemon::DevEsmWrittenCache>,
     source_map: bool,
 }
 
@@ -178,6 +211,7 @@ pub(super) struct DevEsmEmitInput<'a> {
     pub(super) layout: &'a [FinalizedStep],
     pub(super) out_path: &'a Path,
     pub(super) test_main: Option<&'a str>,
+    pub(super) caches: Option<&'a crate::daemon::LinkCaches>,
 }
 
 pub(super) fn emit_dev_esm(input: DevEsmEmitInput<'_>) -> DevEsmOutput {
@@ -191,7 +225,9 @@ pub(super) fn emit_dev_esm(input: DevEsmEmitInput<'_>) -> DevEsmOutput {
         layout,
         out_path,
         test_main,
+        caches,
     } = input;
+    let dev_esm_written = caches.map(|c| &c.dev_esm_written);
     let out_dir = out_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -269,17 +305,24 @@ pub(super) fn emit_dev_esm(input: DevEsmEmitInput<'_>) -> DevEsmOutput {
     let any_uses_rt = runtime_enabled
         && (graph.globals_uses_rt || entry.uses_rt || graph.part_uses_rt.iter().any(|&u| u));
     if any_uses_rt {
-        write_runtime_module(dcx, opts, &parts_dir, fallback_shim_spec, existing);
+        write_runtime_module(
+            dcx,
+            opts,
+            &parts_dir,
+            fallback_shim_spec,
+            existing,
+            dev_esm_written,
+        );
     }
 
     let (written_partitions, unchanged_partitions) = {
         let _prof = crate::profile::scope("link.dev_esm.write");
         let jobs = build_module_write_jobs(&globals_indices, &partition_list, graph);
         let source_map = opts.source_map();
-        let source_hashes = if source_map {
-            precompute_source_hashes(sources)
+        let source_cache = if source_map {
+            build_lazy_source_cache(sources)
         } else {
-            HashMap::new()
+            LookupMap::new()
         };
         let ctx = ModuleWriteCtx {
             parts_dir: &parts_dir,
@@ -287,12 +330,51 @@ pub(super) fn emit_dev_esm(input: DevEsmEmitInput<'_>) -> DevEsmOutput {
             source_items: &source_items,
             scans: &scans,
             sources,
-            source_hashes: &source_hashes,
+            source_cache: &source_cache,
             existing,
+            dev_esm_written,
             source_map,
         };
-        let outcomes: Vec<ModuleWriteOutcome> =
-            crate::par::map(&jobs, |job| write_module_job(job, &ctx));
+        // LPT dispatch: start heaviest modules (such as `globals.mjs` and large partitions) first
+        // so work-stealing never hits a tail straggler, then restore original job order for
+        // deterministic diagnostic ordering.
+        let outcomes: Vec<ModuleWriteOutcome> = if jobs.len() > 1 && crate::par::num_threads() > 1 {
+            let mut order: Vec<(usize, usize)> = jobs
+                .iter()
+                .enumerate()
+                .map(|(job_idx, job)| {
+                    let weight: usize = job
+                        .item_indices
+                        .iter()
+                        .map(|&idx| {
+                            let item = source_items[idx].item;
+                            item.js.len()
+                                + if source_map {
+                                    item.map.segments.len() * 16
+                                } else {
+                                    0
+                                }
+                        })
+                        .sum();
+                    (job_idx, weight)
+                })
+                .collect();
+            order.sort_by_key(|&(_, weight)| std::cmp::Reverse(weight));
+            let par_results = crate::par::map(&order, |&(job_idx, _)| {
+                (job_idx, write_module_job(&jobs[job_idx], &ctx))
+            });
+            let mut ordered: Vec<Option<ModuleWriteOutcome>> =
+                (0..jobs.len()).map(|_| None).collect();
+            for (job_idx, outcome) in par_results {
+                ordered[job_idx] = Some(outcome);
+            }
+            ordered
+                .into_iter()
+                .map(|slot| slot.expect("invariant: every dev_esm write job completed"))
+                .collect()
+        } else {
+            jobs.iter().map(|job| write_module_job(job, &ctx)).collect()
+        };
 
         let mut written_partitions = 0usize;
         let mut unchanged_partitions = 0usize;
@@ -322,6 +404,7 @@ pub(super) fn emit_dev_esm(input: DevEsmEmitInput<'_>) -> DevEsmOutput {
         any_uses_rt,
         has_globals,
         &partition_list,
+        dev_esm_written,
     );
     write_dts_if_enabled(dcx, opts, out_path, stem, &source_items);
 
@@ -337,15 +420,17 @@ pub(super) fn emit_dev_esm(input: DevEsmEmitInput<'_>) -> DevEsmOutput {
 
 fn scan_source_items<'a>(source_items: &[SourceItem<'a>]) -> Vec<ItemScan<'a>> {
     let mut initial_is_partition = Vec::with_capacity(source_items.len());
-    let mut all_defined: HashSet<&'a str> = HashSet::with_capacity(source_items.len());
-    let mut globals_bindings: HashSet<&'a str> = HashSet::new();
-    let mut mutable_globals_bindings: HashSet<&'a str> = HashSet::new();
+    let mut all_defined: LookupMap<&'a str, &'a str> = LookupMap::with_capacity(source_items.len());
+    let mut globals_bindings: LookupSet<&'a str> = LookupSet::new();
+    let mut mutable_globals_bindings: LookupSet<&'a str> = LookupSet::new();
     for src in source_items {
         let name = src.item.name.as_str();
-        all_defined.insert(name);
-        let in_partition = !src.force_globals
-            && src.item.kind == ItemKind::Fn
-            && is_hoisted_function_decl(&src.item.js);
+        all_defined.insert(name, name);
+        let is_hoisted = src.item.lex_facts.as_ref().map_or_else(
+            || is_hoisted_function_decl(&src.item.js),
+            |f| f.is_hoisted_fn_decl(),
+        );
+        let in_partition = !src.force_globals && src.item.kind == ItemKind::Fn && is_hoisted;
         initial_is_partition.push(in_partition);
         if !in_partition && src.item.kind != ItemKind::Import {
             globals_bindings.insert(name);
@@ -355,7 +440,7 @@ fn scan_source_items<'a>(source_items: &[SourceItem<'a>]) -> Vec<ItemScan<'a>> {
         }
     }
 
-    let known_rt_helpers: HashSet<&str> = crate::runtime_shim::shim()
+    let known_rt_helpers: LookupSet<&str> = crate::runtime_shim::shim()
         .members
         .keys()
         .map(String::as_str)
@@ -433,8 +518,9 @@ fn build_owner_map<'a>(
     source_items: &[SourceItem<'a>],
     globals_indices: &[usize],
     partition_list: &[(String, Vec<usize>)],
-) -> HashMap<&'a str, ModuleOwner> {
-    let mut owner_of: HashMap<&'a str, ModuleOwner> = HashMap::with_capacity(source_items.len());
+) -> LookupMap<&'a str, ModuleOwner> {
+    let mut owner_of: LookupMap<&'a str, ModuleOwner> =
+        LookupMap::with_capacity(source_items.len());
     for &idx in globals_indices {
         owner_of.insert(source_items[idx].item.name.as_str(), ModuleOwner::Globals);
     }
@@ -474,7 +560,7 @@ fn build_cross_module_graph<'a>(
     scans: &[ItemScan<'a>],
     globals_indices: &[usize],
     partition_list: &[(String, Vec<usize>)],
-    owner_of: &HashMap<&'a str, ModuleOwner>,
+    owner_of: &LookupMap<&'a str, ModuleOwner>,
     runtime_enabled: bool,
 ) -> CrossModuleGraph<'a> {
     let globals_uses_rt = runtime_enabled && globals_indices.iter().any(|&idx| scans[idx].uses_rt);
@@ -564,7 +650,7 @@ fn compute_partition_imports<'a>(
     p_idx: usize,
     indices: &[usize],
     scans: &[ItemScan<'a>],
-    owner_of: &HashMap<&'a str, ModuleOwner>,
+    owner_of: &LookupMap<&'a str, ModuleOwner>,
     runtime_enabled: bool,
 ) -> (bool, Vec<(ModuleOwner, Vec<&'a str>)>) {
     let uses_rt = runtime_enabled && indices.iter().any(|&idx| scans[idx].uses_rt);
@@ -587,7 +673,7 @@ fn finalize_module_exports<'a>(
     scans: &[ItemScan<'a>],
     graph: &mut CrossModuleGraph<'a>,
 ) {
-    let self_exported: HashSet<&'a str> = source_items
+    let self_exported: LookupSet<&'a str> = source_items
         .iter()
         .enumerate()
         .filter(|(idx, _)| scans[*idx].already_exports_self)
@@ -648,7 +734,7 @@ fn build_module_write_jobs<'a>(
 
 fn snapshot_parts_dir(parts_dir: &Path) -> std::io::Result<PartsDirSnapshot> {
     let entries = fs::read_dir(parts_dir)?;
-    let mut existing: HashMap<String, bool> = HashMap::new();
+    let mut existing: LookupMap<String, bool> = LookupMap::new();
     let mut managed_names: Vec<String> = Vec::new();
     for entry in entries {
         let Ok(entry) = entry else { continue };
@@ -680,7 +766,7 @@ fn collect_source_items<'a>(
     let cap = layout.len().max(reachable.len()) + stubs.len();
     let mut out = Vec::with_capacity(cap);
     let mut fallback_shim_spec: Option<&'a str> = None;
-    let mut seen: HashSet<&'a str> = HashSet::with_capacity(cap);
+    let mut seen: LookupSet<&'a str> = LookupSet::with_capacity(cap);
 
     let mut push_item = |item: &'a EmittedItem, force_globals: bool| {
         if item.kind == ItemKind::Import && item.name.as_str() == SHIM_NAMESPACE {
@@ -746,7 +832,7 @@ fn is_const_decl_prefix(js: &str) -> bool {
     head.starts_with("const ") || head.starts_with("export const ")
 }
 
-fn is_hoisted_function_decl(js: &str) -> bool {
+pub(crate) fn is_hoisted_function_decl(js: &str) -> bool {
     let head = skip_leading_ws_and_line_comments(js);
     if head.starts_with("function ") || head.starts_with("function(") {
         return true;
@@ -780,7 +866,7 @@ fn is_hoisted_function_decl(js: &str) -> bool {
     false
 }
 
-fn check_already_exports_self(js: &str, item_name: &str) -> bool {
+pub(crate) fn check_already_exports_self(js: &str, item_name: &str) -> bool {
     let head = skip_leading_ws_and_line_comments(js);
     if !head.starts_with("export") {
         return false;
@@ -814,7 +900,7 @@ fn check_already_exports_self(js: &str, item_name: &str) -> bool {
     name_tok.is_some_and(|tok| tok.kind == TokenKind::Ident && tok.text(head) == item_name)
 }
 
-fn all_rt_members_known_fast(js: &str, known_rt_helpers: &HashSet<&str>) -> bool {
+fn all_rt_members_known_fast(js: &str, known_rt_helpers: &LookupSet<&str>) -> bool {
     let bytes = js.as_bytes();
     for (idx, _) in js.match_indices("__rt.") {
         if idx > 0 {
@@ -843,7 +929,7 @@ fn all_rt_members_known_fast(js: &str, known_rt_helpers: &HashSet<&str>) -> bool
 /// Fast zero-false-negative pre-check for relative dynamic imports (`import("./...")`,
 /// `import("../...")`, `import(".")`, `import("..")`, single- or double-quoted) so identifiers
 /// like `parse_import` do not force verified JIR items through full `jslex` tokenization.
-fn has_rel_dyn_import_candidate(text: &str) -> bool {
+pub(crate) fn has_rel_dyn_import_candidate(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut search = 0usize;
     while let Some(rel) = text[search..].find("import") {
@@ -882,7 +968,7 @@ fn has_rel_dyn_import_candidate(text: &str) -> bool {
     false
 }
 
-fn is_mutation_punct(punct: &str) -> bool {
+pub(crate) fn is_mutation_punct(punct: &str) -> bool {
     matches!(
         punct,
         "=" | "+="
@@ -908,10 +994,10 @@ fn is_mutation_punct(punct: &str) -> bool {
 fn scan_item<'a>(
     item: &'a EmittedItem,
     check_global_mutations: bool,
-    all_defined: &HashSet<&'a str>,
-    globals_bindings: &HashSet<&'a str>,
-    mutable_globals_bindings: &HashSet<&'a str>,
-    known_rt_helpers: &HashSet<&str>,
+    all_defined: &LookupMap<&'a str, &'a str>,
+    globals_bindings: &LookupSet<&'a str>,
+    mutable_globals_bindings: &LookupSet<&'a str>,
+    known_rt_helpers: &LookupSet<&str>,
 ) -> ItemScan<'a> {
     let item_name = item.name.as_str();
     let mut uses_rt = item.refs.contains(SHIM_NAMESPACE);
@@ -936,6 +1022,33 @@ fn scan_item<'a>(
         };
     }
 
+    // Reuse precomputed lexical facts carried from lowering / `PartitionCache` so unchanged
+    // JIR-lowered functions skip all JS re-lexing and substring scans while preserving exact
+    // global-mutation, `__rt`, and export detection.
+    if item.kind == ItemKind::Fn && item.has_jir_summary {
+        if let Some(facts) = item.lex_facts.as_ref() {
+            if !facts.has_rel_dyn_imports() {
+                let mutates_global_binding = check_global_mutations
+                    && facts
+                        .mutated_refs
+                        .iter()
+                        .any(|sym| globals_bindings.contains(sym.as_str()));
+                let uses_rt = uses_rt || facts.uses_rt();
+                let unknown_rt_members: BTreeSet<String> =
+                    facts.unknown_rt_members.iter().cloned().collect();
+                return ItemScan {
+                    uses_rt,
+                    referenced_items,
+                    partition_bucket: (check_global_mutations && !mutates_global_binding)
+                        .then(|| item.partition_bucket()),
+                    already_exports_self: facts.already_exports_self(),
+                    unknown_rt_members,
+                    rel_dyn_imports: Vec::new(),
+                };
+            }
+        }
+    }
+
     let js = item.js.as_str();
     let already_exports_self = check_already_exports_self(js, item_name);
     let scan_dyn_imports = has_rel_dyn_import_candidate(js);
@@ -951,7 +1064,14 @@ fn scan_item<'a>(
         && item.has_jir_summary
         && !scan_dyn_imports
         && !may_mutate_global
-        && (!uses_rt || all_rt_members_known_fast(js, known_rt_helpers))
+        && (if uses_rt {
+            all_rt_members_known_fast(js, known_rt_helpers)
+        } else {
+            // Bare `__rt` appears in `item.refs`, but `globalThis.__rt` is a property read on
+            // `globalThis` and is omitted from free-identifier `refs`. Fall through to `jslex`
+            // whenever the substring `"__rt"` appears so `globalThis.__rt` is never missed.
+            !js.contains(SHIM_NAMESPACE)
+        })
     {
         return ItemScan {
             uses_rt,
@@ -1148,7 +1268,7 @@ fn partition_filename_parts(crate_name: &str, bucket: u32) -> String {
 fn pick_unique_partition_filename(
     crate_name: &str,
     bucket: u32,
-    used_lower: &mut HashSet<String>,
+    used_lower: &mut LookupSet<String>,
 ) -> String {
     let base = partition_filename_parts(crate_name, bucket);
     let lower = base.to_ascii_lowercase();
@@ -1170,7 +1290,7 @@ fn assign_partition_list(
     partitions: BTreeMap<(&str, u32), Vec<usize>>,
 ) -> Vec<(String, Vec<usize>)> {
     let mut out = Vec::with_capacity(partitions.len());
-    let mut used_lower: HashSet<String> = HashSet::with_capacity(partitions.len());
+    let mut used_lower: LookupSet<String> = LookupSet::with_capacity(partitions.len());
     for ((crate_name, bucket), indices) in partitions {
         let file_name = pick_unique_partition_filename(crate_name, bucket, &mut used_lower);
         out.push((file_name, indices));
@@ -1188,7 +1308,7 @@ fn assign_partition_filenames(
     partitions: &BTreeMap<PartitionId, Vec<usize>>,
 ) -> BTreeMap<PartitionId, String> {
     let mut out = BTreeMap::new();
-    let mut used_lower: HashSet<String> = HashSet::with_capacity(partitions.len());
+    let mut used_lower: LookupSet<String> = LookupSet::with_capacity(partitions.len());
     for pid in partitions.keys() {
         let file_name =
             pick_unique_partition_filename(&pid.crate_name, pid.bucket, &mut used_lower);
@@ -1379,7 +1499,7 @@ struct EntryBarrelSpec<'a, 'b> {
     stem: &'b str,
     parts_dir_name: &'b str,
     source_items: &'b [SourceItem<'a>],
-    owner_of: &'b HashMap<&'a str, ModuleOwner>,
+    owner_of: &'b LookupMap<&'a str, ModuleOwner>,
     partition_list: &'b [(String, Vec<usize>)],
     has_globals: bool,
     test_main: Option<&'b str>,
@@ -1472,16 +1592,22 @@ fn build_entry_barrel<'a>(
 
     let mut test_main_js: Option<String> = None;
     if let Some(main_sym) = test_main {
-        if let Some((&defined_sym, _)) = owner_of.get_key_value(main_sym) {
-            record_import(defined_sym);
-            if defined_sym == "main" {
-                if !already_exports_main {
-                    export_names.insert(defined_sym);
+        if owner_of.contains_key(main_sym) {
+            if let Some(defined_sym) = source_items
+                .iter()
+                .find(|src| src.item.name.as_str() == main_sym)
+                .map(|src| src.item.name.as_str())
+            {
+                record_import(defined_sym);
+                if defined_sym == "main" {
+                    if !already_exports_main {
+                        export_names.insert(defined_sym);
+                    }
+                } else if !already_exports_main {
+                    test_main_js = Some(format!(
+                        "export function main() {{ return {defined_sym}(); }}\n"
+                    ));
                 }
-            } else if !already_exports_main {
-                test_main_js = Some(format!(
-                    "export function main() {{ return {defined_sym}(); }}\n"
-                ));
             }
         }
     }
@@ -1604,18 +1730,53 @@ fn file_matches_hash(path: &Path, expected_header: &[u8]) -> bool {
     buf[..want] == expected_header[..want]
 }
 
-fn cached_full_dev_runtime() -> &'static (String, String) {
-    static FULL_DEV_RUNTIME: OnceLock<(String, String)> = OnceLock::new();
-    FULL_DEV_RUNTIME.get_or_init(|| {
-        let body = crate::runtime_emit::emit_full_shim(true);
+const fn should_include_devtools_formatters(opts: &Opts) -> bool {
+    matches!(opts.profile(), Some(crate::opts::Profile::Dev)) && !opts.is_optimized()
+}
+
+fn emit_dev_esm_runtime_body(options: RuntimeBundleOptions) -> String {
+    if options.include_devtools_formatters {
+        crate::runtime_emit::emit_full_shim_with_options(true, options)
+    } else {
+        let members: BTreeSet<String> = crate::runtime_shim::shim()
+            .order
+            .iter()
+            .filter(|name| name.as_str() != crate::runtime_emit::DEVTOOLS_FORMATTERS_MEMBER)
+            .cloned()
+            .collect();
+        crate::runtime_emit::emit_minimal_shim_with_options(
+            &members,
+            crate::runtime_emit::RuntimeFormat::EsmModule,
+            options,
+        )
+        .expect("invariant: bundled shim members always resolve cleanly")
+    }
+}
+
+fn cached_full_dev_runtime(
+    include_devtools_formatters: bool,
+) -> &'static (Hash128, String, String) {
+    static FULL_DEV_RUNTIME_PLAIN: OnceLock<(Hash128, String, String)> = OnceLock::new();
+    static FULL_DEV_RUNTIME_DEVTOOLS: OnceLock<(Hash128, String, String)> = OnceLock::new();
+    let slot = if include_devtools_formatters {
+        &FULL_DEV_RUNTIME_DEVTOOLS
+    } else {
+        &FULL_DEV_RUNTIME_PLAIN
+    };
+    slot.get_or_init(|| {
+        let body = emit_dev_esm_runtime_body(RuntimeBundleOptions {
+            include_devtools_formatters,
+            ..Default::default()
+        });
         let mut hasher = Hasher128::new();
         hasher.write(b"mires.dev_esm.runtime.v1\0");
         hasher.write(body.as_bytes());
-        let header = format_hash_header(hasher.finish());
+        let digest = hasher.finish();
+        let header = format_hash_header(digest);
         let mut full = String::with_capacity(header.len() + body.len());
         full.push_str(&header);
         full.push_str(&body);
-        (header, full)
+        (digest, header, full)
     })
 }
 
@@ -1624,31 +1785,38 @@ fn write_runtime_module(
     opts: &Opts,
     parts_dir: &Path,
     fallback_shim_spec: Option<&str>,
-    existing: Option<&HashMap<String, bool>>,
+    existing: Option<&LookupMap<String, bool>>,
+    dev_esm_written: Option<&crate::daemon::DevEsmWrittenCache>,
 ) {
     let runtime_path = parts_dir.join("runtime.mjs");
-    let (header, full_text): (Cow<'_, str>, Cow<'_, str>) = match opts.runtime_mode() {
+    let (digest, header, full_text): (Hash128, Cow<'_, str>, Cow<'_, str>) = match opts
+        .runtime_mode()
+    {
         RuntimeMode::Inline => {
+            let include_devtools_formatters = should_include_devtools_formatters(opts);
             if opts.minify() == MinifyMode::Off {
-                let (header, full) = cached_full_dev_runtime();
-                (Cow::Borrowed(header.as_str()), Cow::Borrowed(full.as_str()))
+                let (digest, header, full) = cached_full_dev_runtime(include_devtools_formatters);
+                (
+                    *digest,
+                    Cow::Borrowed(header.as_str()),
+                    Cow::Borrowed(full.as_str()),
+                )
             } else {
-                let body = crate::runtime_emit::emit_full_shim_with_options(
-                    true,
-                    RuntimeBundleOptions {
-                        minify: true,
-                        box_sym_mode: BoxSymMode::NonEnumerable,
-                        ..Default::default()
-                    },
-                );
+                let body = emit_dev_esm_runtime_body(RuntimeBundleOptions {
+                    minify: true,
+                    box_sym_mode: BoxSymMode::NonEnumerable,
+                    include_devtools_formatters,
+                    ..Default::default()
+                });
                 let mut hasher = Hasher128::new();
                 hasher.write(b"mires.dev_esm.runtime.v1\0");
                 hasher.write(body.as_bytes());
-                let header = format_hash_header(hasher.finish());
+                let digest = hasher.finish();
+                let header = format_hash_header(digest);
                 let mut full = String::with_capacity(header.len() + body.len());
                 full.push_str(&header);
                 full.push_str(&body);
-                (Cow::Owned(header), Cow::Owned(full))
+                (digest, Cow::Owned(header), Cow::Owned(full))
             }
         }
         RuntimeMode::External => {
@@ -1664,47 +1832,67 @@ fn write_runtime_module(
             let mut hasher = Hasher128::new();
             hasher.write(b"mires.dev_esm.runtime.v1\0");
             hasher.write(body.as_bytes());
-            let header = format_hash_header(hasher.finish());
+            let digest = hasher.finish();
+            let header = format_hash_header(digest);
             let mut full = String::with_capacity(header.len() + body.len());
             full.push_str(&header);
             full.push_str(&body);
-            (Cow::Owned(header), Cow::Owned(full))
+            (digest, Cow::Owned(header), Cow::Owned(full))
         }
-        RuntimeMode::None => return,
+        RuntimeMode::None => {
+            if let Some(cache) = dev_esm_written {
+                cache.remove(&runtime_path);
+            }
+            if let Err(err) = fs::remove_file(&runtime_path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    dcx.err(format!(
+                        "error removing stale dev runtime `{}`: {err}",
+                        runtime_path.display()
+                    ));
+                }
+            }
+            return;
+        }
     };
 
     let runtime_exists =
         existing.is_none_or(|map| map.get("runtime.mjs").copied().unwrap_or(false));
-    if runtime_exists && file_matches_hash(&runtime_path, header.as_bytes()) {
-        return;
+    if runtime_exists {
+        let stat_stamp =
+            dev_esm_written.and_then(|_| crate::daemon::FileStamp::from_path(&runtime_path).ok());
+        if let (Some(cache), Some(stamp)) = (dev_esm_written, stat_stamp) {
+            if cache.matches_disk_stamp(&runtime_path, stamp, digest) {
+                return;
+            }
+        }
+        if file_matches_hash(&runtime_path, header.as_bytes()) {
+            if let (Some(cache), Some(stamp)) = (dev_esm_written, stat_stamp) {
+                cache.record(&runtime_path, stamp, digest);
+            }
+            return;
+        }
     }
     if let Err(err) = fs::write(&runtime_path, full_text.as_bytes()) {
+        if let Some(cache) = dev_esm_written {
+            cache.remove(&runtime_path);
+        }
         dcx.err(format!("error writing `{}`: {err}", runtime_path.display()));
+    } else if let Some(cache) = dev_esm_written {
+        match crate::daemon::FileStamp::from_path(&runtime_path) {
+            Ok(stamp) => cache.record(&runtime_path, stamp, digest),
+            Err(_) => cache.remove(&runtime_path),
+        }
     }
 }
 
-fn precompute_source_hashes(sources: &BTreeMap<String, String>) -> HashMap<&str, Hash128> {
-    if sources.is_empty() {
-        return HashMap::new();
+fn build_lazy_source_cache(
+    sources: &BTreeMap<String, String>,
+) -> LookupMap<&str, SourceCacheEntry<'_>> {
+    let mut cache = LookupMap::with_capacity(sources.len());
+    for (path, text) in sources {
+        cache.insert(path.as_str(), SourceCacheEntry::new(text.as_str()));
     }
-    let entries: Vec<(&str, &str)> = sources
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    if entries.len() > 8 && crate::par::num_threads() > 1 {
-        let hashes: Vec<Hash128> =
-            crate::par::map(&entries, |&(_, text)| Hash128::of(text.as_bytes()));
-        entries
-            .into_iter()
-            .zip(hashes)
-            .map(|((k, _), h)| (k, h))
-            .collect()
-    } else {
-        entries
-            .into_iter()
-            .map(|(k, text)| (k, Hash128::of(text.as_bytes())))
-            .collect()
-    }
+    cache
 }
 
 fn hash_str(hasher: &mut Hasher128, s: &str) {
@@ -1712,15 +1900,22 @@ fn hash_str(hasher: &mut Hasher128, s: &str) {
     hasher.write(s.as_bytes());
 }
 
-fn hash_item_map(hasher: &mut Hasher128, map: &ItemMap, source_hashes: &HashMap<&str, Hash128>) {
+fn hash_item_map(
+    hasher: &mut Hasher128,
+    map: &ItemMap,
+    source_cache: &LookupMap<&str, SourceCacheEntry<'_>>,
+) {
     hasher.write(&(map.sources.len() as u64).to_le_bytes());
     for src in &map.sources {
         hash_str(hasher, src);
-        match source_hashes.get(src.as_str()) {
-            Some(digest) => {
-                hasher.write(&[1]);
-                hasher.write(&digest.lo.to_le_bytes());
-                hasher.write(&digest.hi.to_le_bytes());
+        match source_cache.get(src.as_str()) {
+            Some(entry) => {
+                let digest = entry.hash();
+                let mut buf = [0u8; 17];
+                buf[0] = 1;
+                buf[1..9].copy_from_slice(&digest.lo.to_le_bytes());
+                buf[9..17].copy_from_slice(&digest.hi.to_le_bytes());
+                hasher.write(&buf);
             }
             None => hasher.write(&[0]),
         }
@@ -1730,6 +1925,10 @@ fn hash_item_map(hasher: &mut Hasher128, map: &ItemMap, source_hashes: &HashMap<
         hash_str(hasher, name);
     }
     hasher.write(&(map.segments.len() as u64).to_le_bytes());
+    // Pack segments into a stack buffer so `Hasher128::write` compresses full 8-byte words
+    // instead of 6-7 small tail writes per segment (bit-exact byte stream).
+    let mut seg_buf = [0u8; 512];
+    let mut seg_pos = 0usize;
     for &MapSegment {
         line,
         col,
@@ -1739,18 +1938,29 @@ fn hash_item_map(hasher: &mut Hasher128, map: &ItemMap, source_hashes: &HashMap<
         name,
     } in &map.segments
     {
-        hasher.write(&line.to_le_bytes());
-        hasher.write(&col.to_le_bytes());
-        hasher.write(&source.to_le_bytes());
-        hasher.write(&src_line.to_le_bytes());
-        hasher.write(&src_col.to_le_bytes());
+        if seg_pos + 25 > seg_buf.len() {
+            hasher.write(&seg_buf[..seg_pos]);
+            seg_pos = 0;
+        }
+        seg_buf[seg_pos..seg_pos + 4].copy_from_slice(&line.to_le_bytes());
+        seg_buf[seg_pos + 4..seg_pos + 8].copy_from_slice(&col.to_le_bytes());
+        seg_buf[seg_pos + 8..seg_pos + 12].copy_from_slice(&source.to_le_bytes());
+        seg_buf[seg_pos + 12..seg_pos + 16].copy_from_slice(&src_line.to_le_bytes());
+        seg_buf[seg_pos + 16..seg_pos + 20].copy_from_slice(&src_col.to_le_bytes());
         match name {
             Some(idx) => {
-                hasher.write(&[1]);
-                hasher.write(&idx.to_le_bytes());
+                seg_buf[seg_pos + 20] = 1;
+                seg_buf[seg_pos + 21..seg_pos + 25].copy_from_slice(&idx.to_le_bytes());
+                seg_pos += 25;
             }
-            None => hasher.write(&[0]),
+            None => {
+                seg_buf[seg_pos + 20] = 0;
+                seg_pos += 21;
+            }
         }
+    }
+    if seg_pos > 0 {
+        hasher.write(&seg_buf[..seg_pos]);
     }
 }
 
@@ -1810,7 +2020,7 @@ fn compute_module_hash<'a>(
         hash_str(&mut hasher, &item.js);
         hasher.write(&[u8::from(!item.js.ends_with('\n'))]);
         if ctx.source_map {
-            hash_item_map(&mut hasher, &item.map, ctx.source_hashes);
+            hash_item_map(&mut hasher, &item.map, ctx.source_cache);
         }
     }
     hasher.write(&(job.exports.len() as u64).to_le_bytes());
@@ -1820,7 +2030,7 @@ fn compute_module_hash<'a>(
     hasher.finish()
 }
 
-fn has_existing_map(existing: &HashMap<String, bool>, file_name: &str) -> bool {
+fn has_existing_map(existing: &LookupMap<String, bool>, file_name: &str) -> bool {
     let mut stack_buf = [0u8; 128];
     let total = file_name.len() + 4;
     if total <= stack_buf.len() {
@@ -1837,7 +2047,7 @@ fn has_existing_map(existing: &HashMap<String, bool>, file_name: &str) -> bool {
 }
 
 fn count_newlines(text: &str) -> u32 {
-    text.bytes().filter(|&b| b == b'\n').count() as u32
+    crate::sourcemap::count_newlines(text)
 }
 
 fn write_module_job(job: &ModuleWriteJob<'_>, ctx: &ModuleWriteCtx<'_>) -> ModuleWriteOutcome {
@@ -1866,7 +2076,6 @@ fn write_module_job(job: &ModuleWriteJob<'_>, ctx: &ModuleWriteCtx<'_>) -> Modul
             ctx,
         )
     };
-    let header = format_hash_header(digest);
     let file_path = ctx.parts_dir.join(job.file_name);
 
     let file_exists = ctx
@@ -1881,9 +2090,26 @@ fn write_module_job(job: &ModuleWriteJob<'_>, ctx: &ModuleWriteCtx<'_>) -> Modul
             .join(format!("{}.map", job.file_name))
             .is_file()
     };
-    if file_exists && map_up_to_date && file_matches_hash(&file_path, header.as_bytes()) {
-        return ModuleWriteOutcome::Unchanged;
+    let mut header_opt: Option<String> = None;
+    if file_exists && map_up_to_date {
+        let stat_stamp = ctx
+            .dev_esm_written
+            .and_then(|_| crate::daemon::FileStamp::from_path(&file_path).ok());
+        if let (Some(cache), Some(stamp)) = (ctx.dev_esm_written, stat_stamp) {
+            if cache.matches_disk_stamp(&file_path, stamp, digest) {
+                return ModuleWriteOutcome::Unchanged;
+            }
+        }
+        let header = format_hash_header(digest);
+        if file_matches_hash(&file_path, header.as_bytes()) {
+            if let (Some(cache), Some(stamp)) = (ctx.dev_esm_written, stat_stamp) {
+                cache.record(&file_path, stamp, digest);
+            }
+            return ModuleWriteOutcome::Unchanged;
+        }
+        header_opt = Some(header);
     }
+    let header = header_opt.unwrap_or_else(|| format_hash_header(digest));
 
     let item_refs: Vec<&EmittedItem> = if needs_rewrite {
         rewritten.iter().map(PreparedItem::as_ref).collect()
@@ -1932,12 +2158,18 @@ fn write_module_job(job: &ModuleWriteJob<'_>, ctx: &ModuleWriteCtx<'_>) -> Modul
     if ctx.source_map {
         let map_path = ctx.parts_dir.join(format!("{}.map", job.file_name));
         let maps: Vec<&ItemMap> = item_refs.iter().map(|item| &item.map).collect();
-        let map_bytes = crate::sourcemap::build_bytes_from_maps(
+        let map_bytes = crate::sourcemap::build_bytes_from_maps_configured(
             ctx.sources,
             &text,
             &maps,
             &starts,
             job.file_name,
+            1,
+            |src| {
+                ctx.source_cache
+                    .get(src)
+                    .map(SourceCacheEntry::escaped_json)
+            },
         );
         if let Err(err) = fs::write(&map_path, &map_bytes) {
             return ModuleWriteOutcome::Failed(format!(
@@ -1949,14 +2181,27 @@ fn write_module_job(job: &ModuleWriteJob<'_>, ctx: &ModuleWriteCtx<'_>) -> Modul
     }
 
     if let Err(err) = fs::write(&file_path, text.as_bytes()) {
+        if let Some(cache) = ctx.dev_esm_written {
+            cache.remove(&file_path);
+        }
         return ModuleWriteOutcome::Failed(format!(
             "error writing `{}`: {err}",
             file_path.display()
         ));
     }
+    if let Some(cache) = ctx.dev_esm_written {
+        match crate::daemon::FileStamp::from_path(&file_path) {
+            Ok(stamp) => cache.record(&file_path, stamp, digest),
+            Err(_) => cache.remove(&file_path),
+        }
+    }
     ModuleWriteOutcome::Written
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal dev_esm stale-file cleanup helper receiving snapshot and optional daemon cache"
+)]
 fn cleanup_stale_part_files(
     dcx: &Sink,
     parts_dir: &Path,
@@ -1965,6 +2210,7 @@ fn cleanup_stale_part_files(
     any_uses_rt: bool,
     has_globals: bool,
     partition_list: &[(String, Vec<usize>)],
+    dev_esm_written: Option<&crate::daemon::DevEsmWrittenCache>,
 ) {
     let source_map = opts.source_map();
     let snap = match snapshot {
@@ -1978,10 +2224,11 @@ fn cleanup_stale_part_files(
         return;
     }
 
-    let mut live_mjs: HashSet<&str> = HashSet::with_capacity(
-        usize::from(any_uses_rt) + usize::from(has_globals) + partition_list.len(),
+    let keep_runtime = opts.runtime_mode() != RuntimeMode::None && any_uses_rt;
+    let mut live_mjs: LookupSet<&str> = LookupSet::with_capacity(
+        usize::from(keep_runtime) + usize::from(has_globals) + partition_list.len(),
     );
-    if any_uses_rt {
+    if keep_runtime {
         live_mjs.insert("runtime.mjs");
     }
     if has_globals {
@@ -2004,6 +2251,9 @@ fn cleanup_stale_part_files(
     }
     stale.sort();
     for path in stale {
+        if let Some(cache) = dev_esm_written {
+            cache.remove(&path);
+        }
         if let Err(err) = fs::remove_file(&path) {
             if err.kind() != std::io::ErrorKind::NotFound {
                 dcx.err(format!(
@@ -2095,6 +2345,7 @@ mod tests {
             fn_abi_params: None,
             has_jir_summary: false,
             cgu_bucket: None,
+            lex_facts: None,
         }
     }
 
@@ -2192,6 +2443,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx.errors(), 0);
         assert_eq!(out.stats.total_partitions, 3);
@@ -2254,6 +2506,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx.errors(), 0);
         assert_eq!(out.stats.total_partitions, 2);
@@ -2400,6 +2653,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx.errors(), 0);
         assert_eq!(out.stats.total_partitions, 2);
@@ -2493,6 +2747,7 @@ mod tests {
             layout: &layout1,
             out_path: &out_path,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx1.errors(), 0);
         assert_eq!(out1.stats.total_partitions, 3);
@@ -2529,6 +2784,7 @@ mod tests {
             layout: &layout2,
             out_path: &out_path,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx2.errors(), 0);
         assert_eq!(out2.stats.total_partitions, 3);
@@ -2673,6 +2929,7 @@ mod tests {
             layout: &layout1,
             out_path: &out_path,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx1.errors(), 0);
         assert_eq!(out1.stats.written_partitions, 2);
@@ -2731,6 +2988,7 @@ mod tests {
             layout: &layout2,
             out_path: &out_path,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx2.errors(), 0);
         assert_eq!(out2.stats.written_partitions, 1);
@@ -2760,6 +3018,7 @@ mod tests {
             layout: &layout2,
             out_path: &out_path,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx3.errors(), 0);
         assert_eq!(out3.stats.written_partitions, 2);
@@ -2909,6 +3168,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: Some("my_test_main$h0000000000000005"),
+            caches: None,
         });
         assert_eq!(dcx.errors(), 0);
         // Stale file must be removed cleanly.
@@ -2980,6 +3240,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx.errors(), 0);
         // Synthetic `__rt` import must not force a `globals.mjs` file.
@@ -3056,6 +3317,7 @@ mod tests {
             layout: &layout_a,
             out_path: &bin_a,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx_a.errors(), 0);
         // `arrow_helper` is non-hoisted so only `def_fn` lands in a partition.
@@ -3086,6 +3348,7 @@ mod tests {
             layout: &layout_b,
             out_path: &bin_b,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx_b.errors(), 0);
         assert!(dir.join("bin_a.parts").is_dir());
@@ -3174,8 +3437,434 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            caches: None,
         });
         assert!(dcx.errors() >= 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn precomputed_lex_facts_match_live_scan_and_written_cache_fails_closed() {
+        use crate::link::partition::cache::ItemLexFacts;
+
+        let dir = temp_dir("lex-facts-and-written-cache");
+        let out_live = dir.join("live.mjs");
+        let out_cached = dir.join("cached.mjs");
+
+        let make_prog = |with_facts: bool| {
+            let mut_reg = make_item(
+                "$__reg",
+                ItemKind::Static,
+                "generated",
+                "reg",
+                Linkage::internal(),
+                &[],
+                "let $__reg = 0;\n",
+            );
+            let mut writer = make_item(
+                "write_reg",
+                ItemKind::Fn,
+                "crate_w",
+                "crate_w::write_reg",
+                Linkage::internal(),
+                &["$__reg"],
+                "function write_reg(v) {\n  $__reg = v;\n}\n",
+            );
+            writer.has_jir_summary = true;
+            let mut reader = make_item(
+                "read_reg",
+                ItemKind::Fn,
+                "crate_r",
+                "crate_r::read_reg",
+                Linkage::exported(JsName::new("read_reg".to_owned())),
+                &["write_reg", "$__reg", "__rt"],
+                "export function read_reg(v) {\n  write_reg(v);\n  return __rt.box($__reg);\n}\n",
+            );
+            reader.has_jir_summary = true;
+            let mut items = vec![mut_reg, writer, reader];
+            if with_facts {
+                for item in &mut items {
+                    item.lex_facts = Some(ItemLexFacts::compute(
+                        item.name.as_str(),
+                        &item.js,
+                        &item.refs,
+                    ));
+                }
+            }
+            let (table, reachable) = build_table(items);
+            let layout = vec![
+                FinalizedStep::Item(JsName::new("$__reg".to_owned())),
+                FinalizedStep::Item(JsName::new("write_reg".to_owned())),
+                FinalizedStep::Item(JsName::new("read_reg".to_owned())),
+            ];
+            (table, reachable, layout)
+        };
+
+        let opts = dev_esm_opts(RuntimeDelivery::Inline, true);
+        let caches = crate::daemon::LinkCaches::new();
+
+        // 1. Compare live scan (`lex_facts: None`) vs precomputed (`lex_facts: Some`).
+        let (table_live, reach_live, layout_live) = make_prog(false);
+        let dcx_live = Sink::new();
+        let res_live = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx_live,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table_live,
+            reachable: &reach_live,
+            stubs: &[],
+            layout: &layout_live,
+            out_path: &out_live,
+            test_main: None,
+            caches: None,
+        });
+        assert_eq!(dcx_live.errors(), 0);
+
+        let (table_cached, reach_cached, layout_cached) = make_prog(true);
+        let dcx_cached = Sink::new();
+        let res_cached = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx_cached,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table_cached,
+            reachable: &reach_cached,
+            stubs: &[],
+            layout: &layout_cached,
+            out_path: &out_cached,
+            test_main: None,
+            caches: Some(&caches),
+        });
+        assert_eq!(dcx_cached.errors(), 0);
+        assert_eq!(res_cached.stats, res_live.stats);
+        assert_eq!(
+            res_cached
+                .entry_js
+                .replace("cached.parts", "live.parts")
+                .replace("cached", "live"),
+            res_live.entry_js
+        );
+        // `write_reg` directly reassigns `$__reg`, so both runs place it in `globals.mjs`
+        // (leaving only `read_reg` in a partition).
+        assert_eq!(res_cached.stats.total_partitions, 1);
+
+        // 2. Second identical run with `caches`: hits `dev_esm_written` in RAM without reopening.
+        let parts_dir = dir.join("cached.parts");
+        let part_file =
+            parts_dir.join(partition_filename(&table_cached["read_reg"].partition_id()));
+        let map_file = parts_dir.join(format!(
+            "{}.map",
+            partition_filename(&table_cached["read_reg"].partition_id())
+        ));
+        let stats_before = caches.dev_esm_written.stats();
+        assert_eq!(stats_before.hits, 0);
+        let dcx_warm = Sink::new();
+        let res_warm = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx_warm,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table_cached,
+            reachable: &reach_cached,
+            stubs: &[],
+            layout: &layout_cached,
+            out_path: &out_cached,
+            test_main: None,
+            caches: Some(&caches),
+        });
+        assert_eq!(dcx_warm.errors(), 0);
+        assert_eq!(res_warm.stats.written_partitions, 0);
+        assert_eq!(res_warm.stats.unchanged_partitions, 1);
+        assert!(
+            caches.dev_esm_written.stats().hits >= 3,
+            "expected hits for runtime.mjs, globals.mjs, and partition file"
+        );
+
+        // 3. External edit to partition file changes its FileStamp -> cache fails closed and rewrites.
+        fs::write(&part_file, "// externally corrupted\n").expect("corrupt part file");
+        let dcx_corrupt = Sink::new();
+        let res_corrupt = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx_corrupt,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table_cached,
+            reachable: &reach_cached,
+            stubs: &[],
+            layout: &layout_cached,
+            out_path: &out_cached,
+            test_main: None,
+            caches: Some(&caches),
+        });
+        assert_eq!(dcx_corrupt.errors(), 0);
+        assert_eq!(res_corrupt.stats.written_partitions, 1);
+        assert!(fs::read_to_string(&part_file)
+            .expect("read restored part")
+            .contains("export function read_reg"));
+
+        // 4. Deleting the `.mjs.map` sidecar forces rewrite even though `.mjs` stamp is unchanged.
+        fs::remove_file(&map_file).expect("remove map file");
+        let dcx_nomap = Sink::new();
+        let res_nomap = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx_nomap,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table_cached,
+            reachable: &reach_cached,
+            stubs: &[],
+            layout: &layout_cached,
+            out_path: &out_cached,
+            test_main: None,
+            caches: Some(&caches),
+        });
+        assert_eq!(dcx_nomap.errors(), 0);
+        assert_eq!(res_nomap.stats.written_partitions, 1);
+        assert!(map_file.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emitted_item_partition_bucket_uses_stable_32_buckets_ignoring_cgu() {
+        let mut a = make_item(
+            "alpha_fn",
+            ItemKind::Fn,
+            "leaf",
+            "leaf::m::alpha_fn",
+            Linkage::internal(),
+            &[],
+            "function alpha_fn() { return 1; }\n",
+        );
+        a.cgu_bucket = Some(0x8000_0001);
+        let mut b = a.clone();
+        b.cgu_bucket = Some(0x8000_0007);
+
+        let expected = super::super::partition::stable_item_bucket(
+            "leaf",
+            "alpha_fn",
+            super::super::partition::DEV_ESM_PARTITION_BUCKETS,
+        );
+        assert_eq!(a.partition_bucket(), expected);
+        assert_eq!(b.partition_bucket(), expected);
+        assert!(expected < 32);
+        assert_eq!(expected & 0x8000_0000, 0);
+    }
+
+    #[test]
+    fn scan_item_fast_path_detects_global_this_rt_without_bare_rt_ref() {
+        let dir = temp_dir("global-this-rt-fast-path");
+        let out_path = dir.join("app.mjs");
+
+        // Verified JIR function (`has_jir_summary = true`, `lex_facts = None`) referencing
+        // `globalThis.__rt` without bare `__rt` in `refs`.
+        let mut item = make_item(
+            "read_global_rt",
+            ItemKind::Fn,
+            "app",
+            "app::read_global_rt",
+            Linkage::exported(JsName::new("read_global_rt".to_owned())),
+            &["globalThis"],
+            "function read_global_rt() { return globalThis.__rt.box(7); }\n",
+        );
+        item.has_jir_summary = true;
+        let part_file_name = partition_filename(&item.partition_id());
+        let (table, reachable) = build_table(vec![item]);
+        let layout = vec![FinalizedStep::Item(JsName::new(
+            "read_global_rt".to_owned(),
+        ))];
+
+        let dcx = Sink::new();
+        let opts = dev_esm_opts(RuntimeDelivery::Inline, false);
+        let _ = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table,
+            reachable: &reachable,
+            stubs: &[],
+            layout: &layout,
+            out_path: &out_path,
+            test_main: None,
+            caches: None,
+        });
+        assert_eq!(dcx.errors(), 0);
+
+        let parts_dir = dir.join("app.parts");
+        assert!(
+            parts_dir.join("runtime.mjs").is_file(),
+            "globalThis.__rt usage must emit runtime.mjs"
+        );
+        let part_js = fs::read_to_string(parts_dir.join(part_file_name)).expect("read part file");
+        assert!(
+            part_js.contains("import * as __rt from \"./runtime.mjs\";"),
+            "partition using globalThis.__rt must import runtime.mjs: {part_js}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_to_runtime_mode_none_removes_stale_runtime_mjs_and_evicts_cache() {
+        let dir = temp_dir("runtime-none-stale-cleanup");
+        let out_path = dir.join("app.mjs");
+        let parts_dir = dir.join("app.parts");
+        let runtime_path = parts_dir.join("runtime.mjs");
+
+        let item = make_item(
+            "uses_box",
+            ItemKind::Fn,
+            "app",
+            "app::uses_box",
+            Linkage::exported(JsName::new("uses_box".to_owned())),
+            &["__rt"],
+            "function uses_box(v) { return __rt.box(v); }\n",
+        );
+        let part_file_name = partition_filename(&item.partition_id());
+        let (table, reachable) = build_table(vec![item]);
+        let layout = vec![FinalizedStep::Item(JsName::new("uses_box".to_owned()))];
+        let caches = crate::daemon::LinkCaches::new();
+
+        // 1. Emit under Inline mode -> creates `.parts/runtime.mjs` and caches its stamp.
+        let dcx1 = Sink::new();
+        let opts_inline = dev_esm_opts(RuntimeDelivery::Inline, false);
+        let _ = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx1,
+            opts: &opts_inline,
+            sources: &BTreeMap::new(),
+            table: &table,
+            reachable: &reachable,
+            stubs: &[],
+            layout: &layout,
+            out_path: &out_path,
+            test_main: None,
+            caches: Some(&caches),
+        });
+        assert_eq!(dcx1.errors(), 0);
+        assert!(runtime_path.is_file());
+
+        // 2. Switch to RuntimeDelivery::None -> must remove stale `.parts/runtime.mjs` and stop
+        //    importing it from partitions.
+        let dcx2 = Sink::new();
+        let opts_none = dev_esm_opts(RuntimeDelivery::None, false);
+        let _ = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx2,
+            opts: &opts_none,
+            sources: &BTreeMap::new(),
+            table: &table,
+            reachable: &reachable,
+            stubs: &[],
+            layout: &layout,
+            out_path: &out_path,
+            test_main: None,
+            caches: Some(&caches),
+        });
+        assert_eq!(dcx2.errors(), 0);
+        assert!(
+            !runtime_path.exists(),
+            "switching to RuntimeMode::None must delete stale .parts/runtime.mjs"
+        );
+        let part_js = fs::read_to_string(parts_dir.join(&part_file_name)).expect("read part");
+        assert!(!part_js.contains("./runtime.mjs"));
+
+        // 3. Also verify direct `write_runtime_module` under `RuntimeMode::None` removes stale file.
+        fs::write(&runtime_path, "// stale\n").expect("write stale runtime");
+        let dcx3 = Sink::new();
+        write_runtime_module(
+            &dcx3,
+            &opts_none,
+            &parts_dir,
+            None,
+            None,
+            Some(&caches.dev_esm_written),
+        );
+        assert_eq!(dcx3.errors(), 0);
+        assert!(!runtime_path.exists());
+
+        // 4. Switching back to Inline recreates `.parts/runtime.mjs` cleanly.
+        let dcx4 = Sink::new();
+        let _ = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx4,
+            opts: &opts_inline,
+            sources: &BTreeMap::new(),
+            table: &table,
+            reachable: &reachable,
+            stubs: &[],
+            layout: &layout,
+            out_path: &out_path,
+            test_main: None,
+            caches: Some(&caches),
+        });
+        assert_eq!(dcx4.errors(), 0);
+        assert!(runtime_path.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dev_runtime_devtools_formatters_align_with_profile_and_optimization() {
+        let dir = temp_dir("runtime-devtools-alignment");
+        let item = make_item(
+            "uses_box",
+            ItemKind::Fn,
+            "app",
+            "app::uses_box",
+            Linkage::exported(JsName::new("uses_box".to_owned())),
+            &["__rt"],
+            "function uses_box(v) { return __rt.box(v); }\n",
+        );
+        let (table, reachable) = build_table(vec![item]);
+        let layout = vec![FinalizedStep::Item(JsName::new("uses_box".to_owned()))];
+
+        let emit_runtime_text = |tag: &str, opts: &Opts| -> String {
+            let out_path = dir.join(format!("{tag}.mjs"));
+            let dcx = Sink::new();
+            let _ = emit_dev_esm(DevEsmEmitInput {
+                dcx: &dcx,
+                opts,
+                sources: &BTreeMap::new(),
+                table: &table,
+                reachable: &reachable,
+                stubs: &[],
+                layout: &layout,
+                out_path: &out_path,
+                test_main: None,
+                caches: None,
+            });
+            assert_eq!(dcx.errors(), 0, "{tag}: unexpected errors");
+            fs::read_to_string(dir.join(format!("{tag}.parts")).join("runtime.mjs"))
+                .expect("read runtime.mjs")
+        };
+
+        // Unoptimized Profile::Dev -> includes DevTools custom formatters (matching emit/runtime.rs).
+        let dev_unopt = dev_esm_opts(RuntimeDelivery::Inline, false)
+            .with_profile(Some(crate::opts::Profile::Dev));
+        let rt_dev_unopt = emit_runtime_text("dev_unopt", &dev_unopt);
+        assert!(
+            rt_dev_unopt.contains("devtoolsFormatters"),
+            "unoptimized Dev profile must include devtoolsFormatters"
+        );
+
+        // Optimized Profile::Dev -> omits DevTools formatters.
+        let dev_opt = dev_esm_opts(RuntimeDelivery::Inline, false)
+            .with_profile(Some(crate::opts::Profile::Dev))
+            .with_optimized();
+        let rt_dev_opt = emit_runtime_text("dev_opt", &dev_opt);
+        assert!(
+            !rt_dev_opt.contains("devtoolsFormatters"),
+            "optimized Dev profile must omit devtoolsFormatters"
+        );
+
+        // Release / no profile -> omits DevTools formatters.
+        let no_profile = dev_esm_opts(RuntimeDelivery::Inline, false);
+        let rt_plain = emit_runtime_text("no_profile", &no_profile);
+        assert!(
+            !rt_plain.contains("devtoolsFormatters"),
+            "default (non-Dev) profile must omit devtoolsFormatters"
+        );
+
+        // Cached digests differ cleanly between DevTools-enabled and plain runtimes.
+        assert_ne!(
+            cached_full_dev_runtime(true).0,
+            cached_full_dev_runtime(false).0
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

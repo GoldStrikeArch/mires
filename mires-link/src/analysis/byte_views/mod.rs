@@ -497,6 +497,28 @@ pub fn analyze_reachable<F: std::borrow::Borrow<Func>>(
     extra_roots: &[String],
     pod_flat: Option<&PodFlatPlan>,
 ) -> ByteViewPlan {
+    analyze_reachable_cached(
+        table,
+        funcs,
+        native_bodies,
+        extra_roots,
+        pod_flat,
+        None,
+        None,
+    )
+}
+
+/// Like [`analyze_reachable`], reusing per-function `(ByteViewHazard, RawAllocFnSummary)` scans
+/// from `ram_cache` on warm incremental builds.
+pub(crate) fn analyze_reachable_cached<F: std::borrow::Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    native_bodies: &BTreeMap<JsName, NativeBody>,
+    extra_roots: &[String],
+    pod_flat: Option<&PodFlatPlan>,
+    ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
+) -> ByteViewPlan {
     let std_crate_ids = collect_std_crate_ids(table);
     let reachable_items = collect_reachable_items(table, funcs, native_bodies, extra_roots);
     if bv_debug_enabled() {
@@ -544,7 +566,131 @@ pub fn analyze_reachable<F: std::borrow::Borrow<Func>>(
 
     let mut hazards = ByteViewHazard::default();
     let mut summaries: Vec<(&JsName, RawAllocFnSummary)> = Vec::new();
-    if work.len() > 32 && crate::par::num_threads() > 1 {
+    if let (Some(cache), Some(d)) = (ram_cache, digests) {
+        use crate::link::thin_lto::stage2::post_o_cache::{combine_hash, hash_pod_flat_plan};
+        use mires_object::jir::hash::{Hash128, Hasher128};
+
+        let env_hash = {
+            let mut h = Hasher128::new();
+            h.write(b"mires.byte_views.fn_env.v1\0");
+            h.write(&(std_crate_ids.len() as u64).to_le_bytes());
+            for &cid in &std_crate_ids {
+                h.write(&cid.to_le_bytes());
+            }
+            match pod_flat {
+                Some(pf) => {
+                    h.write(&[1]);
+                    hash_pod_flat_plan(&mut h, pf);
+                }
+                None => h.write(&[0]),
+            }
+            h.write(&(table.len() as u64).to_le_bytes());
+            for (name, item) in table {
+                h.write(&(name.as_str().len() as u64).to_le_bytes());
+                h.write(name.as_str().as_bytes());
+                h.write(&(item.crate_name.len() as u64).to_le_bytes());
+                h.write(item.crate_name.as_bytes());
+                h.write(&(item.debug_path.len() as u64).to_le_bytes());
+                h.write(item.debug_path.as_bytes());
+                let body_cid = item
+                    .jir
+                    .body_item_id()
+                    .or_else(|| item.jir.summary().and_then(|s| s.key.item))
+                    .map(|id| id.definition.crate_id);
+                match body_cid {
+                    Some(cid) => {
+                        h.write(&[1]);
+                        h.write(&cid.to_le_bytes());
+                    }
+                    None => h.write(&[0]),
+                }
+            }
+            h.finish()
+        };
+        use crate::link::thin_lto::stage2::post_o_cache::CachedDelta;
+        use std::sync::Arc;
+
+        let keys: Vec<Option<Hash128>> = work
+            .iter()
+            .map(|&(name, _, _, _)| {
+                d.exact_of(name)
+                    .map(|fh| combine_hash(b"mires.byte_views.fn.v1\0", fh, env_hash))
+            })
+            .collect();
+        let probe_keys: Vec<Hash128> = keys.iter().copied().flatten().collect();
+        let cached_hits = cache.get_byte_views_fn_batch(&probe_keys);
+        let mut hit_iter = cached_hits.into_iter();
+        let mut misses: Vec<(usize, Option<Hash128>)> = Vec::new();
+        for (idx, key_opt) in keys.into_iter().enumerate() {
+            let hit = key_opt.and_then(|_| hit_iter.next().flatten());
+            match hit {
+                Some(CachedDelta::Empty) => {}
+                Some(CachedDelta::NonEmpty(arc)) => {
+                    hazards.merge(arc.0);
+                    if hazards.raw_byte_derefs() {
+                        return ByteViewPlan::RawByteDerefs;
+                    }
+                    if !arc.1.is_empty() {
+                        summaries.push((work[idx].0, arc.1.clone()));
+                    }
+                }
+                None => {
+                    misses.push((idx, key_opt));
+                }
+            }
+        }
+        if !misses.is_empty() {
+            let scan_one = |&(idx, key_opt): &(usize, Option<Hash128>)| {
+                let (_, item, func, interns) = work[idx];
+                let res = analyze_func_with_raw_alloc(
+                    item,
+                    func,
+                    interns,
+                    table,
+                    &std_crate_ids,
+                    pod_flat,
+                    false,
+                );
+                (idx, key_opt, res)
+            };
+            let scanned: Vec<(usize, Option<Hash128>, (ByteViewHazard, RawAllocFnSummary))> =
+                if misses.len() > 16 && crate::par::num_threads() > 1 {
+                    crate::par::map(&misses, scan_one)
+                } else {
+                    misses.iter().map(scan_one).collect()
+                };
+            let mut to_insert: Vec<(Hash128, CachedDelta<(ByteViewHazard, RawAllocFnSummary)>)> =
+                Vec::with_capacity(scanned.len());
+            let mut raw_found = false;
+            for (idx, key_opt, (fn_hazards, fn_summary)) in scanned {
+                let is_empty = fn_hazards.bits == 0 && fn_summary.is_empty();
+                if is_empty {
+                    if let Some(k) = key_opt {
+                        to_insert.push((k, CachedDelta::Empty));
+                    }
+                    continue;
+                }
+                hazards.merge(fn_hazards);
+                if hazards.raw_byte_derefs() {
+                    raw_found = true;
+                }
+                if let Some(k) = key_opt {
+                    if !raw_found && !fn_summary.is_empty() {
+                        summaries.push((work[idx].0, fn_summary.clone()));
+                    }
+                    to_insert.push((k, CachedDelta::NonEmpty(Arc::new((fn_hazards, fn_summary)))));
+                } else if !raw_found && !fn_summary.is_empty() {
+                    summaries.push((work[idx].0, fn_summary));
+                }
+            }
+            if !to_insert.is_empty() {
+                cache.insert_byte_views_fn_batch(to_insert);
+            }
+            if raw_found {
+                return ByteViewPlan::RawByteDerefs;
+            }
+        }
+    } else if work.len() > 32 && crate::par::num_threads() > 1 {
         let raw_found = AtomicBool::new(false);
         let n_chunks = (crate::par::num_threads() * 8).clamp(1, work.len());
         let chunk_size = work.len().div_ceil(n_chunks);

@@ -1264,7 +1264,15 @@ fn cgu_partitioning_isolates_siblings_in_different_rcgu_objects() {
         caller_location: false,
         extra_intern: "cgu2_intern",
     });
-    assert_eq!(partition_id_for(&cgu1_v1), partition_id_for(&cgu2));
+    assert_eq!(
+        fallback_module_prefix(&cgu1_v1.debug_path),
+        fallback_module_prefix(&cgu2.debug_path)
+    );
+    assert_ne!(
+        partition_id_for(&cgu1_v1).bucket & 0x8000_0000,
+        0x8000_0000,
+        "dev stable item-name buckets must keep bit 31 clear"
+    );
 
     let mut map_v1 = CguPartitionMap::default();
     map_v1.register_object(
@@ -1547,6 +1555,7 @@ fn accept_cached_partition_rejects_witness_failures_declines_and_mismatches() {
             bigints: Vec::new(),
             refs_changed: false,
             needs_box_sym_non_enum: false,
+            lex_facts: cache::ItemLexFacts::default(),
         }],
         uses_js_panic_error: false,
         has_non_std_str_prov_sink: false,
@@ -1583,5 +1592,381 @@ fn accept_cached_partition_rejects_witness_failures_declines_and_mismatches() {
         )
         .is_none(),
         "cached partition with mismatched item count must be rejected"
+    );
+}
+
+#[test]
+fn stable_item_bucket_is_deterministic_bounded_and_edit_stable() {
+    for num_buckets in [1u32, 32, 64] {
+        for i in 0..200 {
+            let name = format!("item_{i}$h{i:x}");
+            let b1 = stable_item_bucket("demo_crate", &name, num_buckets);
+            let b2 = stable_item_bucket("demo_crate", &name, num_buckets);
+            assert_eq!(b1, b2);
+            assert!(b1 < num_buckets);
+            assert_eq!(b1 & 0x8000_0000, 0, "bit 31 must stay clear");
+        }
+    }
+
+    // Adding unrelated items to the same crate never moves any existing item across buckets.
+    let base_names = ["alpha$h1", "beta$h2", "gamma$h3", "delta$h4"];
+    let mut table_before = BTreeMap::new();
+    for name in base_names {
+        let item = synthetic_summary_item(
+            name,
+            "leaf",
+            &format!("leaf::m::{name}"),
+            &[],
+            Hash128::of(name.as_bytes()),
+        );
+        table_before.insert(item.name.clone(), item);
+    }
+    let reach_before: Vec<JsName> = table_before.keys().cloned().collect();
+    let parts_before = partition_items(&table_before, &reach_before);
+
+    let mut table_after = table_before.clone();
+    for extra in 0..100 {
+        let name = format!("added_{extra}$h{extra}");
+        let item = synthetic_summary_item(
+            &name,
+            "leaf",
+            &format!("leaf::m::{name}"),
+            &[],
+            Hash128::of(name.as_bytes()),
+        );
+        table_after.insert(item.name.clone(), item);
+    }
+    let reach_after: Vec<JsName> = table_after.keys().cloned().collect();
+    let parts_after = partition_items(&table_after, &reach_after);
+
+    for name in base_names {
+        let js = JsName::new(name.to_owned());
+        let pid_before = parts_before
+            .iter()
+            .find(|(_, items)| items.contains(&js))
+            .map(|(pid, _)| pid)
+            .expect("present before");
+        let pid_after = parts_after
+            .iter()
+            .find(|(_, items)| items.contains(&js))
+            .map(|(pid, _)| pid)
+            .expect("present after");
+        assert_eq!(
+            pid_before, pid_after,
+            "adding unrelated items must not move `{name}` across dev buckets"
+        );
+    }
+}
+
+fn build_per_item_origin_test_fn(
+    extra_cgu_noise: bool,
+    local_name: &str,
+    line: u32,
+    with_ptr_cast: bool,
+) -> LinkItem {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::{write_object, JirItem, JsItem, JsItemPayload, ObjectIdentity};
+    use mires_object::jir::origin::{Origin, OriginId, OriginKind, OriginTable, SourceFact};
+    use mires_object::jir::semantic::{
+        AbiSignature, BasicBlock, CastKind, Constant, DefinitionId, FnBody, InlineHint, ItemId,
+        Local, LocalId, LocalRole, Operand, OperandKind, Place, Rvalue, Signature, Statement,
+        StatementKind,
+    };
+    use mires_object::jir::types::{
+        IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, TypeDescriptor,
+    };
+    use std::num::NonZeroU64;
+
+    const U32_TY: TypeId = TypeId(1);
+    const PTR_TY: TypeId = TypeId(2);
+
+    let mut interns = Interns::new();
+    if extra_cgu_noise {
+        interns.intern_str("unrelated_cgu_str_noise");
+        interns.intern_type(TypeDescriptor {
+            id: TypeId(777),
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: JsFacts::plain(TypeId(777)),
+        });
+    }
+    interns.intern_type(TypeDescriptor {
+        id: U32_TY,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("non-zero")),
+        js: JsFacts {
+            shape: JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            ..JsFacts::plain(U32_TY)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: PTR_TY,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: U32_TY,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("non-zero")),
+        js: JsFacts::plain(PTR_TY),
+    });
+    let file = interns.intern_str("src/a.rs");
+    let fact = interns.intern_source_fact(SourceFact { file, line, col: 1 });
+    let lname = interns.intern_str(local_name);
+    let path_id = interns.intern_str("crate_x::f");
+
+    let mut stmts = vec![Statement {
+        kind: StatementKind::Assign {
+            destination: Place {
+                local: LocalId(0),
+                projection: Vec::new(),
+                ty: U32_TY,
+            },
+            value: Rvalue::Use(Operand {
+                ty: U32_TY,
+                kind: OperandKind::Constant(Constant::Scalar {
+                    bits: 7,
+                    width: IntWidth::W32,
+                }),
+            }),
+        },
+    }];
+    if with_ptr_cast {
+        stmts.push(Statement {
+            kind: StatementKind::Assign {
+                destination: Place {
+                    local: LocalId(2),
+                    projection: Vec::new(),
+                    ty: PTR_TY,
+                },
+                value: Rvalue::Cast {
+                    kind: CastKind::PtrToPtr,
+                    value: Operand {
+                        ty: PTR_TY,
+                        kind: OperandKind::Copy(Place {
+                            local: LocalId(2),
+                            projection: Vec::new(),
+                            ty: PTR_TY,
+                        }),
+                    },
+                    result: PTR_TY,
+                },
+            },
+        });
+    }
+    let body = Body::Function(FnBody {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: 1,
+            },
+            instantiation: 1,
+        },
+        semantic: BodySemantic::Ordinary,
+        signature: Signature {
+            arguments: vec![U32_TY],
+            result: U32_TY,
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+        },
+        locals: IndexVec::from(vec![
+            Local {
+                role: LocalRole::Return,
+                ty: U32_TY,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: U32_TY,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: PTR_TY,
+            },
+        ]),
+        blocks: IndexVec::from(vec![BasicBlock {
+            cleanup: false,
+            statements: stmts,
+            terminator: Terminator::Return,
+        }]),
+    });
+    let origins = OriginTable {
+        origins: IndexVec::from(vec![
+            Origin {
+                kind: OriginKind::Local,
+                source: Some(fact),
+                local_name: None,
+                inline_stack: Vec::new(),
+            },
+            Origin {
+                kind: OriginKind::Argument,
+                source: Some(fact),
+                local_name: Some(lname),
+                inline_stack: Vec::new(),
+            },
+        ]),
+        statements: vec![OriginId(0); body.function_blocks()[0].statements.len()],
+        terminators: IndexVec::from(vec![OriginId(0)]),
+        locals: IndexVec::from(vec![OriginId(0), OriginId(1), OriginId(0)]),
+        item_path: path_id,
+        root: Some(fact),
+    };
+    let mut items = Vec::new();
+    if extra_cgu_noise {
+        let p = interns.intern_str("crate_x::pad");
+        items.push(JsItem::new_jir(
+            JsName::new("pad_fn".to_owned()),
+            ItemKind::Fn,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::internal(),
+            "crate_x::pad".to_owned(),
+            JsItemPayload::encoded(JirItem {
+                body: body.clone(),
+                origins: OriginTable::empty(p),
+            }),
+        ));
+    }
+    items.push(JsItem::new_jir(
+        JsName::new("target_fn".to_owned()),
+        ItemKind::Fn,
+        BTreeSet::new(),
+        Vec::new(),
+        Linkage::internal(),
+        "crate_x::f".to_owned(),
+        JsItemPayload::encoded(JirItem { body, origins }),
+    ));
+    let bytes = write_object(
+        &items,
+        "crate_x",
+        &ObjectIdentity::default(),
+        interns,
+        &BTreeMap::new(),
+    );
+    crate::item::read_object(&bytes)
+        .expect("valid object")
+        .expect("mires object")
+        .items
+        .into_iter()
+        .find(|it| it.name.as_str() == "target_fn")
+        .expect("target item")
+}
+
+#[test]
+fn content_key_uses_per_item_type_and_origin_hashes_and_fails_closed() {
+    use mires_object::opts::{MinifyMode, RawOpts};
+
+    let build_item = build_per_item_origin_test_fn;
+
+    let key_for = |item: LinkItem, opts: &Opts| {
+        let pid = partition_id_for(&item);
+        let name = item.name.clone();
+        let mut table = BTreeMap::new();
+        table.insert(name.clone(), item);
+        compute_content_key(
+            &pid,
+            &[name],
+            &table,
+            opts,
+            opts_hash(opts),
+            &BTreeSet::new(),
+        )
+    };
+
+    let dev_no_sm = Opts::default();
+    let dev_sm = RawOpts {
+        source_map: true,
+        ..Default::default()
+    }
+    .validate()
+    .expect("valid dev+sm");
+    let min_no_sm = RawOpts {
+        minify: MinifyMode::All,
+        ..Default::default()
+    }
+    .validate()
+    .expect("valid min");
+
+    // 1. Unrelated CGU Interns/Origins/S4-offset churn leaves ContentKey bit-identical.
+    assert_eq!(
+        key_for(build_item(false, "x", 10, false), &dev_no_sm),
+        key_for(build_item(true, "x", 10, false), &dev_no_sm)
+    );
+    assert_eq!(
+        key_for(build_item(false, "x", 10, false), &dev_sm),
+        key_for(build_item(true, "x", 10, false), &dev_sm)
+    );
+    assert_eq!(
+        key_for(build_item(false, "x", 10, false), &min_no_sm),
+        key_for(build_item(true, "x", 10, false), &min_no_sm)
+    );
+
+    // 2. Line-only shift without MAY_READ_ORIGIN_SPANS: invariant in dev/min, invalidates source_map.
+    assert_eq!(
+        key_for(build_item(false, "x", 10, false), &dev_no_sm),
+        key_for(build_item(false, "x", 99, false), &dev_no_sm)
+    );
+    assert_eq!(
+        key_for(build_item(false, "x", 10, false), &min_no_sm),
+        key_for(build_item(false, "x", 99, false), &min_no_sm)
+    );
+    assert_ne!(
+        key_for(build_item(false, "x", 10, false), &dev_sm),
+        key_for(build_item(false, "x", 99, false), &dev_sm)
+    );
+
+    // 3. Line-only shift WITH MAY_READ_ORIGIN_SPANS (`PtrToPtr`): invalidates both dev and min.
+    assert_ne!(
+        key_for(build_item(false, "x", 10, true), &dev_no_sm),
+        key_for(build_item(false, "x", 99, true), &dev_no_sm)
+    );
+    assert_ne!(
+        key_for(build_item(false, "x", 10, true), &min_no_sm),
+        key_for(build_item(false, "x", 99, true), &min_no_sm)
+    );
+
+    // 4. Local rename: invalidates unminified dev, invariant when minified without source_map.
+    assert_ne!(
+        key_for(build_item(false, "x", 10, false), &dev_no_sm),
+        key_for(build_item(false, "y", 10, false), &dev_no_sm)
+    );
+    assert_eq!(
+        key_for(build_item(false, "x", 10, false), &min_no_sm),
+        key_for(build_item(false, "y", 10, false), &min_no_sm)
+    );
+
+    // 5. Fail-closed fallback when `ThinSummary` is missing: unrelated CGU Interns/Origins noise
+    //    changes `ContentKey` even in minified mode.
+    let strip_thin = |mut item: LinkItem| {
+        if let LinkJir::Encoded {
+            summary,
+            object,
+            linked_interns,
+        } = item.jir
+        {
+            let mut stripped = (*summary).clone();
+            stripped.set_thin(None);
+            item.jir = LinkJir::Encoded {
+                summary: std::sync::Arc::new(stripped),
+                object,
+                linked_interns,
+            };
+        }
+        item
+    };
+    assert_ne!(
+        key_for(strip_thin(build_item(false, "x", 10, false)), &min_no_sm),
+        key_for(strip_thin(build_item(true, "x", 10, false)), &min_no_sm),
+        "missing ThinSummary must fail closed to CGU Interns/Origins checksums"
     );
 }

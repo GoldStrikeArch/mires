@@ -1,11 +1,12 @@
 //! Canonical nominal ADT identity (`KnownType`) and JS↔Rust boundary classification.
 
-use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::Symbol;
 
 use mires_object::jir::types::{BoundaryKind, RepresentationCandidate};
+
+use crate::cgu::BoundaryCache;
 
 /// Canonical nominal ADT identity recognized across MIR inline suppression, representation-
 /// candidate planning, structural-eq/hash analysis, and JS↔Rust boundary classification.
@@ -325,15 +326,13 @@ pub(crate) fn unsupported_export_boundary_reason<'tcx>(
 }
 
 /// Cached variant of [`classify_boundary`] that runs inherent-impl / `__MIRES_TS_TYPE` evaluation
-/// at most once per `DefId`.
+/// at most once per `DefId` (per CGU, or per crate when incremental dep-graph tracking is off).
 pub(crate) fn classify_boundary_cached(
     tcx: TyCtxt<'_>,
     did: DefId,
-    cache: &mut FxHashMap<DefId, BoundaryKind>,
+    cache: &mut BoundaryCache<'_>,
 ) -> BoundaryKind {
-    *cache
-        .entry(did)
-        .or_insert_with(|| classify_boundary(tcx, did))
+    cache.get_or_compute(did, || classify_boundary(tcx, did))
 }
 
 fn classify_mires_path(path: &str) -> Option<BoundaryKind> {

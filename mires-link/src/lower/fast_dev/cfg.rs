@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 
 use mires_object::jir::origin::SourceFact;
 use mires_object::jir::semantic::{
-    AssertMessage, BlockId, Call, Callee, DropGlue, FnBody, LocalId, Operand, TerminateReason,
-    Terminator, Unwind,
+    AssertMessage, BinaryOp, BlockId, Call, Callee, DropGlue, FnBody, LocalId, Operand,
+    TerminateReason, Terminator, Unwind,
 };
 use mires_object::jir::types::{AdtKind, IntRepr, TypeId, TypeKind, TypeTable};
 
@@ -16,8 +16,9 @@ use crate::ptr::PtrProp;
 use crate::rt_helper::ShimHelper;
 
 use super::{
-    expr, format_int_lit, write_prop_key, write_quoted_bstr, write_quoted_host_str, AssertPlan,
-    Emitter, LocArg, PtrMember,
+    classify_float_intrinsic, expr, format_int_lit, math_runtime_method, write_prop_key,
+    write_quoted_bstr, write_quoted_host_str, AssertPlan, BstrCallPlan, Emitter, FloatIntrinsic,
+    LocArg, PtrMember, StrRangeKind,
 };
 
 /// Returns the cleanup landing-pad block for a throwing terminator, matching
@@ -563,7 +564,6 @@ fn emit_terminator(
     flow: CfgFlow,
 ) -> Option<()> {
     let table = em.input().table;
-    let interns = em.input().interns;
     let in_trampoline = flow.in_trampoline();
 
     match term {
@@ -673,39 +673,7 @@ fn emit_terminator(
             target,
             glue,
             ..
-        } => {
-            let cleanup_bb = cleanup_target(term);
-            if cleanup_bb.is_some() && !in_trampoline {
-                return None;
-            }
-            match glue {
-                DropGlue::None => {
-                    if in_trampoline {
-                        emit_jump(em, indent, *target);
-                    }
-                }
-                DropGlue::Direct(direct) => {
-                    let name = interns.str(direct.link_name)?;
-                    em.record_ref(name);
-                    if let Some(cleanup_bb) = cleanup_bb {
-                        let _ = writeln!(em.out, "{indent}try {{");
-                        let op_indent = format!("{indent}  ");
-                        let arg = expr::emit_borrow_place(em, &op_indent, place, true)?;
-                        let _ = writeln!(em.out, "{op_indent}{name}({arg});");
-                        let _ = writeln!(em.out, "{op_indent}$bb = {};", target.0);
-                        emit_cleanup_catch(em, indent, cleanup_bb);
-                    } else {
-                        let arg = expr::emit_borrow_place(em, indent, place, true)?;
-                        let _ = writeln!(em.out, "{indent}{name}({arg});");
-                        if in_trampoline {
-                            emit_jump(em, indent, *target);
-                        }
-                    }
-                }
-                DropGlue::Dynamic => return None,
-            }
-            Some(())
-        }
+        } => emit_drop_terminator(em, place, *target, glue, cleanup_target(term), indent, flow),
         Terminator::Assert {
             condition,
             expected,
@@ -816,6 +784,10 @@ fn emit_call_terminator(
         return Some(());
     }
 
+    if let Some(plan) = em.analysis().bstr_call_plans.get(&bb).cloned() {
+        return emit_bstr_call(em, bb, call, &plan, cleanup_bb, indent, flow);
+    }
+
     if let Callee::Intrinsic { name, types, .. } = &call.callee {
         let iname = interns.str(*name)?;
         return emit_intrinsic_call(em, bb, call, iname, types, indent, flow);
@@ -859,8 +831,13 @@ fn emit_call_terminator(
         }
         Callee::Runtime { member, .. } => {
             let member_name = interns.str(*member)?;
-            em.record_rt();
-            format!("{SHIM_NAMESPACE}.{member_name}({})", args.join(", "))
+            if let Some((method, _)) = math_runtime_method(member_name) {
+                em.record_ref("Math");
+                format!("Math.{method}({})", args.join(", "))
+            } else {
+                em.record_rt();
+                format!("{SHIM_NAMESPACE}.{member_name}({})", args.join(", "))
+            }
         }
         Callee::Virtual { slot, .. } => {
             let mut iter = args.into_iter();
@@ -902,6 +879,80 @@ fn emit_call_terminator(
     Some(())
 }
 
+fn emit_drop_terminator(
+    em: &mut Emitter<'_>,
+    place: &mires_object::jir::semantic::Place,
+    target: BlockId,
+    glue: &DropGlue,
+    cleanup_bb: Option<BlockId>,
+    indent: &str,
+    flow: CfgFlow,
+) -> Option<()> {
+    let interns = em.input().interns;
+    let in_trampoline = flow.in_trampoline();
+    if cleanup_bb.is_some() && !in_trampoline {
+        return None;
+    }
+    match glue {
+        DropGlue::None => {
+            if in_trampoline {
+                emit_jump(em, indent, target);
+            }
+        }
+        DropGlue::Direct(direct) => {
+            let name = interns.str(direct.link_name)?;
+            em.record_ref(name);
+            if let Some(cleanup_bb) = cleanup_bb {
+                let _ = writeln!(em.out, "{indent}try {{");
+                let op_indent = format!("{indent}  ");
+                let arg = expr::emit_borrow_place(em, &op_indent, place, true)?;
+                let _ = writeln!(em.out, "{op_indent}{name}({arg});");
+                let _ = writeln!(em.out, "{op_indent}$bb = {};", target.0);
+                emit_cleanup_catch(em, indent, cleanup_bb);
+            } else {
+                let arg = expr::emit_borrow_place(em, indent, place, true)?;
+                let _ = writeln!(em.out, "{indent}{name}({arg});");
+                if in_trampoline {
+                    emit_jump(em, indent, target);
+                }
+            }
+        }
+        DropGlue::Dynamic => {
+            if let Some(cleanup_bb) = cleanup_bb {
+                let _ = writeln!(em.out, "{indent}try {{");
+                let op_indent = format!("{indent}  ");
+                let arg = expr::emit_borrow_place(em, &op_indent, place, true)?;
+                let r = expr::materialize_if_needed(em, &op_indent, arg);
+                let drop_slot = format!("{}[0]", PtrMember(&r, PtrProp::Meta));
+                let _ = writeln!(em.out, "{op_indent}if ({drop_slot} !== null) {{");
+                let _ = writeln!(
+                    em.out,
+                    "{op_indent}  {drop_slot}({});",
+                    PtrMember(&r, PtrProp::Ptr)
+                );
+                let _ = writeln!(em.out, "{op_indent}}}");
+                let _ = writeln!(em.out, "{op_indent}$bb = {};", target.0);
+                emit_cleanup_catch(em, indent, cleanup_bb);
+            } else {
+                let arg = expr::emit_borrow_place(em, indent, place, true)?;
+                let r = expr::materialize_if_needed(em, indent, arg);
+                let drop_slot = format!("{}[0]", PtrMember(&r, PtrProp::Meta));
+                let _ = writeln!(em.out, "{indent}if ({drop_slot} !== null) {{");
+                let _ = writeln!(
+                    em.out,
+                    "{indent}  {drop_slot}({});",
+                    PtrMember(&r, PtrProp::Ptr)
+                );
+                let _ = writeln!(em.out, "{indent}}}");
+                if in_trampoline {
+                    emit_jump(em, indent, target);
+                }
+            }
+        }
+    }
+    Some(())
+}
+
 fn emit_intrinsic_call(
     em: &mut Emitter<'_>,
     bb: BlockId,
@@ -930,9 +981,69 @@ fn emit_intrinsic_call(
         indent
     };
 
+    let val_expr = emit_intrinsic_value(em, bb, call, name, types, op_indent)?;
+
+    if let Some(target) = call.target {
+        if let Some(rhs) = val_expr {
+            if !table.is_zst(call.destination.ty) {
+                expr::emit_write_place(em, op_indent, &call.destination, rhs)?;
+            }
+        }
+        if let Some(cleanup_bb) = cleanup_bb {
+            let _ = writeln!(em.out, "{op_indent}$bb = {};", target.0);
+            emit_cleanup_catch(em, indent, cleanup_bb);
+        } else if in_trampoline {
+            emit_jump(em, indent, target);
+        }
+    } else if let Some(cleanup_bb) = cleanup_bb {
+        let _ = writeln!(em.out, "{op_indent}return;");
+        emit_cleanup_catch(em, indent, cleanup_bb);
+    } else if diverge_return {
+        let _ = writeln!(em.out, "{indent}return;");
+    }
+    Some(())
+}
+
+/// Evaluates an intrinsic's body/expression; outer `Option` fails closed on invalid input, while
+/// inner `Option<String>` is `None` for statement-only/void intrinsics.
+fn emit_intrinsic_value(
+    em: &mut Emitter<'_>,
+    bb: BlockId,
+    call: &Call,
+    name: &str,
+    types: &[TypeId],
+    op_indent: &str,
+) -> Option<Option<String>> {
+    let table = em.input().table;
+    let binary_op = match name {
+        "wrapping_add" | "unchecked_add" => Some(BinaryOp::Add),
+        "wrapping_sub" | "unchecked_sub" => Some(BinaryOp::Sub),
+        "wrapping_mul" | "unchecked_mul" => Some(BinaryOp::Mul),
+        "unchecked_div" | "exact_div" => Some(BinaryOp::Div),
+        "unchecked_rem" => Some(BinaryOp::Rem),
+        "unchecked_shl" => Some(BinaryOp::ShlUnchecked),
+        "unchecked_shr" => Some(BinaryOp::ShrUnchecked),
+        "add_with_overflow" => Some(BinaryOp::AddWithOverflow),
+        "sub_with_overflow" => Some(BinaryOp::SubWithOverflow),
+        "mul_with_overflow" => Some(BinaryOp::MulWithOverflow),
+        "three_way_compare" => Some(BinaryOp::Cmp),
+        _ => None,
+    };
+    if let Some(op) = binary_op {
+        return Some(Some(expr::emit_binary(
+            em,
+            op_indent,
+            op,
+            call.arguments.first()?,
+            call.arguments.get(1)?,
+            call.destination.ty,
+        )?));
+    }
+
     let val_expr: Option<String> = match name {
         "cold_path"
         | "assume"
+        | "breakpoint"
         | "prefetch_read_data"
         | "prefetch_write_data"
         | "prefetch_read_instruction"
@@ -988,6 +1099,77 @@ fn emit_intrinsic_call(
                 Some(format!("({a} < {b} ? {b} : {a})"))
             }
         }
+        "disjoint_bitor" => {
+            let a0 = call.arguments.first()?;
+            let a1 = call.arguments.get(1)?;
+            if value::is_bool(table, a0.ty) {
+                let l = expr::emit_operand(em, op_indent, a0)?;
+                let r = expr::emit_operand(em, op_indent, a1)?;
+                Some(format!("(({l}) || ({r}))"))
+            } else {
+                Some(expr::emit_binary(
+                    em,
+                    op_indent,
+                    BinaryOp::BitOr,
+                    a0,
+                    a1,
+                    call.destination.ty,
+                )?)
+            }
+        }
+        "saturating_add" | "saturating_sub" => Some(emit_saturating_int_intrinsic(
+            em,
+            op_indent,
+            name == "saturating_add",
+            call.arguments.first()?,
+            call.arguments.get(1)?,
+        )?),
+        "rotate_left" | "rotate_right" => Some(emit_rotate_intrinsic(
+            em,
+            op_indent,
+            name == "rotate_left",
+            call.arguments.first()?,
+            call.arguments.get(1)?,
+        )?),
+        "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "ctpop" | "bswap" | "bitreverse" => {
+            Some(emit_bit_intrinsic(
+                em,
+                op_indent,
+                name,
+                call.arguments.first()?,
+            )?)
+        }
+        "ptr_metadata" => {
+            let arg = call.arguments.first()?;
+            let v = expr::emit_operand(em, op_indent, arg)?;
+            Some(expr::emit_ptr_metadata(em, arg.ty, v)?)
+        }
+        "arith_offset" => {
+            let ptr_arg = call.arguments.first()?;
+            let cnt_arg = call.arguments.get(1)?;
+            let TypeKind::RawPointer { pointee, .. } = table.get(table.peeled(ptr_arg.ty))?.kind
+            else {
+                return None;
+            };
+            let size = value::size_of(table, pointee)?;
+            let p = expr::emit_operand(em, op_indent, ptr_arg)?;
+            let c = expr::emit_operand(em, op_indent, cnt_arg)?;
+            if size == 0 {
+                if !expr::is_simple_ident(&c) {
+                    let _ = writeln!(em.out, "{op_indent}{c};");
+                }
+                Some(p)
+            } else {
+                let offset_fn = em.rt(ShimHelper::Offset);
+                Some(format!("{offset_fn}({p}, {c}, {size})"))
+            }
+        }
+        "type_name" => {
+            let ty = *types.first()?;
+            let name_id = table.get(ty)?.name?;
+            let text = em.input().interns.str(name_id)?;
+            Some(expr::emit_string_literal(em, text))
+        }
         "is_val_statically_known" | "ub_checks" | "contract_checks" | "overflow_checks" => {
             Some("false".to_owned())
         }
@@ -1025,28 +1207,15 @@ fn emit_intrinsic_call(
             let loc_arg = em.analysis().call_loc_plans.get(&bb)?.clone();
             Some(emit_loc_arg(em, &loc_arg)?)
         }
-        _ => return None,
+        _ => Some(emit_float_intrinsic(
+            em,
+            op_indent,
+            classify_float_intrinsic(name)?,
+            &call.arguments,
+            call.destination.ty,
+        )?),
     };
-
-    if let Some(target) = call.target {
-        if let Some(rhs) = val_expr {
-            if !table.is_zst(call.destination.ty) {
-                expr::emit_write_place(em, op_indent, &call.destination, rhs)?;
-            }
-        }
-        if let Some(cleanup_bb) = cleanup_bb {
-            let _ = writeln!(em.out, "{op_indent}$bb = {};", target.0);
-            emit_cleanup_catch(em, indent, cleanup_bb);
-        } else if in_trampoline {
-            emit_jump(em, indent, target);
-        }
-    } else if let Some(cleanup_bb) = cleanup_bb {
-        let _ = writeln!(em.out, "{op_indent}return;");
-        emit_cleanup_catch(em, indent, cleanup_bb);
-    } else if diverge_return {
-        let _ = writeln!(em.out, "{indent}return;");
-    }
-    Some(())
+    Some(val_expr)
 }
 
 pub(super) fn emit_loc_arg(em: &mut Emitter<'_>, loc: &LocArg) -> Option<String> {
@@ -1081,4 +1250,509 @@ fn emit_caller_location(em: &mut Emitter<'_>, fact: &SourceFact) -> Option<Strin
     write_prop_key(&mut out, &keys.col_key);
     let _ = write!(out, ": {column} }}");
     Some(out)
+}
+
+fn emit_bstr_call(
+    em: &mut Emitter<'_>,
+    bb: BlockId,
+    call: &Call,
+    plan: &BstrCallPlan,
+    cleanup_bb: Option<BlockId>,
+    indent: &str,
+    flow: CfgFlow,
+) -> Option<()> {
+    let table = em.input().table;
+    let in_trampoline = flow.in_trampoline();
+    let op_indent_owned;
+    let op_indent = if cleanup_bb.is_some() {
+        if !in_trampoline {
+            return None;
+        }
+        let _ = writeln!(em.out, "{indent}try {{");
+        op_indent_owned = format!("{indent}  ");
+        op_indent_owned.as_str()
+    } else {
+        indent
+    };
+
+    let dest_ty = call.destination.ty;
+    let emit_needle = |em: &mut Emitter<'_>, op: &Operand, pat_is_char: bool| -> Option<String> {
+        let raw = expr::emit_operand(em, op_indent, op)?;
+        if pat_is_char {
+            Some(em.rt_call(ShimHelper::BstrChar, &raw))
+        } else {
+            Some(raw)
+        }
+    };
+    let val_expr = match plan {
+        BstrCallPlan::Len => {
+            let s = expr::emit_operand(em, op_indent, call.arguments.first()?)?;
+            format!("({s}).length")
+        }
+        BstrCallPlan::ByteAt => {
+            let s = expr::emit_operand(em, op_indent, call.arguments.first()?)?;
+            let idx = expr::emit_operand(em, op_indent, call.arguments.get(1)?)?;
+            format!("({s}).charCodeAt({idx})")
+        }
+        BstrCallPlan::SliceUnchecked => {
+            let s = expr::emit_operand(em, op_indent, call.arguments.first()?)?;
+            let start = expr::emit_operand(em, op_indent, call.arguments.get(1)?)?;
+            let end = expr::emit_operand(em, op_indent, call.arguments.get(2)?)?;
+            format!("({s}).slice({start}, {end})")
+        }
+        BstrCallPlan::Eq => {
+            let a = expr::emit_operand(em, op_indent, call.arguments.first()?)?;
+            let b = expr::emit_operand(em, op_indent, call.arguments.get(1)?)?;
+            format!("(({a}) === ({b}))")
+        }
+        BstrCallPlan::Helper1(helper) => {
+            let a = expr::emit_operand(em, op_indent, call.arguments.first()?)?;
+            em.rt_call(*helper, &a)
+        }
+        BstrCallPlan::Helper2(helper) => {
+            let a = expr::emit_operand(em, op_indent, call.arguments.first()?)?;
+            let b = expr::emit_operand(em, op_indent, call.arguments.get(1)?)?;
+            let fn_name = em.rt(*helper);
+            format!("{fn_name}({a}, {b})")
+        }
+        BstrCallPlan::SearchBool {
+            method,
+            pat_is_char,
+        } => {
+            let s = expr::emit_operand(em, op_indent, call.arguments.first()?)?;
+            let s = expr::materialize_if_needed(em, op_indent, s);
+            let needle = emit_needle(em, call.arguments.get(1)?, *pat_is_char)?;
+            format!("{s}.{method}({needle})")
+        }
+        BstrCallPlan::Find {
+            method,
+            pat_is_char,
+            option,
+        } => {
+            let s = expr::emit_operand(em, op_indent, call.arguments.first()?)?;
+            let s = expr::materialize_if_needed(em, op_indent, s);
+            let needle = emit_needle(em, call.arguments.get(1)?, *pat_is_char)?;
+            let at = em.alloc_temp();
+            let _ = writeln!(em.out, "{op_indent}{at} = {s}.{method}({needle});");
+            let none = expr::emit_enum_value(em, dest_ty, option.none_idx, Vec::new())?;
+            let some = expr::emit_enum_value(
+                em,
+                dest_ty,
+                option.some_idx,
+                vec![(option.some_field_key.clone(), at.clone())],
+            )?;
+            format!("({at} < 0 ? {none} : {some})")
+        }
+        BstrCallPlan::Cmp => {
+            let a = expr::emit_operand(em, op_indent, call.arguments.first()?)?;
+            let b = expr::emit_operand(em, op_indent, call.arguments.get(1)?)?;
+            expr::emit_ordering_cmp(em, op_indent, a, b, dest_ty)?
+        }
+        BstrCallPlan::PartialCmp {
+            option,
+            ordering_ty,
+        } => {
+            let a = expr::emit_operand(em, op_indent, call.arguments.first()?)?;
+            let b = expr::emit_operand(em, op_indent, call.arguments.get(1)?)?;
+            let cmp = expr::emit_ordering_cmp(em, op_indent, a, b, *ordering_ty)?;
+            expr::emit_enum_value(
+                em,
+                dest_ty,
+                option.some_idx,
+                vec![(option.some_field_key.clone(), cmp)],
+            )?
+        }
+        BstrCallPlan::Strip {
+            is_prefix,
+            pat_is_char,
+            option,
+        } => {
+            let s = expr::emit_operand(em, op_indent, call.arguments.first()?)?;
+            let s = expr::materialize_if_needed(em, op_indent, s);
+            let needle = emit_needle(em, call.arguments.get(1)?, *pat_is_char)?;
+            let needle = expr::materialize_if_needed(em, op_indent, needle);
+            let (cond, rest) = if *is_prefix {
+                (
+                    format!("{s}.startsWith({needle})"),
+                    format!("{s}.slice({needle}.length)"),
+                )
+            } else {
+                (
+                    format!("{s}.endsWith({needle})"),
+                    format!("{s}.slice(0, {s}.length - {needle}.length)"),
+                )
+            };
+            let none = expr::emit_enum_value(em, dest_ty, option.none_idx, Vec::new())?;
+            let some = expr::emit_enum_value(
+                em,
+                dest_ty,
+                option.some_idx,
+                vec![(option.some_field_key.clone(), rest)],
+            )?;
+            format!("({cond} ? {some} : {none})")
+        }
+        BstrCallPlan::SplitOnce {
+            method,
+            pat_is_char,
+            option,
+        } => {
+            let s = expr::emit_operand(em, op_indent, call.arguments.first()?)?;
+            let s = expr::materialize_if_needed(em, op_indent, s);
+            let needle = emit_needle(em, call.arguments.get(1)?, *pat_is_char)?;
+            let needle = expr::materialize_if_needed(em, op_indent, needle);
+            let idx = em.alloc_temp();
+            let _ = writeln!(em.out, "{op_indent}{idx} = {s}.{method}({needle});");
+            let pair = format!("[{s}.slice(0, {idx}), {s}.slice({idx} + {needle}.length)]");
+            let none = expr::emit_enum_value(em, dest_ty, option.none_idx, Vec::new())?;
+            let some = expr::emit_enum_value(
+                em,
+                dest_ty,
+                option.some_idx,
+                vec![(option.some_field_key.clone(), pair)],
+            )?;
+            format!("({idx} < 0 ? {none} : {some})")
+        }
+        BstrCallPlan::Get { range, option } => {
+            let s = expr::emit_operand(em, op_indent, call.arguments.first()?)?;
+            let s = expr::materialize_if_needed(em, op_indent, s);
+            let range_val = expr::emit_operand(em, op_indent, call.arguments.get(1)?)?;
+            if *range == StrRangeKind::Full {
+                expr::emit_enum_value(
+                    em,
+                    dest_ty,
+                    option.some_idx,
+                    vec![(option.some_field_key.clone(), s)],
+                )?
+            } else {
+                let r = expr::materialize_if_needed(em, op_indent, range_val);
+                let got = match range {
+                    StrRangeKind::Full => unreachable!(),
+                    StrRangeKind::Bounds => {
+                        let f = em.rt(ShimHelper::BstrGet);
+                        format!("{f}({s}, {r}.start, {r}.end)")
+                    }
+                    StrRangeKind::From => {
+                        let f = em.rt(ShimHelper::BstrGetFrom);
+                        format!("{f}({s}, {r}.start)")
+                    }
+                    StrRangeKind::To => {
+                        let f = em.rt(ShimHelper::BstrGetTo);
+                        format!("{f}({s}, {r}.end)")
+                    }
+                };
+                let at = em.alloc_temp();
+                let _ = writeln!(em.out, "{op_indent}{at} = {got};");
+                let none = expr::emit_enum_value(em, dest_ty, option.none_idx, Vec::new())?;
+                let some = expr::emit_enum_value(
+                    em,
+                    dest_ty,
+                    option.some_idx,
+                    vec![(option.some_field_key.clone(), at.clone())],
+                )?;
+                format!("({at} === undefined ? {none} : {some})")
+            }
+        }
+        BstrCallPlan::Index { range } => {
+            let s = expr::emit_operand(em, op_indent, call.arguments.first()?)?;
+            let s = expr::materialize_if_needed(em, op_indent, s);
+            let range_val = expr::emit_operand(em, op_indent, call.arguments.get(1)?)?;
+            if *range == StrRangeKind::Full {
+                s
+            } else {
+                let r = expr::materialize_if_needed(em, op_indent, range_val);
+                let Callee::Direct(direct) = &call.callee else {
+                    return None;
+                };
+                let name = em.input().interns.str(direct.link_name)?;
+                em.record_ref(name);
+                let mut orig_args = vec![s.clone(), r.clone()];
+                if let Some(loc_arg) = em.analysis().call_loc_plans.get(&bb).cloned() {
+                    orig_args.push(emit_loc_arg(em, &loc_arg)?);
+                }
+                let fallback = format!("() => {name}({})", orig_args.join(", "));
+                match range {
+                    StrRangeKind::Full => unreachable!(),
+                    StrRangeKind::Bounds => {
+                        let f = em.rt(ShimHelper::BstrSub);
+                        format!("{f}({s}, {r}.start, {r}.end, {fallback})")
+                    }
+                    StrRangeKind::From => {
+                        let f = em.rt(ShimHelper::BstrSubFrom);
+                        format!("{f}({s}, {r}.start, {fallback})")
+                    }
+                    StrRangeKind::To => {
+                        let f = em.rt(ShimHelper::BstrSubTo);
+                        format!("{f}({s}, {r}.end, {fallback})")
+                    }
+                }
+            }
+        }
+    };
+
+    let target = call.target?;
+    if table.is_zst(dest_ty) {
+        let _ = writeln!(em.out, "{op_indent}{val_expr};");
+    } else {
+        expr::emit_write_place(em, op_indent, &call.destination, val_expr)?;
+    }
+    if let Some(cleanup_bb) = cleanup_bb {
+        let _ = writeln!(em.out, "{op_indent}$bb = {};", target.0);
+        emit_cleanup_catch(em, indent, cleanup_bb);
+    } else if in_trampoline {
+        emit_jump(em, indent, target);
+    }
+    Some(())
+}
+
+fn emit_saturating_int_intrinsic(
+    em: &mut Emitter<'_>,
+    indent: &str,
+    add: bool,
+    lhs_op: &Operand,
+    rhs_op: &Operand,
+) -> Option<String> {
+    let table = em.input().table;
+    let (signed, bits) = table.int_info(lhs_op.ty)?;
+    let repr = table.int_repr(lhs_op.ty);
+    let l = expr::emit_operand(em, indent, lhs_op)?;
+    let r = expr::emit_operand(em, indent, rhs_op)?;
+    let op = if add { "+" } else { "-" };
+    let sum = em.alloc_temp();
+    let _ = writeln!(em.out, "{indent}{sum} = ({l}) {op} ({r});");
+    let (min_lit, max_lit) = if signed {
+        let (min_val, max_val): (i128, i128) = if bits == 128 {
+            (i128::MIN, i128::MAX)
+        } else {
+            (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+        };
+        (
+            format_int_lit(em.bigint_lits(), repr, min_val)?,
+            format_int_lit(em.bigint_lits(), repr, max_val)?,
+        )
+    } else if bits == 128 {
+        (
+            format_int_lit(em.bigint_lits(), repr, 0)?,
+            em.bigint_lits().format_bits(false, 128, u128::MAX)?,
+        )
+    } else {
+        (
+            format_int_lit(em.bigint_lits(), repr, 0)?,
+            format_int_lit(em.bigint_lits(), repr, (1i128 << bits) - 1)?,
+        )
+    };
+    Some(format!(
+        "({sum} > {max_lit} ? {max_lit} : {sum} < {min_lit} ? {min_lit} : {sum})"
+    ))
+}
+
+fn emit_rotate_intrinsic(
+    em: &mut Emitter<'_>,
+    indent: &str,
+    left: bool,
+    val_op: &Operand,
+    amt_op: &Operand,
+) -> Option<String> {
+    let table = em.input().table;
+    let (signed, bits) = table.int_info(val_op.ty)?;
+    let repr = table.int_repr(val_op.ty);
+    let raw_v = expr::emit_operand(em, indent, val_op)?;
+    let raw_k = expr::emit_operand(em, indent, amt_op)?;
+    match repr {
+        IntRepr::Number => {
+            let v = if bits == 32 {
+                expr::materialize_if_needed(em, indent, raw_v)
+            } else {
+                let t = em.alloc_temp();
+                let mask = (1u64 << bits) - 1;
+                let _ = writeln!(em.out, "{indent}{t} = ({raw_v}) & {mask};");
+                t
+            };
+            let k = em.alloc_temp();
+            let _ = writeln!(em.out, "{indent}{k} = ({raw_k}) & {};", bits - 1);
+            let raw = if left {
+                format!("(({v} << {k}) | ({v} >>> ({bits} - {k})))")
+            } else {
+                format!("(({v} << ({bits} - {k})) | ({v} >>> {k}))")
+            };
+            Some(expr::mask_expr(em, IntRepr::Number, signed, bits, raw))
+        }
+        IntRepr::BigInt => {
+            em.record_ref("BigInt");
+            let v = em.alloc_temp();
+            let _ = writeln!(em.out, "{indent}{v} = BigInt.asUintN({bits}, {raw_v});");
+            let k = em.alloc_temp();
+            let _ = writeln!(em.out, "{indent}{k} = BigInt(({raw_k}) & {});", bits - 1);
+            let width_lit = em.bigint_lits().format_signed(i128::from(bits))?;
+            let raw = if left {
+                format!("(({v} << {k}) | ({v} >> ({width_lit} - {k})))")
+            } else {
+                format!("(({v} << ({width_lit} - {k})) | ({v} >> {k}))")
+            };
+            Some(expr::mask_expr(em, IntRepr::BigInt, signed, bits, raw))
+        }
+    }
+}
+
+fn emit_bit_intrinsic(
+    em: &mut Emitter<'_>,
+    indent: &str,
+    name: &str,
+    arg: &Operand,
+) -> Option<String> {
+    let table = em.input().table;
+    let (signed, bits) = table.int_info(arg.ty)?;
+    if table.int_repr(arg.ty) != IntRepr::Number {
+        return None;
+    }
+    let raw = expr::emit_operand(em, indent, arg)?;
+    if name == "bswap" && bits == 8 {
+        return Some(raw);
+    }
+    let val_expr = if bits == 32 {
+        raw
+    } else {
+        let mask = (1u64 << bits) - 1;
+        format!("(({raw}) & {mask})")
+    };
+    match name {
+        "ctlz" | "ctlz_nonzero" => {
+            em.record_ref("Math");
+            if bits == 32 {
+                Some(format!("Math.clz32({val_expr})"))
+            } else {
+                Some(format!("(Math.clz32({val_expr}) - {})", 32 - bits))
+            }
+        }
+        "cttz" | "cttz_nonzero" => {
+            em.record_ref("Math");
+            let v = em.alloc_temp();
+            let _ = writeln!(em.out, "{indent}{v} = {val_expr};");
+            Some(format!(
+                "({v} === 0 ? {bits} : (31 - Math.clz32({v} & -{v})))"
+            ))
+        }
+        "ctpop" => {
+            em.record_ref("Math");
+            let v = em.alloc_temp();
+            let _ = writeln!(em.out, "{indent}{v} = {val_expr};");
+            let _ = writeln!(em.out, "{indent}{v} = {v} - (({v} >>> 1) & 1431655765);");
+            let _ = writeln!(
+                em.out,
+                "{indent}{v} = ({v} & 858993459) + (({v} >>> 2) & 858993459);"
+            );
+            let _ = writeln!(em.out, "{indent}{v} = ({v} + ({v} >>> 4)) & 252645135;");
+            Some(format!("(Math.imul({v}, 16843009) >>> 24)"))
+        }
+        "bswap" => {
+            let v = em.alloc_temp();
+            let _ = writeln!(em.out, "{indent}{v} = {val_expr};");
+            let swapped = if bits == 16 {
+                format!("(({v} >>> 8) | ({v} << 8))")
+            } else {
+                format!(
+                    "((({v} >>> 24) | (({v} >>> 8) & 65280)) | ((({v} << 8) & 16711680) | ({v} << 24)))"
+                )
+            };
+            Some(expr::mask_expr(em, IntRepr::Number, signed, bits, swapped))
+        }
+        "bitreverse" => {
+            let v = em.alloc_temp();
+            let _ = writeln!(em.out, "{indent}{v} = {val_expr};");
+            let _ = writeln!(
+                em.out,
+                "{indent}{v} = (({v} >>> 1) & 1431655765) | (({v} & 1431655765) << 1);"
+            );
+            let _ = writeln!(
+                em.out,
+                "{indent}{v} = (({v} >>> 2) & 858993459) | (({v} & 858993459) << 2);"
+            );
+            let _ = writeln!(
+                em.out,
+                "{indent}{v} = (({v} >>> 4) & 252645135) | (({v} & 252645135) << 4);"
+            );
+            let _ = writeln!(
+                em.out,
+                "{indent}{v} = (({v} >>> 8) & 16711935) | (({v} & 16711935) << 8);"
+            );
+            let _ = writeln!(em.out, "{indent}{v} = ({v} >>> 16) | ({v} << 16);");
+            let rev = if bits == 32 {
+                v
+            } else {
+                format!("({v} >>> {})", 32 - bits)
+            };
+            Some(expr::mask_expr(em, IntRepr::Number, signed, bits, rev))
+        }
+        _ => None,
+    }
+}
+
+fn emit_float_intrinsic(
+    em: &mut Emitter<'_>,
+    indent: &str,
+    fl: FloatIntrinsic,
+    args: &[Operand],
+    dest_ty: TypeId,
+) -> Option<String> {
+    match fl {
+        FloatIntrinsic::UnaryMath { method, exact, .. } => {
+            let x = expr::emit_operand(em, indent, args.first()?)?;
+            em.record_ref("Math");
+            let raw = format!("Math.{method}({x})");
+            Some(if exact {
+                raw
+            } else {
+                expr::float_round(em, dest_ty, raw)
+            })
+        }
+        FloatIntrinsic::Exp2 { .. } => {
+            let x = expr::emit_operand(em, indent, args.first()?)?;
+            em.record_ref("Math");
+            Some(expr::float_round(em, dest_ty, format!("Math.pow(2, {x})")))
+        }
+        FloatIntrinsic::Round { .. } => {
+            let x = expr::emit_operand(em, indent, args.first()?)?;
+            let xv = expr::materialize_if_needed(em, indent, x);
+            em.record_ref("Math");
+            Some(format!(
+                "({xv} < 0 ? -Math.round(-{xv}) : Math.round({xv}))"
+            ))
+        }
+        FloatIntrinsic::BinaryMath { method, .. } => {
+            let a = expr::emit_operand(em, indent, args.first()?)?;
+            let b = expr::emit_operand(em, indent, args.get(1)?)?;
+            em.record_ref("Math");
+            Some(format!("Math.{method}({a}, {b})"))
+        }
+        FloatIntrinsic::MinMaxNumberNsz { is_min, .. } => {
+            let x = expr::emit_operand(em, indent, args.first()?)?;
+            let y = expr::emit_operand(em, indent, args.get(1)?)?;
+            let xv = expr::materialize_if_needed(em, indent, x);
+            let yv = expr::materialize_if_needed(em, indent, y);
+            let cmp = if is_min { "<=" } else { ">=" };
+            Some(format!(
+                "(({xv} !== {xv} || {yv} {cmp} {xv}) ? {yv} : {xv})"
+            ))
+        }
+        FloatIntrinsic::Fma { bits } => {
+            let a = expr::emit_operand(em, indent, args.first()?)?;
+            let b = expr::emit_operand(em, indent, args.get(1)?)?;
+            let c = expr::emit_operand(em, indent, args.get(2)?)?;
+            let helper = if bits == 32 {
+                ShimHelper::Fmaf32
+            } else {
+                ShimHelper::Fmaf64
+            };
+            let f = em.rt(helper);
+            Some(format!("{f}({a}, {b}, {c})"))
+        }
+        FloatIntrinsic::FastBinOp(op) => {
+            let a = expr::emit_operand(em, indent, args.first()?)?;
+            let b = expr::emit_operand(em, indent, args.get(1)?)?;
+            Some(expr::float_round(
+                em,
+                dest_ty,
+                format!("(({a}) {op} ({b}))"),
+            ))
+        }
+    }
 }

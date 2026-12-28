@@ -55,10 +55,13 @@ pub(crate) fn lower_final_verified(
     if let Some(lowered) = try_lower_float_from_str(input) {
         return lowered;
     }
+    let fuse_origins = crate::link::partition::needs_origins(input.opts)
+        .then_some(input.origins)
+        .flatten();
     let plan = crate::profile::time("lower.fuse", || {
         crate::lower::fuse::plan_with_policy(
             func,
-            input.origins,
+            fuse_origins,
             input.table,
             input.interns,
             input.opts,
@@ -82,10 +85,13 @@ pub(crate) fn lower_probe_verified<S: FuncStage>(
     if let Some(lowered) = try_lower_float_from_str(input) {
         return lowered;
     }
+    let fuse_origins = crate::link::partition::needs_origins(input.opts)
+        .then_some(input.origins)
+        .flatten();
     let plan = crate::profile::time("lower.fuse", || {
         crate::lower::fuse::plan_with_policy(
             func,
-            input.origins,
+            fuse_origins,
             input.table,
             input.interns,
             input.opts,
@@ -1306,21 +1312,21 @@ pub(super) fn finish(
         }
         let is_size_profile =
             input.opts.profile() == Some(mires_object::opts::Profile::ReleaseSize);
+        let post_opt_mode = if is_size_profile {
+            super::post_opt::PostOptMode::SizeFirst
+        } else {
+            super::post_opt::PostOptMode::SpeedFirst
+        };
         let mut post_opt_changed = false;
         if passes.post_opt() {
-            let mode = if is_size_profile {
-                super::post_opt::PostOptMode::SizeFirst
-            } else {
-                super::post_opt::PostOptMode::SpeedFirst
-            };
             post_opt_changed = super::post_opt::run_speed_post_opts_with_slice_facts(
                 &mut decl,
-                mode,
+                post_opt_mode,
                 slice_facts,
                 readonly_callees.map(std::sync::Arc::as_ref),
             );
         }
-        if post_opt_changed && passes.sroa_ast() {
+        if post_opt_changed && passes.sroa_ast() && passes.multi_round_post_opt() {
             let speed_priority =
                 input.opts.profile() == Some(mires_object::opts::Profile::ReleaseSpeed);
             let (resplit_decl, resplit_changed) = crate::profile::time("finish.sroa_post", || {
@@ -1337,14 +1343,9 @@ pub(super) fn finish(
                     mires_jsast::optimizer::optimize_tracked(decl, input.opts.optimizer_mode()).0
                 });
                 if passes.post_opt() {
-                    let mode = if is_size_profile {
-                        super::post_opt::PostOptMode::SizeFirst
-                    } else {
-                        super::post_opt::PostOptMode::SpeedFirst
-                    };
                     post_opt_changed |= super::post_opt::run_speed_post_opts_with_slice_facts(
                         &mut decl,
-                        mode,
+                        post_opt_mode,
                         slice_facts,
                         readonly_callees.map(std::sync::Arc::as_ref),
                     );
@@ -1422,11 +1423,15 @@ pub(super) fn finish(
         }
     });
     let (names, loc) = if phase.is_final() {
-        let debug_path = input
-            .origins
-            .and_then(|origins| input.interns.str(origins.item_path))
-            .unwrap_or("")
-            .to_owned();
+        let debug_path = if crate::link::partition::needs_origins(input.opts) {
+            input
+                .origins
+                .and_then(|origins| input.interns.str(origins.item_path))
+                .unwrap_or("")
+                .to_owned()
+        } else {
+            String::new()
+        };
         let mut names = vec![(input.name.as_str().to_owned(), debug_path)];
         names.extend(originals);
         let loc = if input.opts.source_map() {

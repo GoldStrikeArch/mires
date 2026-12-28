@@ -334,20 +334,7 @@ function tokenizeJs(code) {
   return tokens;
 }
 
-/**
- * Extracts top-level exported PascalCase React component bindings from emitted ESM code.
- *
- * Plain non-extending ES6 classes (`export class User {}`, `class User {} export { User }`) and
- * TypeScript `export declare ...` forms are excluded because they are never React components.
- * `--dev-esm` partition re-exports (`export { Foo } from "./...parts/..."`) are included with
- * their `from` specifier so Fast Refresh can import and register them cleanly.
- */
-export function extractReactComponentExports(code) {
-  if (typeof code !== "string" || code.length === 0) {
-    return [];
-  }
-
-  const tokens = tokenizeJs(code);
+function extractReactComponentExportsFromTokens(tokens) {
   const results = [];
   const seen = new Set();
 
@@ -665,18 +652,24 @@ export function extractReactComponentExports(code) {
   return results;
 }
 
-const MIRES_COMPONENT_FACTORY_RE = /__mires_component(?:\$h[0-9a-f]+)?$/;
-
 /**
- * Extracts top-level zero-parameter `#[component]` factory functions (`...___mires_component$h...()`)
- * emitted by `mires-react-macro`.
+ * Extracts top-level exported PascalCase React component bindings from emitted ESM code.
+ *
+ * Plain non-extending ES6 classes (`export class User {}`, `class User {} export { User }`) and
+ * TypeScript `export declare ...` forms are excluded because they are never React components.
+ * `--dev-esm` partition re-exports (`export { Foo } from "./...parts/..."`) are included with
+ * their `from` specifier so Fast Refresh can import and register them cleanly.
  */
-export function extractMiresComponentFactories(code) {
+export function extractReactComponentExports(code) {
   if (typeof code !== "string" || code.length === 0) {
     return [];
   }
+  return extractReactComponentExportsFromTokens(tokenizeJs(code));
+}
 
-  const tokens = tokenizeJs(code);
+const MIRES_COMPONENT_FACTORY_RE = /__mires_component(?:\$h[0-9a-f]+)?$/;
+
+function extractMiresComponentFactoriesFromTokens(tokens) {
   const factories = [];
   const seen = new Set();
 
@@ -736,6 +729,34 @@ export function extractMiresComponentFactories(code) {
   return factories;
 }
 
+/**
+ * Extracts top-level zero-parameter `#[component]` factory functions (`...___mires_component$h...()`)
+ * emitted by `mires-react-macro`.
+ */
+export function extractMiresComponentFactories(code) {
+  if (typeof code !== "string" || code.length === 0) {
+    return [];
+  }
+  return extractMiresComponentFactoriesFromTokens(tokenizeJs(code));
+}
+
+/**
+ * Inspects emitted ESM code for React Fast Refresh targets in a single tokenization pass.
+ */
+export function inspectReactRefreshTargets(code) {
+  if (typeof code !== "string" || code.length === 0) {
+    return { components: [], componentFactories: [], hasTargets: false };
+  }
+  const tokens = tokenizeJs(code);
+  const components = extractReactComponentExportsFromTokens(tokens);
+  const componentFactories = extractMiresComponentFactoriesFromTokens(tokens);
+  const hasTargets =
+    components.length > 0 ||
+    componentFactories.length > 0 ||
+    code.includes("__miresRefreshRegister");
+  return { components, componentFactories, hasTargets };
+}
+
 const MIRES_HOOK_SIG_RE = /["']__mires_hook_sig:([A-Za-z0-9_$]+):([^"']+)["']/g;
 
 /**
@@ -760,12 +781,25 @@ export function extractMiresHookSignatures(code) {
  */
 export function wrapWithReactRefresh(code, moduleId, options = {}) {
   const refreshRuntimeId = normalizeRefreshRuntimeId(options.refreshRuntimeId);
-  const components = Array.isArray(options.components)
-    ? options.components
-    : extractReactComponentExports(code);
-  const componentFactories = Array.isArray(options.componentFactories)
-    ? options.componentFactories
-    : extractMiresComponentFactories(code);
+  const hasPreExtractedComponents = Array.isArray(options.components);
+  const hasPreExtractedFactories = Array.isArray(options.componentFactories);
+  let components;
+  let componentFactories;
+  if (hasPreExtractedComponents && hasPreExtractedFactories) {
+    components = options.components;
+    componentFactories = options.componentFactories;
+  } else if (!hasPreExtractedComponents && !hasPreExtractedFactories) {
+    const tokens = typeof code === "string" && code.length > 0 ? tokenizeJs(code) : null;
+    components = tokens ? extractReactComponentExportsFromTokens(tokens) : [];
+    componentFactories = tokens ? extractMiresComponentFactoriesFromTokens(tokens) : [];
+  } else {
+    components = hasPreExtractedComponents
+      ? options.components
+      : extractReactComponentExports(code);
+    componentFactories = hasPreExtractedFactories
+      ? options.componentFactories
+      : extractMiresComponentFactories(code);
+  }
   const hookSignatures = extractMiresHookSignatures(code);
 
   const reexportImports = [];

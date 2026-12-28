@@ -298,13 +298,6 @@ impl FlatFieldsPlan {
         self.entries.len()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "plan inspection helper used by unit tests and diagnostics"
-        )
-    )]
     #[inline]
     pub fn entries(&self) -> &BTreeMap<TypeId, FlatFieldsEntry> {
         &self.entries
@@ -539,8 +532,7 @@ impl FlatFieldsPlan {
     /// children.
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "whole-program analysis threads item table, post-SSA funcs, repr bodies, live set, opts, and predecessor plans through sequential audit phases"
+        reason = "whole-program analysis delegates with optional daemon-RAM cache"
     )]
     pub fn analyze_with_heap<F: Borrow<Func>, V: ReprBodyAudit>(
         table: &BTreeMap<JsName, LinkItem>,
@@ -551,6 +543,39 @@ impl FlatFieldsPlan {
         pod_flat: Option<&PodFlatPlan>,
         flat_i64_array: Option<&FlatI64ArrayPlan>,
         heap: Option<&HeapPlan>,
+    ) -> Self {
+        Self::analyze_with_heap_cached(
+            table,
+            funcs,
+            repr_bodies,
+            live,
+            opts,
+            pod_flat,
+            flat_i64_array,
+            heap,
+            None,
+            None,
+        )
+    }
+
+    /// Like [`Self::analyze_with_heap`], reusing per-function audit deltas from `ram_cache` on
+    /// warm incremental edits.
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "whole-program analysis threads item table, post-SSA funcs, repr bodies, live set, opts, predecessor plans, and optional daemon cache"
+    )]
+    pub(crate) fn analyze_with_heap_cached<F: Borrow<Func>, V: ReprBodyAudit>(
+        table: &BTreeMap<JsName, LinkItem>,
+        funcs: &BTreeMap<JsName, Result<F, Decline>>,
+        repr_bodies: &BTreeMap<JsName, V>,
+        live: &BTreeSet<JsName>,
+        opts: &Opts,
+        pod_flat: Option<&PodFlatPlan>,
+        flat_i64_array: Option<&FlatI64ArrayPlan>,
+        heap: Option<&HeapPlan>,
+        ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+        digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
     ) -> Self {
         let universes = collect_unique_universes(table, live);
         if universes.is_empty() || !universes_have_any_candidate(&universes) {
@@ -788,22 +813,7 @@ impl FlatFieldsPlan {
         // 5. Audit all live static items and JIR functions.
         let mut addr_observed_sub: BTreeSet<TypeId> = BTreeSet::new();
         let mut pending_materialized_borrows: Vec<(Vec<(TypeId, u32)>, TypeId)> = Vec::new();
-        let mut audit_state = SsaAuditState {
-            table,
-            global: &global,
-            unsafe_cells: &unsafe_cells,
-            heap,
-            array_candidates: &array_candidates,
-            struct_candidates: &struct_candidates,
-            unboxed_str_candidates: &unboxed_str_candidates,
-            disq_standalone_arr: &mut disq_standalone_arr,
-            disq_struct: &mut disq_struct,
-            disq_embed_field: &mut disq_embed_field,
-            disq_embed_child: &mut disq_embed_child,
-            disq_unboxed_str_field: &mut disq_unboxed_str_field,
-            addr_observed_sub: &mut addr_observed_sub,
-            pending_materialized_borrows: &mut pending_materialized_borrows,
-        };
+        let mut func_work: Vec<(&JsName, &Func, &Interns)> = Vec::new();
 
         for name in live {
             if repr_bodies.contains_key(name) {
@@ -824,7 +834,12 @@ impl FlatFieldsPlan {
             };
             if item.kind == ItemKind::Static {
                 if let Some(sb) = item.jir.body().and_then(Body::as_static) {
-                    audit_state.disqualify_ty_tree(sb.ty);
+                    disqualify_global_closure(
+                        &global,
+                        sb.ty,
+                        &mut disq_standalone_arr,
+                        &mut disq_struct,
+                    );
                 }
                 continue;
             }
@@ -835,7 +850,226 @@ impl FlatFieldsPlan {
             else {
                 continue;
             };
-            audit_func(func, interns, opts, &mut audit_state);
+            func_work.push((name, func, interns));
+        }
+
+        let workers = crate::par::num_threads();
+        if let (Some(cache), Some(d)) = (ram_cache, digests) {
+            use crate::link::thin_lto::stage2::post_o_cache::{combine_hash, CachedDelta};
+            use mires_object::jir::hash::{Hash128, Hasher128};
+            use std::sync::Arc;
+
+            let env_hash = {
+                let mut h = Hasher128::new();
+                h.write(b"mires.flat_fields.fn_env.v1\0");
+                h.write(&[u8::from(opts.is_optimized())]);
+                h.write(&d.universes_digest(live).to_bytes());
+                match heap {
+                    Some(hp) => {
+                        h.write(&[1]);
+                        h.write(&hp.content_digest().to_bytes());
+                    }
+                    None => h.write(&[0]),
+                }
+                h.write(&(unsafe_cells.len() as u64).to_le_bytes());
+                for &ty in &unsafe_cells {
+                    h.write(&ty.0.to_le_bytes());
+                }
+                h.write(&(array_candidates.len() as u64).to_le_bytes());
+                for (&ty, layout) in &array_candidates {
+                    h.write(&ty.0.to_le_bytes());
+                    h.write(&(layout.len as u64).to_le_bytes());
+                    h.write(&layout.elem_ty.0.to_le_bytes());
+                    h.write(&[match layout.elem_kind {
+                        FlatLeafKind::DirectScalar => 0u8,
+                        FlatLeafKind::NullNicheOrRef => 1,
+                    }]);
+                }
+                h.write(&(struct_candidates.len() as u64).to_le_bytes());
+                for &ty in &struct_candidates {
+                    h.write(&ty.0.to_le_bytes());
+                }
+                h.write(&(unboxed_str_candidates.len() as u64).to_le_bytes());
+                for &(ty, f) in &unboxed_str_candidates {
+                    h.write(&ty.0.to_le_bytes());
+                    h.write(&f.to_le_bytes());
+                }
+                h.finish()
+            };
+            let keys: Vec<Option<Hash128>> = func_work
+                .iter()
+                .map(|&(name, _, _)| {
+                    d.exact_of(name)
+                        .map(|fh| combine_hash(b"mires.flat_fields.fn.v1\0", fh, env_hash))
+                })
+                .collect();
+            let probe_keys: Vec<Hash128> = keys.iter().copied().flatten().collect();
+            let cached_hits = cache.get_flat_fields_fn_batch(&probe_keys);
+            let mut hit_iter = cached_hits.into_iter();
+            let mut misses: Vec<(usize, Option<Hash128>)> = Vec::new();
+            for (idx, key_opt) in keys.into_iter().enumerate() {
+                let hit = key_opt.and_then(|_| hit_iter.next().flatten());
+                match hit {
+                    Some(CachedDelta::Empty) => {}
+                    Some(CachedDelta::NonEmpty(delta)) => {
+                        disq_standalone_arr.extend(delta.disq_standalone_arr.iter().copied());
+                        disq_struct.extend(delta.disq_struct.iter().copied());
+                        disq_embed_field.extend(delta.disq_embed_field.iter().copied());
+                        disq_embed_child.extend(delta.disq_embed_child.iter().copied());
+                        disq_unboxed_str_field.extend(delta.disq_unboxed_str_field.iter().copied());
+                        addr_observed_sub.extend(delta.addr_observed_sub.iter().copied());
+                        pending_materialized_borrows
+                            .extend(delta.pending_materialized_borrows.iter().cloned());
+                    }
+                    None => misses.push((idx, key_opt)),
+                }
+            }
+            if !misses.is_empty() {
+                let audit_chunk = |chunk: &[(usize, Option<Hash128>)]| {
+                    let mut chunk_delta = LocalSsaAuditDelta::default();
+                    let mut chunk_cache: Vec<(Hash128, CachedDelta<LocalSsaAuditDelta>)> =
+                        Vec::with_capacity(chunk.len());
+                    for &(idx, key_opt) in chunk {
+                        let (_, func, interns) = func_work[idx];
+                        let mut local = LocalSsaAuditDelta::default();
+                        let mut audit_state = SsaAuditState {
+                            table,
+                            global: &global,
+                            unsafe_cells: &unsafe_cells,
+                            heap,
+                            array_candidates: &array_candidates,
+                            struct_candidates: &struct_candidates,
+                            unboxed_str_candidates: &unboxed_str_candidates,
+                            disq_standalone_arr: &mut local.disq_standalone_arr,
+                            disq_struct: &mut local.disq_struct,
+                            disq_embed_field: &mut local.disq_embed_field,
+                            disq_embed_child: &mut local.disq_embed_child,
+                            disq_unboxed_str_field: &mut local.disq_unboxed_str_field,
+                            addr_observed_sub: &mut local.addr_observed_sub,
+                            pending_materialized_borrows: &mut local.pending_materialized_borrows,
+                        };
+                        audit_func(func, interns, opts, &mut audit_state);
+                        if local.is_empty() {
+                            if let Some(k) = key_opt {
+                                chunk_cache.push((k, CachedDelta::Empty));
+                            }
+                        } else {
+                            chunk_delta.merge_ref(&local);
+                            if let Some(k) = key_opt {
+                                chunk_cache.push((k, CachedDelta::NonEmpty(Arc::new(local))));
+                            }
+                        }
+                    }
+                    (chunk_delta, chunk_cache)
+                };
+                type FlatFieldsChunkPartial = (
+                    LocalSsaAuditDelta,
+                    Vec<(Hash128, CachedDelta<LocalSsaAuditDelta>)>,
+                );
+                let partials: Vec<FlatFieldsChunkPartial> = if workers > 1 && misses.len() > 16 {
+                    misses.sort_by(|a, b| {
+                        let weight = |idx: usize| -> usize {
+                            func_work[idx]
+                                .1
+                                .blocks
+                                .iter()
+                                .map(|blk| blk.plain_ops.len() + 2)
+                                .sum()
+                        };
+                        weight(b.0)
+                            .cmp(&weight(a.0))
+                            .then_with(|| func_work[a.0].0.cmp(func_work[b.0].0))
+                    });
+                    let n_chunks = (workers * 4).clamp(1, misses.len());
+                    let mut chunks: Vec<Vec<(usize, Option<Hash128>)>> =
+                        (0..n_chunks).map(|_| Vec::new()).collect();
+                    for (i, entry) in misses.into_iter().enumerate() {
+                        chunks[i % n_chunks].push(entry);
+                    }
+                    crate::par::map(&chunks, |chunk| audit_chunk(chunk))
+                } else {
+                    vec![audit_chunk(&misses)]
+                };
+                let mut to_insert: Vec<(Hash128, CachedDelta<LocalSsaAuditDelta>)> = Vec::new();
+                for (delta, part_cache) in partials {
+                    disq_standalone_arr.extend(delta.disq_standalone_arr);
+                    disq_struct.extend(delta.disq_struct);
+                    disq_embed_field.extend(delta.disq_embed_field);
+                    disq_embed_child.extend(delta.disq_embed_child);
+                    disq_unboxed_str_field.extend(delta.disq_unboxed_str_field);
+                    addr_observed_sub.extend(delta.addr_observed_sub);
+                    pending_materialized_borrows.extend(delta.pending_materialized_borrows);
+                    to_insert.extend(part_cache);
+                }
+                if !to_insert.is_empty() {
+                    cache.insert_flat_fields_fn_batch(to_insert);
+                }
+            }
+        } else if workers <= 1 || func_work.len() <= 1 {
+            let mut audit_state = SsaAuditState {
+                table,
+                global: &global,
+                unsafe_cells: &unsafe_cells,
+                heap,
+                array_candidates: &array_candidates,
+                struct_candidates: &struct_candidates,
+                unboxed_str_candidates: &unboxed_str_candidates,
+                disq_standalone_arr: &mut disq_standalone_arr,
+                disq_struct: &mut disq_struct,
+                disq_embed_field: &mut disq_embed_field,
+                disq_embed_child: &mut disq_embed_child,
+                disq_unboxed_str_field: &mut disq_unboxed_str_field,
+                addr_observed_sub: &mut addr_observed_sub,
+                pending_materialized_borrows: &mut pending_materialized_borrows,
+            };
+            for (_, func, interns) in func_work {
+                audit_func(func, interns, opts, &mut audit_state);
+            }
+        } else {
+            func_work.sort_by(|a, b| {
+                let weight = |f: &Func| -> usize {
+                    f.blocks.iter().map(|blk| blk.plain_ops.len() + 2).sum()
+                };
+                weight(b.1).cmp(&weight(a.1)).then_with(|| a.0.cmp(b.0))
+            });
+            let n_chunks = (workers * 4).clamp(1, func_work.len());
+            let mut chunks: Vec<Vec<(&Func, &Interns)>> =
+                (0..n_chunks).map(|_| Vec::new()).collect();
+            for (i, (_, func, interns)) in func_work.into_iter().enumerate() {
+                chunks[i % n_chunks].push((func, interns));
+            }
+            let deltas = crate::par::map(&chunks, |chunk| {
+                let mut local = LocalSsaAuditDelta::default();
+                let mut audit_state = SsaAuditState {
+                    table,
+                    global: &global,
+                    unsafe_cells: &unsafe_cells,
+                    heap,
+                    array_candidates: &array_candidates,
+                    struct_candidates: &struct_candidates,
+                    unboxed_str_candidates: &unboxed_str_candidates,
+                    disq_standalone_arr: &mut local.disq_standalone_arr,
+                    disq_struct: &mut local.disq_struct,
+                    disq_embed_field: &mut local.disq_embed_field,
+                    disq_embed_child: &mut local.disq_embed_child,
+                    disq_unboxed_str_field: &mut local.disq_unboxed_str_field,
+                    addr_observed_sub: &mut local.addr_observed_sub,
+                    pending_materialized_borrows: &mut local.pending_materialized_borrows,
+                };
+                for &(func, interns) in chunk {
+                    audit_func(func, interns, opts, &mut audit_state);
+                }
+                local
+            });
+            for delta in deltas {
+                disq_standalone_arr.extend(delta.disq_standalone_arr);
+                disq_struct.extend(delta.disq_struct);
+                disq_embed_field.extend(delta.disq_embed_field);
+                disq_embed_child.extend(delta.disq_embed_child);
+                disq_unboxed_str_field.extend(delta.disq_unboxed_str_field);
+                addr_observed_sub.extend(delta.addr_observed_sub);
+                pending_materialized_borrows.extend(delta.pending_materialized_borrows);
+            }
         }
 
         // Resolve deferred shared-borrow materialization checks: fail closed whenever the
@@ -996,69 +1230,103 @@ fn universes_have_any_candidate(universes: &[&Interns]) -> bool {
     false
 }
 
+struct SingleUniverseFacts {
+    struct_field_keys: BTreeMap<TypeId, Vec<Option<String>>>,
+    direct_enum_leaf_tys: BTreeMap<TypeId, FlatLeafKind>,
+    non_direct_enum_tys: BTreeSet<TypeId>,
+}
+
+fn collect_one_universe_facts(u: &Interns) -> SingleUniverseFacts {
+    let mut struct_field_keys: BTreeMap<TypeId, Vec<Option<String>>> = BTreeMap::new();
+    let mut direct_enum_leaf_tys: BTreeMap<TypeId, FlatLeafKind> = BTreeMap::new();
+    let mut non_direct_enum_tys: BTreeSet<TypeId> = BTreeSet::new();
+
+    for desc in u.types.iter() {
+        let ty = desc.id;
+        let enum_leaf_kind = match u.types.enum_repr(ty) {
+            Some(EnumRepr::Specialized(SpecializedEnumRepr::NullNiche { .. }))
+                if !desc.js.is_indirect =>
+            {
+                Some(FlatLeafKind::NullNicheOrRef)
+            }
+            Some(EnumRepr::Specialized(
+                SpecializedEnumRepr::ZeroNicheU32 { .. } | SpecializedEnumRepr::TaggedInt(_),
+            )) if !desc.js.is_indirect && !desc.layout.needs_drop() => {
+                Some(FlatLeafKind::DirectScalar)
+            }
+            _ => None,
+        };
+        if let Some(leaf_kind) = enum_leaf_kind {
+            match direct_enum_leaf_tys.get(&ty) {
+                Some(&prev) if prev != leaf_kind => {
+                    non_direct_enum_tys.insert(ty);
+                }
+                _ => {
+                    direct_enum_leaf_tys.insert(ty, leaf_kind);
+                }
+            }
+        } else if matches!(
+            desc.kind,
+            TypeKind::Adt {
+                kind: AdtKind::Enum { .. },
+                ..
+            }
+        ) {
+            non_direct_enum_tys.insert(ty);
+        }
+        if let TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } = &desc.kind
+        {
+            let keys: Vec<Option<String>> = fields
+                .iter()
+                .map(|f| {
+                    if u.types.is_zst(f.ty) {
+                        None
+                    } else {
+                        resolve_field_key(u, f.key)
+                    }
+                })
+                .collect();
+            struct_field_keys.entry(ty).or_insert(keys);
+        }
+    }
+
+    SingleUniverseFacts {
+        struct_field_keys,
+        direct_enum_leaf_tys,
+        non_direct_enum_tys,
+    }
+}
+
 fn collect_universe_facts(universes: &[&Interns]) -> UniverseFacts {
     let mut struct_field_keys: BTreeMap<TypeId, Vec<Option<String>>> = BTreeMap::new();
     let mut direct_enum_leaf_tys: BTreeMap<TypeId, FlatLeafKind> = BTreeMap::new();
     let mut non_direct_enum_tys: BTreeSet<TypeId> = BTreeSet::new();
     let mut disq_field_name_mismatch: BTreeSet<TypeId> = BTreeSet::new();
 
-    for u in universes {
-        for desc in u.types.iter() {
-            let ty = desc.id;
-            let enum_leaf_kind = match u.types.enum_repr(ty) {
-                Some(EnumRepr::Specialized(SpecializedEnumRepr::NullNiche { .. }))
-                    if !desc.js.is_indirect =>
-                {
-                    Some(FlatLeafKind::NullNicheOrRef)
+    let per_universe = crate::par::map(universes, |&u| collect_one_universe_facts(u));
+    for local in per_universe {
+        non_direct_enum_tys.extend(local.non_direct_enum_tys);
+        for (ty, leaf_kind) in local.direct_enum_leaf_tys {
+            match direct_enum_leaf_tys.get(&ty) {
+                Some(&prev) if prev != leaf_kind => {
+                    non_direct_enum_tys.insert(ty);
                 }
-                Some(EnumRepr::Specialized(
-                    SpecializedEnumRepr::ZeroNicheU32 { .. } | SpecializedEnumRepr::TaggedInt(_),
-                )) if !desc.js.is_indirect && !desc.layout.needs_drop() => {
-                    Some(FlatLeafKind::DirectScalar)
+                _ => {
+                    direct_enum_leaf_tys.insert(ty, leaf_kind);
                 }
-                _ => None,
-            };
-            if let Some(leaf_kind) = enum_leaf_kind {
-                match direct_enum_leaf_tys.get(&ty) {
-                    Some(&prev) if prev != leaf_kind => {
-                        non_direct_enum_tys.insert(ty);
-                    }
-                    _ => {
-                        direct_enum_leaf_tys.insert(ty, leaf_kind);
-                    }
-                }
-            } else if matches!(
-                desc.kind,
-                TypeKind::Adt {
-                    kind: AdtKind::Enum { .. },
-                    ..
-                }
-            ) {
-                non_direct_enum_tys.insert(ty);
             }
-            if let TypeKind::Adt {
-                kind: AdtKind::Struct { fields, .. },
-                ..
-            } = &desc.kind
-            {
-                let keys: Vec<Option<String>> = fields
-                    .iter()
-                    .map(|f| {
-                        if u.types.is_zst(f.ty) {
-                            None
-                        } else {
-                            resolve_field_key(u, f.key)
-                        }
-                    })
-                    .collect();
-                match struct_field_keys.get(&ty) {
-                    Some(prev) if prev != &keys => {
-                        disq_field_name_mismatch.insert(ty);
-                    }
-                    Some(_) => {}
-                    None => {
-                        struct_field_keys.insert(ty, keys);
-                    }
+        }
+        for (ty, keys) in local.struct_field_keys {
+            match struct_field_keys.get(&ty) {
+                Some(prev) if prev != &keys => {
+                    disq_field_name_mismatch.insert(ty);
+                }
+                Some(_) => {}
+                None => {
+                    struct_field_keys.insert(ty, keys);
                 }
             }
         }
@@ -2427,6 +2695,45 @@ fn ty_contains_union_or_unsafe_cell(
         }
     }
     false
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LocalSsaAuditDelta {
+    disq_standalone_arr: BTreeSet<TypeId>,
+    disq_struct: BTreeSet<TypeId>,
+    disq_embed_field: BTreeSet<(TypeId, u32)>,
+    disq_embed_child: BTreeSet<TypeId>,
+    disq_unboxed_str_field: BTreeSet<(TypeId, u32)>,
+    addr_observed_sub: BTreeSet<TypeId>,
+    pending_materialized_borrows: Vec<(Vec<(TypeId, u32)>, TypeId)>,
+}
+
+impl LocalSsaAuditDelta {
+    fn is_empty(&self) -> bool {
+        self.disq_standalone_arr.is_empty()
+            && self.disq_struct.is_empty()
+            && self.disq_embed_field.is_empty()
+            && self.disq_embed_child.is_empty()
+            && self.disq_unboxed_str_field.is_empty()
+            && self.addr_observed_sub.is_empty()
+            && self.pending_materialized_borrows.is_empty()
+    }
+
+    fn merge_ref(&mut self, other: &Self) {
+        self.disq_standalone_arr
+            .extend(other.disq_standalone_arr.iter().copied());
+        self.disq_struct.extend(other.disq_struct.iter().copied());
+        self.disq_embed_field
+            .extend(other.disq_embed_field.iter().copied());
+        self.disq_embed_child
+            .extend(other.disq_embed_child.iter().copied());
+        self.disq_unboxed_str_field
+            .extend(other.disq_unboxed_str_field.iter().copied());
+        self.addr_observed_sub
+            .extend(other.addr_observed_sub.iter().copied());
+        self.pending_materialized_borrows
+            .extend(other.pending_materialized_borrows.iter().cloned());
+    }
 }
 
 struct SsaAuditState<'a> {

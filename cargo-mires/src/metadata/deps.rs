@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::Deserialize;
 
@@ -45,34 +44,48 @@ struct CargoDepNode {
     id: String,
     #[serde(default)]
     dependencies: Vec<String>,
+    #[serde(default)]
+    deps: Vec<CargoDepEdge>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoDepEdge {
+    pkg: String,
+    #[serde(default)]
+    dep_kinds: Vec<CargoDepKind>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoDepKind {
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+/// Collect transitive local path/workspace dependency files via cached `cargo metadata`
+/// (`mires-meta-cache`), returning `None` on failure so fail-closed callers do not silently
+/// substitute an incomplete fallback list.
+pub(crate) fn collect_dep_files_cached(
+    ctx: &PackageContext,
+    cargo: &CargoSelection,
+) -> Option<Vec<PathBuf>> {
+    if !ctx.dep_files.is_empty() {
+        return Some(ctx.dep_files.clone());
+    }
+    let mut selection = cargo.clone();
+    if selection.manifest_path.is_none() {
+        selection.manifest_path = Some(ctx.package.manifest_path.clone());
+    }
+    let stdout = super::resolve::run_cargo_metadata(&selection, true).ok()?;
+    let files = collect_dep_files_from_metadata_json(&stdout, &ctx.package.id).ok()?;
+    (!files.is_empty()).then_some(files)
 }
 
 /// Collect manifests, source directories, and `.rs` files for the target crate and every
 /// transitive local path/workspace dependency so downstream build scripts (`mires-build`)
 /// emit complete `cargo:rerun-if-changed` directives.
 pub fn collect_dep_files(ctx: &PackageContext, cargo: &CargoSelection) -> Vec<PathBuf> {
-    let mut cmd = Command::new("cargo");
-    cmd.args(["metadata", "--format-version=1"]);
-    cmd.arg("--manifest-path").arg(&ctx.package.manifest_path);
-    if cargo.no_default_features {
-        cmd.arg("--no-default-features");
-    }
-    if cargo.all_features {
-        cmd.arg("--all-features");
-    }
-    for feat in &cargo.features {
-        cmd.arg("--features").arg(feat);
-    }
-
-    if let Ok(output) = cmd.output() {
-        if output.status.success() {
-            if let Ok(files) = collect_dep_files_from_metadata_json(&output.stdout, &ctx.package.id)
-            {
-                if !files.is_empty() {
-                    return files;
-                }
-            }
-        }
+    if let Some(files) = collect_dep_files_cached(ctx, cargo) {
+        return files;
     }
 
     let mut fallback = BTreeSet::new();
@@ -98,14 +111,31 @@ pub fn collect_dep_files_from_metadata_json(
         .iter()
         .map(|pkg| (pkg.id.as_str(), pkg))
         .collect();
-    let deps_by_id: BTreeMap<&str, &[String]> = meta
+    let deps_by_id: BTreeMap<&str, Vec<&str>> = meta
         .resolve
         .as_ref()
         .map(|resolve| {
             resolve
                 .nodes
                 .iter()
-                .map(|node| (node.id.as_str(), node.dependencies.as_slice()))
+                .map(|node| {
+                    let edges: Vec<&str> = if !node.deps.is_empty() {
+                        node.deps
+                            .iter()
+                            .filter(|edge| {
+                                edge.dep_kinds.is_empty()
+                                    || edge
+                                        .dep_kinds
+                                        .iter()
+                                        .any(|dk| dk.kind.as_deref() != Some("dev"))
+                            })
+                            .map(|edge| edge.pkg.as_str())
+                            .collect()
+                    } else {
+                        node.dependencies.iter().map(String::as_str).collect()
+                    };
+                    (node.id.as_str(), edges)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -128,9 +158,9 @@ pub fn collect_dep_files_from_metadata_json(
             }
         }
         if let Some(deps) = deps_by_id.get(id) {
-            for dep in *deps {
-                if visited.insert(dep.as_str()) {
-                    queue.push_back(dep.as_str());
+            for &dep in deps {
+                if visited.insert(dep) {
+                    queue.push_back(dep);
                 }
             }
         }
@@ -176,7 +206,7 @@ fn collect_source_tree(dir: &Path, out: &mut BTreeSet<PathBuf>) {
             if name != "target" && !name.starts_with('.') {
                 collect_source_tree(&path, out);
             }
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
+        } else if !name.starts_with('.') && path.is_file() {
             out.insert(path);
         }
     }

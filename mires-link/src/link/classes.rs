@@ -753,6 +753,7 @@ mod tests {
             fn_abi_params: None,
             has_jir_summary: false,
             cgu_bucket: None,
+            lex_facts: None,
         }
     }
 
@@ -801,6 +802,7 @@ mod tests {
             fn_abi_params: None,
             has_jir_summary: false,
             cgu_bucket: None,
+            lex_facts: None,
         };
         vec![
             state,

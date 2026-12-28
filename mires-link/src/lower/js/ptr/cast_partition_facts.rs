@@ -1082,7 +1082,7 @@ mod tests {
             allocator_provider: Default::default(),
             synthesized: None,
             jir: LinkJir::SummaryOnly {
-                summary: Box::new(ItemSummary::synthetic_available(js_name, None)),
+                summary: std::sync::Arc::new(ItemSummary::synthetic_available(js_name, None)),
                 linked_interns: Some(interns),
             },
         }

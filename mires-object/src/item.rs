@@ -23,6 +23,9 @@ pub use crate::object::{
     Header, ItemInput, ItemInputBody, ItemKind, ItemMap, ItemMeta, ItemRecord, Linkage, MapSegment,
     Object, ObjectError, ObjectTables, RawObject, Writer, FORMAT_VERSION,
 };
+pub use crate::rlib::{
+    extract_rlib_mires_members, read_rlib_members, RawRlibMember, RlibMember, RlibReadError,
+};
 
 /// The allocator implementation selected for a final linked artifact.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -461,18 +464,18 @@ pub enum LinkJir {
     Synthesized,
     /// Summary-only entry with no backing object. Nothing can be decoded from it.
     SummaryOnly {
-        summary: Box<ItemSummary>,
+        summary: Arc<ItemSummary>,
         linked_interns: Option<Arc<Interns>>,
     },
     /// Read from an object file; body (if present in `summary`) has not been decoded yet.
     Encoded {
-        summary: Box<ItemSummary>,
+        summary: Arc<ItemSummary>,
         object: Arc<Object>,
         linked_interns: Option<Arc<Interns>>,
     },
     /// Verified body (and optionally origins) decoded from an object or synthesized at link time.
     Decoded {
-        summary: Box<ItemSummary>,
+        summary: Arc<ItemSummary>,
         object: Option<Arc<Object>>,
         linked_interns: Option<Arc<Interns>>,
         body: Box<Body>,
@@ -481,7 +484,7 @@ pub enum LinkJir {
     /// Function body evicted after Phase A SSA construction; compact header metadata and origins
     /// remain live while full `locals`/`blocks` can be re-decoded from `object` on retry.
     EvictedFn {
-        summary: Box<ItemSummary>,
+        summary: Arc<ItemSummary>,
         object: Arc<Object>,
         linked_interns: Option<Arc<Interns>>,
         header: Box<FnBodyHeader>,
@@ -494,7 +497,7 @@ impl LinkJir {
     /// the link step would carry if it had a summary at all. Nothing can be decoded from it.
     pub fn from_summary(summary: ItemSummary) -> LinkJir {
         LinkJir::SummaryOnly {
-            summary: Box::new(summary),
+            summary: Arc::new(summary),
             linked_interns: None,
         }
     }
@@ -502,7 +505,7 @@ impl LinkJir {
     /// A summary paired with link-time shared interns, without a backing object.
     pub fn from_summary_with_interns(summary: ItemSummary, interns: Arc<Interns>) -> LinkJir {
         LinkJir::SummaryOnly {
-            summary: Box::new(summary),
+            summary: Arc::new(summary),
             linked_interns: Some(interns),
         }
     }
@@ -516,7 +519,7 @@ impl LinkJir {
         interns: Arc<Interns>,
     ) -> LinkJir {
         LinkJir::Decoded {
-            summary: Box::new(summary),
+            summary: Arc::new(summary),
             object: None,
             linked_interns: Some(interns),
             body: Box::new(body),
@@ -535,14 +538,14 @@ impl LinkJir {
         }
     }
 
-    /// Mutably borrows the item's summary index entry, if any.
+    /// Mutably borrows the item's summary index entry, if any (copy-on-write via `Arc::make_mut`).
     pub fn summary_mut(&mut self) -> Option<&mut ItemSummary> {
         match self {
             LinkJir::Synthesized => None,
             LinkJir::SummaryOnly { summary, .. }
             | LinkJir::Encoded { summary, .. }
             | LinkJir::Decoded { summary, .. }
-            | LinkJir::EvictedFn { summary, .. } => Some(summary),
+            | LinkJir::EvictedFn { summary, .. } => Some(Arc::make_mut(summary)),
         }
     }
 
@@ -1080,14 +1083,28 @@ impl LinkItem {
 
     /// Canonically merges thin summaries for two definitions with one semantic body.
     ///
-    /// Equal summaries survive. Any disagreement or missing side becomes `None` so Stage 1 fails
-    /// closed rather than picking an archive-order-dependent overclaim.
+    /// Semantically equal summaries survive, keeping `self`'s per-object `types_hash` /
+    /// `origin_*_hash` (since `self` is the surviving backing object whose `Interns` and
+    /// `OriginTable` survive) and conservatively unioning `MAY_READ_ORIGIN_SPANS` (matching
+    /// zombie unioning in [`Self::merge_duplicate_metadata`]). Any semantic disagreement or
+    /// missing side becomes `None` so Stage 1 fails closed rather than picking an
+    /// archive-order-dependent overclaim.
     pub fn merge_thin_summary(&mut self, duplicate: &Self) {
         let merged = match (
             self.jir.summary().and_then(ItemSummary::thin),
             duplicate.jir.summary().and_then(ItemSummary::thin),
         ) {
-            (Some(left), Some(right)) if left == right => Some(left.clone()),
+            (Some(left), Some(right)) if left.semantically_matches(right) => {
+                let mut out = left.clone();
+                if right
+                    .flags
+                    .contains(crate::jir::summary::ThinFlags::MAY_READ_ORIGIN_SPANS)
+                {
+                    out.flags
+                        .insert(crate::jir::summary::ThinFlags::MAY_READ_ORIGIN_SPANS);
+                }
+                Some(out)
+            }
             _ => None,
         };
         if let Some(summary) = self.jir.summary_mut() {
@@ -1218,6 +1235,11 @@ impl ReadObject {
     pub fn interns(&self) -> Result<&Interns, String> {
         self.object.interns().map_err(|error| error.to_string())
     }
+
+    /// Eagerly verifies all retained section checksums (`S1`, `S3`, `S4`, `S5`) on this object.
+    pub fn verify_all_sections(&self) -> Result<(), ObjectError> {
+        self.object.verify_all_sections()
+    }
 }
 
 /// Reads an object file's summaries and metadata back.
@@ -1235,10 +1257,28 @@ pub fn read_object(bytes: &[u8]) -> Result<Option<ReadObject>, String> {
     let object = crate::object::read(bytes)
         .map_err(|err| err.to_string())?
         .expect("object magic was found");
-    decode_object(object).map(Some)
+    Ok(Some(decode_object(object)))
 }
 
-fn decode_object(raw: RawObject) -> Result<ReadObject, String> {
+/// Zero-copy counterpart of [`read_object`] backed by `backing[range]` with eager verification of
+/// all section checksums.
+pub fn read_object_shared(
+    backing: Arc<[u8]>,
+    range: std::ops::Range<usize>,
+) -> Result<Option<ReadObject>, ObjectError> {
+    Ok(crate::object::read_shared(backing, range)?.map(decode_object))
+}
+
+/// Zero-copy counterpart of [`read_object`] backed by `backing[range]` with lazy section checksum
+/// verification (S2 verified eagerly; S1/S3/S4/S5 verified lazily on first access).
+pub fn read_object_shared_lazy(
+    backing: Arc<[u8]>,
+    range: std::ops::Range<usize>,
+) -> Result<Option<ReadObject>, ObjectError> {
+    Ok(crate::object::read_shared_lazy(backing, range)?.map(decode_object))
+}
+
+fn decode_object(raw: RawObject) -> ReadObject {
     let (object, tables) = raw.into_parts();
     let crate_name = object.header.crate_name.clone();
     let header = object.header.clone();
@@ -1264,17 +1304,17 @@ fn decode_object(raw: RawObject) -> Result<ReadObject, String> {
             allocator_provider: meta.allocator_provider,
             synthesized,
             jir: LinkJir::Encoded {
-                summary: Box::new(summary),
+                summary: Arc::new(summary),
                 object: Arc::clone(&object),
                 linked_interns: None,
             },
         });
     }
-    Ok(ReadObject {
+    ReadObject {
         items,
         header,
         object,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -1468,6 +1508,34 @@ mod tests {
             Some(&thin),
             "equal duplicate thin summaries survive"
         );
+        // Distinct per-object `types_hash`/`origin_*_hash` across crates encoding the same
+        // monomorphic body must survive merge (preserving the surviving `item`'s hashes) while
+        // unioning `MAY_READ_ORIGIN_SPANS`.
+        let mut diff_origin_thin = thin.clone().with_hashes(
+            crate::jir::hash::Hash128 { lo: 11, hi: 22 },
+            crate::jir::hash::Hash128 { lo: 33, hi: 44 },
+            crate::jir::hash::Hash128 { lo: 55, hi: 66 },
+        );
+        diff_origin_thin
+            .flags
+            .insert(crate::jir::summary::ThinFlags::MAY_READ_ORIGIN_SPANS);
+        duplicate
+            .jir
+            .summary_mut()
+            .expect("a summary")
+            .set_thin(Some(diff_origin_thin));
+        item.merge_thin_summary(&duplicate);
+        let merged_thin = item
+            .jir
+            .summary()
+            .and_then(ItemSummary::thin)
+            .expect("semantic-equal thin summary with distinct origin hashes must survive");
+        assert_eq!(merged_thin.types_hash, thin.types_hash);
+        assert_eq!(merged_thin.origin_locals_hash, thin.origin_locals_hash);
+        assert_eq!(merged_thin.origin_full_hash, thin.origin_full_hash);
+        assert!(merged_thin
+            .flags
+            .contains(crate::jir::summary::ThinFlags::MAY_READ_ORIGIN_SPANS));
         let stale_thin = thin.clone().with_format(thin.format() + 1);
         duplicate
             .jir

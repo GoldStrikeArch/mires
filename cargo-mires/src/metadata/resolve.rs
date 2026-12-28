@@ -13,6 +13,7 @@ use crate::cli::{
 };
 use crate::error::{command_failed, io_err, MiresError, Result};
 
+use super::cache::{load_or_run_cargo_metadata, MetadataCacheRequest};
 use super::config::{
     parse_mires_metadata, resolve_relative_dir, BindgenEntryMetadata, BuildMode, CheckContext,
     ChunkPlan, MiresMetadata, NpmMetadata, PackageContext, PackageInfo, ResolvedBuildConfig,
@@ -38,6 +39,8 @@ struct CargoPackage {
     id: String,
     name: String,
     version: String,
+    #[serde(default)]
+    source: Option<String>,
     description: Option<String>,
     license: Option<String>,
     #[serde(default)]
@@ -62,23 +65,11 @@ struct CargoTarget {
     crate_types: Vec<String>,
 }
 
-pub(super) fn run_cargo_metadata(cargo: &CargoSelection, need_dep_graph: bool) -> Result<Vec<u8>> {
+fn invoke_cargo_metadata_raw(manifest_path: Option<&Path>, flags: &[String]) -> Result<Vec<u8>> {
     let mut cmd = Command::new("cargo");
     cmd.args(["metadata", "--format-version=1"]);
-    if !need_dep_graph {
-        cmd.arg("--no-deps");
-    } else {
-        if cargo.no_default_features {
-            cmd.arg("--no-default-features");
-        }
-        if cargo.all_features {
-            cmd.arg("--all-features");
-        }
-        for feat in &cargo.features {
-            cmd.arg("--features").arg(feat);
-        }
-    }
-    if let Some(manifest_path) = &cargo.manifest_path {
+    cmd.args(flags);
+    if let Some(manifest_path) = manifest_path {
         cmd.arg("--manifest-path").arg(manifest_path);
     }
     let output = cmd
@@ -96,6 +87,52 @@ pub(super) fn run_cargo_metadata(cargo: &CargoSelection, need_dep_graph: bool) -
         ));
     }
     Ok(output.stdout)
+}
+
+fn run_cached_no_deps_metadata(
+    manifest_path: Option<&Path>,
+    target_dir_override: Option<&Path>,
+    allow_create_target_dir: bool,
+) -> Result<Vec<u8>> {
+    let flags = ["--no-deps".to_owned()];
+    load_or_run_cargo_metadata(
+        &MetadataCacheRequest {
+            manifest_path,
+            target_dir_override,
+            flags: &flags,
+            need_dep_graph: false,
+            allow_create_target_dir,
+        },
+        || invoke_cargo_metadata_raw(manifest_path, &flags),
+    )
+}
+
+pub(super) fn run_cargo_metadata(cargo: &CargoSelection, need_dep_graph: bool) -> Result<Vec<u8>> {
+    let mut flags = Vec::new();
+    if !need_dep_graph {
+        flags.push("--no-deps".to_owned());
+    } else {
+        if cargo.no_default_features {
+            flags.push("--no-default-features".to_owned());
+        }
+        if cargo.all_features {
+            flags.push("--all-features".to_owned());
+        }
+        for feat in &cargo.features {
+            flags.push("--features".to_owned());
+            flags.push(feat.clone());
+        }
+    }
+    load_or_run_cargo_metadata(
+        &MetadataCacheRequest {
+            manifest_path: cargo.manifest_path.as_deref(),
+            target_dir_override: cargo.target_dir.as_deref(),
+            flags: &flags,
+            need_dep_graph,
+            allow_create_target_dir: true,
+        },
+        || invoke_cargo_metadata_raw(cargo.manifest_path.as_deref(), &flags),
+    )
 }
 
 /// Run `cargo metadata --format-version=1 --no-deps` and resolve package + check settings.
@@ -122,26 +159,8 @@ pub fn load_bindgen_metadata(
     manifest_path: Option<&Path>,
     package: Option<&str>,
 ) -> Result<(PathBuf, BTreeMap<String, BindgenEntryMetadata>)> {
-    let mut cmd = Command::new("cargo");
-    cmd.args(["metadata", "--format-version=1", "--no-deps"]);
-    if let Some(path) = manifest_path {
-        cmd.arg("--manifest-path").arg(path);
-    }
-    let output = cmd
-        .output()
-        .map_err(|err| io_err("failed to run `cargo metadata`", err))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(command_failed(
-            "cargo metadata",
-            if stderr.is_empty() {
-                format!("exited with {}", output.status)
-            } else {
-                stderr
-            },
-        ));
-    }
-    let meta: CargoMetadata = serde_json::from_slice(&output.stdout).map_err(|err| {
+    let stdout = run_cached_no_deps_metadata(manifest_path, None, false)?;
+    let meta: CargoMetadata = serde_json::from_slice(&stdout).map_err(|err| {
         MiresError::Config(format!("failed to parse `cargo metadata` JSON: {err}"))
     })?;
     let cwd = std::env::current_dir().ok();
@@ -156,16 +175,13 @@ pub fn load_bindgen_metadata(
 }
 
 fn workspace_metadata(manifest_path: Option<&Path>) -> Option<CargoMetadata> {
-    let mut cmd = Command::new("cargo");
-    cmd.args(["metadata", "--format-version=1", "--no-deps"]);
-    if let Some(path) = manifest_path {
-        cmd.arg("--manifest-path").arg(path);
-    }
-    let output = cmd.output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    serde_json::from_slice(&output.stdout).ok()
+    let stdout = run_cached_no_deps_metadata(manifest_path, None, false).ok()?;
+    serde_json::from_slice(&stdout).ok()
+}
+
+/// Resolve the Cargo workspace `target_directory` using the cached `--no-deps` metadata path.
+pub fn try_load_target_directory(manifest_path: Option<&Path>) -> Option<PathBuf> {
+    workspace_metadata(manifest_path).map(|meta| meta.target_directory)
 }
 
 pub fn workspace_member_dirs(manifest_path: &Path) -> Vec<PathBuf> {
@@ -217,18 +233,7 @@ pub fn try_load_sysroot_metadata(
     manifest_path: Option<&Path>,
     package: Option<&str>,
 ) -> Result<Option<MiresMetadata>> {
-    let mut cmd = Command::new("cargo");
-    cmd.args(["metadata", "--format-version=1", "--no-deps"]);
-    if let Some(path) = manifest_path {
-        cmd.arg("--manifest-path").arg(path);
-    }
-    let Ok(output) = cmd.output() else {
-        return Ok(None);
-    };
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let Ok(meta) = serde_json::from_slice::<CargoMetadata>(&output.stdout) else {
+    let Some(meta) = workspace_metadata(manifest_path) else {
         return Ok(None);
     };
     let cwd = std::env::current_dir().ok();
@@ -244,6 +249,7 @@ struct SelectedPackageMeta {
     package: PackageInfo,
     target: SelectedTarget,
     mires_meta: MiresMetadata,
+    workspace_package_dirs: Vec<PathBuf>,
 }
 
 fn parse_selected_package(
@@ -276,6 +282,12 @@ fn parse_selected_package(
         .clone()
         .unwrap_or_else(|| meta.target_directory.clone());
 
+    let has_build_script = pkg
+        .targets
+        .iter()
+        .any(|t| t.kind.iter().any(|k| k == "custom-build"))
+        || manifest_dir.join("build.rs").is_file();
+
     let package = PackageInfo {
         id: pkg.id.clone(),
         name: pkg.name.clone(),
@@ -289,7 +301,17 @@ fn parse_selected_package(
         edition: pkg.edition.clone(),
         manifest_path: pkg.manifest_path.clone(),
         manifest_dir,
+        has_build_script,
     };
+
+    let mut workspace_package_dirs: Vec<PathBuf> = meta
+        .packages
+        .iter()
+        .filter(|p| p.source.is_none())
+        .filter_map(|p| p.manifest_path.parent().map(Path::to_path_buf))
+        .collect();
+    workspace_package_dirs.sort();
+    workspace_package_dirs.dedup();
 
     Ok(SelectedPackageMeta {
         workspace_root: meta.workspace_root,
@@ -297,6 +319,7 @@ fn parse_selected_package(
         package,
         target,
         mires_meta,
+        workspace_package_dirs,
     })
 }
 
@@ -359,6 +382,7 @@ pub(super) fn parse_metadata_json(
         config,
         js_dir,
         dep_files,
+        workspace_package_dirs: selected.workspace_package_dirs,
     })
 }
 

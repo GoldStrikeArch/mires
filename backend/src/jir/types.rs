@@ -14,7 +14,6 @@
 use std::num::NonZeroU64;
 
 use rustc_abi::{FieldIdx, FieldsShape, Size, TagEncoding, VariantIdx, Variants};
-use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::layout::{LayoutCx, TyAndLayout};
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeVisitableExt};
@@ -24,13 +23,14 @@ use mires_object::jir::decline::EncodeDecline;
 use mires_object::jir::interns::{Interns, SigId, StrId};
 use mires_object::jir::semantic::{DefinitionId, DirectItemRef};
 use mires_object::jir::types::{
-    AdtKind, BoundaryKind, CoroutineDesc, DropKind, EnumTagLayout, ExportFieldDefault,
-    ExportFieldPolicy, ExportSchema, FieldDescriptor, FieldIdx as JirFieldIdx, FieldKey,
-    FloatWidth, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, LayoutShape, Niche, PointerForm,
-    SavedLocal, SavedLocalId, SigAbi, SigDescriptor, TransparentField, TypeDescriptor, TypeId,
-    TypeKind, VariantDescriptor, VariantIdx as JirVariantIdx,
+    AdtKind, CoroutineDesc, DropKind, EnumTagLayout, ExportFieldDefault, ExportFieldPolicy,
+    ExportSchema, FieldDescriptor, FieldIdx as JirFieldIdx, FieldKey, FloatWidth, IntFacts,
+    IntWidth, JsFacts, JsShape, LayoutFacts, LayoutShape, Niche, PointerForm, SavedLocal,
+    SavedLocalId, SigAbi, SigDescriptor, TransparentField, TypeDescriptor, TypeId, TypeKind,
+    VariantDescriptor, VariantIdx as JirVariantIdx, WireEnumRepr,
 };
 
+use crate::cgu::{BoundaryCache, CguEncodeCaches, CrateCaches};
 use crate::naming::{ExportSchemaSource, Namer};
 use crate::value::{self, typing_env};
 
@@ -114,8 +114,10 @@ pub(crate) struct TypeCx<'a, 'tcx> {
     /// The codegen unit's namer: a `FnDef` type carries the JavaScript name of the item it
     /// resolves to.
     pub(crate) namer: &'a Namer<'tcx>,
-    /// Per-ADT boundary classification cache borrowed from [`crate::cgu::CguCx`].
-    pub(crate) boundary_kinds: &'a mut FxHashMap<DefId, BoundaryKind>,
+    /// Per-CGU encoding caches borrowed from [`crate::cgu::CguCx`].
+    pub(crate) caches: &'a mut CguEncodeCaches<'tcx>,
+    /// Optional crate-wide L2 caches (present when incremental dep-graph tracking is off).
+    pub(crate) shared_caches: Option<&'a CrateCaches>,
     /// RAII rollback guard over the unit's shared [`Interns`].
     txn: TypeTxn<'a>,
     /// Monomorphic `Default::default` instances referenced by export schemas created in this
@@ -128,15 +130,38 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         tcx: TyCtxt<'tcx>,
         namer: &'a Namer<'tcx>,
         interns: &'a mut Interns,
-        boundary_kinds: &'a mut FxHashMap<DefId, BoundaryKind>,
+        caches: &'a mut CguEncodeCaches<'tcx>,
+        shared_caches: Option<&'a CrateCaches>,
     ) -> Self {
         Self {
             tcx,
             namer,
-            boundary_kinds,
+            caches,
+            shared_caches,
             txn: TypeTxn::new(interns),
             pending_defaults: Vec::new(),
         }
+    }
+
+    pub(crate) fn boundary_cache(&mut self) -> BoundaryCache<'_> {
+        BoundaryCache::new(
+            &mut self.caches.boundary_kinds,
+            self.shared_caches.map(|shared| &shared.boundary_kinds),
+        )
+    }
+
+    /// Resolves and caches a [`DirectItemRef`] (`ItemId` + interned link name) for `instance`.
+    pub(crate) fn direct_item(&mut self, instance: Instance<'tcx>) -> DirectItemRef {
+        if let Some(&cached) = self.caches.direct_items.get(&instance) {
+            return cached;
+        }
+        let name = self.namer.fn_name(instance);
+        let target = DirectItemRef {
+            item: super::encode::item_id(self.tcx, instance),
+            link_name: self.str(name.as_str()),
+        };
+        self.caches.direct_items.insert(instance, target);
+        target
     }
 
     pub(crate) fn interns(&self) -> &Interns {
@@ -196,15 +221,9 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         definition: DefId,
         arguments: ty::GenericArgs<'tcx>,
     ) -> Option<DirectItemRef> {
-        let tcx = self.tcx;
         let instance =
-            ty::Instance::resolve_closure(tcx, definition, arguments, ty::ClosureKind::FnOnce);
-        let item = super::encode::item_id(tcx, instance);
-        let name = self.namer.fn_name(instance).into_string();
-        Some(DirectItemRef {
-            item,
-            link_name: self.str(&name),
-        })
+            ty::Instance::resolve_closure(self.tcx, definition, arguments, ty::ClosureKind::FnOnce);
+        Some(self.direct_item(instance))
     }
 
     /// The item a `FnDef` type resolves to, with its emitted JavaScript name (used by
@@ -214,17 +233,11 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         definition: DefId,
         arguments: ty::Binder<'tcx, ty::GenericArgs<'tcx>>,
     ) -> Option<DirectItemRef> {
-        let tcx = self.tcx;
         let arguments = arguments.no_bound_vars()?;
-        let instance = ty::Instance::try_resolve(tcx, typing_env(), definition, arguments)
+        let instance = ty::Instance::try_resolve(self.tcx, typing_env(), definition, arguments)
             .ok()
             .flatten()?;
-        let item = super::encode::item_id(tcx, instance);
-        let name = self.namer.fn_name(instance).into_string();
-        Some(DirectItemRef {
-            item,
-            link_name: self.str(&name),
-        })
+        Some(self.direct_item(instance))
     }
 
     pub(crate) fn str(&mut self, value: &str) -> StrId {
@@ -235,7 +248,11 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
     ///
     /// `ty` must already be monomorphic and normalized.
     pub(crate) fn type_id(&mut self, ty: Ty<'tcx>) -> Result<TypeId, EncodeDecline> {
-        let id = TypeId(self.tcx.type_id_hash(ty).as_u128());
+        let id = *self
+            .caches
+            .ty_ids
+            .entry(ty)
+            .or_insert_with(|| TypeId(self.tcx.type_id_hash(ty).as_u128()));
         if self.txn.interns().has_type(id) {
             return Ok(id);
         }
@@ -257,9 +274,10 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
     }
 
     fn describe_type(&mut self, id: TypeId, ty: Ty<'tcx>) -> Result<TypeDescriptor, EncodeDecline> {
-        let kind = self.kind(ty)?;
-        let layout = self.layout_facts(ty);
-        let js = self.js_facts(ty, &kind)?;
+        let layout_opt = self.tcx.layout_of(typing_env().as_query_input(ty)).ok();
+        let kind = self.kind(ty, layout_opt)?;
+        let layout = self.layout_facts(ty, layout_opt);
+        let js = self.js_facts(ty, &kind, layout_opt)?;
         if let ty::Adt(definition, arguments) = ty.kind() {
             if let TypeKind::Adt { kind: adt_kind, .. } = &kind {
                 self.record_export_schema(id, definition, arguments, adt_kind)?;
@@ -326,13 +344,8 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
                             field_def.ty(this.tcx, arguments),
                         );
                         resolve_default_instance(this.tcx, field_ty).map(|inst| {
-                            let link_name = this.namer.fn_name(inst).into_string();
-                            let item = super::encode::item_id(this.tcx, inst);
                             this.pending_defaults.push(inst);
-                            DirectItemRef {
-                                item,
-                                link_name: this.str(&link_name),
-                            }
+                            this.direct_item(inst)
                         })
                     } else {
                         None
@@ -425,7 +438,11 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         None
     }
 
-    fn kind(&mut self, ty: Ty<'tcx>) -> Result<TypeKind, EncodeDecline> {
+    fn kind(
+        &mut self,
+        ty: Ty<'tcx>,
+        layout: Option<TyAndLayout<'tcx>>,
+    ) -> Result<TypeKind, EncodeDecline> {
         let tcx = self.tcx;
         Ok(match ty.kind() {
             ty::Bool => TypeKind::Bool,
@@ -462,7 +479,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
                 pointee: self.type_id(pointee)?,
                 mutable: mutable.is_mut(),
             },
-            ty::Adt(definition, arguments) => self.adt_kind(ty, definition, arguments)?,
+            ty::Adt(definition, arguments) => self.adt_kind(ty, definition, arguments, layout)?,
             ty::Foreign(definition) => TypeKind::Foreign(definition_id(tcx, definition)),
             ty::FnDef(definition, arguments) => {
                 let sig = self.sig(ty.fn_sig(tcx), Some(definition))?;
@@ -566,6 +583,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         ty: Ty<'tcx>,
         definition: ty::AdtDef<'tcx>,
         arguments: ty::GenericArgs<'tcx>,
+        layout: Option<TyAndLayout<'tcx>>,
     ) -> Result<TypeKind, EncodeDecline> {
         let tcx = self.tcx;
         let args = arguments
@@ -573,7 +591,6 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
             .filter_map(|argument| argument.as_type())
             .map(|argument| self.type_id(argument))
             .collect::<Result<_, _>>()?;
-        let layout = tcx.layout_of(typing_env().as_query_input(ty)).ok();
         let abi = crate::jir::classify::nominal_abi(definition);
         let boundary = crate::jir::classify::pinned_boundary(tcx, ty);
         let kind = if definition.is_enum() {
@@ -630,10 +647,12 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
                     logical_discr,
                 });
             }
-            let tag_key = crate::jir::classify::enum_tag_key(tcx, ty)
-                .filter(|tag| tag != crate::value::TAG)
+            let tag_key = self
+                .namer
+                .export_enum_tag(definition.did())
                 .map(|tag| self.str(&tag));
-            let meta = crate::jir::classify::enum_meta(tcx, ty, definition, self.boundary_kinds);
+            let mut boundary_cache = self.boundary_cache();
+            let meta = crate::jir::classify::enum_meta(tcx, ty, definition, &mut boundary_cache);
             AdtKind::Enum {
                 variants,
                 tag_layout,
@@ -656,17 +675,19 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
             }
             let name = self.str(variant.name.as_str());
             if definition.is_struct() {
+                let mut boundary_cache = self.boundary_cache();
                 let meta = crate::jir::classify::struct_meta(
                     tcx,
                     ty,
                     definition,
                     arguments,
-                    self.boundary_kinds,
+                    &mut boundary_cache,
                 );
                 AdtKind::Struct { name, fields, meta }
             } else {
+                let mut boundary_cache = self.boundary_cache();
                 let opaque =
-                    crate::jir::classify::union_is_opaque(tcx, definition, self.boundary_kinds);
+                    crate::jir::classify::union_is_opaque(tcx, definition, &mut boundary_cache);
                 AdtKind::Union {
                     name,
                     fields,
@@ -748,9 +769,8 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         .unwrap_or(FieldKey::Transparent)
     }
 
-    fn layout_facts(&self, ty: Ty<'tcx>) -> LayoutFacts {
+    fn layout_facts(&self, ty: Ty<'tcx>, layout: Option<TyAndLayout<'tcx>>) -> LayoutFacts {
         let tcx = self.tcx;
-        let layout = tcx.layout_of(typing_env().as_query_input(ty)).ok();
         let shape = match layout {
             Some(layout) if layout.is_sized() => LayoutShape::Sized {
                 size: layout.size.bytes(),
@@ -763,8 +783,12 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
                 // `size_of_val`).
                 let peeled = value::peel_transparent(tcx, ty);
                 let prefix_size =
-                    if let Some((tail_idx, _)) = value::unsized_tail_indexed(tcx, peeled) {
-                        let peeled_layout = tcx.layout_of(typing_env().as_query_input(peeled)).ok();
+                    if let Some((tail_idx, _)) = value::unsized_tail_indexed_peeled(tcx, peeled) {
+                        let peeled_layout = if peeled == ty {
+                            Some(layout)
+                        } else {
+                            tcx.layout_of(typing_env().as_query_input(peeled)).ok()
+                        };
                         field_offset(peeled_layout.or(Some(layout)), tail_idx)
                     } else {
                         layout.size.bytes()
@@ -793,26 +817,73 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         LayoutFacts { shape, drop }
     }
 
-    fn js_facts(&mut self, ty: Ty<'tcx>, kind: &TypeKind) -> Result<JsFacts, EncodeDecline> {
+    fn js_facts(
+        &mut self,
+        ty: Ty<'tcx>,
+        kind: &TypeKind,
+        layout: Option<TyAndLayout<'tcx>>,
+    ) -> Result<JsFacts, EncodeDecline> {
         let tcx = self.tcx;
-        let peeled_ty = value::peel_transparent(tcx, ty);
+        let peel = value::peel_transparent_summary(tcx, ty);
+        let peeled_ty = peel.peeled;
         let peeled = self.type_id(peeled_ty)?;
-        let transparent = match value::transparent_field_indexed(tcx, ty) {
+        let transparent = match peel.first {
             Some((field, field_ty)) => Some(TransparentField {
                 field: JirFieldIdx(field.as_u32()),
                 ty: self.type_id(field_ty)?,
             }),
             None => None,
         };
+        let is_zst = layout.is_some_and(|l| l.is_zst());
+        let enum_repr = value::jir_enum_repr_peeled(tcx, peeled_ty);
+        let is_primitive_enum = enum_repr.is_some_and(WireEnumRepr::is_primitive) && !is_zst;
+        let is_indirect = !peel.crosses_union
+            && !is_primitive_enum
+            && !matches!(
+                peeled_ty.kind(),
+                ty::Int(_)
+                    | ty::Uint(_)
+                    | ty::Float(_)
+                    | ty::Bool
+                    | ty::Char
+                    | ty::FnPtr(..)
+                    | ty::Ref(..)
+                    | ty::RawPtr(..)
+            );
+        let needs_clone = if is_zst {
+            false
+        } else {
+            match peeled_ty.kind() {
+                ty::Adt(def, _) if def.is_enum() => {
+                    let peeled_primitive = enum_repr.is_some_and(WireEnumRepr::is_primitive)
+                        && (peeled_ty == ty || !value::is_zst(tcx, peeled_ty));
+                    !peeled_primitive
+                }
+                ty::Adt(def, _) => !def.is_box(),
+                ty::Tuple(tys) => !tys.is_empty(),
+                ty::Array(..) | ty::Closure(..) | ty::CoroutineClosure(..) => true,
+                _ => false,
+            }
+        };
+        let byte_element = matches!(
+            peeled_ty.kind(),
+            ty::Uint(ty::UintTy::U8) | ty::Int(ty::IntTy::I8)
+        ) || matches!(
+            enum_repr,
+            Some(WireEnumRepr::Number {
+                width: IntWidth::W8,
+                ..
+            })
+        );
         let shape = match kind {
             TypeKind::Coroutine(coro) => JsShape::Coroutine {
-                upvar_fields: self.positional_fields(ty, &coro.upvars),
+                upvar_fields: self.positional_fields(ty, &coro.upvars, layout, is_zst),
             },
             TypeKind::Tuple(elements) => {
                 if elements.is_empty() {
                     JsShape::Plain
                 } else {
-                    JsShape::PositionalFields(self.positional_fields(ty, elements))
+                    JsShape::PositionalFields(self.positional_fields(ty, elements, layout, is_zst))
                 }
             }
             TypeKind::Array { element, .. } => {
@@ -826,7 +897,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
                 if upvars.is_empty() {
                     JsShape::Plain
                 } else {
-                    JsShape::PositionalFields(self.positional_fields(ty, upvars))
+                    JsShape::PositionalFields(self.positional_fields(ty, upvars, layout, is_zst))
                 }
             }
             TypeKind::Reference { .. } | TypeKind::RawPointer { .. } => {
@@ -842,9 +913,11 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
             _ => {
                 if let Some((signed, width)) = value::int_info(tcx, peeled_ty) {
                     JsShape::Int(IntFacts { signed, width })
-                } else if let Some(repr) = value::jir_enum_repr(tcx, ty) {
+                } else if let Some(repr) = enum_repr {
                     JsShape::Enum(repr)
-                } else if let Some((field, tail_ty)) = value::unsized_tail_indexed(tcx, ty) {
+                } else if let Some((field, tail_ty)) =
+                    value::unsized_tail_indexed_peeled(tcx, peeled_ty)
+                {
                     JsShape::UnsizedTail(TransparentField {
                         field: JirFieldIdx(field.as_u32()),
                         ty: self.type_id(tail_ty)?,
@@ -855,12 +928,12 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
             }
         };
         Ok(JsFacts {
-            is_indirect: value::is_indirect(tcx, ty),
-            needs_clone: value::needs_clone(tcx, ty),
-            crosses_transparent_union: value::crosses_transparent_union(tcx, ty),
+            is_indirect,
+            needs_clone,
+            crosses_transparent_union: peel.crosses_union,
             transparent,
             peeled,
-            byte_element: value::is_byte_element(tcx, ty),
+            byte_element,
             shape,
         })
     }
@@ -913,29 +986,24 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
     /// upvars. Struct and union fields live exclusively on `AdtKind::{Struct, Union}::fields`.
     fn positional_fields(
         &self,
-        ty: Ty<'tcx>,
+        _ty: Ty<'tcx>,
         element_tys: &[TypeId],
+        layout: Option<TyAndLayout<'tcx>>,
+        is_zst: bool,
     ) -> IndexVec<JirFieldIdx, FieldDescriptor> {
-        let layout = self.tcx.layout_of(typing_env().as_query_input(ty)).ok();
         element_tys
             .iter()
             .enumerate()
             .map(|(index, element)| FieldDescriptor {
-                key: self.index_key(ty, index),
+                key: if is_zst {
+                    FieldKey::Transparent
+                } else {
+                    FieldKey::Index(index as u32)
+                },
                 ty: *element,
                 offset: field_offset(layout, FieldIdx::from_usize(index)),
             })
             .collect()
-    }
-
-    /// The key of positional field `index` of `ty`: `Index`, unless the aggregate is zero-sized
-    /// (every field is then `Transparent`, as `field_key` answers).
-    fn index_key(&self, ty: Ty<'tcx>, index: usize) -> FieldKey {
-        if value::is_zst(self.tcx, ty) {
-            FieldKey::Transparent
-        } else {
-            FieldKey::Index(index as u32)
-        }
     }
 }
 

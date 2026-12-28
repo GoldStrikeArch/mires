@@ -22,7 +22,10 @@ use super::artifacts::{
     has_dynamic_import_candidate, root_identity,
 };
 use super::emitted::{EmittedItem, PrintedUnit, Unit, UnitDest};
-use super::print::{compute_item_renames, print_units, print_units_with_opts, rename_unit_items};
+use super::print::{
+    compute_item_renames, compute_item_renames_with_single_use, print_units, print_units_with_opts,
+    rename_unit_items,
+};
 use super::runtime::{
     collect_idents_borrowed, collect_program_idents, format_wasm_bindgen_error, has_bare_rt_ref,
     host_call_may_expose_box_sym, is_wasm_bindgen_symbol, items_have_bare_rt_ref,
@@ -177,6 +180,7 @@ fn default_export_class_emits_clean_class_esm_and_manifest_exports() {
         fn_abi_params: None,
         has_jir_summary: false,
         cgu_bucket: None,
+        lex_facts: None,
     };
     let cls_drop = make_exported_fn(
         drop_sym.clone(),
@@ -861,6 +865,7 @@ fn release_speed_esm_rewrites_static_let_to_var_without_affecting_const_or_scrip
         fn_abi_params: None,
         has_jir_summary: false,
         cgu_bucket: None,
+        lex_facts: None,
     };
     let s_let = make_static("$r1", "let $r1;\n");
     let s_let_init = make_static("$__mires_i64_hi", "// hi\nlet $__mires_i64_hi = 0;\n");
@@ -2033,4 +2038,124 @@ fn devtools_formatters_only_emitted_in_dev_profile_and_omitted_in_release() {
             );
         }
     }
+}
+
+#[test]
+fn preserved_lex_facts_match_recomputed_across_renames_and_static_let_to_var() {
+    use crate::link::partition::cache::ItemLexFacts;
+
+    let make_item = |name: &str, kind: ItemKind, js: &str, exported: bool| {
+        let js_name = JsName::new(name.to_owned());
+        let linkage = if exported {
+            Linkage::exported(js_name.clone())
+        } else {
+            Linkage::Internal
+        };
+        let lex_facts = Some(ItemLexFacts::compute(name, js, &BTreeSet::new()));
+        EmittedItem {
+            name: js_name,
+            kind,
+            js: js.to_owned(),
+            refs: BTreeSet::new(),
+            linkage,
+            debug_path: format!("{name}.rs"),
+            crate_name: "app".to_owned(),
+            map: ItemMap::default(),
+            dts: None,
+            root_item_id: None,
+            fn_abi_params: None,
+            has_jir_summary: true,
+            cgu_bucket: None,
+            lex_facts,
+        }
+    };
+
+    let items = [
+        make_item(
+            "static_cell$h1",
+            ItemKind::Static,
+            "let static_cell$h1 = { $b: [0], $o: 0, $w: 1 };\n",
+            false,
+        ),
+        make_item(
+            "helper_signed$h2",
+            ItemKind::Fn,
+            "function helper_signed$h2(p) { return __rt.byte_slice_ref(p, true); }\n",
+            false,
+        ),
+        make_item(
+            "helper_dyn$h3",
+            ItemKind::Fn,
+            "async function helper_dyn$h3() { return import(\"./lazy.mjs\"); }\n",
+            false,
+        ),
+        make_item(
+            "helper_bare_rt$h4",
+            ItemKind::Fn,
+            "function helper_bare_rt$h4() { const r = __rt; return r.box(static_cell$h1); }\n",
+            false,
+        ),
+        make_item(
+            "entry",
+            ItemKind::Fn,
+            "function entry() { return [helper_signed$h2(static_cell$h1), helper_dyn$h3(), helper_bare_rt$h4(), __rt.box(1)]; }\n",
+            true,
+        ),
+    ];
+    let item_refs: Vec<&EmittedItem> = items.iter().collect();
+    let prologues = vec!["// unit\n".to_owned()];
+
+    let (renames, _single_use, harvested) =
+        compute_item_renames_with_single_use(&prologues, &item_refs, true);
+    assert!(
+        renames.contains_key("static_cell$h1") && renames.contains_key("helper_signed$h2"),
+        "internal items should be renamed: {renames:?}"
+    );
+    let opts = Opts::default()
+        .with_profile(Some(crate::opts::Profile::ReleaseSpeed))
+        .with_optimizer(OptimizerConfig::on())
+        .with_minify(crate::opts::MinifyMode::All);
+    let renamed = rename_unit_items(&item_refs, &opts, &renames, &BTreeSet::new());
+
+    assert!(
+        renamed[0].js.starts_with("var "),
+        "ReleaseSpeed ESM static should be rewritten from let to var: {}",
+        renamed[0].js
+    );
+
+    for item in &renamed {
+        let preserved = item
+            .lex_facts
+            .as_ref()
+            .expect("rename_unit_items + static let->var must preserve ItemLexFacts");
+        let recomputed = ItemLexFacts::compute(item.name.as_str(), &item.js, &BTreeSet::new());
+        assert_eq!(
+            preserved, &recomputed,
+            "preserved ItemLexFacts drifted from freshly recomputed facts for `{}`:\njs: {}",
+            item.name, item.js
+        );
+    }
+
+    // Harvested post-rename identifiers (plus `"var"` for ESM static let->var) must cover every
+    // identifier collected by `collect_program_idents` over the renamed items.
+    let mut harvested = harvested.expect("harvest_item_idents=true must populate identifier set");
+    harvested.insert("var".to_owned());
+    let renamed_refs: Vec<&EmittedItem> = renamed.iter().collect();
+    let collected = super::runtime::collect_program_idents(&renamed_refs, &[]);
+    for ident in &collected {
+        assert!(
+            harvested.contains(ident),
+            "harvested identifier set missed `{ident}` present in renamed items"
+        );
+    }
+
+    // Guard invariant: if `__rt` is ever in `renames`, `rename_unit_items` must fail closed and
+    // invalidate `lex_facts` rather than preserving stale `__rt.*` metadata.
+    let mut bad_renames = BTreeMap::new();
+    bad_renames.insert("__rt".to_owned(), "$rt".to_owned());
+    let invalidated = rename_unit_items(&item_refs, &opts, &bad_renames, &BTreeSet::new());
+    assert!(
+        invalidated.iter().all(|item| item.lex_facts.is_none()),
+        "renaming `__rt` must invalidate preserved ItemLexFacts"
+    );
 }

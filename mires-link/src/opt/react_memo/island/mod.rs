@@ -42,7 +42,10 @@ use crate::lower::js::host::ItemIndex;
 
 use super::analysis::ProgramReactFacts;
 
-pub(super) use discover::discover_standalone_registered_components;
+pub(super) use discover::{
+    discover_standalone_registered_components,
+    discover_standalone_registered_components_with_callers,
+};
 pub(super) use eligibility::{component_display_name, compute_post_inline_live};
 
 pub(super) const DISPATCH_MARKER_PROP: &str = "__mires_dom_island_dispatch_v1";

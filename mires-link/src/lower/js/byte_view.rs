@@ -786,24 +786,65 @@ fn classify_ty(table: &TypeTable, ty: TypeId) -> Option<ByteKind> {
     }
 }
 
+fn is_u8_const_elems(elems: &[ConstTree]) -> bool {
+    elems.iter().all(|elem| {
+        matches!(
+            elem,
+            ConstTree::Scalar {
+                bits,
+                width: mires_object::jir::types::IntWidth::W8,
+            } if *bits <= 255
+        )
+    })
+}
+
 fn is_const_u8_slice(tree: &ConstTree) -> bool {
     match tree {
         ConstTree::SliceAddress { length: 0, .. } => true,
         ConstTree::Reference(inner) => match inner.as_ref() {
-            ConstTree::Aggregate(elems) | ConstTree::Slice(elems) => elems.iter().all(|elem| {
-                matches!(
-                    elem,
-                    ConstTree::Scalar {
-                        bits,
-                        width: mires_object::jir::types::IntWidth::W8,
-                    } if *bits <= 255
-                )
-            }),
+            ConstTree::Aggregate(elems) | ConstTree::Slice(elems) => is_u8_const_elems(elems),
             ConstTree::SliceAddress { length: 0, .. } => true,
             _ => false,
         },
         _ => false,
     }
+}
+
+/// Returns `true` if `root` or any nested subtree satisfies [`is_const_u8_slice`] (or is a
+/// [`ConstTree::Slice`] of `u8` scalars), so intra-procedural constant/PEA unpacking during
+/// `optimize_for_probe` could expose a byte-slice or byte-array constant seed.
+///
+/// Uses an explicit iterative stack so deeply nested constants cannot overflow the call stack.
+fn const_tree_may_contain_byte_view_seed(root: &ConstTree) -> bool {
+    let mut stack = vec![root];
+    while let Some(tree) = stack.pop() {
+        if is_const_u8_slice(tree) {
+            return true;
+        }
+        match tree {
+            ConstTree::Slice(elems) if is_u8_const_elems(elems) => return true,
+            ConstTree::Reference(inner) | ConstTree::Dyn { data: inner, .. } => {
+                stack.push(inner);
+            }
+            ConstTree::Aggregate(elems)
+            | ConstTree::Variant { fields: elems, .. }
+            | ConstTree::Slice(elems)
+            | ConstTree::ConstSlot {
+                elements: elems, ..
+            } => {
+                stack.extend(elems.iter());
+            }
+            ConstTree::Unit
+            | ConstTree::Scalar { .. }
+            | ConstTree::Str(_)
+            | ConstTree::Global { .. }
+            | ConstTree::Address(_)
+            | ConstTree::SliceAddress { .. }
+            | ConstTree::StaticField { .. }
+            | ConstTree::StaticSlice { .. } => {}
+        }
+    }
+    false
 }
 
 pub(super) fn const_u8_slice_str(tree: &ConstTree) -> Option<String> {
@@ -989,7 +1030,7 @@ pub(super) fn analyze(
     analyze_with(func, Some(plan), table, interns, &[], false, &|_, _| None)
 }
 
-fn func_may_have_byte_view_seed(
+pub(crate) fn func_may_have_byte_view_seed(
     func: &Func,
     table: &TypeTable,
     interns: &Interns,
@@ -1052,6 +1093,105 @@ fn func_may_have_byte_view_seed(
                         .ty(*src)
                         .is_some_and(|ty| is_immutable_str_ref(table, ty))
                     && func.ty(res).is_some_and(|ty| is_const_str_raw(table, ty)) =>
+                {
+                    return true;
+                }
+                OpKind::Intrinsic {
+                    name, types, args, ..
+                } if types.len() == 2
+                    && args.len() == 1
+                    && matches!(
+                        interns.str(*name),
+                        Some("transmute" | "transmute_unchecked")
+                    )
+                    && is_immutable_str_ref(table, types[0])
+                    && classify_ty(table, types[1]).is_some() =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Conservative pre-`optimize_for_probe` filter for non-candidate callers (`param_roots == &[]`).
+///
+/// Returns `false` only when it is impossible for `optimize_for_probe` (or its `slice_iter`
+/// fallback) followed by [`analyze_with`] with empty `param_roots` to produce any [`ByteView`]
+/// root:
+///
+/// 1. Byte-slice / byte-array `OpKind::Const` seeds: intra-procedural probe passes only introduce
+///    non-scalar `ConstTree`s by extracting subtrees of existing `OpKind::Const` ops
+///    (`dce::const_fold`, `partial_escape::define`, `dce::cleanup`), so any post-probe
+///    [`is_const_u8_slice`] constant must already appear recursively inside a pre-probe
+///    `OpKind::Const`.
+/// 2. `OpKind::Cast` (`Transmute` / `PtrToPtr` / `PointerCoercion`) from `&str` to a byte-view
+///    type (`classify_ty`): no probe pass synthesizes pointer/transmute casts from `&str`.
+/// 3. `OpKind::RawView { mutable: false, .. }` producing `*const str`: cell promotion or PEA can
+///    rewrite `root`/`path` of an existing immutable `RawView` into
+///    `RawView { root: Root::Value(&str), path: [Proj::Deref] }`, so any immutable `RawView`
+///    producing `*const str` is conservatively accepted regardless of `root`/`path`.
+/// 4. `OpKind::Intrinsic` (`"transmute"` / `"transmute_unchecked"`) from `&str` to `classify_ty`:
+///    no probe pass synthesizes transmute intrinsics.
+pub(crate) fn pre_probe_may_produce_byte_view_seed(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+) -> bool {
+    if func.values.is_empty() {
+        return false;
+    }
+    let mut has_empty_ref_agg = false;
+    let mut has_byte_arr_to_slice_coercion = false;
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            let Some(res) = op.result else { continue };
+            match &op.kind {
+                OpKind::Const(tree) => {
+                    let is_empty_ref_agg = matches!(
+                        tree,
+                        ConstTree::Reference(inner)
+                            if matches!(inner.as_ref(), ConstTree::Aggregate(elems) if elems.is_empty())
+                    );
+                    if is_empty_ref_agg {
+                        if func.ty(res).is_some_and(|ty| {
+                            is_immutable_byte_slice(table, ty)
+                                || is_immutable_byte_array_ptr(table, ty).is_some()
+                        }) {
+                            return true;
+                        }
+                        has_empty_ref_agg = true;
+                        if has_byte_arr_to_slice_coercion {
+                            return true;
+                        }
+                    } else if const_tree_may_contain_byte_view_seed(tree) {
+                        return true;
+                    }
+                }
+                OpKind::Cast {
+                    kind:
+                        kind @ (CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion),
+                    from,
+                    to,
+                    ..
+                } => {
+                    if is_immutable_str_ref(table, *from) && classify_ty(table, *to).is_some() {
+                        return true;
+                    }
+                    if matches!(kind, CastKind::PointerCoercion)
+                        && is_immutable_byte_array_ptr(table, *from).is_some()
+                        && is_immutable_byte_slice(table, *to)
+                    {
+                        has_byte_arr_to_slice_coercion = true;
+                        if has_empty_ref_agg {
+                            return true;
+                        }
+                    }
+                }
+                OpKind::RawView { mutable: false, .. }
+                    if func.ty(res).is_some_and(|ty| is_const_str_raw(table, ty)) =>
                 {
                     return true;
                 }
@@ -7483,5 +7623,207 @@ mod tests {
             !res_push.views.contains_key(&bytes_push),
             "intercepted CallSemantic::Standard(NativeVecPush) must fail closed: {res_push:?}"
         );
+    }
+
+    #[test]
+    fn pre_probe_seed_filter_skips_inert_callers_and_fails_closed_on_nested_consts_and_cell_raw_views(
+    ) {
+        const CONST_STR_RAW: TypeId = TypeId(40);
+        const WRAPPER_TUPLE: TypeId = TypeId(41);
+        const REF_UNIT: TypeId = TypeId(42);
+        const LOC_TUPLE: TypeId = TypeId(43);
+        const REF_LOC: TypeId = TypeId(44);
+
+        let mut interns = test_interns();
+        interns.intern_type(ptr_desc(CONST_STR_RAW, STR, PointerForm::Str, true));
+        interns.intern_type(desc(
+            WRAPPER_TUPLE,
+            TypeKind::Tuple(vec![REF_SLICE_U8, USIZE]),
+            12,
+        ));
+        interns.intern_type(ptr_desc(REF_UNIT, UNIT, PointerForm::Thin, false));
+        interns.intern_type(desc(LOC_TUPLE, TypeKind::Tuple(vec![STR_REF, USIZE]), 12));
+        interns.intern_type(ptr_desc(REF_LOC, LOC_TUPLE, PointerForm::Thin, false));
+        let s_file = interns.intern_str("file.rs");
+        let s_transmute = interns.intern_str("transmute");
+
+        // 1. Inert caller with `&str` literal, `&Location`-like struct, and `&EmptyStruct`: false.
+        let inert = {
+            let mut b = FuncBuilder::new(dummy_item(901), sig(vec![REF_SLICE_U8], U8));
+            let _arg = b.param(REF_SLICE_U8, NO_ORIGIN);
+            let e = FuncBuilder::ENTRY;
+            let _s = b.op(
+                e,
+                OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Str(s_file)))),
+                STR_REF,
+                NO_ORIGIN,
+            );
+            let _loc = b.op(
+                e,
+                OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Aggregate(vec![
+                    ConstTree::Reference(Box::new(ConstTree::Str(s_file))),
+                    ConstTree::Scalar {
+                        bits: 42,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    },
+                ])))),
+                REF_LOC,
+                NO_ORIGIN,
+            );
+            let _empty = b.op(
+                e,
+                OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Aggregate(
+                    Vec::new(),
+                )))),
+                REF_UNIT,
+                NO_ORIGIN,
+            );
+            let z = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: mires_object::jir::types::IntWidth::W8,
+                }),
+                U8,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(z)));
+            b.finish()
+        };
+        assert!(!pre_probe_may_produce_byte_view_seed(
+            &inert,
+            &interns.types,
+            &interns
+        ));
+
+        // 2. Direct `ConstTree::Reference(Slice([u8]))`: true.
+        let direct_slice_const = {
+            let mut b = FuncBuilder::new(dummy_item(902), sig(Vec::new(), REF_SLICE_U8));
+            let e = FuncBuilder::ENTRY;
+            let bs = b.op(
+                e,
+                OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Slice(vec![
+                    ConstTree::Scalar {
+                        bits: u128::from(b'x'),
+                        width: mires_object::jir::types::IntWidth::W8,
+                    },
+                ])))),
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(bs)));
+            b.finish()
+        };
+        assert!(pre_probe_may_produce_byte_view_seed(
+            &direct_slice_const,
+            &interns.types,
+            &interns
+        ));
+
+        // 3. Nested `ConstTree::Aggregate([Reference(Slice([u8])), Scalar])` that PEA can unpack
+        //    into a top-level `Const(Reference(Slice))` during `optimize_for_probe`: must fail
+        //    closed (`true`) even though `func_may_have_byte_view_seed` is `false` pre-probe.
+        let nested_slice_const = {
+            let mut b = FuncBuilder::new(dummy_item(903), sig(Vec::new(), REF_SLICE_U8));
+            let e = FuncBuilder::ENTRY;
+            let agg = b.op(
+                e,
+                OpKind::Const(ConstTree::Aggregate(vec![
+                    ConstTree::Reference(Box::new(ConstTree::Slice(vec![ConstTree::Scalar {
+                        bits: u128::from(b'a'),
+                        width: mires_object::jir::types::IntWidth::W8,
+                    }]))),
+                    ConstTree::Scalar {
+                        bits: 1,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    },
+                ])),
+                WRAPPER_TUPLE,
+                NO_ORIGIN,
+            );
+            let bs = b.op(
+                e,
+                OpKind::Field {
+                    base: agg,
+                    variant: None,
+                    field: 0,
+                },
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(bs)));
+            b.finish()
+        };
+        assert!(!func_may_have_byte_view_seed(
+            &nested_slice_const,
+            &interns.types,
+            &interns,
+            &[]
+        ));
+        assert!(pre_probe_may_produce_byte_view_seed(
+            &nested_slice_const,
+            &interns.types,
+            &interns
+        ));
+
+        // 4. `RawView { root: Root::Cell(c), path: [Deref], mutable: false } -> *const str` that
+        //    `promote_cell_borrows` can rewrite into `Root::Value(&str)`: must fail closed.
+        let cell_raw_view = {
+            let mut b = FuncBuilder::new(dummy_item(904), sig(vec![STR_REF], CONST_STR_RAW));
+            let s = b.param(STR_REF, NO_ORIGIN);
+            let e = FuncBuilder::ENTRY;
+            let cell = b.cell(STR_REF, true, NO_ORIGIN);
+            b.effect(e, OpKind::CellAlloc(cell), NO_ORIGIN);
+            b.effect(e, OpKind::CellStore { cell, v: s }, NO_ORIGIN);
+            let raw = b.op(
+                e,
+                OpKind::RawView {
+                    root: Root::Cell(cell),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                CONST_STR_RAW,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(raw)));
+            b.finish()
+        };
+        assert!(!func_may_have_byte_view_seed(
+            &cell_raw_view,
+            &interns.types,
+            &interns,
+            &[]
+        ));
+        assert!(pre_probe_may_produce_byte_view_seed(
+            &cell_raw_view,
+            &interns.types,
+            &interns
+        ));
+
+        // 5. `Intrinsic("transmute", [&str, &[u8]])`: true.
+        let intrinsic_transmute = {
+            let mut b = FuncBuilder::new(dummy_item(905), sig(vec![STR_REF], REF_SLICE_U8));
+            let s = b.param(STR_REF, NO_ORIGIN);
+            let e = FuncBuilder::ENTRY;
+            let bs = b.op(
+                e,
+                OpKind::Intrinsic {
+                    name: s_transmute,
+                    types: vec![STR_REF, REF_SLICE_U8],
+                    fallback: None,
+                    args: vec![s],
+                    track_caller: mires_object::jir::origin::CallerLocation::None,
+                },
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(bs)));
+            b.finish()
+        };
+        assert!(pre_probe_may_produce_byte_view_seed(
+            &intrinsic_transmute,
+            &interns.types,
+            &interns
+        ));
     }
 }

@@ -66,16 +66,26 @@ pub(crate) struct EmittedItem {
     pub(crate) has_jir_summary: bool,
     /// Pre-resolved CGU partition bucket from `CguPartitionMap`, if backed by a CGU object.
     pub(crate) cgu_bucket: Option<u32>,
+    /// Precomputed lexical facts (carried from lowering / `PartitionCache`) so `link.print`,
+    /// inline runtime preparation, artifact metadata scanning, and `dev_esm` skip re-lexing
+    /// unchanged JS. Invalidated (`None`) whenever `js` is rewritten post-lowering.
+    pub(crate) lex_facts: Option<crate::link::partition::cache::ItemLexFacts>,
 }
 
 impl EmittedItem {
     /// Consumes `item`, extracting only emit-relevant fields and returning its [`crate::item::LinkJir`]
     /// separately so bulk table conversions can drop JIR payloads in parallel.
-    pub(crate) fn from_link_item_splitting_jir(
+    pub(crate) fn from_link_item_splitting_jir_with_facts(
         item: LinkItem,
         cgu_map: &super::super::partition::CguPartitionMap,
+        lex_facts: Option<crate::link::partition::cache::ItemLexFacts>,
+        cached_root_item_id: Option<crate::jir::ItemId>,
     ) -> (Self, crate::item::LinkJir) {
-        let root_item_id = item.jir.summary().and_then(|summary| summary.key.item);
+        let root_item_id = item
+            .jir
+            .summary()
+            .and_then(|summary| summary.key.item)
+            .or(cached_root_item_id);
         let fn_abi_params = item
             .jir
             .summary()
@@ -102,6 +112,7 @@ impl EmittedItem {
             fn_abi_params,
             has_jir_summary,
             cgu_bucket,
+            lex_facts,
         };
         (emitted, item.jir)
     }
@@ -110,14 +121,34 @@ impl EmittedItem {
         item: LinkItem,
         cgu_map: &super::super::partition::CguPartitionMap,
     ) -> Self {
-        Self::from_link_item_splitting_jir(item, cgu_map).0
+        Self::from_link_item_splitting_jir_with_facts(item, cgu_map, None, None).0
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "convenience wrapper without precomputed lex facts used by unit tests"
+        )
+    )]
     pub(crate) fn from_link_item_ref(
         item: &LinkItem,
         cgu_map: &super::super::partition::CguPartitionMap,
     ) -> Self {
-        let root_item_id = item.jir.summary().and_then(|summary| summary.key.item);
+        Self::from_link_item_ref_with_facts(item, cgu_map, None, None)
+    }
+
+    pub(crate) fn from_link_item_ref_with_facts(
+        item: &LinkItem,
+        cgu_map: &super::super::partition::CguPartitionMap,
+        lex_facts: Option<crate::link::partition::cache::ItemLexFacts>,
+        cached_root_item_id: Option<crate::jir::ItemId>,
+    ) -> Self {
+        let root_item_id = item
+            .jir
+            .summary()
+            .and_then(|summary| summary.key.item)
+            .or(cached_root_item_id);
         let fn_abi_params = item
             .jir
             .summary()
@@ -144,11 +175,59 @@ impl EmittedItem {
             fn_abi_params,
             has_jir_summary,
             cgu_bucket,
+            lex_facts,
         }
     }
 
-    /// Creates a lightweight emit copy with rewritten JS and source map.
+    /// Creates a lightweight emit copy with rewritten JS and source map, invalidating
+    /// precomputed [`ItemLexFacts`].
     pub(crate) fn with_rewritten_js(&self, js: String, map: ItemMap) -> Self {
+        self.with_rewritten_js_and_lex_facts(js, map, None)
+    }
+
+    /// Creates a lightweight emit copy with rewritten JS and source map while preserving
+    /// precomputed [`ItemLexFacts`] across lexical rewrites guaranteed not to alter `__rt.*`
+    /// accesses, window-slot literals, signed byte views, bare `__rt` refs, or relative dynamic
+    /// `import(...)` specifiers (such as top-level item renaming when `__rt` is never renamed).
+    pub(crate) fn with_rewritten_js_preserving_lex_facts(&self, js: String, map: ItemMap) -> Self {
+        self.with_rewritten_js_and_lex_facts(js, map, self.lex_facts.clone())
+    }
+
+    /// Creates a lightweight emit copy after rewriting all `__rt.<member>` calls into direct
+    /// lexical runtime identifiers (valid only when `!has_bare_rt_ref`): clears all `__rt`-derived
+    /// fields while preserving `has_rel_dyn_imports` and other non-`__rt` lexical facts so
+    /// downstream metadata scanning avoids re-lexing the rewritten item.
+    pub(super) fn with_rewritten_rt_member_calls(&self, js: String, map: ItemMap) -> Self {
+        let lex_facts = self
+            .lex_facts
+            .as_ref()
+            .map(Self::lex_facts_after_rt_member_rewrite);
+        self.with_rewritten_js_and_lex_facts(js, map, lex_facts)
+    }
+
+    pub(super) fn lex_facts_after_rt_member_rewrite(
+        facts: &crate::link::partition::cache::ItemLexFacts,
+    ) -> crate::link::partition::cache::ItemLexFacts {
+        use crate::link::partition::cache::{CachedLexFactsFlags, ItemLexFacts};
+
+        let mut flags = facts.flags;
+        flags.set(CachedLexFactsFlags::USES_RT, false);
+        flags.set(CachedLexFactsFlags::HAS_COMPLEX_RT_REF, false);
+        flags.set(CachedLexFactsFlags::MAY_USE_SIGNED_BYTE_VIEWS, false);
+        ItemLexFacts {
+            rt_members: Vec::new(),
+            unknown_rt_members: Vec::new(),
+            mutated_refs: Vec::new(),
+            flags,
+        }
+    }
+
+    fn with_rewritten_js_and_lex_facts(
+        &self,
+        js: String,
+        map: ItemMap,
+        lex_facts: Option<crate::link::partition::cache::ItemLexFacts>,
+    ) -> Self {
         Self {
             name: self.name.clone(),
             kind: self.kind,
@@ -163,6 +242,7 @@ impl EmittedItem {
             fn_abi_params: self.fn_abi_params,
             has_jir_summary: self.has_jir_summary,
             cgu_bucket: self.cgu_bucket,
+            lex_facts,
         }
     }
 
@@ -175,9 +255,11 @@ impl EmittedItem {
     }
 
     pub(crate) fn partition_bucket(&self) -> u32 {
-        self.cgu_bucket.unwrap_or_else(|| {
-            super::super::partition::fallback_partition_bucket(&self.crate_name, &self.debug_path)
-        })
+        super::super::partition::stable_item_bucket(
+            &self.crate_name,
+            self.name.as_str(),
+            super::super::partition::DEV_ESM_PARTITION_BUCKETS,
+        )
     }
 
     #[cfg(test)]

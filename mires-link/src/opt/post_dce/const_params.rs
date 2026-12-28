@@ -10,7 +10,7 @@ use crate::opts::Opts;
 use crate::plan::native_types::ReprOutcome;
 
 use super::caller_loc::collect_const_tree_fn_items;
-use super::f64_display::{build_func_def_info, func_const_scalar_u128};
+use super::f64_display::build_func_def_info;
 
 #[derive(Clone, Copy)]
 enum UniformArgConst {
@@ -23,7 +23,7 @@ fn apply_uniform_const_scalar_params_to_func(
     vf: &mut VerifiedFunc<AbiRewritten>,
     interns: &crate::jir::Interns,
     slots: &[UniformArgConst],
-) {
+) -> bool {
     use mires_jir_ssa::repr::{Carrier, Op, OpKind, RBlockId, ValueDef, ValueId};
     use mires_object::jir::semantic::ConstTree;
     use mires_object::jir::types::{IntWidth, TypeKind};
@@ -32,7 +32,7 @@ fn apply_uniform_const_scalar_params_to_func(
         .iter()
         .any(|slot| matches!(slot, UniformArgConst::Same(..)))
     {
-        return;
+        return false;
     }
     let types = &interns.types;
     let callee_info = build_func_def_info(vf.as_func());
@@ -87,7 +87,7 @@ fn apply_uniform_const_scalar_params_to_func(
         }
     }
     if to_replace.is_empty() {
-        return;
+        return false;
     }
     if let Ok((verified, (), _)) = vf.clone().try_pass_tracked_with_interns(interns, |fm| {
         {
@@ -136,14 +136,17 @@ fn apply_uniform_const_scalar_params_to_func(
         );
     }) {
         *vf = verified;
+        true
+    } else {
+        false
     }
 }
 
-fn exclude_ty_callable_items(
+pub(super) fn collect_ty_callable_items_and_defs(
     types: &crate::jir::TypeTable,
     root: mires_object::jir::TypeId,
-    item_to_names: &BTreeMap<mires_object::jir::semantic::ItemId, Vec<JsName>>,
-    excluded: &mut BTreeSet<mires_object::jir::semantic::ItemId>,
+    out_items: &mut BTreeSet<mires_object::jir::semantic::ItemId>,
+    out_defs: &mut BTreeSet<mires_object::jir::semantic::DefinitionId>,
 ) {
     use mires_object::jir::types::TypeKind;
 
@@ -161,7 +164,7 @@ fn exclude_ty_callable_items(
                 instance: Some(target),
                 ..
             } => {
-                excluded.insert(target.item);
+                out_items.insert(target.item);
             }
             TypeKind::Closure {
                 def,
@@ -169,27 +172,15 @@ fn exclude_ty_callable_items(
                 ..
             } => {
                 if let Some(shim) = fn_pointer_shim {
-                    excluded.insert(shim.item);
+                    out_items.insert(shim.item);
                 }
-                for &id in item_to_names.keys() {
-                    if id.definition == *def {
-                        excluded.insert(id);
-                    }
-                }
+                out_defs.insert(*def);
             }
             TypeKind::Coroutine(coro) => {
-                for &id in item_to_names.keys() {
-                    if id.definition == coro.def {
-                        excluded.insert(id);
-                    }
-                }
+                out_defs.insert(coro.def);
             }
             TypeKind::CoroutineClosure { def, .. } => {
-                for &id in item_to_names.keys() {
-                    if id.definition == *def {
-                        excluded.insert(id);
-                    }
-                }
+                out_defs.insert(*def);
             }
             _ => {}
         }
@@ -202,21 +193,21 @@ fn exclude_ty_callable_items(
     }
 }
 
-fn exclude_value_callables(
-    vf: &VerifiedFunc<AbiRewritten>,
+fn exclude_ty_callable_items(
     types: &crate::jir::TypeTable,
-    args: &[mires_jir_ssa::repr::ValueId],
-    result: Option<mires_jir_ssa::repr::ValueId>,
-    item_to_names: &BTreeMap<mires_object::jir::semantic::ItemId, Vec<JsName>>,
+    root: mires_object::jir::TypeId,
+    def_to_items: &BTreeMap<
+        mires_object::jir::semantic::DefinitionId,
+        Vec<mires_object::jir::semantic::ItemId>,
+    >,
     excluded: &mut BTreeSet<mires_object::jir::semantic::ItemId>,
 ) {
-    for &arg in args {
-        if let Some(ty) = vf.ty(arg) {
-            exclude_ty_callable_items(types, ty, item_to_names, excluded);
+    let mut defs = BTreeSet::new();
+    collect_ty_callable_items_and_defs(types, root, excluded, &mut defs);
+    for def in defs {
+        if let Some(ids) = def_to_items.get(&def) {
+            excluded.extend(ids.iter().copied());
         }
-    }
-    if let Some(res) = result.and_then(|r| vf.ty(r)) {
-        exclude_ty_callable_items(types, res, item_to_names, excluded);
     }
 }
 
@@ -240,7 +231,10 @@ fn exclude_all_referenced_items_in_func(
     vf: &VerifiedFunc<AbiRewritten>,
     interns: &crate::jir::Interns,
     name_to_item: &BTreeMap<JsName, mires_object::jir::semantic::ItemId>,
-    item_to_names: &BTreeMap<mires_object::jir::semantic::ItemId, Vec<JsName>>,
+    def_to_items: &BTreeMap<
+        mires_object::jir::semantic::DefinitionId,
+        Vec<mires_object::jir::semantic::ItemId>,
+    >,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
     excluded: &mut BTreeSet<mires_object::jir::semantic::ItemId>,
 ) {
@@ -252,8 +246,8 @@ fn exclude_all_referenced_items_in_func(
             match &op.kind {
                 OpKind::Const(tree) => collect_const_tree_fn_items(tree, excluded),
                 OpKind::Cast { from, to, .. } => {
-                    exclude_ty_callable_items(&interns.types, *from, item_to_names, excluded);
-                    exclude_ty_callable_items(&interns.types, *to, item_to_names, excluded);
+                    exclude_ty_callable_items(&interns.types, *from, def_to_items, excluded);
+                    exclude_ty_callable_items(&interns.types, *to, def_to_items, excluded);
                 }
                 OpKind::Intrinsic {
                     fallback: Some(fb), ..
@@ -290,11 +284,11 @@ fn exclude_all_referenced_items_in_func(
                     }
                     for &arg in args {
                         if let Some(ty) = vf.ty(arg) {
-                            exclude_ty_callable_items(&interns.types, ty, item_to_names, excluded);
+                            exclude_ty_callable_items(&interns.types, ty, def_to_items, excluded);
                         }
                     }
                     if let Some(res) = op.result.and_then(|r| vf.ty(r)) {
-                        exclude_ty_callable_items(&interns.types, res, item_to_names, excluded);
+                        exclude_ty_callable_items(&interns.types, res, def_to_items, excluded);
                     }
                 }
                 OpKind::Call {
@@ -325,11 +319,11 @@ fn exclude_all_referenced_items_in_func(
                     }
                     for &arg in args {
                         if let Some(ty) = vf.ty(arg) {
-                            exclude_ty_callable_items(&interns.types, ty, item_to_names, excluded);
+                            exclude_ty_callable_items(&interns.types, ty, def_to_items, excluded);
                         }
                     }
                     if let Some(res) = op.result.and_then(|r| vf.ty(r)) {
-                        exclude_ty_callable_items(&interns.types, res, item_to_names, excluded);
+                        exclude_ty_callable_items(&interns.types, res, def_to_items, excluded);
                     }
                 }
                 _ => {}
@@ -339,17 +333,15 @@ fn exclude_all_referenced_items_in_func(
 }
 
 fn collect_host_marker_stubs(
-    table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
     name_to_item: &BTreeMap<JsName, mires_object::jir::semantic::ItemId>,
     item_to_names: &BTreeMap<mires_object::jir::semantic::ItemId, Vec<JsName>>,
+    scans: &BTreeMap<JsName, std::sync::Arc<super::scan::CachedPostDceFnScan>>,
 ) -> (
     BTreeSet<mires_object::jir::semantic::ItemId>,
     BTreeSet<JsName>,
 ) {
-    use mires_jir_ssa::repr::OpKind;
-
     let mut host_marker_ids = BTreeSet::new();
     let mut host_marker_names = BTreeSet::new();
     for (caller_name, res) in funcs.iter() {
@@ -359,36 +351,21 @@ fn collect_host_marker_stubs(
         if crate::lower::js::host::is_marker_name(caller_name.as_str()) {
             host_marker_names.insert(caller_name.clone());
         }
-        let Ok(vf) = res else {
+        if !res.is_ok() {
+            continue;
+        }
+        let Some(scan) = scans.get(caller_name) else {
             continue;
         };
-        let Some(interns) = table.get(caller_name).and_then(|it| it.jir.interns()) else {
-            continue;
-        };
-        for block in &vf.blocks {
-            for op in block.all_ops() {
-                if let OpKind::Call {
-                    callee: RCallee::Direct { item, link_name },
-                    semantic,
-                    ..
-                } = &op.kind
-                {
-                    let is_host = semantic.host_payload().is_some()
-                        || interns
-                            .str(*link_name)
-                            .is_some_and(crate::lower::js::host::is_marker_name);
-                    if is_host {
-                        host_marker_ids.insert(*item);
-                        if let Some(names) = item_to_names.get(item) {
-                            host_marker_names.extend(names.iter().cloned());
-                        }
-                        if let Some(s) = interns.str(*link_name) {
-                            host_marker_names.insert(JsName::new(s.to_owned()));
-                            if let Some(&id) = name_to_item.get(s) {
-                                host_marker_ids.insert(id);
-                            }
-                        }
-                    }
+        for (item, link_name) in &scan.host_marker_calls {
+            host_marker_ids.insert(*item);
+            if let Some(names) = item_to_names.get(item) {
+                host_marker_names.extend(names.iter().cloned());
+            }
+            if let Some(s) = link_name {
+                host_marker_names.insert(s.clone());
+                if let Some(&id) = name_to_item.get(s) {
+                    host_marker_ids.insert(id);
                 }
             }
         }
@@ -408,6 +385,10 @@ fn collect_initial_excluded_const_param_callees(
     opts: &Opts,
     name_to_item: &BTreeMap<JsName, mires_object::jir::semantic::ItemId>,
     item_to_names: &BTreeMap<mires_object::jir::semantic::ItemId, Vec<JsName>>,
+    def_to_items: &BTreeMap<
+        mires_object::jir::semantic::DefinitionId,
+        Vec<mires_object::jir::semantic::ItemId>,
+    >,
     host_marker_ids: &BTreeSet<mires_object::jir::semantic::ItemId>,
     host_marker_names: &BTreeSet<JsName>,
 ) -> BTreeSet<mires_object::jir::semantic::ItemId> {
@@ -468,7 +449,7 @@ fn collect_initial_excluded_const_param_callees(
                         vf,
                         interns,
                         name_to_item,
-                        item_to_names,
+                        def_to_items,
                         funcs,
                         &mut excluded,
                     );
@@ -523,6 +504,10 @@ fn collect_initial_excluded_const_param_callees(
     excluded
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal post_dce const_params pass consuming cached per-function scans"
+)]
 pub(super) fn propagate_uniform_const_scalar_params(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
@@ -530,11 +515,11 @@ pub(super) fn propagate_uniform_const_scalar_params(
     items: &ItemIndex,
     repr: &ReprOutcome,
     opts: &Opts,
+    scans: &BTreeMap<JsName, std::sync::Arc<super::scan::CachedPostDceFnScan>>,
+    mutated_funcs: &mut BTreeSet<JsName>,
+    eligible_callees: &mut BTreeSet<JsName>,
 ) {
-    use mires_jir_ssa::repr::OpKind;
-    use mires_object::jir::semantic::{
-        CallSemantic, CastKind, DropGlue, ItemId, StandardOperation,
-    };
+    use mires_object::jir::semantic::{DefinitionId, ItemId};
 
     let mut name_to_item: BTreeMap<JsName, ItemId> = BTreeMap::new();
     for (&id, entry) in items {
@@ -550,9 +535,13 @@ pub(super) fn propagate_uniform_const_scalar_params(
             item_to_names.entry(vf.item).or_default().push(name.clone());
         }
     }
+    let mut def_to_items: BTreeMap<DefinitionId, Vec<ItemId>> = BTreeMap::new();
+    for &id in item_to_names.keys() {
+        def_to_items.entry(id.definition).or_default().push(id);
+    }
 
     let (host_marker_ids, host_marker_names) =
-        collect_host_marker_stubs(table, live, funcs, &name_to_item, &item_to_names);
+        collect_host_marker_stubs(live, funcs, &name_to_item, &item_to_names, scans);
     let mut excluded = collect_initial_excluded_const_param_callees(
         table,
         live,
@@ -561,6 +550,7 @@ pub(super) fn propagate_uniform_const_scalar_params(
         opts,
         &name_to_item,
         &item_to_names,
+        &def_to_items,
         &host_marker_ids,
         &host_marker_names,
     );
@@ -611,149 +601,53 @@ pub(super) fn propagate_uniform_const_scalar_params(
         if host_marker_ids.contains(&vf.item) {
             continue;
         }
-        let Some(caller_item) = table.get(caller_name) else {
+        let Some(scan) = scans.get(caller_name) else {
             continue;
         };
-        let Some(interns) = caller_item.jir.interns() else {
-            continue;
-        };
-        let def_info = build_func_def_info(vf.as_func());
-        for block in &vf.blocks {
-            for op in block.all_ops() {
-                match &op.kind {
-                    OpKind::Const(tree) => {
-                        collect_const_tree_fn_items(tree, &mut excluded);
-                    }
-                    OpKind::Cast {
-                        kind: CastKind::PointerCoercion | CastKind::Transmute,
-                        from,
-                        ..
-                    } => {
-                        exclude_ty_callable_items(
-                            &interns.types,
-                            *from,
-                            &item_to_names,
-                            &mut excluded,
-                        );
-                    }
-                    OpKind::Intrinsic {
-                        fallback: Some(fb), ..
-                    } => {
-                        excluded.insert(fb.item);
-                    }
-                    OpKind::Drop {
-                        glue: DropGlue::Direct(target),
-                        ..
-                    } => {
-                        excluded.insert(target.item);
-                        exclude_link_name(&mut excluded, interns.str(target.link_name));
-                    }
-                    OpKind::Host { payload, args, .. } => {
-                        for (_, helper) in payload.helpers() {
-                            excluded.insert(helper.item);
-                            exclude_link_name(&mut excluded, interns.str(helper.link_name));
+        excluded.extend(scan.const_param_excluded_items.iter().copied());
+        for sym in &scan.const_param_excluded_names {
+            exclude_link_name(&mut excluded, Some(sym.as_str()));
+        }
+        for def in &scan.const_param_excluded_defs {
+            if let Some(ids) = def_to_items.get(def) {
+                excluded.extend(ids.iter().copied());
+            }
+        }
+        for call in &scan.const_param_direct_calls {
+            let item = &call.callee;
+            let call_link = call.link_name.as_ref().map(JsName::as_str);
+            let Some(names) = item_to_names.get(item) else {
+                exclude_link_name(&mut excluded, call_link);
+                continue;
+            };
+            if call_link != Some(names[0].as_str()) {
+                excluded.insert(*item);
+                exclude_link_name(&mut excluded, call_link);
+                continue;
+            }
+            if excluded.contains(item) {
+                continue;
+            }
+            let Some(slots) = param_const.get_mut(item) else {
+                continue;
+            };
+            if call.arg_consts.len() != slots.len() {
+                excluded.insert(*item);
+                continue;
+            }
+            for (slot, &arg_const) in slots.iter_mut().zip(call.arg_consts.iter()) {
+                if matches!(slot, UniformArgConst::Varied) {
+                    continue;
+                }
+                match arg_const {
+                    Some((bits, width)) => match *slot {
+                        UniformArgConst::Unseen => {
+                            *slot = UniformArgConst::Same(bits, width);
                         }
-                        exclude_value_callables(
-                            vf,
-                            &interns.types,
-                            args,
-                            op.result,
-                            &item_to_names,
-                            &mut excluded,
-                        );
-                    }
-                    OpKind::Call {
-                        callee,
-                        args,
-                        semantic,
-                        ..
-                    } => {
-                        let is_marker_call = semantic.host_payload().is_some()
-                            || matches!(
-                                callee,
-                                RCallee::Direct { link_name, .. }
-                                    if interns
-                                        .str(*link_name)
-                                        .is_some_and(crate::lower::js::host::is_marker_name)
-                            );
-                        if is_marker_call {
-                            if let RCallee::Direct { item, link_name } = callee {
-                                excluded.insert(*item);
-                                exclude_link_name(&mut excluded, interns.str(*link_name));
-                            }
-                            if let Some(payload) = semantic.host_payload() {
-                                for (_, helper) in payload.helpers() {
-                                    excluded.insert(helper.item);
-                                    exclude_link_name(&mut excluded, interns.str(helper.link_name));
-                                }
-                            }
-                            exclude_value_callables(
-                                vf,
-                                &interns.types,
-                                args,
-                                op.result,
-                                &item_to_names,
-                                &mut excluded,
-                            );
-                            continue;
-                        }
-                        if let CallSemantic::Standard(
-                            StandardOperation::SliceSort | StandardOperation::SliceSortCmp,
-                        ) = semantic
-                        {
-                            if let RCallee::Direct { item, link_name } = callee {
-                                excluded.insert(*item);
-                                exclude_link_name(&mut excluded, interns.str(*link_name));
-                            }
-                            exclude_value_callables(
-                                vf,
-                                &interns.types,
-                                args,
-                                None,
-                                &item_to_names,
-                                &mut excluded,
-                            );
-                            continue;
-                        }
-                        let RCallee::Direct { item, link_name } = callee else {
-                            continue;
-                        };
-                        let Some(names) = item_to_names.get(item) else {
-                            exclude_link_name(&mut excluded, interns.str(*link_name));
-                            continue;
-                        };
-                        if interns.str(*link_name) != Some(names[0].as_str()) {
-                            excluded.insert(*item);
-                            exclude_link_name(&mut excluded, interns.str(*link_name));
-                            continue;
-                        }
-                        if excluded.contains(item) {
-                            continue;
-                        }
-                        let Some(slots) = param_const.get_mut(item) else {
-                            continue;
-                        };
-                        if args.len() != slots.len() {
-                            excluded.insert(*item);
-                            continue;
-                        }
-                        for (slot, &arg) in slots.iter_mut().zip(args.iter()) {
-                            if matches!(slot, UniformArgConst::Varied) {
-                                continue;
-                            }
-                            match func_const_scalar_u128(vf.as_func(), &def_info, arg) {
-                                Some((bits, width)) => match *slot {
-                                    UniformArgConst::Unseen => {
-                                        *slot = UniformArgConst::Same(bits, width);
-                                    }
-                                    UniformArgConst::Same(b0, w0) if b0 == bits && w0 == width => {}
-                                    _ => *slot = UniformArgConst::Varied,
-                                },
-                                None => *slot = UniformArgConst::Varied,
-                            }
-                        }
-                    }
-                    _ => {}
+                        UniformArgConst::Same(b0, w0) if b0 == bits && w0 == width => {}
+                        _ => *slot = UniformArgConst::Varied,
+                    },
+                    None => *slot = UniformArgConst::Varied,
                 }
             }
         }
@@ -764,12 +658,16 @@ pub(super) fn propagate_uniform_const_scalar_params(
             continue;
         }
         let name = &item_to_names[&id][0];
+        if slots.iter().any(|s| matches!(s, UniformArgConst::Same(..))) {
+            eligible_callees.insert(name.clone());
+        }
         let Some(interns) = table.get(name).and_then(|it| it.jir.interns()) else {
             continue;
         };
-        let Some(Ok(vf)) = funcs.get_mut(name) else {
-            continue;
-        };
-        apply_uniform_const_scalar_params_to_func(vf, interns, &slots);
+        if let Some(Ok(vf)) = funcs.get_mut(name) {
+            if apply_uniform_const_scalar_params_to_func(vf, interns, &slots) {
+                mutated_funcs.insert(name.clone());
+            }
+        }
     }
 }

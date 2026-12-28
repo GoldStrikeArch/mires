@@ -21,17 +21,38 @@ use super::{
 };
 
 pub(super) fn analyze_return_vec_lens(program: &LiveProgram<'_>, facts: &mut ProgramBoundsFacts) {
-    for &(_, _, func, interns) in &program.live_items {
-        if !program.is_user_item(func.item) {
-            continue;
+    if let Some(locals) = &program.local_facts {
+        for (idx, &(_, _, func, _)) in program.live_items.iter().enumerate() {
+            if !program.is_user_item(func.item) {
+                continue;
+            }
+            if let Some(summary) = &locals[idx].return_vec_len {
+                facts.return_vec_len.insert(func.item, summary.clone());
+            }
         }
-        let types = &interns.types;
-        if !is_global_vec_ty(types, func.sig.result) {
-            continue;
-        }
-        if let Some(summary) = summarize_return_vec_len(func, types) {
-            facts.return_vec_len.insert(func.item, summary);
-        }
+        return;
+    }
+    let eligible: Vec<(&Func, &TypeTable)> = program
+        .live_items
+        .iter()
+        .filter_map(|&(_, _, func, interns)| {
+            (program.is_user_item(func.item) && is_global_vec_ty(&interns.types, func.sig.result))
+                .then_some((func, &interns.types))
+        })
+        .collect();
+    let computed: Vec<Option<(mires_object::jir::semantic::ItemId, ReturnVecLen)>> =
+        if eligible.len() > 16 && crate::par::num_threads() > 1 {
+            crate::par::map(&eligible, |&(func, types)| {
+                summarize_return_vec_len(func, types).map(|s| (func.item, s))
+            })
+        } else {
+            eligible
+                .iter()
+                .map(|&(func, types)| summarize_return_vec_len(func, types).map(|s| (func.item, s)))
+                .collect()
+        };
+    for (id, summary) in computed.into_iter().flatten() {
+        facts.return_vec_len.insert(id, summary);
     }
 }
 
@@ -585,7 +606,7 @@ impl<'a> ReturnVecLenCx<'a> {
     }
 }
 
-fn summarize_return_vec_len(func: &Func, types: &TypeTable) -> Option<ReturnVecLen> {
+pub(super) fn summarize_return_vec_len(func: &Func, types: &TypeTable) -> Option<ReturnVecLen> {
     let mut cx = ReturnVecLenCx::new(func, types);
     let cell_init_len = cx.collect_vec_cell_init_lens();
     let returns = cx.collect_returns(&cell_init_len)?;
@@ -598,6 +619,30 @@ fn summarize_return_vec_len(func: &Func, types: &TypeTable) -> Option<ReturnVecL
     None
 }
 
+pub(super) fn summarize_return_vec_elem_bound(
+    func: &Func,
+    interns: &Interns,
+) -> Option<ReturnVecElemBound> {
+    let types = &interns.types;
+    is_unsigned_vec_ty(types, func.sig.result)?;
+    for (p_idx, &p_val) in func.params().iter().enumerate() {
+        let p_ty = func.values[p_val].ty;
+        let Some(pt) = value::pointee_of(types, p_ty) else {
+            continue;
+        };
+        if !matches!(
+            types.get(types.peeled(pt)).map(|d| &d.kind),
+            Some(TypeKind::Slice(_))
+        ) {
+            continue;
+        }
+        if func_returns_vec_lt_param_slice(func, types, interns, p_val) {
+            return Some(ReturnVecElemBound::LtParamSliceLen { slice_param: p_idx });
+        }
+    }
+    None
+}
+
 /// Proves `ReturnVecElemBound::LtParamSliceLen { slice_param }` for functions like
 /// `d3-hierarchy::walk(nodes: &[Node], root: usize, post: bool) -> Vec<usize>` where every element
 /// pushed into the returned `Vec` is checked `< nodes.len()`.
@@ -605,34 +650,41 @@ pub(super) fn analyze_return_vec_elem_bounds(
     program: &LiveProgram<'_>,
     facts: &mut ProgramBoundsFacts,
 ) {
-    for &(_, _, func, interns) in &program.live_items {
-        if !program.is_user_item(func.item) {
-            continue;
-        }
-        let types = &interns.types;
-        if is_unsigned_vec_ty(types, func.sig.result).is_none() {
-            continue;
-        }
-        // Check each slice parameter as a potential bound target.
-        for (p_idx, &p_val) in func.params().iter().enumerate() {
-            let p_ty = func.values[p_val].ty;
-            let Some(pt) = value::pointee_of(types, p_ty) else {
-                continue;
-            };
-            if !matches!(
-                types.get(types.peeled(pt)).map(|d| &d.kind),
-                Some(TypeKind::Slice(_))
-            ) {
+    if let Some(locals) = &program.local_facts {
+        for (idx, &(_, _, func, _)) in program.live_items.iter().enumerate() {
+            if !program.is_user_item(func.item) {
                 continue;
             }
-            if func_returns_vec_lt_param_slice(func, types, interns, p_val) {
-                facts.return_vec_elem_bound.insert(
-                    func.item,
-                    ReturnVecElemBound::LtParamSliceLen { slice_param: p_idx },
-                );
-                break;
+            if let Some(bound) = locals[idx].return_vec_elem_bound {
+                facts.return_vec_elem_bound.insert(func.item, bound);
             }
         }
+        return;
+    }
+    let eligible: Vec<(&Func, &Interns)> = program
+        .live_items
+        .iter()
+        .filter_map(|&(_, _, func, interns)| {
+            (program.is_user_item(func.item)
+                && is_unsigned_vec_ty(&interns.types, func.sig.result).is_some())
+            .then_some((func, interns))
+        })
+        .collect();
+    let computed: Vec<Option<(mires_object::jir::semantic::ItemId, ReturnVecElemBound)>> =
+        if eligible.len() > 16 && crate::par::num_threads() > 1 {
+            crate::par::map(&eligible, |&(func, interns)| {
+                summarize_return_vec_elem_bound(func, interns).map(|b| (func.item, b))
+            })
+        } else {
+            eligible
+                .iter()
+                .map(|&(func, interns)| {
+                    summarize_return_vec_elem_bound(func, interns).map(|b| (func.item, b))
+                })
+                .collect()
+        };
+    for (id, bound) in computed.into_iter().flatten() {
+        facts.return_vec_elem_bound.insert(id, bound);
     }
 }
 

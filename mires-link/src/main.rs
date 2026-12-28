@@ -30,7 +30,7 @@ fn flush_stdio() {
 
 const USAGE: &str = "\
 usage:
-  mires-link --daemon --socket <path>
+  mires-link --daemon --socket <path> [--watch-parent-stdin] [--idle-timeout <secs>]
   mires-link --manifest <path> [--test-main <crate>] [--assert-zero-witness-failures]
   mires-link --link --out <path> [--obj <path>]... [--rlib <path>]... [--root <name>]... \
 [--chunk <name:entry>]... [--profile dev|release|release-fast|release-speed|release-size] \

@@ -4,18 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
-use crate::jir::repr::{AbiRewritten, RCallee, VerifiedFunc};
+use crate::jir::repr::{AbiRewritten, VerifiedFunc};
 use crate::lower::js::host::ItemIndex;
 use crate::opts::Opts;
 use crate::plan::native_types::ReprOutcome;
 
 use super::panic_info::non_fn_item_uses_types;
-use super::{
-    collect_non_intercepted_fn_refs, field_key_name, item_index_crate_is_core,
-    proj_path_reads_target_field, type_matches_or_ptr,
-};
+use super::{collect_non_intercepted_fn_refs, field_key_name, item_index_crate_is_core};
 
-fn find_two_way_searcher_types(
+pub(super) fn find_two_way_searcher_types(
     interns: &crate::jir::Interns,
 ) -> BTreeMap<mires_object::jir::TypeId, BTreeSet<u32>> {
     use mires_object::jir::types::{AdtKind, TypeKind, WellKnownAdt};
@@ -66,7 +63,7 @@ fn find_two_way_searcher_types(
 fn rewrite_two_way_searcher_new_body(
     vf: &mut VerifiedFunc<AbiRewritten>,
     interns: &crate::jir::Interns,
-) {
+) -> bool {
     use mires_jir_ssa::repr::{Carrier, Op, OpKind, RBlock, RBlockId, RTerm, ValueDef};
     use mires_object::jir::semantic::ConstTree;
     use mires_object::jir::types::{AdtKind, TypeKind};
@@ -78,17 +75,17 @@ fn rewrite_two_way_searcher_new_body(
         ..
     }) = types.get(types.peeled(orig.sig.result)).map(|d| &d.kind)
     else {
-        return;
+        return false;
     };
     let Some(&orig_end_param) = orig.params().last() else {
-        return;
+        return false;
     };
     let end_param_def = orig.values[orig_end_param];
     if end_param_def.carrier != Carrier::Baseline
         || orig.params().len() < 2
         || orig.sig.abi.parameters as usize != orig.params().len()
     {
-        return;
+        return false;
     }
     let origin = orig
         .blocks
@@ -108,19 +105,19 @@ fn rewrite_two_way_searcher_new_body(
         new_params.push(np);
     }
     let Some(end_param) = new_end_param else {
-        return;
+        return false;
     };
 
     let mut plain_ops = Vec::with_capacity(fields.len() + 1);
     let mut field_vals = Vec::with_capacity(fields.len());
     for field in fields {
         let Some(fname) = field_key_name(interns, field.key) else {
-            return;
+            return false;
         };
         match fname {
             "end" => {
                 if types.peeled(field.ty) != types.peeled(end_param_def.ty) {
-                    return;
+                    return false;
                 }
                 let fv = values.push(ValueDef {
                     ty: field.ty,
@@ -136,7 +133,7 @@ fn rewrite_two_way_searcher_new_body(
             }
             "position" | "crit_pos" | "crit_pos_back" | "period" | "byteset" => {
                 let Some(int) = types.int_facts(field.ty) else {
-                    return;
+                    return false;
                 };
                 let fv = values.push(ValueDef {
                     ty: field.ty,
@@ -155,7 +152,7 @@ fn rewrite_two_way_searcher_new_body(
             }
             "memory" | "memory_back" => {
                 let Some(int) = types.int_facts(field.ty) else {
-                    return;
+                    return false;
                 };
                 let bits = int.bits();
                 let max_bits = if bits >= 128 {
@@ -178,7 +175,7 @@ fn rewrite_two_way_searcher_new_body(
                 });
                 field_vals.push(fv);
             }
-            _ => return,
+            _ => return false,
         }
     }
     let agg = values.push(ValueDef {
@@ -209,21 +206,28 @@ fn rewrite_two_way_searcher_new_body(
         candidate.blocks = blocks;
     }) {
         *vf = verified;
+        true
+    } else {
+        false
     }
 }
 
-pub(super) fn simplify_unread_two_way_searcher_new(
-    table: &BTreeMap<JsName, LinkItem>,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal post_dce two_way_searcher pass consuming cached per-function scans"
+)]
+pub(super) fn simplify_unread_two_way_searcher_new<'a>(
+    table: &'a BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
     items: &ItemIndex,
     repr: &ReprOutcome,
     bstr_unconditional: bool,
     opts: &Opts,
+    interns_meta: &super::scan::InternsMetaMap<'a>,
+    scans: &mut BTreeMap<JsName, std::sync::Arc<super::scan::CachedPostDceFnScan>>,
+    mutated_funcs: &mut BTreeSet<JsName>,
 ) {
-    use mires_jir_ssa::repr::{OpKind, Root};
-    use mires_object::jir::semantic::CastKind;
-
     for name in live {
         let Some(item) = table.get(name) else {
             continue;
@@ -232,11 +236,8 @@ pub(super) fn simplify_unread_two_way_searcher_new(
             continue;
         }
         if let Some(interns) = item.jir.interns() {
-            let tw_tys = find_two_way_searcher_types(interns);
-            if !tw_tys.is_empty() {
-                let tw_set: BTreeSet<mires_object::jir::TypeId> =
-                    tw_tys.keys().map(|&t| interns.types.peeled(t)).collect();
-                if non_fn_item_uses_types(item, interns, &tw_set) {
+            if let Some(meta) = interns_meta.get(interns) {
+                if !meta.tw_tys.is_empty() && non_fn_item_uses_types(item, interns, &meta.tw_set) {
                     return;
                 }
             }
@@ -248,14 +249,14 @@ pub(super) fn simplify_unread_two_way_searcher_new(
     // their Rust fallback bodies are unreachable unless address-taken, rooted, or referenced by a
     // non-`funcs` item.
     let non_intercepted_refs = if bstr_unconditional {
-        collect_non_intercepted_fn_refs(table, live, funcs, items, repr)
+        collect_non_intercepted_fn_refs(table, live, funcs, items, repr, scans)
     } else {
         BTreeSet::new()
     };
 
     // Ensure every live function mentioning `TwoWaySearcher` has already had dominating
-    // discriminant DCE run (in `release-size`, `StrSearcher::next_match` is not inlined and
-    // otherwise wouldn't run `opt::dce` until `lower_one_item`).
+    // discriminant DCE run (skipping functions whose cached scan already proved `opt::dce` is a
+    // no-op).
     let tw_dce_names: Vec<JsName> = funcs
         .iter()
         .filter_map(|(name, res)| {
@@ -263,27 +264,47 @@ pub(super) fn simplify_unread_two_way_searcher_new(
                 return None;
             }
             let interns = table.get(name)?.jir.interns()?;
-            (!find_two_way_searcher_types(interns).is_empty()).then(|| name.clone())
+            let meta = interns_meta.get(interns)?;
+            if meta.tw_tys.is_empty() {
+                return None;
+            }
+            if scans
+                .get(name)
+                .is_some_and(|scan| scan.tw_dce_would_change == Some(false))
+            {
+                return None;
+            }
+            Some(name.clone())
         })
         .collect();
     for name in tw_dce_names {
         let Some(interns) = table.get(&name).and_then(|it| it.jir.interns()) else {
             continue;
         };
-        let Some(Ok(vf)) = funcs.get_mut(&name) else {
-            continue;
+        let modified = if let Some(Ok(vf)) = funcs.get_mut(&name) {
+            if let Ok((verified, true, _)) =
+                vf.clone().try_pass_tracked_with_interns(interns, |fm| {
+                    let mut witnesses = Vec::new();
+                    crate::opt::dce::run_tracked_with_interns(
+                        fm,
+                        &interns.types,
+                        interns,
+                        &crate::opt::dce::Options::default(),
+                        &mut witnesses,
+                    )
+                })
+            {
+                *vf = verified;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
         };
-        if let Ok((verified, true, _)) = vf.clone().try_pass_tracked_with_interns(interns, |fm| {
-            let mut witnesses = Vec::new();
-            crate::opt::dce::run_tracked_with_interns(
-                fm,
-                &interns.types,
-                interns,
-                &crate::opt::dce::Options::default(),
-                &mut witnesses,
-            )
-        }) {
-            *vf = verified;
+        if modified {
+            mutated_funcs.insert(name.clone());
+            super::scan::rescan_mutated_func(&name, table, funcs, interns_meta, false, scans);
         }
     }
 
@@ -312,25 +333,21 @@ pub(super) fn simplify_unread_two_way_searcher_new(
         let Some(interns) = item.jir.interns() else {
             continue;
         };
-        let tw_tys = find_two_way_searcher_types(interns);
-        if tw_tys.is_empty() {
+        let Some(meta) = interns_meta.get(interns) else {
+            continue;
+        };
+        if meta.tw_tys.is_empty() {
             continue;
         }
+        let Some(scan) = scans.get(name) else {
+            continue;
+        };
         let types = &interns.types;
-        let tw_set: BTreeSet<mires_object::jir::TypeId> =
-            tw_tys.keys().map(|&t| types.peeled(t)).collect();
-        let tw_fields: BTreeMap<mires_object::jir::TypeId, BTreeSet<u32>> = tw_tys
-            .iter()
-            .map(|(&t, fs)| (types.peeled(t), fs.clone()))
-            .collect();
 
         if (item.linkage.is_root() || opts.roots().iter().any(|r| r == name.as_str()))
-            && (func
-                .sig
-                .arguments
-                .iter()
-                .any(|&t| type_matches_or_ptr(types, t, &tw_set))
-                || type_matches_or_ptr(types, func.sig.result, &tw_set))
+            && scan
+                .flags
+                .has(super::scan::PostDceScanFlags::TW_SIG_USES_TW)
         {
             return;
         }
@@ -341,81 +358,22 @@ pub(super) fn simplify_unread_two_way_searcher_new(
             && !func.sig.abi.caller_location
             && func.sig.abi.spread.is_none()
             && func.sig.arguments.len() >= 2
-            && tw_set.contains(&types.peeled(func.sig.result));
+            && meta.tw_set.contains(&types.peeled(func.sig.result));
 
         if is_ctor_candidate {
             ctor_candidates.push(name.clone());
             continue;
         }
 
-        for block in &func.blocks {
-            for op in block.all_ops() {
-                match &op.kind {
-                    OpKind::Field {
-                        base,
-                        variant: None,
-                        field,
-                    } => {
-                        let peeled = types.peeled(func.values[*base].ty);
-                        if tw_fields.get(&peeled).is_some_and(|fs| fs.contains(field)) {
-                            return;
-                        }
-                    }
-                    OpKind::BorrowView { root, path, .. } => {
-                        let root_ty = match *root {
-                            Root::Cell(c) => func.cells[c].ty,
-                            Root::Value(v) => func.values[v].ty,
-                        };
-                        if proj_path_reads_target_field(types, root_ty, path, &tw_fields) {
-                            return;
-                        }
-                    }
-                    OpKind::RawView { root, .. } => {
-                        let root_ty = match *root {
-                            Root::Cell(c) => func.cells[c].ty,
-                            Root::Value(v) => func.values[v].ty,
-                        };
-                        if type_matches_or_ptr(types, root_ty, &tw_set) {
-                            return;
-                        }
-                    }
-                    OpKind::Cast {
-                        kind, v, from, to, ..
-                    } => {
-                        if !matches!(kind, CastKind::Subtype)
-                            && (type_matches_or_ptr(types, func.values[*v].ty, &tw_set)
-                                || type_matches_or_ptr(types, *from, &tw_set)
-                                || type_matches_or_ptr(types, *to, &tw_set))
-                        {
-                            return;
-                        }
-                    }
-                    OpKind::Call { callee, args, .. } => {
-                        if args
-                            .iter()
-                            .any(|&a| type_matches_or_ptr(types, func.values[a].ty, &tw_set))
-                        {
-                            let known = matches!(
-                                callee,
-                                RCallee::Direct { link_name, .. }
-                                    if interns
-                                        .str(*link_name)
-                                        .is_some_and(|s| funcs.get(s).is_some_and(Result::is_ok))
-                            );
-                            if !known {
-                                return;
-                            }
-                        }
-                    }
-                    OpKind::Intrinsic { args, .. } | OpKind::Host { args, .. }
-                        if args
-                            .iter()
-                            .any(|&a| type_matches_or_ptr(types, func.values[a].ty, &tw_set)) =>
-                    {
-                        return;
-                    }
-                    _ => {}
-                }
+        if scan
+            .flags
+            .has(super::scan::PostDceScanFlags::TW_ABORTS_UNCONDITIONALLY)
+        {
+            return;
+        }
+        for target in &scan.tw_call_direct_link_names {
+            if !funcs.get(target).is_some_and(Result::is_ok) {
+                return;
             }
         }
     }
@@ -424,9 +382,14 @@ pub(super) fn simplify_unread_two_way_searcher_new(
         let Some(interns) = table.get(&name).and_then(|it| it.jir.interns()) else {
             continue;
         };
-        let Some(Ok(vf)) = funcs.get_mut(&name) else {
-            continue;
+        let modified = if let Some(Ok(vf)) = funcs.get_mut(&name) {
+            rewrite_two_way_searcher_new_body(vf, interns)
+        } else {
+            false
         };
-        rewrite_two_way_searcher_new_body(vf, interns);
+        if modified {
+            mutated_funcs.insert(name.clone());
+            super::scan::rescan_mutated_func(&name, table, funcs, interns_meta, false, scans);
+        }
     }
 }

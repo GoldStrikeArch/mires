@@ -1,11 +1,12 @@
 //! Unit printing orchestration, whole-program item renaming, static `let -> var` rewriting,
 //! assembly, and ES module export clauses.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use mires_jsast::artifact::ArtifactKind;
 
 use crate::diag::Sink;
+use crate::fast_hash::{LookupMap, LookupSet};
 use crate::item::{prologue, ItemKind, JsName, LinkItem, Linkage};
 use crate::jslex::TokenKind;
 use crate::opts::{Opts, RuntimeMode};
@@ -39,7 +40,7 @@ fn prepare_unit_items<'a>(
 }
 
 fn count_newlines(text: &str) -> u32 {
-    text.bytes().filter(|&b| b == b'\n').count() as u32
+    crate::sourcemap::count_newlines(text)
 }
 
 struct AssembledUnit {
@@ -128,6 +129,31 @@ pub(in super::super) fn print_units_with_opts(
     )
 }
 
+fn runtime_members_for_items(items: &[&EmittedItem]) -> BTreeSet<String> {
+    let mut borrowed_known: LookupSet<&str> = LookupSet::new();
+    let mut fallback_slices: Vec<&str> = Vec::new();
+    for &item in items {
+        if let Some(facts) = item.lex_facts.as_ref() {
+            for member in &facts.rt_members {
+                borrowed_known.insert(member.as_str());
+            }
+        } else {
+            fallback_slices.push(item.js.as_str());
+        }
+    }
+    let mut members: BTreeSet<String> = if fallback_slices.is_empty() {
+        BTreeSet::new()
+    } else {
+        crate::plan::cost::runtime_members_parallel(&fallback_slices)
+    };
+    for member in borrowed_known.into_sorted_vec() {
+        if !members.contains(member) {
+            members.insert(member.to_owned());
+        }
+    }
+    members
+}
+
 /// Prints each unit, sharing one item rename across all of them.
 ///
 /// The rename is shared because a name that crosses a file boundary is spelled in two places: the
@@ -148,8 +174,12 @@ pub(in super::super) fn print_units(
 ) -> Vec<PrintedUnit> {
     // The whole-program half of minification: an item name can only be shortened once every
     // reference to it is in one place, which is here and nowhere earlier. See `minify.rs`.
-    let (renames, noinline_callees) = match opts.minify().renames_items() {
-        false => (BTreeMap::new(), BTreeSet::new()),
+    let harvest_single_unit_idents = units.len() == 1
+        && opts.runtime_mode() == RuntimeMode::Inline
+        && opts.minify() != crate::opts::MinifyMode::Off;
+    let (renames, noinline_callees, mut harvested_item_idents) = match opts.minify().renames_items()
+    {
+        false => (BTreeMap::new(), BTreeSet::new(), None),
         true => {
             let items: Vec<&EmittedItem> = units
                 .iter()
@@ -157,7 +187,11 @@ pub(in super::super) fn print_units(
                 .collect();
             warn_short_fixed_names(dcx, &items);
             let prologues: Vec<String> = units.iter().map(|unit| prologue(&unit.label)).collect();
-            let (renames, single_use) = compute_item_renames_with_single_use(&prologues, &items);
+            let (renames, single_use, harvested) = compute_item_renames_with_single_use(
+                &prologues,
+                &items,
+                harvest_single_unit_idents,
+            );
             let noinline = if opts.profile() == Some(crate::opts::Profile::ReleaseSpeed)
                 && !single_use.is_empty()
             {
@@ -165,17 +199,25 @@ pub(in super::super) fn print_units(
             } else {
                 BTreeSet::new()
             };
-            (renames, noinline)
+            (renames, noinline, harvested)
         }
     };
+    if let Some(idents) = harvested_item_idents.as_mut() {
+        if opts.esm_var_statics()
+            && units
+                .first()
+                .is_some_and(|u| u.items.iter().any(|item| item.kind == ItemKind::Static))
+        {
+            idents.insert("var".to_owned());
+        }
+    }
 
     let mut printed = Vec::with_capacity(units.len());
     for unit in units {
         let mut prepared = prepare_unit_items(&unit.items, opts, &renames, &noinline_callees);
         let item_members = {
             let refs = prepared.as_refs();
-            let js_slices: Vec<&str> = refs.iter().map(|item| item.js.as_str()).collect();
-            crate::plan::cost::runtime_members_parallel(&js_slices)
+            runtime_members_for_items(&refs)
         };
         let item_closure = if !item_members.is_empty() {
             Some(crate::plan::cost::helper_closure(&item_members))
@@ -255,6 +297,7 @@ pub(in super::super) fn print_units(
                         *box_sym_mode,
                         units.len() == 1 && unit.exports.is_empty(),
                         unit_members,
+                        harvested_item_idents.take(),
                         &mut prepared,
                         &mut tails,
                     )
@@ -361,52 +404,112 @@ fn collect_module_noinline_callees(
 
 /// Computes whole-program item renames in a single parallel lexer pass over `prologues` and
 /// `items` without allocating a concatenated corpus string, producing bit-identical output to
-/// [`crate::minify::item_renames`], along with the single-use (`count == 2`) original item names.
-fn compute_item_renames_with_single_use(
+/// [`crate::minify::item_renames`], along with the single-use (`count == 2`) original item names
+/// and (when `harvest_item_idents` is true) the exact post-rename identifier set across `items`
+/// so inline runtime mangling skips a redundant full lex pass.
+pub(super) fn compute_item_renames_with_single_use(
     prologues: &[String],
     items: &[&EmittedItem],
-) -> (BTreeMap<String, String>, BTreeSet<String>) {
+    harvest_item_idents: bool,
+) -> (
+    BTreeMap<String, String>,
+    BTreeSet<String>,
+    Option<BTreeSet<String>>,
+) {
     let mut renamable: BTreeSet<&str> = BTreeSet::new();
     let mut kept: BTreeSet<&str> = BTreeSet::new();
-    let mut renamable_lookup: HashSet<&str> = HashSet::with_capacity(items.len());
+    let mut renamable_lookup: LookupMap<&str, &str> = LookupMap::with_capacity(items.len());
     for item in items {
         let name = item.name.as_str();
         if item.linkage.fixed_name().is_some() {
             kept.insert(name);
         } else {
             renamable.insert(name);
-            renamable_lookup.insert(name);
+            renamable_lookup.insert(name, name);
         }
     }
     if renamable.is_empty() {
-        return (BTreeMap::new(), BTreeSet::new());
+        return (BTreeMap::new(), BTreeSet::new(), None);
     }
 
-    let is_renamable = |ident: &str| renamable_lookup.contains(ident);
     let workers = crate::par::num_threads();
-    let scans = if workers <= 1 || items.len() <= 64 {
+    let (scans, merged_non_renamable, merged_seen_renamable) = if workers <= 1 || items.len() <= 64
+    {
         let mut scan = crate::minify::ItemRenameScan::new();
         for unit_prologue in prologues {
-            scan.scan_into(unit_prologue, is_renamable);
+            scan.scan_into(unit_prologue, |ident| renamable_lookup.contains_key(ident));
         }
+        let non_renamable = std::cell::RefCell::new(LookupSet::<String>::new());
+        let seen_renamable = std::cell::RefCell::new(LookupSet::<&str>::new());
+        let check = |ident: &str| -> bool {
+            if let Some(&orig) = renamable_lookup.get(ident) {
+                if harvest_item_idents {
+                    seen_renamable.borrow_mut().insert(orig);
+                }
+                true
+            } else {
+                if harvest_item_idents {
+                    let mut set = non_renamable.borrow_mut();
+                    if !set.contains(ident) {
+                        set.insert(ident.to_owned());
+                    }
+                }
+                false
+            }
+        };
         for item in items {
-            scan.scan_into(&item.js, is_renamable);
+            scan.scan_into(&item.js, check);
         }
-        vec![scan]
+        (
+            vec![scan],
+            non_renamable.into_inner(),
+            seen_renamable.into_inner(),
+        )
     } else {
         let chunks = byte_balanced_item_chunks(items, workers);
-        let mut partials = crate::par::map(&chunks, |chunk| {
+        let chunk_outputs = crate::par::map(&chunks, |chunk| {
             let mut local = crate::minify::ItemRenameScan::new();
+            let non_renamable = std::cell::RefCell::new(LookupSet::<String>::new());
+            let seen_renamable = std::cell::RefCell::new(LookupSet::<&str>::new());
+            let check = |ident: &str| -> bool {
+                if let Some(&orig) = renamable_lookup.get(ident) {
+                    if harvest_item_idents {
+                        seen_renamable.borrow_mut().insert(orig);
+                    }
+                    true
+                } else {
+                    if harvest_item_idents {
+                        let mut set = non_renamable.borrow_mut();
+                        if !set.contains(ident) {
+                            set.insert(ident.to_owned());
+                        }
+                    }
+                    false
+                }
+            };
             for &item in *chunk {
-                local.scan_into(&item.js, is_renamable);
+                local.scan_into(&item.js, check);
             }
-            local
+            (
+                local,
+                non_renamable.into_inner(),
+                seen_renamable.into_inner(),
+            )
         });
+        let mut partials = Vec::with_capacity(chunk_outputs.len() + prologues.len());
+        let mut non_sets = Vec::with_capacity(chunk_outputs.len());
+        let mut seen_sets = Vec::with_capacity(chunk_outputs.len());
+        for (scan, non, seen) in chunk_outputs {
+            partials.push(scan);
+            if harvest_item_idents {
+                non_sets.push(non);
+                seen_sets.push(seen);
+            }
+        }
         for unit_prologue in prologues {
-            partials.push(crate::minify::scan_js_for_renames(
-                unit_prologue,
-                is_renamable,
-            ));
+            partials.push(crate::minify::scan_js_for_renames(unit_prologue, |ident| {
+                renamable_lookup.contains_key(ident)
+            }));
         }
         if partials.len() > workers {
             let group_size = partials.len().div_ceil(workers);
@@ -429,10 +532,33 @@ fn compute_item_renames_with_single_use(
                 acc
             });
         }
-        partials
+        let mut merged_non = LookupSet::new();
+        let mut merged_seen = LookupSet::new();
+        if harvest_item_idents {
+            for s in non_sets {
+                merged_non.extend_from_set(s);
+            }
+            for s in seen_sets {
+                merged_seen.extend_from_set(s);
+            }
+        }
+        (partials, merged_non, merged_seen)
     };
 
-    crate::minify::finalize_item_renames_with_single_use(renamable, kept, scans)
+    let (renames, single_use) =
+        crate::minify::finalize_item_renames_with_single_use(renamable, kept, scans);
+    let harvested = harvest_item_idents.then(|| {
+        let mut idents: BTreeSet<String> = merged_non_renamable.into_btree_set();
+        for orig in merged_seen_renamable.into_sorted_vec() {
+            if let Some(short) = renames.get(orig) {
+                idents.insert(short.clone());
+            } else {
+                idents.insert(orig.to_owned());
+            }
+        }
+        idents
+    });
+    (renames, single_use, harvested)
 }
 
 #[cfg(test)]
@@ -440,22 +566,28 @@ pub(super) fn compute_item_renames(
     prologues: &[String],
     items: &[&EmittedItem],
 ) -> BTreeMap<String, String> {
-    compute_item_renames_with_single_use(prologues, items).0
+    compute_item_renames_with_single_use(prologues, items, false).0
 }
 
 /// Applies whole-program item renames and static `let -> var` rewrites in parallel over
-/// JIR-free [`EmittedItem`]s while preserving exact item order and source-map positions.
+/// JIR-free [`EmittedItem`]s while preserving exact item order, source-map positions, and
+/// precomputed [`ItemLexFacts`] whenever `__rt` and `globalThis` are untouched by `renames`.
 pub(super) fn rename_unit_items(
     items: &[&EmittedItem],
     opts: &Opts,
     renames: &BTreeMap<String, String>,
     noinline_callees: &BTreeSet<String>,
 ) -> Vec<EmittedItem> {
-    let lookup: HashMap<&str, &str> = renames
+    let can_preserve_lex_facts = !renames.contains_key(SHIM_NAMESPACE)
+        && !renames.contains_key("globalThis")
+        && !renames
+            .values()
+            .any(|v| v == SHIM_NAMESPACE || v == "globalThis");
+    let lookup: LookupMap<&str, &str> = renames
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    let noinline_lookup: HashSet<&str> = noinline_callees.iter().map(String::as_str).collect();
+    let noinline_lookup: LookupSet<&str> = noinline_callees.iter().map(String::as_str).collect();
     let rename_one = |orig: &EmittedItem| {
         let (js, map) = if !noinline_lookup.is_empty() {
             crate::minify::apply_renames_and_noinline_mapped_with(
@@ -471,7 +603,11 @@ pub(super) fn rename_unit_items(
         } else {
             (orig.js.clone(), orig.map.clone())
         };
-        let mut item = orig.with_rewritten_js(js, map);
+        let mut item = if can_preserve_lex_facts {
+            orig.with_rewritten_js_preserving_lex_facts(js, map)
+        } else {
+            orig.with_rewritten_js(js, map)
+        };
         rewrite_esm_static_let_to_var(&mut item, opts);
         item
     };

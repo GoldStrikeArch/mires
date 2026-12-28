@@ -274,7 +274,7 @@ pub(super) fn zst_key_of(table: &TypeTable, ty: TypeId) -> ZstKey {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(super) struct BoxScanAcc {
+pub(crate) struct BoxScanAcc {
     pub(super) boxed: BoxedSet,
     pub(super) copy_one_boxed: BoxedSet,
     pub(super) tail_adts: BoxedSet,

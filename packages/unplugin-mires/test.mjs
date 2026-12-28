@@ -30,8 +30,13 @@ import {
   getMiresTurbopackConfig,
   withMires,
 } from "./next.mjs";
+import { inspectReactRefreshTargets } from "./react-refresh.mjs";
 import { miresRollupPlugin } from "./rollup.mjs";
-import { miresPlugin as miresVitePlugin } from "./vite.mjs";
+import {
+  createReactRefreshTargetCache,
+  DEFAULT_DEBOUNCE_MS,
+  miresPlugin as miresVitePlugin,
+} from "./vite.mjs";
 import {
   isNextDevFallbackWebpackConfig,
   MiresWebpackPlugin,
@@ -4426,6 +4431,228 @@ test("Cargo/rustc build errors surface the Rust diagnostic and source location a
     assert.equal(turboLines[1], "error[E0308]: mismatched types (src/lib.rs:8:34)");
     assert.ok(turboErr.message.includes("Compiling existing v0.1.0 (/Users/dev/app)"));
     assert.ok(fs.existsSync(fx.rsFile));
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("createMiresBuildSession with trackDepSnapshots: false skips eager dep_files walks while lazily computing snapshots on demand", async () => {
+  const tmp = makeTempWorkspace("lazy-dep-snapshot-");
+  try {
+    const fx = writeFixtureArtifacts(tmp.dir);
+    const nestedDir = path.join(fx.srcDir, "nested");
+    fs.mkdirSync(nestedDir, { recursive: true });
+    fs.writeFileSync(path.join(nestedDir, "mod.rs"), "pub fn x() -> i32 { 1 }\n", "utf8");
+
+    const walkedDirs = [];
+    const origReaddirSync = fs.readdirSync;
+    fs.readdirSync = function spiedReaddirSync(targetPath, ...rest) {
+      if (typeof targetPath === "string") {
+        walkedDirs.push(path.resolve(targetPath));
+      }
+      return origReaddirSync.call(this, targetPath, ...rest);
+    };
+
+    try {
+      const lazySession = createMiresBuildSession(
+        {
+          crateDir: tmp.dir,
+          projectRoot: tmp.dir,
+          execBuild: async () => fx.report,
+        },
+        {
+          label: "test-lazy",
+          trackDepSnapshots: false,
+        }
+      );
+      await lazySession.build();
+
+      // Eager directory walk of `src/` and `src/nested/` must NOT happen during build().
+      assert.ok(
+        !walkedDirs.includes(path.resolve(fx.srcDir)),
+        `expected trackDepSnapshots: false to skip walking src/, saw: ${JSON.stringify(walkedDirs)}`
+      );
+      assert.ok(
+        !walkedDirs.includes(path.resolve(nestedDir)),
+        "expected trackDepSnapshots: false to skip walking nested Rust dirs"
+      );
+
+      // Calling getDepSnapshot() computes the snapshot lazily on demand.
+      const snap = lazySession.getDepSnapshot();
+      assert.ok(snap && typeof snap === "object");
+      assert.ok(walkedDirs.includes(path.resolve(fx.srcDir)));
+      assert.ok(path.resolve(fx.rsFile) in snap.files);
+
+      // Default session (trackDepSnapshots omitted -> true) still snapshots eagerly at build time.
+      walkedDirs.length = 0;
+      const eagerSession = createMiresBuildSession({
+        crateDir: tmp.dir,
+        projectRoot: tmp.dir,
+        execBuild: async () => fx.report,
+      });
+      await eagerSession.build();
+      assert.ok(walkedDirs.includes(path.resolve(fx.srcDir)));
+      assert.equal(eagerSession.hasTrackedInputsChanged(), false);
+      fs.writeFileSync(fx.rsFile, "// changed rust input\n", "utf8");
+      assert.equal(eagerSession.hasTrackedInputsChanged(), true);
+    } finally {
+      fs.readdirSync = origReaddirSync;
+    }
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("createReactRefreshTargetCache caches by (filePath, mtimeMs, size), invalidates on change, and bounds entries", () => {
+  const tmp = makeTempWorkspace("refresh-target-cache-");
+  try {
+    const fileA = path.join(tmp.dir, "a.mjs");
+    const fileB = path.join(tmp.dir, "b.mjs");
+    const fileC = path.join(tmp.dir, "c.mjs");
+
+    fs.writeFileSync(fileA, "export function Alpha() { return null; }\n", "utf8");
+    fs.writeFileSync(fileB, "export function beta() { return 1; }\n", "utf8");
+    fs.writeFileSync(fileC, "function c___mires_component$h1234567890abcdef() { return null; }\n", "utf8");
+
+    let inspectCalls = 0;
+    const cache = createReactRefreshTargetCache({
+      maxEntries: 2,
+      inspect(code) {
+        inspectCalls += 1;
+        return inspectReactRefreshTargets(code);
+      },
+    });
+
+    // 1. First inspectFile misses and parses once.
+    const hitA1 = cache.inspectFile(fileA);
+    assert.equal(inspectCalls, 1);
+    assert.equal(hitA1.targets.hasTargets, true);
+    assert.deepEqual(hitA1.targets.components, [{ localName: "Alpha", exportName: "Alpha" }]);
+    assert.equal(hitA1.rawCode, "export function Alpha() { return null; }\n");
+
+    // 2. Repeated inspectFile, getMatching, and inspectLoaded hit cache with ZERO extra inspect calls.
+    const hitA2 = cache.inspectFile(fileA);
+    assert.equal(inspectCalls, 1);
+    assert.strictEqual(hitA2, hitA1);
+
+    const matchedA = cache.getMatching(fileA);
+    assert.strictEqual(matchedA, hitA1);
+
+    const loadedTargets = cache.inspectLoaded(fileA, hitA1.rawCode);
+    assert.equal(inspectCalls, 1);
+    assert.strictEqual(loadedTargets, hitA1.targets);
+
+    // 3. Changing file size (or mtimeMs) invalidates cache automatically and re-parses.
+    fs.writeFileSync(fileA, "export function plainUtil(x) { return x + 1; }\n", "utf8");
+    const hitA3 = cache.inspectFile(fileA);
+    assert.equal(inspectCalls, 2);
+    assert.equal(hitA3.targets.hasTargets, false);
+
+    // Same-size file edit with bumped mtimeMs also invalidates cleanly.
+    const prevStat = fs.statSync(fileA);
+    const bumpedTime = new Date(prevStat.mtimeMs + 5000);
+    fs.writeFileSync(fileA, "export function CardComp(x)  { return x + 1; }\n", "utf8");
+    fs.utimesSync(fileA, bumpedTime, bumpedTime);
+    const hitA4 = cache.inspectFile(fileA);
+    assert.equal(inspectCalls, 3);
+    assert.equal(hitA4.targets.hasTargets, true);
+    assert.deepEqual(hitA4.targets.components, [{ localName: "CardComp", exportName: "CardComp" }]);
+
+    // 4. Bounded LRU eviction (maxEntries: 2): fill A, B; touch A; add C -> evicts B, keeps A & C.
+    cache.inspectFile(fileB);
+    assert.equal(inspectCalls, 4);
+    assert.equal(cache.size, 2);
+
+    cache.getMatching(fileA); // refresh A recency
+    const hitC = cache.inspectFile(fileC);
+    assert.equal(inspectCalls, 5);
+    assert.equal(cache.size, 2);
+    assert.equal(hitC.targets.hasTargets, true);
+    assert.deepEqual(hitC.targets.componentFactories, [
+      "c___mires_component$h1234567890abcdef",
+    ]);
+
+    // A is still cached; B was evicted.
+    assert.ok(cache.getMatching(fileA) !== null);
+    assert.equal(cache.getMatching(fileB), null);
+
+    // 5. Explicit invalidate & clear work cleanly.
+    cache.invalidate(fileA);
+    assert.equal(cache.getMatching(fileA), null);
+    cache.clear();
+    assert.equal(cache.size, 0);
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("DEFAULT_DEBOUNCE_MS is 15ms and Vite plugin coalesces rapid edits quickly and forwards devEsm faithfully", async () => {
+  assert.equal(DEFAULT_DEBOUNCE_MS, 15);
+
+  const tmp = makeTempWorkspace("vite-debounce-devesm-");
+  try {
+    const fx = writeFixtureArtifacts(tmp.dir);
+    const recordedInvocations = [];
+
+    // 1. Default debounce (no explicit debounceMs): coalesces rapid burst and triggers rebuild within ~15ms.
+    const defaultPlugin = miresVitePlugin({
+      crateDir: tmp.dir,
+      execBuild: async (inv) => {
+        recordedInvocations.push({ profile: inv.profile, args: [...inv.args] });
+        return fx.report;
+      },
+    });
+    const mock = createMockViteServer(fx);
+    defaultPlugin.configResolved({ command: "serve", root: tmp.dir });
+    defaultPlugin.configureServer(mock.server);
+    await defaultPlugin.buildStart.call({});
+    assert.equal(recordedInvocations.length, 1);
+    // Omitted devEsm passes neither --dev-esm nor --no-dev-esm (preserving Cargo.toml metadata and CI E2E).
+    assert.ok(!recordedInvocations[0].args.includes("--dev-esm"));
+    assert.ok(!recordedInvocations[0].args.includes("--no-dev-esm"));
+
+    const t0 = Date.now();
+    mock.watcher.emit("change", fx.rsFile);
+    mock.watcher.emit("change", fx.cargoToml);
+    await new Promise((r) => setTimeout(r, 65));
+    const elapsed = Date.now() - t0;
+    assert.equal(
+      recordedInvocations.length,
+      2,
+      `expected 15ms default debounce to coalesce and fire well under 65ms (elapsed=${elapsed}ms)`
+    );
+    mock.httpServer.emit("close");
+
+    // 2. Explicit devEsm: true and devEsm: false forward --dev-esm / --no-dev-esm cleanly.
+    const devEsmArgs = [];
+    const devEsmOn = miresVitePlugin({
+      crateDir: tmp.dir,
+      devEsm: true,
+      execBuild: async (inv) => {
+        devEsmArgs.push({ profile: inv.profile, args: [...inv.args] });
+        return fx.report;
+      },
+    });
+    devEsmOn.configResolved({ command: "serve", root: tmp.dir });
+    await devEsmOn.buildStart.call({});
+    devEsmOn.configResolved({ command: "build", root: tmp.dir });
+    await devEsmOn.buildStart.call({});
+    assert.equal(devEsmArgs[0].profile, "dev");
+    assert.ok(devEsmArgs[0].args.includes("--dev-esm"));
+    assert.equal(devEsmArgs[1].profile, "release-speed");
+
+    const devEsmOffArgs = [];
+    const devEsmOff = miresVitePlugin({
+      crateDir: tmp.dir,
+      devEsm: false,
+      execBuild: async (inv) => {
+        devEsmOffArgs.push([...inv.args]);
+        return fx.report;
+      },
+    });
+    devEsmOff.configResolved({ command: "serve", root: tmp.dir });
+    await devEsmOff.buildStart.call({});
+    assert.ok(devEsmOffArgs[0].includes("--no-dev-esm"));
   } finally {
     tmp.cleanup();
   }

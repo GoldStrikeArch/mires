@@ -45,7 +45,7 @@ pub(super) fn run_partitioned_baseline(
     cache_dir: &std::path::Path,
 ) -> LaneRun {
     let default_cgu = crate::link::partition::CguPartitionMap::default();
-    run_partitioned_baseline_with_cgu(dcx, table, reachable, opts, cache_dir, &default_cgu, None)
+    run_partitioned_baseline_with_cgu(dcx, table, reachable, opts, cache_dir, &default_cgu, None).0
 }
 
 pub(super) fn run_partitioned_baseline_with_cgu(
@@ -56,7 +56,11 @@ pub(super) fn run_partitioned_baseline_with_cgu(
     cache_dir: &std::path::Path,
     cgu_map: &crate::link::partition::CguPartitionMap,
     caches: Option<&crate::daemon::LinkCaches>,
-) -> LaneRun {
+) -> (
+    LaneRun,
+    BTreeMap<JsName, crate::link::partition::cache::ItemLexFacts>,
+    BTreeMap<JsName, crate::jir::ItemId>,
+) {
     let _lane_scope = crate::profile::scope("lane.total");
     let runner = DriverBaselineRunner;
     let res = crate::link::partition::run_baseline_with_cgu(
@@ -113,23 +117,27 @@ pub(super) fn run_partitioned_baseline_with_cgu(
         );
     }
     let snapshot = HeapSnapshot::conservative_dev(res.fat_str);
-    LaneRun {
-        outcomes,
-        passes: Passes::default(),
-        o: OGroup::default(),
-        range_asserts: 0,
-        range_comparisons: 0,
-        witnesses_recorded: 0,
-        witnesses_failed: 0,
-        abi_json: AbiPlan::default().json(true),
-        repr: None,
-        plan_retries: 0,
-        added_items: res.added_items,
-        byte_views: snapshot.byte_views,
-        heap: snapshot.heap,
-        host_str_mode: super::report::LaneHostStrMode::Off,
-        react_report: None,
-    }
+    (
+        LaneRun {
+            outcomes,
+            passes: Passes::default(),
+            o: OGroup::default(),
+            range_asserts: 0,
+            range_comparisons: 0,
+            witnesses_recorded: 0,
+            witnesses_failed: 0,
+            abi_json: AbiPlan::default().json(true),
+            repr: None,
+            plan_retries: 0,
+            added_items: res.added_items,
+            byte_views: snapshot.byte_views,
+            heap: snapshot.heap,
+            host_str_mode: super::report::LaneHostStrMode::Off,
+            react_report: None,
+        },
+        res.lex_facts,
+        res.root_item_ids,
+    )
 }
 
 struct DriverBaselineRunner;
@@ -215,10 +223,11 @@ impl crate::link::partition::BaselineLowerer for DriverBaselineRunner {
                 return None;
             }
             let probe_live: BTreeSet<JsName> = input.probe_names.iter().cloned().collect();
-            crate::opt::type_id_fold::fold_const_type_id_branches(
+            let _ = crate::opt::type_id_fold::fold_const_type_id_branches_tracking(
                 input.table,
                 &probe_live,
                 &mut funcs,
+                any_probe_tid,
             );
         }
         crate::analysis::str_provenance::probe_fat_str_witness(
@@ -393,13 +402,152 @@ fn try_fast_dev_miss_batch(
 struct BaselineFallbackBuildCx<'a> {
     dcx: &'a Sink,
     live: &'a BTreeSet<JsName>,
-    miss_set: &'a BTreeSet<JsName>,
     fallback_offered: &'a [JsName],
     opts: &'a Opts,
     plan: &'a crate::link::partition::BaselinePlan,
     heap_state: &'a HeapSnapshot,
     core_crate_ids: &'a BTreeSet<u64>,
     need_type_id_fold: bool,
+}
+
+fn load_and_build_drop_glue_helpers(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    indexes: (&mut ItemIndex, &mut DropGlueIndex, &mut VtableIndex),
+    built: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    bcx: &BaselineFallbackBuildCx<'_>,
+) {
+    let (items_idx, drop_glue_idx, vtables_idx) = indexes;
+    // Collect and decode the full transitive `1..=MAX_DROP_WRAPPER_HOPS` drop-glue closure
+    // reachable from `DropGlue(Box<T, Global>)` items in `fallback_offered` — NOT restricted to
+    // `miss_set` — so cached-bucket or cross-crate partner drop glues remain visible read-only to
+    // `eliminate_recursive_drop_glue` while mutation stays confined to `fallback_set`.
+    let mut drop_helpers: Vec<JsName> = Vec::new();
+    let mut newly_decoded_helpers: BTreeSet<JsName> = BTreeSet::new();
+    for _ in 0..crate::opt::tail_call::MAX_DROP_WRAPPER_HOPS {
+        let candidates = crate::opt::tail_call::collect_box_drop_wrapper_callees(
+            table,
+            bcx.fallback_offered,
+            None,
+        );
+        let wave_to_decode: Vec<JsName> = candidates
+            .iter()
+            .filter(|h| {
+                table
+                    .get(*h)
+                    .is_some_and(|it| it.jir.body().is_none() && it.jir.has_body())
+            })
+            .cloned()
+            .collect();
+        drop_helpers = candidates;
+        if wave_to_decode.is_empty() {
+            break;
+        }
+        crate::link::partition::decode_name_set(bcx.dcx, table, &wave_to_decode, bcx.opts);
+        newly_decoded_helpers.extend(wave_to_decode);
+    }
+    if !newly_decoded_helpers.is_empty() {
+        drop_helpers = crate::opt::tail_call::collect_box_drop_wrapper_callees(
+            table,
+            bcx.fallback_offered,
+            None,
+        );
+    }
+    if drop_helpers.is_empty() {
+        return;
+    }
+    let to_build: Vec<JsName> = drop_helpers
+        .into_iter()
+        .filter(|h| {
+            !built.contains_key(h)
+                && table.get(h).is_some_and(|it| {
+                    matches!(
+                        it.jir.semantic(),
+                        Some(mires_object::jir::semantic::BodySemantic::DropGlue { .. })
+                    )
+                })
+        })
+        .collect();
+    if to_build.is_empty() {
+        return;
+    }
+
+    // Decode any undecoded direct callees referenced by helper drop-glue bodies (e.g. field drop
+    // glues or `Drop::drop` impls in HIT partitions) and refresh indexes so `build_funcs` and
+    // subsequent Phase C lowering see complete `ItemIndex` / `DropGlueIndex` entries.
+    let mut helper_callees: BTreeSet<JsName> = BTreeSet::new();
+    for h in &to_build {
+        let Some(item) = table.get(h) else {
+            continue;
+        };
+        if let (Some(fn_body), Some(interns)) =
+            (item.jir.body().and_then(|b| b.as_fn()), item.jir.interns())
+        {
+            for block in &fn_body.blocks {
+                match &block.terminator {
+                    mires_object::jir::semantic::Terminator::Drop {
+                        glue: mires_object::jir::semantic::DropGlue::Direct(direct),
+                        ..
+                    } => {
+                        if let Some(target_name) = interns.str(direct.link_name) {
+                            helper_callees.insert(JsName::new(target_name.to_owned()));
+                        }
+                    }
+                    mires_object::jir::semantic::Terminator::Call(call) => {
+                        if let mires_object::jir::semantic::Callee::Direct(direct) = &call.callee {
+                            if let Some(target_name) = interns.str(direct.link_name) {
+                                helper_callees.insert(JsName::new(target_name.to_owned()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let undecoded_callees: Vec<JsName> = helper_callees
+        .iter()
+        .filter(|c| {
+            table
+                .get(*c)
+                .is_some_and(|it| it.jir.body().is_none() && it.jir.has_body())
+        })
+        .cloned()
+        .collect();
+    if !undecoded_callees.is_empty() {
+        crate::link::partition::decode_name_set(bcx.dcx, table, &undecoded_callees, bcx.opts);
+    }
+    let mut to_refresh: Vec<JsName> = newly_decoded_helpers
+        .into_iter()
+        .chain(to_build.iter().cloned())
+        .chain(helper_callees)
+        .collect();
+    to_refresh.sort();
+    to_refresh.dedup();
+    if !to_refresh.is_empty() {
+        refresh_index_entries_for_names(
+            table,
+            &to_refresh,
+            bcx.core_crate_ids,
+            items_idx,
+            drop_glue_idx,
+            vtables_idx,
+        );
+    }
+    let extra_ctx = Ctx {
+        opts: bcx.opts,
+        items: items_idx,
+        drop_glue: drop_glue_idx,
+        vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
+        vtables: vtables_idx,
+        byte_views: bcx.heap_state.byte_views,
+        heap: &bcx.heap_state.heap,
+        fat_str: bcx.plan.fat_str,
+        track_panic_unwind: bcx.plan.track_panic_unwind,
+    };
+    let extra_funcs = build_funcs(table, &to_build, &extra_ctx);
+    for (k, v) in extra_funcs {
+        built.entry(k).or_insert(v);
+    }
 }
 
 fn build_baseline_fallback_funcs(
@@ -418,7 +566,9 @@ fn build_baseline_fallback_funcs(
         return BTreeMap::new();
     }
     let mut funcs = if let Some(mut all_funcs) = pre_built_funcs {
-        all_funcs.retain(|name, _| bcx.miss_set.contains(name));
+        // Retain every cache-HIT partner drop glue read-only inside `all_funcs` while
+        // `only_names: Some(&fallback_set)` restricts mutation strictly to miss fallback items,
+        // matching uncached `monolithic.rs` bit-for-bit across partition/crate boundaries.
         let mut empty_repr = BTreeMap::new();
         let drop_stats = crate::opt::tail_call::eliminate_recursive_drop_glue(
             table,
@@ -427,11 +577,17 @@ fn build_baseline_fallback_funcs(
             Some(&fallback_set),
             crate::opt::tail_call::DropGlueTcoOptions {
                 has_custom_allocator,
-                allow_cross_universe: false,
+                allow_cross_universe: true,
             },
         );
-        if !drop_stats.new_callees.is_empty() {
-            let extra: Vec<JsName> = drop_stats.new_callees.into_iter().collect();
+        if !drop_stats.new_callees.is_empty() || !drop_stats.funcs_transformed.is_empty() {
+            let mut extra: Vec<JsName> = drop_stats
+                .new_callees
+                .into_iter()
+                .chain(drop_stats.funcs_transformed)
+                .collect();
+            extra.sort();
+            extra.dedup();
             refresh_index_entries_for_names(
                 table,
                 &extra,
@@ -511,37 +667,20 @@ fn build_baseline_fallback_funcs(
                     built.entry(k).or_insert(v);
                 }
             }
-            crate::opt::type_id_fold::fold_const_type_id_branches(table, bcx.live, &mut built);
+            let _ = crate::opt::type_id_fold::fold_const_type_id_branches_tracking(
+                table,
+                bcx.live,
+                &mut built,
+                bcx.need_type_id_fold,
+            );
             built.retain(|name, _| fallback_set.contains(name));
         }
-        let drop_helpers = crate::opt::tail_call::collect_box_drop_wrapper_callees(
+        load_and_build_drop_glue_helpers(
             table,
-            bcx.fallback_offered,
-            Some(bcx.miss_set),
+            (items_idx, drop_glue_idx, vtables_idx),
+            &mut built,
+            bcx,
         );
-        if !drop_helpers.is_empty() {
-            let to_build: Vec<JsName> = drop_helpers
-                .into_iter()
-                .filter(|h| !built.contains_key(h))
-                .collect();
-            if !to_build.is_empty() {
-                let extra_ctx = Ctx {
-                    opts: bcx.opts,
-                    items: items_idx,
-                    drop_glue: drop_glue_idx,
-                    vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
-                    vtables: vtables_idx,
-                    byte_views: bcx.heap_state.byte_views,
-                    heap: &bcx.heap_state.heap,
-                    fat_str: bcx.plan.fat_str,
-                    track_panic_unwind: bcx.plan.track_panic_unwind,
-                };
-                let extra_funcs = build_funcs(table, &to_build, &extra_ctx);
-                for (k, v) in extra_funcs {
-                    built.entry(k).or_insert(v);
-                }
-            }
-        }
         let mut empty_repr = BTreeMap::new();
         let drop_stats = crate::opt::tail_call::eliminate_recursive_drop_glue(
             table,
@@ -550,11 +689,30 @@ fn build_baseline_fallback_funcs(
             Some(&fallback_set),
             crate::opt::tail_call::DropGlueTcoOptions {
                 has_custom_allocator,
-                allow_cross_universe: false,
+                allow_cross_universe: true,
             },
         );
-        if !drop_stats.new_callees.is_empty() {
-            let extra: Vec<JsName> = drop_stats.new_callees.into_iter().collect();
+        if !drop_stats.new_callees.is_empty() || !drop_stats.funcs_transformed.is_empty() {
+            let undecoded_new: Vec<JsName> = drop_stats
+                .new_callees
+                .iter()
+                .filter(|c| {
+                    table
+                        .get(*c)
+                        .is_some_and(|it| it.jir.body().is_none() && it.jir.has_body())
+                })
+                .cloned()
+                .collect();
+            if !undecoded_new.is_empty() {
+                crate::link::partition::decode_name_set(bcx.dcx, table, &undecoded_new, bcx.opts);
+            }
+            let mut extra: Vec<JsName> = drop_stats
+                .new_callees
+                .into_iter()
+                .chain(drop_stats.funcs_transformed)
+                .collect();
+            extra.sort();
+            extra.dedup();
             refresh_index_entries_for_names(
                 table,
                 &extra,
@@ -594,7 +752,7 @@ impl CommitSink for BaselineCommitSink<'_> {
         ready: Box<PreparedApply>,
         item: &mut LinkItem,
     ) {
-        use crate::link::partition::cache::{CachedItem, CachedZombie};
+        use crate::link::partition::cache::{CachedItem, CachedZombie, ItemLexFacts};
         use crate::link::partition::BaselineItemOutcome;
 
         let dts_override = ready.dts.clone();
@@ -602,6 +760,7 @@ impl CommitSink for BaselineCommitSink<'_> {
             ready.zombies.iter().map(CachedZombie::from).collect();
         let applied = ready.install(item);
         if self.miss_set.contains(&meta.name) {
+            let lex_facts = ItemLexFacts::compute(meta.name.as_str(), &item.js, &item.refs);
             self.cached_items.insert(
                 meta.name.clone(),
                 CachedItem {
@@ -618,6 +777,7 @@ impl CommitSink for BaselineCommitSink<'_> {
                         .get(&meta.name)
                         .copied()
                         .unwrap_or(false),
+                    lex_facts,
                 },
             );
         }
@@ -708,7 +868,7 @@ fn commit_fast_dev_hits(
     meta_by_item: &mut BTreeMap<JsName, crate::link::partition::ItemMetaFacts>,
     sink: &mut BaselineCommitSink<'_>,
 ) {
-    use crate::link::partition::cache::{CachedItem, CachedZombie};
+    use crate::link::partition::cache::{CachedItem, CachedZombie, ItemLexFacts};
     use crate::link::partition::{body_needs_box_sym_non_enum, BaselineItemOutcome};
 
     for (name, fast_item, meta) in fast_dev_hits {
@@ -727,6 +887,7 @@ fn commit_fast_dev_hits(
         item.refs = fast_item.refs;
         item.map = fast_item.map;
         item.zombies = fast_item.zombies;
+        let lex_facts = ItemLexFacts::compute(name.as_str(), &item.js, &item.refs);
         sink.cached_items.insert(
             name.clone(),
             CachedItem {
@@ -739,6 +900,7 @@ fn commit_fast_dev_hits(
                 bigints: bigints_list,
                 refs_changed,
                 needs_box_sym_non_enum: needs_box_sym,
+                lex_facts,
             },
         );
         sink.outcomes.insert(
@@ -805,7 +967,6 @@ fn lower_partition_miss_batch(
         &BaselineFallbackBuildCx {
             dcx,
             live,
-            miss_set: &miss_set,
             fallback_offered: &fallback_offered,
             opts,
             plan,
@@ -1002,5 +1163,959 @@ fn lower_partition_miss_batch(
         hoisted_consts_by_item,
         meta_by_item,
         added_items,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jir::repr::{BlockTarget, FuncBuilder, OpKind, RCallee, RTerm, SwitchCase};
+    use crate::jir::semantic::{
+        AbiSignature, CallSemantic, ConstTree, DefinitionId, ItemId, Signature, TypeId,
+    };
+    use crate::jir::types::{IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, TypeDescriptor};
+    use mires_object::item::{AllocatorProvider, ItemKind, LinkJir, Linkage, OptimizationInfo};
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::{CallerLocation, OriginId};
+    use mires_object::jir::types::TypeKind;
+    use mires_object::object::ItemMap;
+
+    const O: OriginId = OriginId(0);
+    const BOOL: TypeId = TypeId(1);
+    const USIZE: TypeId = TypeId(2);
+
+    fn make_interns() -> Interns {
+        let mut interns = Interns::default();
+        interns.intern_type(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: JsFacts::plain(BOOL),
+        });
+        let mut usize_js = JsFacts::plain(USIZE);
+        usize_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: USIZE,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: usize_js,
+        });
+        interns
+    }
+
+    fn mk_link_item(name: &str, interns: Interns) -> LinkItem {
+        LinkItem {
+            name: JsName::new(name.to_owned()),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: name.to_owned(),
+            crate_name: "test".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: OptimizationInfo::default(),
+            allocator_provider: AllocatorProvider::default(),
+            jir: LinkJir::from_summary_with_interns(
+                crate::jir::summary::ItemSummary::synthetic_available(JsName::from(name), None),
+                std::sync::Arc::new(interns),
+            ),
+        }
+    }
+
+    /// Regression test for the `vite-react-app` `dev` cached-vs-uncached parity bug:
+    /// when `need_type_id_fold` is true because a `TypeId`-using function lives in a HIT partition
+    /// (not in the MISS `built` map), folding MUST still run with `force_run = true` so 0-arg
+    /// `size_of`-like constant branches inside MISS functions fold identically to uncached builds.
+    #[test]
+    fn type_id_fold_force_run_folds_zero_arg_size_of_when_type_id_fn_is_cached() {
+        let helper_name = JsName::new("core$mem$size_of$Zst".to_owned());
+        let caller_name = JsName::new("pack_rust_props".to_owned());
+
+        let helper_interns = make_interns();
+        let mut caller_interns = make_interns();
+        let helper_sym = caller_interns.intern_str(helper_name.as_str());
+
+        let helper_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 10,
+            },
+            instantiation: 0,
+        };
+        let caller_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 20,
+            },
+            instantiation: 0,
+        };
+
+        let mut hb = FuncBuilder::new(
+            helper_id,
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: Vec::new(),
+                result: USIZE,
+            },
+        );
+        let z = hb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            USIZE,
+            O,
+        );
+        hb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(z)));
+        let helper_vf = hb
+            .finish()
+            .into_verified::<PreAbi>(&helper_interns.types)
+            .expect("helper verifies");
+
+        let mut cb = FuncBuilder::new(
+            caller_id,
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: Vec::new(),
+                result: USIZE,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let sz = cb.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: helper_id,
+                    link_name: helper_sym,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            USIZE,
+            O,
+        );
+        let zero = cb.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            USIZE,
+            O,
+        );
+        let eq = cb.op(
+            e,
+            OpKind::Binary {
+                op: crate::jir::semantic::BinaryOp::Eq,
+                l: sz,
+                r: zero,
+                ty: USIZE,
+            },
+            BOOL,
+            O,
+        );
+        let b_true = cb.block();
+        let b_false = cb.block();
+        let c1 = cb.op(
+            b_true,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            USIZE,
+            O,
+        );
+        cb.terminate(b_true, RTerm::Return(Some(c1)));
+        let c2 = cb.op(
+            b_false,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 2,
+                width: IntWidth::W32,
+            }),
+            USIZE,
+            O,
+        );
+        cb.terminate(b_false, RTerm::Return(Some(c2)));
+        cb.terminate(
+            e,
+            RTerm::Switch {
+                scrut: eq,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, b_true)],
+                default: BlockTarget::bare(b_false),
+            },
+        );
+        let caller_vf = cb
+            .finish()
+            .into_verified::<PreAbi>(&caller_interns.types)
+            .expect("caller verifies");
+
+        let mut table = BTreeMap::new();
+        table.insert(
+            helper_name.clone(),
+            mk_link_item(helper_name.as_str(), helper_interns),
+        );
+        table.insert(
+            caller_name.clone(),
+            mk_link_item(caller_name.as_str(), caller_interns),
+        );
+        let live: BTreeSet<JsName> = [helper_name.clone(), caller_name.clone()]
+            .into_iter()
+            .collect();
+
+        let mut built_without_force = BTreeMap::new();
+        built_without_force.insert(helper_name.clone(), Ok(helper_vf.clone()));
+        built_without_force.insert(caller_name.clone(), Ok(caller_vf.clone()));
+        let touched_unforced = crate::opt::type_id_fold::fold_const_type_id_branches_tracking(
+            &table,
+            &live,
+            &mut built_without_force,
+            false,
+        );
+        assert!(
+            touched_unforced.is_empty(),
+            "without force_run, missing TypeId fn skips folding"
+        );
+
+        let mut built_forced = BTreeMap::new();
+        built_forced.insert(helper_name, Ok(helper_vf));
+        built_forced.insert(caller_name.clone(), Ok(caller_vf));
+        let touched_forced = crate::opt::type_id_fold::fold_const_type_id_branches_tracking(
+            &table,
+            &live,
+            &mut built_forced,
+            true,
+        );
+        assert!(
+            touched_forced.contains(&caller_name),
+            "force_run = true must fold size_of == 0 branch even when TypeId fn lives in HIT partition"
+        );
+        let folded_caller = built_forced[&caller_name].as_ref().expect("verified");
+        assert!(
+            !folded_caller
+                .as_func()
+                .blocks
+                .iter()
+                .any(|b| matches!(b.term, RTerm::Switch { .. })),
+            "switch on size_of() == 0 must be pruned"
+        );
+    }
+
+    /// Regression test for Review 2 #1 (`glue.sh`): when mutually-recursive `DropGlue(Box<List>)`
+    /// and `DropGlue(List)` land in two distinct `dev` partition buckets and an edit causes ONLY
+    /// `DropGlue(Box<List>)`'s bucket to miss while `DropGlue(List)`'s bucket hits disk cache
+    /// (leaving `DropGlue(List)` undecoded as `LinkJir::Encoded`), `baseline_adapter` MUST still
+    /// load and build `DropGlue(List)` read-only so `eliminate_recursive_drop_glue` converts
+    /// `DropGlue(Box<List>)` into an iterative loop matching a clean build bit-for-bit.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end split-bucket dev cache regression test with real JIR object"
+    )]
+    fn recursive_drop_glue_across_split_dev_partitions_loopifies_when_partner_partition_hits_cache()
+    {
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::{
+            read_object, write_object, JirItem, JsItem, JsItemPayload, ObjectIdentity,
+        };
+        use mires_object::jir::origin::{Origin, OriginKind, OriginTable};
+        use mires_object::jir::semantic::{
+            BasicBlock, BlockId, Body, BodySemantic, Call, Callee, DirectItemRef, DropGlue,
+            DropGlueLoop, FnBody, InlineHint, Local, LocalId, LocalRole, Operand, OperandKind,
+            Place, Projection, Rvalue, Statement, StatementKind, Terminator, Unwind,
+        };
+        use mires_object::jir::types::{
+            AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldIdx, FieldKey, HeapAllocator,
+            LayoutShape, NominalAbi, PinnedBoundary, PointerForm, StructCandidate, StructMeta,
+            TransparentField, VariantDescriptor, VariantIdx, WireEnumRepr,
+        };
+        use mires_object::jir::DropKind;
+        use std::num::NonZeroU64;
+
+        const UNIT: TypeId = TypeId(10);
+        const U8: TypeId = TypeId(11);
+        const I32: TypeId = TypeId(12);
+        const LIST: TypeId = TypeId(13);
+        const PTR_LIST: TypeId = TypeId(14);
+        const BOX_LIST: TypeId = TypeId(15);
+        const REF_MUT_BOX_LIST: TypeId = TypeId(16);
+        const REF_MUT_LIST: TypeId = TypeId(17);
+
+        let sized = |size: u64, align: u64, drop: DropKind| LayoutFacts {
+            shape: LayoutShape::Sized {
+                size,
+                align: NonZeroU64::new(align).expect("non-zero align"),
+            },
+            drop,
+        };
+
+        // Pick two drop-glue names in crate `"helper"` that land in distinct `dev` buckets,
+        // plus a sibling item that lands in the EXACT same bucket as `d_box_name`.
+        let d_box_name = JsName::new("core$ptr$drop_glue$box_list".to_owned());
+        let box_bucket = crate::link::partition::stable_item_bucket(
+            "helper",
+            d_box_name.as_str(),
+            crate::link::partition::DEV_PARTITION_BUCKETS,
+        );
+        let d_list_name = (0u32..512)
+            .map(|i| JsName::new(format!("core$ptr$drop_glue$list_{i}")))
+            .find(|cand| {
+                crate::link::partition::stable_item_bucket(
+                    "helper",
+                    cand.as_str(),
+                    crate::link::partition::DEV_PARTITION_BUCKETS,
+                ) != box_bucket
+            })
+            .expect("distinct dev bucket for DropGlue(List)");
+        let probe_name = (0u32..4096)
+            .map(|i| JsName::new(format!("helper$probe_{i}")))
+            .find(|cand| {
+                crate::link::partition::stable_item_bucket(
+                    "helper",
+                    cand.as_str(),
+                    crate::link::partition::DEV_PARTITION_BUCKETS,
+                ) == box_bucket
+            })
+            .expect("same-bucket sibling item for DropGlue(Box<List>)");
+        let box_drop_name = JsName::new("alloc$boxed$box_drop_list".to_owned());
+
+        let mut ins = Interns::new();
+        ins.types.insert(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: sized(0, 1, DropKind::None),
+            js: JsFacts::plain(UNIT),
+        });
+        ins.types.insert(TypeDescriptor {
+            id: U8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: sized(1, 1, DropKind::None),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W8,
+                }),
+                ..JsFacts::plain(U8)
+            },
+        });
+        ins.types.insert(TypeDescriptor {
+            id: I32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            layout: sized(4, 4, DropKind::None),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: true,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(I32)
+            },
+        });
+        let f0_k = ins.intern_str("_0");
+        let f1_k = ins.intern_str("_1");
+        let list_s = ins.intern_str("List");
+        let nil_s = ins.intern_str("Nil");
+        let cons_s = ins.intern_str("Cons");
+        ins.types.insert(TypeDescriptor {
+            id: LIST,
+            name: Some(list_s),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 101,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: nil_s,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: cons_s,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(f0_k),
+                                    ty: I32,
+                                    offset: 0,
+                                },
+                                FieldDescriptor {
+                                    key: FieldKey::Name(f1_k),
+                                    ty: BOX_LIST,
+                                    offset: 4,
+                                },
+                            ]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: sized(8, 4, DropKind::Structural),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(LIST)
+            },
+        });
+        let insert_ptr =
+            |interns: &mut Interns, id: TypeId, pointee: TypeId, raw: bool, form: PointerForm| {
+                interns.types.insert(TypeDescriptor {
+                    id,
+                    name: None,
+                    kind: if raw {
+                        TypeKind::RawPointer {
+                            pointee,
+                            mutable: true,
+                        }
+                    } else {
+                        TypeKind::Reference {
+                            pointee,
+                            mutable: true,
+                        }
+                    },
+                    layout: sized(4, 4, DropKind::None),
+                    js: JsFacts {
+                        shape: JsShape::Pointer(form),
+                        ..JsFacts::plain(id)
+                    },
+                });
+            };
+        insert_ptr(&mut ins, PTR_LIST, LIST, true, PointerForm::Thin);
+        insert_ptr(&mut ins, REF_MUT_LIST, LIST, false, PointerForm::Thin);
+        let box_s = ins.intern_str("Box");
+        ins.types.insert(TypeDescriptor {
+            id: BOX_LIST,
+            name: Some(box_s),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 202,
+                },
+                args: vec![LIST],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: box_s,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: PTR_LIST,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Box(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(4, 4, DropKind::Own),
+            js: JsFacts {
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: PTR_LIST,
+                }),
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(PTR_LIST)
+            },
+        });
+        insert_ptr(
+            &mut ins,
+            REF_MUT_BOX_LIST,
+            BOX_LIST,
+            false,
+            PointerForm::Slot,
+        );
+
+        let id_box_glue = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 50,
+            },
+            instantiation: 1,
+        };
+        let id_list_glue = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 50,
+            },
+            instantiation: 2,
+        };
+        let id_box_drop = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 53,
+            },
+            instantiation: 0,
+        };
+        let id_probe = ItemId {
+            definition: DefinitionId {
+                crate_id: 7,
+                local_hash: 54,
+            },
+            instantiation: 0,
+        };
+
+        let s_box_glue = ins.intern_str(d_box_name.as_str());
+        let s_list_glue = ins.intern_str(d_list_name.as_str());
+        let s_box_drop = ins.intern_str(box_drop_name.as_str());
+        let mk_origins = |ins: &mut Interns, label: &str, body: &Body| -> OriginTable {
+            let fn_s = ins.intern_str(label);
+            let mut tbl = OriginTable::empty(fn_s);
+            let oid = OriginId(tbl.origins.len() as u32);
+            tbl.origins.push(Origin {
+                kind: OriginKind::Generated(fn_s),
+                source: None,
+                local_name: None,
+                inline_stack: Vec::new(),
+            });
+            if let Body::Function(f) = body {
+                let stmt_count: usize = f.blocks.iter().map(|b| b.statements.len()).sum();
+                tbl.locals = IndexVec::from(vec![oid; f.locals.len()]);
+                tbl.statements = vec![oid; stmt_count];
+                tbl.terminators = IndexVec::from(vec![oid; f.blocks.len()]);
+            }
+            tbl
+        };
+
+        // `core$ptr$drop_glue$box_list(_1: &mut Box<List>)`
+        let box_glue_body = Body::Function(FnBody {
+            item: id_box_glue,
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: UNIT,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: REF_MUT_BOX_LIST,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: REF_MUT_BOX_LIST,
+                },
+            ]),
+            blocks: IndexVec::from(vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Drop {
+                        place: Place {
+                            local: LocalId(1),
+                            projection: vec![
+                                Projection::Deref,
+                                Projection::Field {
+                                    field: FieldIdx(0),
+                                    ty: PTR_LIST,
+                                },
+                                Projection::Deref,
+                            ],
+                            ty: LIST,
+                        },
+                        target: BlockId(1),
+                        unwind: Unwind::Continue,
+                        replace: false,
+                        async_drop: None,
+                        glue: DropGlue::Direct(DirectItemRef {
+                            item: id_list_glue,
+                            link_name: s_list_glue,
+                        }),
+                    },
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(2),
+                                projection: Vec::new(),
+                                ty: REF_MUT_BOX_LIST,
+                            },
+                            value: Rvalue::Reborrow {
+                                place: Place {
+                                    local: LocalId(1),
+                                    projection: vec![Projection::Deref],
+                                    ty: BOX_LIST,
+                                },
+                                mutable: true,
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Direct(DirectItemRef {
+                            item: id_box_drop,
+                            link_name: s_box_drop,
+                        }),
+                        arguments: vec![Operand {
+                            kind: OperandKind::Move(Place {
+                                local: LocalId(2),
+                                projection: Vec::new(),
+                                ty: REF_MUT_BOX_LIST,
+                            }),
+                            ty: REF_MUT_BOX_LIST,
+                        }],
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: UNIT,
+                        },
+                        target: Some(BlockId(2)),
+                        unwind: Unwind::Continue,
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ]),
+            semantic: BodySemantic::DropGlue {
+                ty: BOX_LIST,
+                loop_bound: DropGlueLoop::General,
+            },
+            signature: Signature {
+                arguments: vec![REF_MUT_BOX_LIST],
+                result: UNIT,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+            },
+        });
+        let box_glue_orig = mk_origins(&mut ins, d_box_name.as_str(), &box_glue_body);
+
+        // `core$ptr$drop_glue$list_*(_1: &mut List)`
+        let list_glue_body = Body::Function(FnBody {
+            item: id_list_glue,
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: UNIT,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: REF_MUT_LIST,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: U8,
+                },
+            ]),
+            blocks: IndexVec::from(vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(2),
+                                projection: Vec::new(),
+                                ty: U8,
+                            },
+                            value: Rvalue::Discriminant(Place {
+                                local: LocalId(1),
+                                projection: vec![Projection::Deref],
+                                ty: LIST,
+                            }),
+                        },
+                    }],
+                    terminator: Terminator::Switch {
+                        discriminant: Operand {
+                            kind: OperandKind::Copy(Place {
+                                local: LocalId(2),
+                                projection: Vec::new(),
+                                ty: U8,
+                            }),
+                            ty: U8,
+                        },
+                        targets: vec![(1, BlockId(1))],
+                        otherwise: BlockId(2),
+                    },
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Drop {
+                        place: Place {
+                            local: LocalId(1),
+                            projection: vec![
+                                Projection::Deref,
+                                Projection::Downcast {
+                                    variant: VariantIdx(1),
+                                },
+                                Projection::Field {
+                                    field: FieldIdx(1),
+                                    ty: BOX_LIST,
+                                },
+                            ],
+                            ty: BOX_LIST,
+                        },
+                        target: BlockId(2),
+                        unwind: Unwind::Continue,
+                        replace: false,
+                        async_drop: None,
+                        glue: DropGlue::Direct(DirectItemRef {
+                            item: id_box_glue,
+                            link_name: s_box_glue,
+                        }),
+                    },
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ]),
+            semantic: BodySemantic::DropGlue {
+                ty: LIST,
+                loop_bound: DropGlueLoop::General,
+            },
+            signature: Signature {
+                arguments: vec![REF_MUT_LIST],
+                result: UNIT,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+            },
+        });
+        let list_glue_orig = mk_origins(&mut ins, d_list_name.as_str(), &list_glue_body);
+
+        // `alloc$boxed$box_drop_list(_1: &mut Box<List>)` (trivial stub)
+        let box_drop_body = Body::Function(FnBody {
+            item: id_box_drop,
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: UNIT,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: REF_MUT_BOX_LIST,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![REF_MUT_BOX_LIST],
+                result: UNIT,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+            },
+        });
+        let box_drop_orig = mk_origins(&mut ins, box_drop_name.as_str(), &box_drop_body);
+
+        // `helper$probe_*()` (same bucket as `d_box_name`; removed on Run 2 to miss only that bucket)
+        let probe_body = Body::Function(FnBody {
+            item: id_probe,
+            locals: IndexVec::from(vec![Local {
+                role: LocalRole::Return,
+                ty: UNIT,
+            }]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: Vec::new(),
+                result: UNIT,
+                abi: AbiSignature {
+                    parameters: 0,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+            },
+        });
+        let probe_orig = mk_origins(&mut ins, probe_name.as_str(), &probe_body);
+
+        let items = vec![
+            JsItem::new_jir(
+                d_box_name.clone(),
+                ItemKind::Fn,
+                BTreeSet::from([d_list_name.clone(), box_drop_name.clone()]),
+                Vec::new(),
+                Linkage::internal(),
+                "core::ptr::drop_in_place::<alloc::boxed::Box<helper::List>>".to_owned(),
+                JsItemPayload::encoded(JirItem {
+                    body: box_glue_body,
+                    origins: box_glue_orig,
+                }),
+            ),
+            JsItem::new_jir(
+                d_list_name.clone(),
+                ItemKind::Fn,
+                BTreeSet::from([d_box_name.clone()]),
+                Vec::new(),
+                Linkage::internal(),
+                "core::ptr::drop_in_place::<helper::List>".to_owned(),
+                JsItemPayload::encoded(JirItem {
+                    body: list_glue_body,
+                    origins: list_glue_orig,
+                }),
+            ),
+            JsItem::new_jir(
+                box_drop_name.clone(),
+                ItemKind::Fn,
+                BTreeSet::new(),
+                Vec::new(),
+                Linkage::internal(),
+                "alloc::boxed::Box::<helper::List>::drop".to_owned(),
+                JsItemPayload::encoded(JirItem {
+                    body: box_drop_body,
+                    origins: box_drop_orig,
+                }),
+            ),
+            JsItem::new_jir(
+                probe_name.clone(),
+                ItemKind::Fn,
+                BTreeSet::new(),
+                Vec::new(),
+                Linkage::internal(),
+                "helper::probe".to_owned(),
+                JsItemPayload::encoded(JirItem {
+                    body: probe_body,
+                    origins: probe_orig,
+                }),
+            ),
+        ];
+
+        let obj_bytes = write_object(
+            &items,
+            "helper",
+            &ObjectIdentity::default(),
+            ins,
+            &BTreeMap::new(),
+        );
+        let load_table = || -> BTreeMap<JsName, LinkItem> {
+            let ro = read_object(&obj_bytes)
+                .expect("read object")
+                .expect("valid object");
+            ro.items
+                .into_iter()
+                .map(|it| (it.name.clone(), it))
+                .collect()
+        };
+
+        let uniq = format!(
+            "mires-baseline-split-drop-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let base_dir = std::env::temp_dir().join(uniq);
+        let warm_cache = base_dir.join("warm");
+        let clean_cache = base_dir.join("clean");
+        if base_dir.exists() {
+            std::fs::remove_dir_all(&base_dir).expect("clean stale temp dir");
+        }
+        std::fs::create_dir_all(&warm_cache).expect("mkdir warm");
+        std::fs::create_dir_all(&clean_cache).expect("mkdir clean");
+
+        let opts = Opts::for_profile(crate::opts::Profile::Dev);
+        let dcx = Sink::default();
+
+        // Run 1 (cold): all buckets miss; both `d_box_name` and `d_list_name` get cached on disk.
+        let mut table_cold = load_table();
+        let reach_v1 = vec![
+            d_box_name.clone(),
+            d_list_name.clone(),
+            box_drop_name.clone(),
+            probe_name,
+        ];
+        let cold_run =
+            run_partitioned_baseline(&dcx, &mut table_cold, &reach_v1, &opts, &warm_cache);
+        assert!(cold_run.outcomes.contains_key(&d_box_name));
+        assert!(
+            table_cold[&d_box_name].js.contains("for (;;)"),
+            "cold build must loopify Box<List> drop glue:\n{}",
+            table_cold[&d_box_name].js
+        );
+        assert!(
+            !table_cold[&d_box_name].refs.contains(&d_list_name),
+            "loopified cold Box<List> drop glue must not call DropGlue(List)"
+        );
+
+        // Run 2 (warm incremental): drop `probe_name` so `d_box_name`'s bucket MISSES while
+        // `d_list_name`'s bucket HITS disk cache (leaving `d_list_name` undecoded on entry).
+        let reach_v2 = vec![
+            d_box_name.clone(),
+            d_list_name.clone(),
+            box_drop_name.clone(),
+        ];
+        let mut table_warm = load_table();
+        assert!(matches!(
+            table_warm[&d_list_name].jir,
+            LinkJir::Encoded { .. }
+        ));
+        let warm_run =
+            run_partitioned_baseline(&dcx, &mut table_warm, &reach_v2, &opts, &warm_cache);
+        assert!(warm_run.outcomes.contains_key(&d_box_name));
+
+        let mut table_clean = load_table();
+        let clean_run =
+            run_partitioned_baseline(&dcx, &mut table_clean, &reach_v2, &opts, &clean_cache);
+        assert!(clean_run.outcomes.contains_key(&d_box_name));
+
+        assert!(
+            table_warm[&d_box_name].js.contains("for (;;)"),
+            "incremental dev build must still loopify Box<List> drop glue when DropGlue(List) hits cache:\n{}",
+            table_warm[&d_box_name].js
+        );
+        assert!(
+            !table_warm[&d_box_name].refs.contains(&d_list_name),
+            "loopified incremental Box<List> drop glue must not recursively call DropGlue(List)"
+        );
+        assert_eq!(
+            table_warm[&d_box_name].js, table_clean[&d_box_name].js,
+            "incremental and clean dev Box<List> drop glue JS must match bit-for-bit"
+        );
+        assert_eq!(
+            table_warm[&d_box_name].refs, table_clean[&d_box_name].refs,
+            "incremental and clean dev Box<List> drop glue refs must match"
+        );
+
+        std::fs::remove_dir_all(&base_dir).expect("clean temp dir");
     }
 }

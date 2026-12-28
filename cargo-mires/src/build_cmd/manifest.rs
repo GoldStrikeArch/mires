@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -147,6 +148,13 @@ pub(super) fn find_parts_dir(raw: &Path, uplifted: &Path) -> Option<PathBuf> {
     None
 }
 
+const PARALLEL_PARTS_THRESHOLD: usize = 32;
+const MAX_PARTS_SYNC_THREADS: usize = 8;
+const DEV_HASH_HEADER_PREFIX: &[u8] = b"// mires-dev-hash:";
+/// `// mires-dev-hash:` (18) + 32 hex chars + `\n` (1) = 51 bytes.
+const DEV_HASH_HEADER_MIN_LEN: u64 = 51;
+const DEV_HASH_HEADER_PROBE_BYTES: usize = 64;
+
 pub(super) fn publish_parts_dir(src_dir: &Path, dst_dir: &Path) -> Result<(u64, Vec<PathBuf>)> {
     let mut src_files: BTreeMap<OsString, PathBuf> = BTreeMap::new();
     let entries = fs::read_dir(src_dir).map_err(|err| {
@@ -196,13 +204,13 @@ pub(super) fn publish_parts_dir(src_dir: &Path, dst_dir: &Path) -> Result<(u64, 
         )
     })?;
 
-    let mut total_bytes = 0u64;
-    let mut published_paths = Vec::with_capacity(src_files.len());
-    for (name, src_path) in &src_files {
-        let dst_path = dst_dir.join(name);
-        total_bytes += copy_if_changed_file(src_path, &dst_path)?;
-        published_paths.push(dst_path);
-    }
+    let pairs: Vec<(&Path, PathBuf)> = src_files
+        .iter()
+        .map(|(name, src_path)| (src_path.as_path(), dst_dir.join(name)))
+        .collect();
+
+    let total_bytes = sync_parts_files(&pairs)?;
+    let published_paths: Vec<PathBuf> = pairs.into_iter().map(|(_, dst)| dst).collect();
 
     let existing = fs::read_dir(dst_dir).map_err(|err| {
         io_err(
@@ -247,6 +255,100 @@ pub(super) fn publish_parts_dir(src_dir: &Path, dst_dir: &Path) -> Result<(u64, 
     Ok((total_bytes, published_paths))
 }
 
+fn sync_parts_files(pairs: &[(&Path, PathBuf)]) -> Result<u64> {
+    let workers = if pairs.len() >= PARALLEL_PARTS_THRESHOLD {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, MAX_PARTS_SYNC_THREADS)
+            .min(pairs.len())
+    } else {
+        1
+    };
+
+    if workers <= 1 {
+        let mut total = 0u64;
+        for (src, dst) in pairs {
+            total += copy_if_changed_file(src, dst)?;
+        }
+        return Ok(total);
+    }
+
+    let chunk_size = pairs.len().div_ceil(workers);
+    let chunk_results: Vec<Result<u64>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = pairs
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let mut subtotal = 0u64;
+                    for (src, dst) in chunk {
+                        subtotal += copy_if_changed_file(src, dst)?;
+                    }
+                    Ok(subtotal)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    Err(MiresError::Build(
+                        "dev parts sync worker thread panicked".to_owned(),
+                    ))
+                })
+            })
+            .collect()
+    });
+
+    let mut total = 0u64;
+    for res in chunk_results {
+        total += res?;
+    }
+    Ok(total)
+}
+
+fn read_prefix<const N: usize>(path: &Path) -> Option<([u8; N], usize)> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = [0u8; N];
+    let mut total = 0;
+    while total < N {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some((buf, total))
+}
+
+fn extract_dev_hash_header_line(buf: &[u8]) -> Option<&[u8]> {
+    if !buf.starts_with(DEV_HASH_HEADER_PREFIX) {
+        return None;
+    }
+    let nl = buf.iter().position(|&b| b == b'\n')?;
+    let payload = &buf[DEV_HASH_HEADER_PREFIX.len()..nl];
+    if payload.len() < 32 || !payload.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    Some(&buf[..=nl])
+}
+
+fn have_identical_dev_hash_header(src: &Path, dst: &Path) -> bool {
+    let Some((src_buf, src_n)) = read_prefix::<DEV_HASH_HEADER_PROBE_BYTES>(src) else {
+        return false;
+    };
+    let Some(src_line) = extract_dev_hash_header_line(&src_buf[..src_n]) else {
+        return false;
+    };
+    let Some((dst_buf, dst_n)) = read_prefix::<DEV_HASH_HEADER_PROBE_BYTES>(dst) else {
+        return false;
+    };
+    let Some(dst_line) = extract_dev_hash_header_line(&dst_buf[..dst_n]) else {
+        return false;
+    };
+    src_line == dst_line
+}
+
 fn copy_if_changed_file(src: &Path, dst: &Path) -> Result<u64> {
     let src_meta = fs::metadata(src)
         .map_err(|err| io_err(format!("failed to stat `{}`", src.display()), err))?;
@@ -257,6 +359,12 @@ fn copy_if_changed_file(src: &Path, dst: &Path) -> Result<u64> {
                 if dst_mtime > src_mtime {
                     return Ok(src_len);
                 }
+            }
+            if src_len >= DEV_HASH_HEADER_MIN_LEN
+                && src.extension().and_then(|e| e.to_str()) == Some("mjs")
+                && have_identical_dev_hash_header(src, dst)
+            {
+                return Ok(src_len);
             }
             let src_bytes = fs::read(src)
                 .map_err(|err| io_err(format!("failed to read `{}`", src.display()), err))?;

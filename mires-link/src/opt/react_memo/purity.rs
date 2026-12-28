@@ -58,7 +58,8 @@ pub(super) struct HostPurityFacts<'a> {
     pub(super) table: Option<&'a BTreeMap<JsName, LinkItem>>,
 }
 
-pub(super) struct LocalPurityInfo {
+#[derive(Clone, Debug)]
+pub(crate) struct LocalPurityInfo {
     pub(super) callees: Vec<JsName>,
     pub(super) nontrivial: bool,
     pub(super) takes_mut_input: bool,
@@ -105,14 +106,15 @@ pub(super) fn check_local_render_pure(
     .filter(|info| info.mutated_host_params.is_empty())
 }
 
-pub(super) fn check_local_render_pure_with_host(
+pub(super) fn check_local_render_pure_with_host_and_intrinsics(
     func: &Func,
     interns: &Interns,
+    intrinsics: Option<&IntrinsicTable>,
     items: &ItemIndex,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     host_facts: HostPurityFacts<'_>,
 ) -> Option<LocalPurityInfo> {
-    check_local_render_pure_with(func, interns, None, items, funcs, host_facts)
+    check_local_render_pure_with(func, interns, intrinsics, items, funcs, host_facts)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -191,7 +193,7 @@ fn mut_borrow_escapes(func: &Func, types: &TypeTable, du: &DefsAndUses, root_val
     false
 }
 
-fn collect_host_escape_info(func: &Func, types: &TypeTable) -> HostEscapeInfo {
+fn collect_host_escape_info(func: &Func, types: &TypeTable) -> (HostEscapeInfo, DefsAndUses) {
     let du = build_defs_and_uses(func);
     let n_vals = func.values.len();
     let n_cells = func.cells.len();
@@ -277,12 +279,15 @@ fn collect_host_escape_info(func: &Func, types: &TypeTable) -> HostEscapeInfo {
         });
     }
 
-    HostEscapeInfo {
-        cell_stores,
-        param_in,
-        cell_mut_escapes,
-        val_mut_escapes,
-    }
+    (
+        HostEscapeInfo {
+            cell_stores,
+            param_in,
+            cell_mut_escapes,
+            val_mut_escapes,
+        },
+        du,
+    )
 }
 
 fn is_reborrow_single_field_proj_path(types: &TypeTable, cur_ty: TypeId, path: &[Proj]) -> bool {
@@ -375,7 +380,7 @@ impl HostProvenance {
         allow_use_ref_seed: bool,
         known_fresh: Option<&BTreeSet<JsName>>,
     ) -> Self {
-        let esc = collect_host_escape_info(func, &interns.types);
+        let (esc, _) = collect_host_escape_info(func, &interns.types);
         Self::compute_with_escape(func, interns, &esc, allow_use_ref_seed, known_fresh)
     }
 
@@ -1109,13 +1114,20 @@ pub(super) fn check_returns_fresh_host_obj(
     interns: &Interns,
     known_fresh: &BTreeSet<JsName>,
 ) -> bool {
+    let has_fresh_alloc = func.blocks.iter().any(|block| {
+        block.all_ops().any(|op| {
+            op.result.is_some() && is_fresh_host_alloc_op(op, interns, false, Some(known_fresh))
+        })
+    });
+    if !has_fresh_alloc {
+        return false;
+    }
     let reach_ret = can_reach_return(func);
     if !reach_ret[0] {
         return false;
     }
-    let esc = collect_host_escape_info(func, &interns.types);
+    let (esc, du) = collect_host_escape_info(func, &interns.types);
     let host = HostProvenance::compute_with_escape(func, interns, &esc, false, Some(known_fresh));
-    let du = build_defs_and_uses(func);
 
     let mut ret_vals: Vec<ValueId> = Vec::new();
     for (bi, block) in func.blocks.iter_enumerated() {
@@ -2280,18 +2292,17 @@ fn check_local_render_pure_with(
 /// [`check_local_render_pure`], React hooks (`useState`, `useRef`, `c(N)`, etc.) and components
 /// are permitted here so calling a pure child component or custom hook does not falsely taint its
 /// host-handle arguments as mutated.
-fn check_host_intrinsic_args_readonly(
+fn check_host_intrinsic_args_readonly_no_host(
     intr: HostIntrinsic,
     args: &[ValueId],
     func: &Func,
     interns: &Interns,
     items: &ItemIndex,
-    host: &HostProvenance,
     callees: &mut Vec<JsName>,
 ) -> bool {
     match intr {
         HostIntrinsic::PropSet | HostIntrinsic::SlotSet => {
-            args.first().is_some_and(|&a| host.is_local_host_obj[a])
+            unreachable!("PropSet/SlotSet handled lazily by caller")
         }
         HostIntrinsic::BoxNew => args.len() == 1,
         HostIntrinsic::BoxRef => {
@@ -2396,7 +2407,6 @@ pub(super) fn check_local_host_args_readonly(
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     host_facts: HostPurityFacts<'_>,
 ) -> Option<Vec<JsName>> {
-    let host = HostProvenance::compute(func, interns, true, host_facts.returns_fresh_host_obj);
     let mut reach = vec![false; func.blocks.len()];
     if !reach.is_empty() {
         reach[0] = true;
@@ -2410,6 +2420,18 @@ pub(super) fn check_local_host_args_readonly(
                 }
             });
         }
+    }
+
+    let mut host_cache: Option<HostProvenance> = None;
+    fn get_host<'a>(
+        slot: &'a mut Option<HostProvenance>,
+        func: &Func,
+        interns: &Interns,
+        returns_fresh_host_obj: Option<&BTreeSet<JsName>>,
+    ) -> &'a HostProvenance {
+        slot.get_or_insert_with(|| {
+            HostProvenance::compute(func, interns, true, returns_fresh_host_obj)
+        })
     }
 
     let mut callees: Vec<JsName> = Vec::new();
@@ -2450,13 +2472,24 @@ pub(super) fn check_local_host_args_readonly(
                     ..
                 } => {
                     if let Some(intr) = call_host_intrinsic(op, interns) {
-                        if !check_host_intrinsic_args_readonly(
+                        if matches!(intr, HostIntrinsic::PropSet | HostIntrinsic::SlotSet) {
+                            let host = get_host(
+                                &mut host_cache,
+                                func,
+                                interns,
+                                host_facts.returns_fresh_host_obj,
+                            );
+                            if !args.first().is_some_and(|&a| host.is_local_host_obj[a]) {
+                                return None;
+                            }
+                            continue;
+                        }
+                        if !check_host_intrinsic_args_readonly_no_host(
                             intr,
                             args,
                             func,
                             interns,
                             items,
-                            &host,
                             &mut callees,
                         ) {
                             return None;
@@ -2479,21 +2512,34 @@ pub(super) fn check_local_host_args_readonly(
                                     continue;
                                 }
                                 if is_first_arg_only_mutating_extern_desc(&desc) {
+                                    let host = get_host(
+                                        &mut host_cache,
+                                        func,
+                                        interns,
+                                        host_facts.returns_fresh_host_obj,
+                                    );
                                     if args.first().is_some_and(|&a| host.is_local_host_obj[a]) {
                                         continue;
                                     }
                                     return None;
                                 }
-                                if !matches!(desc.op, JsOp::Set { .. } | JsOp::IndexSet { .. })
-                                    && args.iter().all(|&a| {
+                                if !matches!(desc.op, JsOp::Set { .. } | JsOp::IndexSet { .. }) {
+                                    let all_non_host_or_local = args.iter().all(|&a| {
                                         !type_may_contain_host_handle(
                                             &interns.types,
                                             func.values[a].ty,
                                             6,
-                                        ) || host.is_local_host_obj[a]
-                                    })
-                                {
-                                    continue;
+                                        ) || get_host(
+                                            &mut host_cache,
+                                            func,
+                                            interns,
+                                            host_facts.returns_fresh_host_obj,
+                                        )
+                                        .is_local_host_obj[a]
+                                    });
+                                    if all_non_host_or_local {
+                                        continue;
+                                    }
                                 }
                                 return None;
                             }
@@ -2521,6 +2567,12 @@ pub(super) fn check_local_host_args_readonly(
                                 if let Some(&mask) =
                                     host_facts.host_param_mutators.and_then(|m| m.get(cname))
                                 {
+                                    let host = get_host(
+                                        &mut host_cache,
+                                        func,
+                                        interns,
+                                        host_facts.returns_fresh_host_obj,
+                                    );
                                     let all_local = (0..32usize).all(|bit| {
                                         let val_ok = (mask.val & (1u32 << bit)) == 0
                                             || args
@@ -2663,6 +2715,60 @@ pub(super) fn func_only_formats_primitive_display(
         if is_fmt_arguments_or_arg_ty(interns, func.values[p].ty) {
             return false;
         }
+    }
+    // Fast O(ops) pre-check: `func_only_formats_primitive_display` can only return `true` if at
+    // least one formatting argument (`FormatArgumentNew{Display,LowerHex,UpperHex}` or
+    // `ArgumentType::Placeholder` aggregate) is present. Skip `build_defs_and_uses` otherwise.
+    let has_fmt_arg = func.blocks.iter().any(|block| {
+        block.all_ops().any(|op| match &op.kind {
+            OpKind::Call {
+                semantic:
+                    CallSemantic::Standard(
+                        StandardOperation::FormatArgumentNewDisplay
+                        | StandardOperation::FormatArgumentNewLowerHex
+                        | StandardOperation::FormatArgumentNewUpperHex,
+                    ),
+                ..
+            } => true,
+            OpKind::Aggregate {
+                ty,
+                variant,
+                active_field: None,
+                fields,
+            } => match_placeholder_aggregate(interns, *ty, *variant, fields).is_some(),
+            OpKind::Const(_)
+            | OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Call { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => false,
+        })
+    });
+    if !has_fmt_arg {
+        return false;
     }
     let du = build_defs_and_uses(func);
     let mut saw_fmt_arg = false;
@@ -4302,18 +4408,25 @@ pub(super) fn is_unused_param(func: &Func, param: ValueId) -> bool {
     true
 }
 
-/// Computes whole-program `(render_pure, identity_clone_fns)` bottom-up over `graph.sccs`.
-pub(super) fn compute_purity_sets(
+/// Computes whole-program `(render_pure, identity_clone_fns)` bottom-up over `graph.sccs`,
+/// reusing per-function local purity scans from `ram_cache`.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "purity solver threads tables, callgraph, heap plan, and optional daemon cache"
+)]
+pub(super) fn compute_purity_sets_cached(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     live: &BTreeSet<JsName>,
     items: &ItemIndex,
     heap: &HeapPlan,
     graph: &callgraph::Callgraph,
+    ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
 ) -> (BTreeSet<JsName>, BTreeSet<JsName>) {
-    let mut local_render: BTreeMap<JsName, LocalPurityInfo> = BTreeMap::new();
-    let mut local_clone: BTreeMap<JsName, Vec<JsName>> = BTreeMap::new();
     let mut intrinsic_tables: BTreeMap<InternsKey<'_>, IntrinsicTable> = BTreeMap::new();
+    let mut candidate_fns: Vec<(&JsName, &Func, &Interns)> = Vec::new();
     for name in live {
         let (Some(Ok(func)), Some(interns)) = (
             funcs.get(name),
@@ -4322,10 +4435,127 @@ pub(super) fn compute_purity_sets(
             continue;
         };
         if !func_has_memo_cache(func, interns) {
-            let intr_table = intrinsic_tables
+            candidate_fns.push((name, func, interns));
+        }
+    }
+
+    let mut local_render: BTreeMap<JsName, LocalPurityInfo> = BTreeMap::new();
+    let mut local_clone: BTreeMap<JsName, Vec<JsName>> = BTreeMap::new();
+
+    if let (Some(cache), Some(d)) = (ram_cache, digests) {
+        use crate::link::thin_lto::stage2::post_o_cache::{
+            combine_hash, hash_item_index, CachedReactPurityFnScan,
+        };
+        use mires_object::jir::hash::{Hash128, Hasher128};
+
+        let env_hash = {
+            let mut h = Hasher128::new();
+            h.write(b"mires.react.zc_purity_env.v1\0");
+            hash_item_index(&mut h, items);
+            h.write(&(funcs.len() as u64).to_le_bytes());
+            for (name, res) in funcs {
+                h.write(&(name.as_str().len() as u64).to_le_bytes());
+                h.write(name.as_str().as_bytes());
+                let is_empty_ret = res.as_ref().is_ok_and(|f| {
+                    f.blocks.len() == 1
+                        && f.blocks[RBlockId(0)].op_count() == 0
+                        && matches!(f.blocks[RBlockId(0)].term, RTerm::Return(None))
+                });
+                h.write(&[u8::from(res.is_ok()), u8::from(is_empty_ret)]);
+            }
+            h.finish()
+        };
+        let keys: Vec<Option<Hash128>> = candidate_fns
+            .iter()
+            .map(|&(name, _, _)| {
+                d.exact_of(name)
+                    .map(|fh| combine_hash(b"mires.react.zc_purity.fn.v1\0", fh, env_hash))
+            })
+            .collect();
+        let probe_keys: Vec<Hash128> = keys.iter().copied().flatten().collect();
+        let cached_hits = cache.get_react_purity_fn_batch(&probe_keys);
+        let mut hit_iter = cached_hits.into_iter();
+        let mut misses: Vec<(usize, Option<Hash128>)> = Vec::new();
+        for (idx, key_opt) in keys.into_iter().enumerate() {
+            let hit = key_opt.and_then(|_| hit_iter.next().flatten());
+            if let Some(entry) = hit {
+                let name = candidate_fns[idx].0;
+                if let Some(info) = entry.render {
+                    local_render.insert(name.clone(), info);
+                }
+                if let Some(callees) = entry.clone_callees {
+                    local_clone.insert(name.clone(), callees);
+                }
+            } else {
+                misses.push((idx, key_opt));
+            }
+        }
+        if !misses.is_empty() {
+            for &(idx, _) in &misses {
+                let interns = candidate_fns[idx].2;
+                intrinsic_tables
+                    .entry(InternsKey::of(interns))
+                    .or_insert_with(|| IntrinsicTable::from_interns(interns));
+            }
+            let scan_one = |&(idx, key_opt): &(usize, Option<Hash128>)| {
+                let (_, func, interns) = candidate_fns[idx];
+                let intr_table = &intrinsic_tables[&InternsKey::of(interns)];
+                let render = check_local_render_pure_with(
+                    func,
+                    interns,
+                    Some(intr_table),
+                    items,
+                    funcs,
+                    HostPurityFacts::default(),
+                )
+                .filter(|info| info.mutated_host_params.is_empty());
+                let clone = check_local_clone_pure_with(func, interns, Some(intr_table), funcs);
+                (idx, key_opt, render, clone)
+            };
+            type PurityScanRow = (
+                usize,
+                Option<Hash128>,
+                Option<LocalPurityInfo>,
+                Option<Vec<JsName>>,
+            );
+            let scanned: Vec<PurityScanRow> = if misses.len() > 16 && crate::par::num_threads() > 1
+            {
+                crate::par::map(&misses, scan_one)
+            } else {
+                misses.iter().map(scan_one).collect()
+            };
+            let mut to_insert: Vec<(Hash128, CachedReactPurityFnScan)> = Vec::new();
+            for (idx, key_opt, render, clone) in scanned {
+                let name = candidate_fns[idx].0;
+                if let Some(k) = key_opt {
+                    to_insert.push((
+                        k,
+                        CachedReactPurityFnScan {
+                            render: render.clone(),
+                            clone_callees: clone.clone(),
+                        },
+                    ));
+                }
+                if let Some(info) = render {
+                    local_render.insert(name.clone(), info);
+                }
+                if let Some(callees) = clone {
+                    local_clone.insert(name.clone(), callees);
+                }
+            }
+            if !to_insert.is_empty() {
+                cache.insert_react_purity_fn_batch(to_insert);
+            }
+        }
+    } else {
+        for &(_, _, interns) in &candidate_fns {
+            intrinsic_tables
                 .entry(InternsKey::of(interns))
                 .or_insert_with(|| IntrinsicTable::from_interns(interns));
-            if let Some(info) = check_local_render_pure_with(
+        }
+        let per_fn = crate::par::map(&candidate_fns, |&(name, func, interns)| {
+            let intr_table = &intrinsic_tables[&InternsKey::of(interns)];
+            let render = check_local_render_pure_with(
                 func,
                 interns,
                 Some(intr_table),
@@ -4333,13 +4563,15 @@ pub(super) fn compute_purity_sets(
                 funcs,
                 HostPurityFacts::default(),
             )
-            .filter(|info| info.mutated_host_params.is_empty())
-            {
+            .filter(|info| info.mutated_host_params.is_empty());
+            let clone = check_local_clone_pure_with(func, interns, Some(intr_table), funcs);
+            (name, render, clone)
+        });
+        for (name, render, clone) in per_fn {
+            if let Some(info) = render {
                 local_render.insert(name.clone(), info);
             }
-            if let Some(callees) =
-                check_local_clone_pure_with(func, interns, Some(intr_table), funcs)
-            {
+            if let Some(callees) = clone {
                 local_clone.insert(name.clone(), callees);
             }
         }

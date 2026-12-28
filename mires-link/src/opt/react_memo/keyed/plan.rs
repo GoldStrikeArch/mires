@@ -31,6 +31,7 @@ use super::{
 pub(super) struct SitePlanInputs<'a> {
     pub(super) keyed_wrappers: &'a BTreeMap<JsName, KeyedWrapperInfo>,
     pub(super) callee_slot_box_len: &'a BTreeMap<JsName, u32>,
+    pub(super) reaches_keyed_site: &'a BTreeSet<JsName>,
     pub(super) claimed: &'a BTreeSet<(RBlockId, usize)>,
     pub(super) claimed_sunk_blocks: &'a BTreeSet<RBlockId>,
 }
@@ -234,6 +235,7 @@ impl<'a> KeyedSitePlanner<'a> {
         slice_ops.sort_by_key(|&(b, o)| (rpo_rank[b], o));
 
         let slot_box_len = self.compute_slot_box_len(&slice_ops);
+        let clear_kc0_on_miss = self.compute_clear_kc0_on_miss(&slice_ops, slot_box_len);
 
         Ok(PlannedKeyedSite {
             anchor_block: self.site.block,
@@ -249,6 +251,8 @@ impl<'a> KeyedSitePlanner<'a> {
             diamond_arm_tags: self.diamond_arm_tags,
             sunk_regions: self.sunk_regions,
             slot_box_len,
+            clear_kc0_on_miss,
+            site_id: 0,
         })
     }
 
@@ -368,7 +372,19 @@ impl<'a> KeyedSitePlanner<'a> {
                 return false;
             }
             !(doms.dominates(bi, ub) && (ub != bi || uo > anchor_oi))
-        });
+        }) || (self.du.term_uses[el_val]
+            && self.func.blocks.iter_enumerated().any(|(tb, tblk)| {
+                if !doms.is_reachable(tb) || doms.dominates(bi, tb) {
+                    return false;
+                }
+                let mut uses = false;
+                tblk.term.for_each_use(|u| {
+                    if u == el_val {
+                        uses = true;
+                    }
+                });
+                uses
+            }));
         if has_pre_anchor_use {
             return Err("inline-propset-el-pre-use");
         }
@@ -1058,5 +1074,45 @@ impl<'a> KeyedSitePlanner<'a> {
             }
         }
         slot_box_len
+    }
+
+    fn compute_clear_kc0_on_miss(
+        &self,
+        slice_ops: &[(RBlockId, usize)],
+        slot_box_len: u32,
+    ) -> bool {
+        if slot_box_len > 0 || self.inputs.reaches_keyed_site.is_empty() {
+            return false;
+        }
+        if let KeyedSiteKind::WrapperCall(wname) = &self.site.kind {
+            if self.inputs.reaches_keyed_site.contains(wname) {
+                return true;
+            }
+        }
+        for &(sb, so) in slice_ops {
+            if let Some(op) = self.func.blocks[sb].op(so) {
+                if let Some(cname) =
+                    op_direct_or_boxref_callee(op, self.func, self.interns, self.env.items)
+                {
+                    if self.inputs.reaches_keyed_site.contains(&cname) {
+                        return true;
+                    }
+                }
+            }
+        }
+        for sr in &self.sunk_regions {
+            for &b in &sr.body_blocks {
+                for op in self.func.blocks[b].all_ops() {
+                    if let Some(cname) =
+                        op_direct_or_boxref_callee(op, self.func, self.interns, self.env.items)
+                    {
+                        if self.inputs.reaches_keyed_site.contains(&cname) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 }

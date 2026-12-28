@@ -2,28 +2,36 @@
 //! and whole-program fallback.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use mires_object::jir::hash::{Hash128, Hasher128};
 use mires_object::object::{ItemKind, SectionId};
 
+use crate::analysis::str_provenance;
+use crate::daemon::{LinkCaches, StrProvSnapshotCtxKey};
 use crate::diag::Sink;
 use crate::item::{JsName, LinkItem};
-use crate::jir::summary::ThinFlags;
+use crate::jir::summary::{ItemSummary, ThinFlags};
 use crate::link::compile::StrProvState;
 use crate::link::partition::cache::{
     exe_fingerprint, ContentKey, PartitionCache, StrProvProgramKey, StrProvWitnessKey,
 };
 use crate::link::partition::{self, PartitionId};
+use crate::opt::pass_config::PassConfig;
 use crate::opts::Opts;
 use crate::plan::enum_repr::EnumReprPlan;
 
-use super::super::stage2::ThinLtoStrProvProbeInput;
-use super::buckets::{build_reachable_index, FastStrMap};
+use super::super::stage2::{object_section_checksum, ThinLtoStrProvProbeInput};
+use super::buckets::{build_reachable_index, collect_entries_from_sorted, FastStrMap};
 use super::keys::{
     backing_object, hash_item_kind, hash_linkage, hash_opt_abi, hash_opt_hash, hash_opt_type_id,
     hash_semantic_key, hash_str, section_checksum,
 };
-use super::repr_probe::{is_panic_has_custom_hook, specialize_enum_subset_once};
+use super::repr_probe::{
+    build_stage1_funcs_into, hydrate_stage1_pre_abi_hits, is_panic_has_custom_hook,
+    populate_stage1_pre_abi_cache, resolve_object_enum_repr_hashes, specialize_enum_subset_once,
+    ObjSectionKey,
+};
 use super::slices::is_offered_item;
 use super::summary::{valid_thin, SummaryScan};
 use super::{
@@ -44,6 +52,7 @@ pub(super) struct Stage1StrProvProbe {
     pub(super) resolved_str_prov: Option<StrProvState>,
     pub(super) program_key: StrProvProgramKey,
     pub(super) witness_context_key: StrProvWitnessKey,
+    pub(super) fat_observed_witness_context_key: StrProvWitnessKey,
     pub(super) part_keys: Vec<ContentKey>,
     pub(super) part_key_map: BTreeMap<(String, u32), ContentKey>,
     pub(super) probe_plan: Option<ThinLtoProbePlan>,
@@ -55,11 +64,17 @@ pub(super) fn compute_all_part_strprov_keys(
     part_items: &[Vec<u32>],
     opts: &Opts,
 ) -> Vec<ContentKey> {
-    let part_indices: Vec<usize> = (0..part_ids.len()).collect();
-    if part_indices.len() > 4 && crate::par::num_threads() > 1 {
-        crate::par::map(&part_indices, |&p_idx| {
-            compute_part_strprov_key(entries, &part_ids[p_idx], &part_items[p_idx], opts)
-        })
+    let mut part_indices: Vec<usize> = (0..part_ids.len()).collect();
+    if part_indices.len() > 1 && crate::par::num_threads() > 1 {
+        part_indices.sort_unstable_by_key(|&p| (std::cmp::Reverse(part_items[p].len()), p));
+        let mut computed: Vec<(usize, ContentKey)> = crate::par::map(&part_indices, |&p_idx| {
+            (
+                p_idx,
+                compute_part_strprov_key(entries, &part_ids[p_idx], &part_items[p_idx], opts),
+            )
+        });
+        computed.sort_unstable_by_key(|&(p_idx, _)| p_idx);
+        computed.into_iter().map(|(_, k)| k).collect()
     } else {
         part_indices
             .into_iter()
@@ -76,9 +91,16 @@ pub(super) fn compute_program_b1_key(
     opts: &Opts,
 ) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.thin_lto.b1_prog.v1\0");
+    hasher.write(b"mires.thin_lto.b1_prog.v2\0");
     hasher.write(&exe_fingerprint().to_bytes());
     hasher.write(&thin_lto_opts_hash(opts).to_bytes());
+    let mut roots: Vec<&str> = opts.roots().iter().map(String::as_str).collect();
+    roots.sort_unstable();
+    roots.dedup();
+    hasher.write(&(roots.len() as u64).to_le_bytes());
+    for root in roots {
+        hash_str(&mut hasher, root);
+    }
     hasher.write(&(part_ids.len() as u64).to_le_bytes());
     for (pid, key) in part_ids.iter().zip(part_keys) {
         hash_str(&mut hasher, &pid.crate_name);
@@ -95,7 +117,7 @@ pub(super) fn compute_part_strprov_key(
     opts: &Opts,
 ) -> ContentKey {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.thin_lto.strprov.part.v1\0");
+    hasher.write(b"mires.thin_lto.strprov.part.v2\0");
     hasher.write(&exe_fingerprint().to_bytes());
     hash_str(&mut hasher, &pid.crate_name);
     hasher.write(&pid.bucket.to_le_bytes());
@@ -125,9 +147,20 @@ pub(super) fn compute_part_strprov_key(
             None => hasher.write(&[0]),
         }
         if offered && item.jir.has_body() {
-            let interns_hash =
-                backing_object(&item.jir).and_then(|o| section_checksum(o, SectionId::Interns));
-            hash_opt_hash(&mut hasher, interns_hash);
+            if let Some(thin) = item
+                .jir
+                .summary()
+                .and_then(ItemSummary::thin)
+                .filter(|t| t.has_canonical_hashes())
+            {
+                hasher.write(&[1]);
+                hasher.write(&thin.types_hash.to_bytes());
+            } else {
+                hasher.write(&[0]);
+                let interns_hash =
+                    backing_object(&item.jir).and_then(|o| section_checksum(o, SectionId::Interns));
+                hash_opt_hash(&mut hasher, interns_hash);
+            }
         } else {
             hash_str(&mut hasher, &item.js);
         }
@@ -170,8 +203,39 @@ pub(super) fn compute_thin_strprov_witness_context_key(
     has_type_id: bool,
     hook_install_reachable: bool,
 ) -> StrProvWitnessKey {
+    compute_thin_strprov_witness_context_key_with_domain(
+        b"mires.thin_lto.strprov.witness_ctx.v1\0",
+        opts,
+        core_and_alloc_ids,
+        has_type_id,
+        hook_install_reachable,
+    )
+}
+
+pub(super) fn compute_thin_strprov_fat_observed_witness_context_key(
+    opts: &Opts,
+    core_and_alloc_ids: &BTreeSet<u64>,
+    has_type_id: bool,
+    hook_install_reachable: bool,
+) -> StrProvWitnessKey {
+    compute_thin_strprov_witness_context_key_with_domain(
+        b"mires.thin_lto.strprov.fat_obs_witness_ctx.v1\0",
+        opts,
+        core_and_alloc_ids,
+        has_type_id,
+        hook_install_reachable,
+    )
+}
+
+fn compute_thin_strprov_witness_context_key_with_domain(
+    domain: &[u8],
+    opts: &Opts,
+    core_and_alloc_ids: &BTreeSet<u64>,
+    has_type_id: bool,
+    hook_install_reachable: bool,
+) -> StrProvWitnessKey {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.thin_lto.strprov.witness_ctx.v1\0");
+    hasher.write(domain);
     hasher.write(&exe_fingerprint().to_bytes());
     hasher.write(&[
         u8::from(opts.is_optimized()),
@@ -302,6 +366,12 @@ pub(super) fn probe_stage1_strprov_s2(
         scan.flags.any_type_id(),
         scan.flags.hook_install_reachable(),
     );
+    let fat_observed_witness_context_key = compute_thin_strprov_fat_observed_witness_context_key(
+        opts,
+        core_and_alloc_ids,
+        scan.flags.any_type_id(),
+        scan.flags.hook_install_reachable(),
+    );
 
     let part_key_map: BTreeMap<(String, u32), ContentKey> = part_ids
         .iter()
@@ -317,26 +387,34 @@ pub(super) fn probe_stage1_strprov_s2(
                 resolved_str_prov: Some(StrProvState::from_flags(fat_str, string_prov_obs)),
                 program_key,
                 witness_context_key,
+                fat_observed_witness_context_key,
                 part_keys,
                 part_key_map,
                 probe_plan: None,
             };
         }
-        // Only short-circuit to `FatObserved` via monotonic witnesses on huge (> threshold) or
-        // unoptimized builds so small/medium optimized crates still prove exact `FatDecoupled`.
-        if allow_imprecise_witness
-            && (!scan.flags.any_type_id() || scan.flags.all_have_abi())
-            && match_thin_strprov_witness(cache, witness_context_key, &part_key_map)
-        {
-            write_thin_strprov_state_hint(cache, program_key, true, true);
-            return Stage1StrProvProbe {
-                resolved_str_prov: Some(StrProvState::FatObserved),
-                program_key,
-                witness_context_key,
-                part_keys,
-                part_key_map,
-                probe_plan: None,
-            };
+        if !scan.flags.any_type_id() || scan.flags.all_have_abi() {
+            // Exact `FatObserved` (`fat_str = true, string_prov_obs = true`) is the top of the
+            // lattice (`Primitive < FatDecoupled < FatObserved`), so a matching `FatObserved`
+            // monotonic witness short-circuits even for `<= MAX_FULL_STRPROV_ITEMS` optimized
+            // builds. Imprecise `fat_str = true` witnesses only short-circuit above the cutoff or
+            // when unoptimized so `FatDecoupled` programs still preserve `NativeString`.
+            let witness_matched =
+                match_thin_strprov_witness(cache, fat_observed_witness_context_key, &part_key_map)
+                    || (allow_imprecise_witness
+                        && match_thin_strprov_witness(cache, witness_context_key, &part_key_map));
+            if witness_matched {
+                write_thin_strprov_state_hint(cache, program_key, true, true);
+                return Stage1StrProvProbe {
+                    resolved_str_prov: Some(StrProvState::FatObserved),
+                    program_key,
+                    witness_context_key,
+                    fat_observed_witness_context_key,
+                    part_keys,
+                    part_key_map,
+                    probe_plan: None,
+                };
+            }
         }
     }
 
@@ -361,6 +439,7 @@ pub(super) fn probe_stage1_strprov_s2(
         resolved_str_prov: None,
         program_key,
         witness_context_key,
+        fat_observed_witness_context_key,
         part_keys,
         part_key_map,
         probe_plan,
@@ -370,6 +449,7 @@ pub(super) fn probe_stage1_strprov_s2(
 pub(super) struct Stage1StrProvMissInput<'a> {
     pub(super) dcx: &'a Sink,
     pub(super) reachable: &'a [JsName],
+    pub(super) sorted_names: &'a [JsName],
     pub(super) entries_len: usize,
     pub(super) max_full_strprov_items: usize,
     pub(super) probe: Stage1StrProvProbe,
@@ -378,10 +458,318 @@ pub(super) struct Stage1StrProvMissInput<'a> {
     pub(super) core_and_alloc_ids: &'a BTreeSet<u64>,
     pub(super) scan: &'a SummaryScan,
     pub(super) enum_repr: &'a EnumReprPlan,
+    pub(super) enum_repr_digest: Hash128,
     pub(super) opts: &'a Opts,
     pub(super) cache: Option<&'a PartitionCache>,
+    pub(super) ram_caches: Option<&'a LinkCaches>,
 }
 
+const MAX_INCREMENTAL_STRPROV_CHANGED_ITEMS: usize = 64;
+
+pub(super) fn compute_strprov_snapshot_ctx_key(
+    opts: &Opts,
+    core_and_alloc_ids: &BTreeSet<u64>,
+    has_type_id: bool,
+    hook_install_reachable: bool,
+) -> StrProvSnapshotCtxKey {
+    let mut hasher = Hasher128::new();
+    hasher.write(b"mires.daemon.strprov_snapshot_ctx.v2\0");
+    hasher.write(&exe_fingerprint().to_bytes());
+    let passes = PassConfig::from_opts(opts);
+    let opt_tuple = (opts.optimizer(), opts.profile());
+    let opt_bytes = postcard::to_allocvec(&opt_tuple)
+        .expect("postcard serialization of strprov optimizer opts is infallible");
+    hasher.write(&(opt_bytes.len() as u64).to_le_bytes());
+    hasher.write(&opt_bytes);
+    passes.hash_env_into(&mut hasher);
+    hasher.write(&[
+        u8::from(opts.is_optimized()),
+        u8::from(passes.is_optimized()),
+        u8::from(passes.ast_dce()),
+        u8::from(passes.bstr_opt()),
+        u8::from(passes.enum_repr()),
+        u8::from(has_type_id),
+        u8::from(hook_install_reachable),
+    ]);
+    let mut roots: Vec<&str> = opts.roots().iter().map(String::as_str).collect();
+    roots.sort_unstable();
+    hasher.write(&(roots.len() as u64).to_le_bytes());
+    for root in roots {
+        hash_str(&mut hasher, root);
+    }
+    hasher.write(&(core_and_alloc_ids.len() as u64).to_le_bytes());
+    for &cid in core_and_alloc_ids {
+        hasher.write(&cid.to_le_bytes());
+    }
+    StrProvSnapshotCtxKey::from_hash(hasher.finish())
+}
+
+fn hash_strprov_s2_item(
+    name: &JsName,
+    item: &LinkItem,
+    obj_enum_hashes: &crate::fast_hash::LookupMap<ObjSectionKey, Hash128>,
+    opts: &Opts,
+) -> Hash128 {
+    let offered = is_offered_item(item, opts);
+    let mut hasher = Hasher128::new();
+    hasher.write(b"mires.daemon.strprov_s2_item.v1\0");
+    hash_str(&mut hasher, name.as_str());
+    hash_item_kind(&mut hasher, item.kind);
+    hash_str(&mut hasher, &item.crate_name);
+    hash_str(&mut hasher, &item.debug_path);
+    hash_linkage(&mut hasher, &item.linkage);
+    hasher.write(&[u8::from(item.dts.is_some()), u8::from(offered)]);
+    hasher.write(&(item.refs.len() as u64).to_le_bytes());
+    for r in &item.refs {
+        hash_str(&mut hasher, r.as_str());
+    }
+    match item.jir.summary() {
+        Some(summary) => {
+            hasher.write(&[1]);
+            hash_semantic_key(&mut hasher, &summary.key);
+            hash_opt_hash(&mut hasher, summary.semantic_hash());
+            hash_opt_abi(&mut hasher, summary.abi());
+            hasher.write(&summary.class().0.to_le_bytes());
+            hash_opt_type_id(&mut hasher, summary.thin().and_then(|t| t.drop_glue_ty()));
+        }
+        None => hasher.write(&[0]),
+    }
+    if offered && item.jir.has_body() {
+        if let Some(thin) = item
+            .jir
+            .summary()
+            .and_then(ItemSummary::thin)
+            .filter(|t| t.has_canonical_hashes())
+        {
+            hasher.write(&[1]);
+            hasher.write(&thin.types_hash.to_bytes());
+        } else {
+            hasher.write(&[0]);
+            let interns_hash =
+                backing_object(&item.jir).and_then(|o| section_checksum(o, SectionId::Interns));
+            hash_opt_hash(&mut hasher, interns_hash);
+        }
+        if let Some(obj) = backing_object(&item.jir) {
+            let obj_key = (
+                object_section_checksum(obj, SectionId::Interns),
+                object_section_checksum(obj, SectionId::Summaries),
+            );
+            hash_opt_hash(&mut hasher, obj_enum_hashes.get(&obj_key).copied());
+        } else {
+            hasher.write(&[0]);
+        }
+    } else {
+        hash_str(&mut hasher, &item.js);
+    }
+    hasher.finish()
+}
+
+/// Computes per-item Stage 1b S2 digests in parallel over sorted `entries`, resolving per-CGU
+/// `EnumReprPlan` slice hashes via [`PhaseCAnalysesMemCache::object_enum_repr_hashes`].
+///
+/// Output vector aligns 1:1 with `sorted_names` (exact ascending `JsName` order), avoiding
+/// `JsName` clones and `BTreeMap` insertions on incremental snapshot hits.
+fn compute_strprov_s2_item_hashes_parallel(
+    table: &BTreeMap<JsName, LinkItem>,
+    sorted_names: &[JsName],
+    enum_repr: &EnumReprPlan,
+    enum_repr_digest: Hash128,
+    ram_caches: Option<&LinkCaches>,
+    opts: &Opts,
+) -> Vec<Hash128> {
+    let entries = collect_entries_from_sorted(table, sorted_names);
+    let mut seen_objs: crate::fast_hash::LookupSet<ObjSectionKey> =
+        crate::fast_hash::LookupSet::new();
+    let mut unique_objects: Vec<(ObjSectionKey, &mires_object::object::Object)> = Vec::new();
+    for &(_, item) in &entries {
+        if is_offered_item(item, opts) && item.jir.has_body() {
+            if let Some(obj) = backing_object(&item.jir) {
+                let obj_key = (
+                    object_section_checksum(obj, SectionId::Interns),
+                    object_section_checksum(obj, SectionId::Summaries),
+                );
+                if seen_objs.insert(obj_key) {
+                    unique_objects.push((obj_key, obj));
+                }
+            }
+        }
+    }
+    let phase_c = ram_caches.map(|c| &c.phase_c_analyses);
+    let obj_enum_hashes =
+        resolve_object_enum_repr_hashes(&unique_objects, enum_repr, enum_repr_digest, phase_c);
+
+    let n = entries.len();
+    let n_threads = crate::par::num_threads();
+    if n >= 256 && n_threads > 1 {
+        let n_chunks = (n_threads * 4).clamp(1, n);
+        let chunk_size = n.div_ceil(n_chunks).max(1);
+        let chunks: Vec<&[(&JsName, &LinkItem)]> = entries.chunks(chunk_size).collect();
+        crate::par::map(&chunks, |chunk| {
+            let mut out = Vec::with_capacity(chunk.len());
+            for &(name, item) in *chunk {
+                out.push(hash_strprov_s2_item(name, item, &obj_enum_hashes, opts));
+            }
+            out
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+    } else {
+        entries
+            .iter()
+            .map(|&(name, item)| hash_strprov_s2_item(name, item, &obj_enum_hashes, opts))
+            .collect()
+    }
+}
+
+struct IncrementalStrProvCtx<'a> {
+    dcx: &'a Sink,
+    sorted_names: &'a [JsName],
+    scan: &'a SummaryScan,
+    enum_repr: &'a EnumReprPlan,
+    opts: &'a Opts,
+    ram_caches: &'a LinkCaches,
+    fold_unused_panic_hook: bool,
+}
+
+fn try_incremental_strprov_from_ram_snapshot(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    ctx: &IncrementalStrProvCtx<'_>,
+    snapshot: &str_provenance::StrProvSnapshot,
+    cur_s2_hashes: &[Hash128],
+    prebuilt: &mut Stage1PrebuiltState,
+) -> Option<str_provenance::StrProvSnapshot> {
+    if ctx.sorted_names.len() != snapshot.s2_item_keys.len()
+        || cur_s2_hashes.len() != ctx.sorted_names.len()
+    {
+        return None;
+    }
+    let mut changed_entries: Vec<(JsName, Hash128)> = Vec::new();
+    for ((name, &cur_hash), (old_name, &old_hash)) in ctx
+        .sorted_names
+        .iter()
+        .zip(cur_s2_hashes.iter())
+        .zip(snapshot.s2_item_keys.iter())
+    {
+        if name != old_name {
+            return None;
+        }
+        if cur_hash != old_hash {
+            changed_entries.push((name.clone(), cur_hash));
+            if changed_entries.len() > MAX_INCREMENTAL_STRPROV_CHANGED_ITEMS {
+                return None;
+            }
+        }
+    }
+    if changed_entries.is_empty() {
+        return Some(snapshot.clone());
+    }
+
+    let extra_roots: BTreeSet<&str> = ctx.opts.roots().iter().map(String::as_str).collect();
+    let tid_blocked: BTreeSet<JsName> = if ctx.scan.flags.any_type_id() {
+        let mut blocked: BTreeSet<JsName> = BTreeSet::new();
+        let mut seeds: Vec<JsName> = Vec::new();
+        for name in ctx.sorted_names {
+            if let Some(it) = table.get(name) {
+                if valid_thin(it).is_some_and(|t| t.flags.contains(ThinFlags::HAS_TYPE_ID)) {
+                    blocked.insert(name.clone());
+                    seeds.push(name.clone());
+                }
+            }
+        }
+        blocked.extend(partition::collect_zero_arg_callees(table, &seeds));
+        blocked
+    } else {
+        BTreeSet::new()
+    };
+
+    let mut changed_reachable_fns: Vec<JsName> = Vec::new();
+    for (name, _) in &changed_entries {
+        let item = table.get(name)?;
+        if item.kind == ItemKind::Vtable || item.kind == ItemKind::Static {
+            return None;
+        }
+        if tid_blocked.contains(name)
+            || (ctx.fold_unused_panic_hook && is_panic_has_custom_hook(item))
+        {
+            return None;
+        }
+        if let Some(rec) = snapshot.reachable_records.get(name) {
+            if !rec.is_active_fn() || item.kind != ItemKind::Fn || !item.jir.has_body() {
+                return None;
+            }
+            changed_reachable_fns.push(name.clone());
+        } else if item.linkage.is_root() || extra_roots.contains(name.as_str()) {
+            return None;
+        }
+    }
+
+    let mut updated_s2_keys = snapshot.s2_item_keys.clone();
+    for (name, h) in changed_entries {
+        updated_s2_keys.insert(name, h);
+    }
+
+    if changed_reachable_fns.is_empty() {
+        let mut updated = snapshot.clone();
+        updated.s2_item_keys = updated_s2_keys;
+        return Some(updated);
+    }
+
+    // Decode, enum-specialize, and build ONLY the 1..=64 changed reachable functions (reusing
+    // them in Stage 1c and Stage 2).
+    let to_decode = hydrate_stage1_pre_abi_hits(
+        table,
+        &changed_reachable_fns,
+        ctx.enum_repr,
+        ctx.opts,
+        Some(ctx.ram_caches),
+        prebuilt,
+    );
+    if !to_decode.is_empty() {
+        partition::decode_name_set(ctx.dcx, table, &to_decode, ctx.opts);
+    }
+    let newly_built: Vec<JsName> = changed_reachable_fns
+        .iter()
+        .filter(|n| !prebuilt.prebuilt_funcs.contains_key(*n))
+        .cloned()
+        .collect();
+    specialize_enum_subset_once(
+        table,
+        ctx.enum_repr,
+        &changed_reachable_fns,
+        &mut prebuilt.specialized_items,
+    );
+    build_stage1_funcs_into(
+        table,
+        &changed_reachable_fns,
+        ctx.opts,
+        &mut prebuilt.prebuilt_funcs,
+    );
+    if !newly_built.is_empty() {
+        populate_stage1_pre_abi_cache(
+            table,
+            &newly_built,
+            &prebuilt.prebuilt_funcs,
+            ctx.enum_repr,
+            ctx.opts,
+            Some(ctx.ram_caches),
+            &BTreeSet::new(),
+        );
+    }
+
+    str_provenance::try_verify_incremental_snapshot(
+        table,
+        &prebuilt.prebuilt_funcs,
+        &changed_reachable_fns,
+        snapshot,
+        updated_s2_keys,
+    )
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "orchestrates cold probe, daemon-RAM incremental snapshot verification, and full wave-based str_provenance analysis"
+)]
 pub(super) fn finish_stage1_strprov_on_miss(
     table: &mut BTreeMap<JsName, LinkItem>,
     input: Stage1StrProvMissInput<'_>,
@@ -391,6 +779,7 @@ pub(super) fn finish_stage1_strprov_on_miss(
     let Stage1StrProvMissInput {
         dcx,
         reachable,
+        sorted_names,
         entries_len,
         max_full_strprov_items,
         probe,
@@ -399,11 +788,11 @@ pub(super) fn finish_stage1_strprov_on_miss(
         core_and_alloc_ids,
         scan,
         enum_repr,
+        enum_repr_digest,
         opts,
         cache,
+        ram_caches,
     } = input;
-    let specialized_items = &mut prebuilt.specialized_items;
-    let prebuilt_funcs = &mut prebuilt.prebuilt_funcs;
     if let Some(resolved) = probe.resolved_str_prov {
         return (resolved, false);
     }
@@ -463,10 +852,77 @@ pub(super) fn finish_stage1_strprov_on_miss(
         }
     }
 
-    // 2. Small / medium programs: decode offered items, specialize `enum_repr` ONCE so Stage 1b,
-    //    Stage 1c, and Stage 2 all share identical `VerifiedFunc<PreAbi>`s, and run exact
-    //    `analyze_plan_with_witnesses` so crates like `toml` prove `StrProvState::FatDecoupled`.
+    // 2. Small / medium programs: first attempt sound incremental verification against daemon RAM
+    //    `StrProvSnapshot` (decoding only the 1..=64 changed functions); on miss or structural
+    //    change, hydrate unchanged functions from `PreAbiFuncMemCache` and run exact whole-program
+    //    `analyze_plan_with_witnesses`.
     if entries_len <= max_full_strprov_items {
+        let ram_strprov_enabled = ram_caches.is_some()
+            && crate::daemon::ram_ir_cache_enabled(opts)
+            && str_provenance::env_mode() == str_provenance::StrProvenanceMode::Auto;
+        let snapshot_ctx_and_hashes = ram_strprov_enabled.then(|| {
+            crate::profile::time("thin_lto.stage1_strprov.s2_keys", || {
+                let ctx_key = compute_strprov_snapshot_ctx_key(
+                    opts,
+                    core_and_alloc_ids,
+                    scan.flags.any_type_id(),
+                    scan.flags.hook_install_reachable(),
+                );
+                let s2_hashes = compute_strprov_s2_item_hashes_parallel(
+                    table,
+                    sorted_names,
+                    enum_repr,
+                    enum_repr_digest,
+                    ram_caches,
+                    opts,
+                );
+                (ctx_key, s2_hashes)
+            })
+        });
+        if let (Some(ram), Some((ctx_key, ref cur_s2_hashes))) =
+            (ram_caches, &snapshot_ctx_and_hashes)
+        {
+            if let Some(prev_snapshot) = ram.str_prov_snapshots.get(*ctx_key) {
+                let inc_ctx = IncrementalStrProvCtx {
+                    dcx,
+                    sorted_names,
+                    scan,
+                    enum_repr,
+                    opts,
+                    ram_caches: ram,
+                    fold_unused_panic_hook,
+                };
+                let verified = crate::profile::time("thin_lto.stage1_strprov.inc_verify", || {
+                    try_incremental_strprov_from_ram_snapshot(
+                        table,
+                        &inc_ctx,
+                        &prev_snapshot,
+                        cur_s2_hashes,
+                        prebuilt,
+                    )
+                });
+                if let Some(updated_snapshot) = verified {
+                    let fat_str = !matches!(
+                        updated_snapshot.plan,
+                        str_provenance::StrProvenancePlan::Primitive
+                    );
+                    let string_prov_obs = updated_snapshot.plan.string_provenance_observed();
+                    let state = StrProvState::from_flags(fat_str, string_prov_obs);
+                    if let Some(cache) = cache {
+                        write_thin_strprov_state_hint(
+                            cache,
+                            probe.program_key,
+                            fat_str,
+                            string_prov_obs,
+                        );
+                    }
+                    ram.str_prov_snapshots
+                        .insert(*ctx_key, Arc::new(updated_snapshot));
+                    return (state, false);
+                }
+            }
+        }
+
         let mut live: BTreeSet<JsName> = reachable.iter().cloned().collect();
         let mut offered_set: BTreeSet<JsName> = BTreeSet::new();
         let mut offered_queue: Vec<JsName> = Vec::new();
@@ -481,9 +937,21 @@ pub(super) fn finish_stage1_strprov_on_miss(
         while cursor < offered_queue.len() {
             let wave_end = offered_queue.len();
             let wave: Vec<JsName> = offered_queue[cursor..wave_end].to_vec();
-            partition::decode_name_set(dcx, table, &wave, opts);
+            let to_decode =
+                hydrate_stage1_pre_abi_hits(table, &wave, enum_repr, opts, ram_caches, prebuilt);
+            if !to_decode.is_empty() {
+                partition::decode_name_set(dcx, table, &to_decode, opts);
+            }
             let mut dep_queue: VecDeque<JsName> = VecDeque::new();
             for name in &wave {
+                if let Some(cached) = prebuilt.stage1_pre_abi_hits.get(name) {
+                    for dep in &cached.jir_link_deps {
+                        if table.contains_key(dep) && live.insert(dep.clone()) {
+                            dep_queue.push_back(dep.clone());
+                        }
+                    }
+                    continue;
+                }
                 let Some(item) = table.get(name) else {
                     continue;
                 };
@@ -512,16 +980,77 @@ pub(super) fn finish_stage1_strprov_on_miss(
 
         // Specialize enum repr BEFORE building funcs so prebuilt funcs are valid for Stage 1c + 2.
         let spec_candidates: Vec<JsName> = live.iter().cloned().collect();
-        specialize_enum_subset_once(table, enum_repr, &spec_candidates, specialized_items);
-
-        let analysis = runner.analyze_stage1_fat_str(
+        specialize_enum_subset_once(
             table,
-            &live,
-            &offered_queue,
-            fold_unused_panic_hook,
-            opts,
-            prebuilt_funcs,
+            enum_repr,
+            &spec_candidates,
+            &mut prebuilt.specialized_items,
         );
+
+        let analysis = if let (Some(ram), Some((ctx_key, cur_s2_hashes))) =
+            (ram_caches, snapshot_ctx_and_hashes)
+        {
+            let cur_s2_keys: BTreeMap<JsName, Hash128> =
+                sorted_names.iter().cloned().zip(cur_s2_hashes).collect();
+            let newly_built: Vec<JsName> = offered_queue
+                .iter()
+                .filter(|n| !prebuilt.prebuilt_funcs.contains_key(*n))
+                .cloned()
+                .collect();
+            let panic_hook_skip: BTreeSet<JsName> = live
+                .iter()
+                .filter(|n| table.get(*n).is_some_and(is_panic_has_custom_hook))
+                .cloned()
+                .collect();
+            if !newly_built.is_empty() {
+                build_stage1_funcs_into(table, &newly_built, opts, &mut prebuilt.prebuilt_funcs);
+                populate_stage1_pre_abi_cache(
+                    table,
+                    &newly_built,
+                    &prebuilt.prebuilt_funcs,
+                    enum_repr,
+                    opts,
+                    Some(ram),
+                    &panic_hook_skip,
+                );
+            }
+            crate::opt::type_id_fold::fold_const_type_id_branches(
+                table,
+                &live,
+                &mut prebuilt.prebuilt_funcs,
+            );
+            if fold_unused_panic_hook && opts.is_optimized() && !panic_hook_skip.is_empty() {
+                let _folded = crate::link::compile::fold_unused_custom_panic_hook_in_funcs_for(
+                    table,
+                    &panic_hook_skip,
+                    &mut prebuilt.prebuilt_funcs,
+                );
+            }
+            let empty_native_bodies = BTreeMap::new();
+            let result = str_provenance::analyze_plan_with_witnesses_and_snapshot(
+                table,
+                &prebuilt.prebuilt_funcs,
+                &empty_native_bodies,
+                opts.roots(),
+                cur_s2_keys,
+            );
+            ram.str_prov_snapshots
+                .insert(ctx_key, Arc::new(result.snapshot));
+            super::super::stage2::ThinLtoStrProvAnalysis {
+                fat_str: !matches!(result.plan, str_provenance::StrProvenancePlan::Primitive),
+                string_provenance_observed: result.plan.string_provenance_observed(),
+                witnesses: result.witnesses,
+            }
+        } else {
+            runner.analyze_stage1_fat_str(
+                table,
+                &live,
+                &offered_queue,
+                fold_unused_panic_hook,
+                opts,
+                &mut prebuilt.prebuilt_funcs,
+            )
+        };
         let state = StrProvState::from_flags(analysis.fat_str, analysis.string_provenance_observed);
         if let Some(cache) = cache {
             write_thin_strprov_state_hint(
@@ -550,6 +1079,13 @@ pub(super) fn finish_stage1_strprov_on_miss(
                         )
                     })
                     .collect();
+                if analysis.string_provenance_observed {
+                    write_thin_strprov_witnesses(
+                        cache,
+                        probe.fat_observed_witness_context_key,
+                        entries_vec.clone(),
+                    );
+                }
                 write_thin_strprov_witnesses(cache, probe.witness_context_key, entries_vec);
             }
         }

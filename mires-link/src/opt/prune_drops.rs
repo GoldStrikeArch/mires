@@ -25,6 +25,7 @@ use mires_object::object::ItemKind;
 use crate::analysis::heap::HeapPlan;
 use crate::analysis::intrinsic::{BitOpKind, IntrinsicId, UncheckedArithOp, WrappingArithOp};
 use crate::analysis::vocab::{FnView, Types};
+use crate::fast_hash::LookupSet;
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::repr::{Func, FuncStage, VerifiedFunc};
@@ -86,6 +87,107 @@ pub fn run_with_extra_noops_rcfree_and_dyn_noops<S: FuncStage>(
     committed_rcfree: &BTreeSet<mires_object::jir::TypeId>,
     noop_dyn_drop_traits: &BTreeSet<DefinitionId>,
 ) -> BTreeSet<JsName> {
+    run_with_extra_noops_rcfree_dyn_and_cache(
+        table,
+        funcs,
+        heap,
+        extra_noop_drops,
+        committed_rcfree,
+        noop_dyn_drop_traits,
+        None,
+        None,
+    )
+}
+
+/// Restricts which functions [`run_with_scope`] mutates while still inspecting callee no-op
+/// status and interprocedural RC summaries across all `funcs` for soundness.
+#[derive(Clone, Copy)]
+pub(crate) struct PruneDropsScope<'a> {
+    /// Functions whose bodies may be rewritten by Pass 1 (`ClearOps`), Pass 3
+    /// (`rewrite_noop_drop_sites`), Pass 3b (`elide_dead_region_rc_drops`), and Pass 4
+    /// (`prune_dead_drop_loops`). All provably no-op `DropGlue` / `StdContainerDrop` bodies in
+    /// `funcs` are always cleared in Passes 1–2 regardless of `mutate`.
+    pub(crate) mutate: &'a BTreeSet<JsName>,
+    /// When `true` (no pre-inline `prune_invoke` will inspect non-`mutate` callees before they
+    /// are overwritten), skip scanning and rewriting non-`DropGlue` items outside `mutate` across
+    /// Passes 1, 3, 3b, and 4.
+    ///
+    /// When `false` (pre-inline `prune_invoke` will inspect `funcs`), Pass 4
+    /// (`prune_dead_drop_loops`, which only removes pure non-throwing loops) still skips items
+    /// outside `mutate`, and Passes 1 & 3 skip rewriting `OpKind::Drop` sites on multi-block
+    /// non-`mutate` functions whenever the target drop glue is already an empty-return `Ok`
+    /// function in `funcs`.
+    pub(crate) skip_non_mutate_drop_rewrites: bool,
+}
+
+/// Like [`run_with_extra_noops_rcfree_and_dyn_noops`], scoping drop-site and dead-loop mutations
+/// to `scope` while preserving exact coinductive `DropGlue` analysis across all `funcs`.
+pub(crate) fn run_with_scope<S: FuncStage>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
+    heap: &HeapPlan,
+    extra_noop_drops: &BTreeSet<JsName>,
+    committed_rcfree: &BTreeSet<mires_object::jir::TypeId>,
+    noop_dyn_drop_traits: &BTreeSet<DefinitionId>,
+    scope: Option<PruneDropsScope<'_>>,
+) -> BTreeSet<JsName> {
+    run_with_extra_noops_rcfree_dyn_cache_and_scope(
+        table,
+        funcs,
+        heap,
+        extra_noop_drops,
+        committed_rcfree,
+        noop_dyn_drop_traits,
+        None,
+        None,
+        scope,
+    )
+}
+
+/// Like [`run_with_extra_noops_rcfree_and_dyn_noops`], reusing cached per-function drop/CFG
+/// metadata from `ram_cache` to skip drop-free and acyclic functions in O(1).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "coinductive drop pruner threads program tables, heap plan, extra no-ops, rcfree/dyn sets, and optional daemon cache"
+)]
+pub(crate) fn run_with_extra_noops_rcfree_dyn_and_cache<S: FuncStage>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
+    heap: &HeapPlan,
+    extra_noop_drops: &BTreeSet<JsName>,
+    committed_rcfree: &BTreeSet<mires_object::jir::TypeId>,
+    noop_dyn_drop_traits: &BTreeSet<DefinitionId>,
+    ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
+) -> BTreeSet<JsName> {
+    run_with_extra_noops_rcfree_dyn_cache_and_scope(
+        table,
+        funcs,
+        heap,
+        extra_noop_drops,
+        committed_rcfree,
+        noop_dyn_drop_traits,
+        ram_cache,
+        digests,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "coinductive drop pruner threads program tables, heap plan, extra no-ops, rcfree/dyn sets, optional cache, and mutation scope"
+)]
+fn run_with_extra_noops_rcfree_dyn_cache_and_scope<S: FuncStage>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
+    heap: &HeapPlan,
+    extra_noop_drops: &BTreeSet<JsName>,
+    committed_rcfree: &BTreeSet<mires_object::jir::TypeId>,
+    noop_dyn_drop_traits: &BTreeSet<DefinitionId>,
+    ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
+    scope: Option<PruneDropsScope<'_>>,
+) -> BTreeSet<JsName> {
     let (effective_dyn_noops, closed_world_dyn_vtable_drops) =
         discover_closed_world_dyn_drop_deps(table, funcs, noop_dyn_drop_traits);
     let mut pruner = DropPruner::new(
@@ -95,13 +197,14 @@ pub fn run_with_extra_noops_rcfree_and_dyn_noops<S: FuncStage>(
         effective_dyn_noops,
         closed_world_dyn_vtable_drops,
     );
+    let mut metas = build_prune_drops_fn_metas(table, funcs, ram_cache, digests, scope);
     let mut modified = BTreeSet::new();
     let noop_funcs = if pruner.enabled()
         || !extra_noop_drops.is_empty()
         || !pruner.noop_dyn_drop_traits.is_empty()
         || !pruner.closed_world_dyn_vtable_drops.is_empty()
     {
-        let mut direct_noop = pruner.clear_direct_noops(funcs, &mut modified);
+        let mut direct_noop = pruner.clear_direct_noops(funcs, &mut metas, &mut modified, scope);
         for name in extra_noop_drops {
             if let Some(Ok(func)) = funcs.get_mut(name) {
                 let interns = table.get(name).and_then(|i| i.jir.interns());
@@ -111,11 +214,19 @@ pub fn run_with_extra_noops_rcfree_and_dyn_noops<S: FuncStage>(
                 }) {
                     *func = verified;
                     modified.insert(name.clone());
+                    if let Some(m) = metas.get_mut(name) {
+                        m.has_non_none_drop = false;
+                        m.has_cycle = false;
+                        m.is_empty_return = true;
+                        m.direct_drop_targets.clear();
+                        m.has_dyn_drop = false;
+                    }
                 }
             }
             direct_noop.insert(name.clone());
         }
-        let noop_funcs = pruner.solve_coinductive_noops(funcs, direct_noop, &mut modified);
+        let noop_funcs =
+            pruner.solve_coinductive_noops(funcs, direct_noop, &mut metas, &mut modified);
         let newly_noop_traits: Vec<DefinitionId> = pruner
             .closed_world_dyn_vtable_drops
             .iter()
@@ -128,15 +239,164 @@ pub fn run_with_extra_noops_rcfree_and_dyn_noops<S: FuncStage>(
             .collect();
         pruner.noop_dyn_drop_traits.extend(newly_noop_traits);
         if !noop_funcs.is_empty() || !pruner.noop_dyn_drop_traits.is_empty() {
-            pruner.rewrite_noop_drop_sites(funcs, &noop_funcs, &mut modified);
+            pruner.rewrite_noop_drop_sites(funcs, &noop_funcs, &metas, &mut modified, scope);
         }
         noop_funcs
     } else {
         BTreeSet::new()
     };
-    pruner.elide_dead_region_rc_drops(funcs, &mut modified);
-    pruner.prune_dead_drop_loops(funcs, &noop_funcs, &mut modified);
+    pruner.elide_dead_region_rc_drops(funcs, &metas, &mut modified, scope);
+    pruner.prune_dead_drop_loops(funcs, &noop_funcs, &metas, &mut modified, scope);
     modified
+}
+
+#[inline]
+fn is_empty_return_func(func: &Func) -> bool {
+    func.blocks.len() == 1
+        && func.blocks[RBlockId(0)].op_count() == 0
+        && matches!(func.blocks[RBlockId(0)].term, RTerm::Return(None))
+}
+
+fn compute_prune_drops_fn_meta(
+    func: &Func,
+    interns: &Interns,
+    need_cycle: bool,
+) -> crate::link::thin_lto::stage2::post_o_cache::PruneDropsFnMeta {
+    use crate::link::thin_lto::stage2::post_o_cache::PruneDropsFnMeta;
+
+    let is_empty_return = is_empty_return_func(func);
+    let mut has_non_none_drop = false;
+    let mut has_dyn_drop = false;
+    let mut direct_drop_targets: BTreeSet<JsName> = BTreeSet::new();
+    let mut maybe_has_cycle = false;
+
+    for (bi, block) in func.blocks.iter_enumerated() {
+        if need_cycle && !maybe_has_cycle {
+            for (succ, _) in block.term.edges() {
+                if succ.0 <= bi.0 {
+                    maybe_has_cycle = true;
+                    break;
+                }
+            }
+        }
+        for op in block.all_ops() {
+            if let OpKind::Drop { glue, .. } = &op.kind {
+                match glue {
+                    DropGlue::None => {}
+                    DropGlue::Direct(target) => {
+                        has_non_none_drop = true;
+                        if let Some(s) = interns.str(target.link_name) {
+                            if !direct_drop_targets.contains(s) {
+                                direct_drop_targets.insert(JsName::new(s.to_owned()));
+                            }
+                        }
+                    }
+                    DropGlue::Dynamic => {
+                        has_non_none_drop = true;
+                        has_dyn_drop = true;
+                    }
+                }
+            }
+        }
+    }
+    let has_cycle = need_cycle && maybe_has_cycle && Cfg::of(func).has_cycle();
+    PruneDropsFnMeta {
+        has_non_none_drop,
+        has_cycle,
+        is_empty_return,
+        direct_drop_targets: direct_drop_targets.into_iter().collect(),
+        has_dyn_drop,
+    }
+}
+
+fn build_prune_drops_fn_metas<S: FuncStage>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
+    ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
+    scope: Option<PruneDropsScope<'_>>,
+) -> BTreeMap<JsName, crate::link::thin_lto::stage2::post_o_cache::PruneDropsFnMeta> {
+    use crate::link::thin_lto::stage2::post_o_cache::{combine_hash, PruneDropsFnMeta};
+    use mires_object::jir::hash::Hash128;
+
+    let skip_non_mutate_metas = scope.is_some_and(|sc| sc.skip_non_mutate_drop_rewrites);
+    let fn_work: Vec<(&JsName, &Func, &Interns, bool)> = funcs
+        .iter()
+        .filter_map(|(name, res)| {
+            let Ok(func) = res else { return None };
+            if skip_non_mutate_metas && scope.is_some_and(|sc| !sc.mutate.contains(name)) {
+                return None;
+            }
+            let interns = table.get(name)?.jir.interns()?;
+            let need_cycle = ram_cache.is_some() || scope.is_none_or(|sc| sc.mutate.contains(name));
+            Some((name, func.as_func(), interns, need_cycle))
+        })
+        .collect();
+    let mut metas: BTreeMap<JsName, PruneDropsFnMeta> = BTreeMap::new();
+    let mut misses: Vec<(usize, &Func, &Interns, bool, Option<Hash128>)> = Vec::new();
+
+    if let (Some(cache), Some(d)) = (ram_cache, digests) {
+        let keys: Vec<Option<Hash128>> = fn_work
+            .iter()
+            .map(|&(name, _, _, _)| {
+                d.exact_of(name)
+                    .map(|fh| combine_hash(b"mires.prune_drops.meta.v1\0", fh, Hash128::default()))
+            })
+            .collect();
+        let probe_keys: Vec<Hash128> = keys.iter().copied().flatten().collect();
+        let hits = cache.get_prune_drops_meta_batch(&probe_keys);
+        let mut hit_iter = hits.into_iter();
+        for (idx, (&(name, func, interns, need_cycle), key_opt)) in
+            fn_work.iter().zip(keys).enumerate()
+        {
+            let hit = key_opt.and_then(|_| hit_iter.next().flatten());
+            if let Some(meta) = hit {
+                metas.insert(name.clone(), meta);
+            } else {
+                misses.push((idx, func, interns, need_cycle, key_opt));
+            }
+        }
+    } else {
+        for (idx, &(_, func, interns, need_cycle)) in fn_work.iter().enumerate() {
+            misses.push((idx, func, interns, need_cycle, None));
+        }
+    }
+
+    if !misses.is_empty() {
+        let compute_one = |&(idx, func, interns, need_cycle, key_opt): &(
+            usize,
+            &Func,
+            &Interns,
+            bool,
+            Option<Hash128>,
+        )| {
+            (
+                idx,
+                key_opt,
+                compute_prune_drops_fn_meta(func, interns, need_cycle),
+            )
+        };
+        let computed: Vec<(usize, Option<Hash128>, PruneDropsFnMeta)> =
+            if misses.len() > 16 && crate::par::num_threads() > 1 {
+                crate::par::map(&misses, compute_one)
+            } else {
+                misses.iter().map(compute_one).collect()
+            };
+        let mut to_insert: Vec<(Hash128, PruneDropsFnMeta)> = Vec::new();
+        for (idx, key_opt, meta) in computed {
+            let name = fn_work[idx].0;
+            if let Some(k) = key_opt {
+                to_insert.push((k, meta.clone()));
+            }
+            metas.insert(name.clone(), meta);
+        }
+        if let Some(cache) = ram_cache {
+            if !to_insert.is_empty() {
+                cache.insert_prune_drops_meta_batch(to_insert);
+            }
+        }
+    }
+    metas
 }
 
 /// Discovers closed-world `dyn Trait` vtable drop dependencies when `funcs` covers every
@@ -697,44 +957,103 @@ impl<'a> DropPruner<'a> {
     }
 
     /// Pass 1: empty directly known no-op String / POD-Vec `DropGlue`s and strip
-    /// rustc-elaborated `.buf` / `String` `OpKind::Drop`s across all `funcs`.
+    /// rustc-elaborated `.buf` / `String` `OpKind::Drop`s across `funcs` (respecting `scope`).
     fn clear_direct_noops<S: FuncStage>(
         &self,
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
+        metas: &mut BTreeMap<JsName, crate::link::thin_lto::stage2::post_o_cache::PruneDropsFnMeta>,
         modified: &mut BTreeSet<JsName>,
+        scope: Option<PruneDropsScope<'_>>,
     ) -> BTreeSet<JsName> {
         let mut direct_noop: BTreeSet<JsName> = BTreeSet::new();
-        for (name, res) in funcs.iter_mut() {
+        let mut empty_ok_funcs: LookupSet<String> = LookupSet::default();
+        let mut to_clear_bodies: Vec<JsName> = Vec::new();
+
+        // Phase 1A: O(1) per-function classification for no-op DropGlue bodies and already-empty
+        // return functions (always covers all `funcs` for coinductive DropGlue soundness).
+        for (name, res) in funcs.iter() {
             let Ok(func) = res else { continue };
             let item = self.table.get(name);
             let is_noop_str = self.nstr && crate::analysis::heap::is_string_drop_glue(item);
             let is_noop_vec = self.is_noop_native_vec_drop_glue(item);
             let is_noop_box_dyn = self.is_noop_box_or_dyn_drop_glue(item);
             if is_noop_str || is_noop_vec || is_noop_box_dyn {
-                if let Some((verified, ())) =
-                    verify_mutated_func(func, item.and_then(|i| i.jir.interns()), |candidate| {
-                        clear_to_empty_return(candidate);
-                        Some(())
-                    })
-                {
+                to_clear_bodies.push(name.clone());
+                continue;
+            }
+            let is_empty = metas.get(name).map_or_else(
+                || is_empty_return_func(func.as_func()),
+                |m| m.is_empty_return,
+            );
+            if is_empty {
+                direct_noop.insert(name.clone());
+                empty_ok_funcs.insert(name.as_str().to_owned());
+            }
+        }
+        for name in to_clear_bodies {
+            let interns = self.table.get(&name).and_then(|i| i.jir.interns());
+            if let Some(Ok(func)) = funcs.get_mut(&name) {
+                if let Some((verified, ())) = verify_mutated_func(func, interns, |candidate| {
+                    clear_to_empty_return(candidate);
+                    Some(())
+                }) {
                     *func = verified;
                     modified.insert(name.clone());
                     direct_noop.insert(name.clone());
+                    empty_ok_funcs.insert(name.as_str().to_owned());
+                    if let Some(m) = metas.get_mut(&name) {
+                        m.has_non_none_drop = false;
+                        m.has_cycle = false;
+                        m.is_empty_return = true;
+                        m.direct_drop_targets.clear();
+                        m.has_dyn_drop = false;
+                    }
                 }
-                continue;
             }
-            let Some(interns) = item.and_then(|i| i.jir.interns()) else {
-                continue;
-            };
+        }
+
+        // Phase 1B: strip rustc-elaborated `.buf` / `String` `OpKind::Drop`s.
+        let op_work: Vec<(&JsName, &Func, bool)> = funcs
+            .iter()
+            .filter_map(|(name, res)| {
+                let Ok(func) = res else { return None };
+                if empty_ok_funcs.contains(name.as_str()) {
+                    return None;
+                }
+                let in_mutate = scope.is_none_or(|sc| sc.mutate.contains(name));
+                if !in_mutate && scope.is_some_and(|sc| sc.skip_non_mutate_drop_rewrites) {
+                    return None;
+                }
+                if let Some(m) = metas.get(name) {
+                    if !m.has_non_none_drop {
+                        return None;
+                    }
+                }
+                Some((name, func.as_func(), in_mutate))
+            })
+            .collect();
+        if op_work.is_empty() {
+            return direct_noop;
+        }
+        let scan_one = |&(name, func, in_mutate): &(&JsName, &Func, bool)| {
+            let interns = self.table.get(name).and_then(|i| i.jir.interns())?;
+            let skip_empty_direct_target = !in_mutate && func.blocks.len() > 1;
             let mut to_clear: Vec<(RBlockId, usize)> = Vec::new();
             for (bi, block) in func.blocks.iter_enumerated() {
                 for (oi, op) in block.all_ops().enumerate() {
                     if let OpKind::Drop {
                         root,
                         path,
-                        glue: DropGlue::Direct(_),
+                        glue: DropGlue::Direct(target),
                     } = &op.kind
                     {
+                        if skip_empty_direct_target
+                            && interns
+                                .str(target.link_name)
+                                .is_some_and(|s| empty_ok_funcs.contains(s))
+                        {
+                            continue;
+                        }
                         let noop = (self.nstr
                             && crate::analysis::heap::drop_targets_native_string(
                                 func,
@@ -757,29 +1076,31 @@ impl<'a> DropPruner<'a> {
                     }
                 }
             }
-            if !to_clear.is_empty() {
-                if let Some((verified, ())) =
-                    verify_mutated_func(func, Some(interns), |candidate| {
-                        for (bi, oi) in to_clear {
-                            if let Some(mut op) = candidate.blocks[bi].op_mut(oi) {
-                                if let Some(ThrowingOpMut::Drop { glue, .. }) = op.as_throwing_mut()
-                                {
-                                    *glue = DropGlue::None;
-                                }
+            (!to_clear.is_empty()).then(|| (name.clone(), to_clear))
+        };
+        type ClearOpSites = (JsName, Vec<(RBlockId, usize)>);
+        let to_patch: Vec<Option<ClearOpSites>> =
+            if op_work.len() > 32 && crate::par::num_threads() > 1 {
+                crate::par::map(&op_work, scan_one)
+            } else {
+                op_work.iter().map(scan_one).collect()
+            };
+        for (name, to_clear) in to_patch.into_iter().flatten() {
+            let interns = self.table.get(&name).and_then(|i| i.jir.interns());
+            if let Some(Ok(func)) = funcs.get_mut(&name) {
+                if let Some((verified, ())) = verify_mutated_func(func, interns, |candidate| {
+                    for (bi, oi) in to_clear {
+                        if let Some(mut op) = candidate.blocks[bi].op_mut(oi) {
+                            if let Some(ThrowingOpMut::Drop { glue, .. }) = op.as_throwing_mut() {
+                                *glue = DropGlue::None;
                             }
                         }
-                        Some(())
-                    })
-                {
+                    }
+                    Some(())
+                }) {
                     *func = verified;
-                    modified.insert(name.clone());
+                    modified.insert(name);
                 }
-            }
-            if func.blocks.len() == 1
-                && func.blocks[RBlockId(0)].op_count() == 0
-                && matches!(func.blocks[RBlockId(0)].term, RTerm::Return(None))
-            {
-                direct_noop.insert(name.clone());
             }
         }
         direct_noop
@@ -795,6 +1116,7 @@ impl<'a> DropPruner<'a> {
         &self,
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
         direct_noop: BTreeSet<JsName>,
+        metas: &mut BTreeMap<JsName, crate::link::thin_lto::stage2::post_o_cache::PruneDropsFnMeta>,
         modified: &mut BTreeSet<JsName>,
     ) -> BTreeSet<JsName> {
         let cand_dg = self.candidate_drop_glues(funcs);
@@ -841,6 +1163,13 @@ impl<'a> DropPruner<'a> {
                         *func = verified;
                         modified.insert(name.clone());
                         noop_funcs.insert(name.clone());
+                        if let Some(m) = metas.get_mut(name) {
+                            m.has_non_none_drop = false;
+                            m.has_cycle = false;
+                            m.is_empty_return = true;
+                            m.direct_drop_targets.clear();
+                            m.has_dyn_drop = false;
+                        }
                     }
                 } else {
                     noop_funcs.insert(name.clone());
@@ -1065,9 +1394,27 @@ impl<'a> DropPruner<'a> {
             }
             OpKind::Drop { root, path, glue } => match glue {
                 DropGlue::None => true,
-                DropGlue::Direct(target) => interns
-                    .str(target.link_name)
-                    .is_some_and(|s| on_direct(DirectTarget::Drop(s))),
+                DropGlue::Direct(target) => {
+                    (self.nstr
+                        && crate::analysis::heap::drop_targets_native_string(
+                            func,
+                            &interns.types,
+                            root,
+                            path,
+                        ))
+                        || self.drop_targets_noop_native_vec(
+                            func,
+                            &interns.types,
+                            interns,
+                            root,
+                            path,
+                        )
+                        || resolve_drop_place_ty(func, root, path, &interns.types)
+                            .is_some_and(|t| self.is_noop_box_or_dyn_ty(&interns.types, t))
+                        || interns
+                            .str(target.link_name)
+                            .is_some_and(|s| on_direct(DirectTarget::Drop(s)))
+                }
                 DropGlue::Dynamic => {
                     self.is_noop_dyn_drop_place(func, root, path, &interns.types)
                         || Self::dyn_drop_place_principal(func, root, path, &interns.types)
@@ -1107,19 +1454,70 @@ impl<'a> DropPruner<'a> {
     }
 
     /// Pass 3: rewrite all `OpKind::Drop { glue: DropGlue::Direct(dg) }` targeting any proven
-    /// no-op `DropGlue` across ALL functions to `DropGlue::None`, unblocking `prune_invoke`,
-    /// `partial_escape::unbox_cells`, and `dce`.
+    /// no-op `DropGlue` across `funcs` (respecting `scope`) to `DropGlue::None`, unblocking
+    /// `prune_invoke`, `partial_escape::unbox_cells`, and `dce`.
     fn rewrite_noop_drop_sites<S: FuncStage>(
         &self,
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
         noop_funcs: &BTreeSet<JsName>,
+        metas: &BTreeMap<JsName, crate::link::thin_lto::stage2::post_o_cache::PruneDropsFnMeta>,
         modified: &mut BTreeSet<JsName>,
+        scope: Option<PruneDropsScope<'_>>,
     ) {
-        for (name, res) in funcs.iter_mut() {
-            let Ok(func) = res else { continue };
-            let Some(interns) = self.table.get(name).and_then(|i| i.jir.interns()) else {
-                continue;
+        let no_dyn_noops = self.noop_dyn_drop_traits.is_empty();
+        let empty_ok_funcs: LookupSet<&str> =
+            if scope.is_some_and(|sc| !sc.skip_non_mutate_drop_rewrites) {
+                let mut set = LookupSet::default();
+                for name in noop_funcs {
+                    if funcs
+                        .get(name)
+                        .and_then(|r| r.as_ref().ok())
+                        .is_some_and(|vf| is_empty_return_func(vf.as_func()))
+                    {
+                        set.insert(name.as_str());
+                    }
+                }
+                set
+            } else {
+                LookupSet::default()
             };
+        let candidates: Vec<(&JsName, &Func, &Interns, bool)> = funcs
+            .iter()
+            .filter_map(|(name, res)| {
+                let Ok(func) = res else { return None };
+                let in_mutate = scope.is_none_or(|sc| sc.mutate.contains(name));
+                if !in_mutate && scope.is_some_and(|sc| sc.skip_non_mutate_drop_rewrites) {
+                    return None;
+                }
+                let interns = self.table.get(name)?.jir.interns()?;
+                let skip_empty_direct_target = !in_mutate && func.as_func().blocks.len() > 1;
+                if let Some(m) = metas.get(name) {
+                    if !m.has_non_none_drop {
+                        return None;
+                    }
+                    if no_dyn_noops {
+                        let any_relevant = m.direct_drop_targets.iter().any(|t| {
+                            noop_funcs.contains(t)
+                                && (!skip_empty_direct_target
+                                    || !empty_ok_funcs.contains(t.as_str()))
+                        });
+                        if !any_relevant {
+                            return None;
+                        }
+                    }
+                }
+                Some((name, func.as_func(), interns, skip_empty_direct_target))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let scan_one = |&(name, func, interns, skip_empty_direct_target): &(
+            &JsName,
+            &Func,
+            &Interns,
+            bool,
+        )| {
             let mut to_clear: Vec<(RBlockId, usize)> = Vec::new();
             for (bi, block) in func.blocks.iter_enumerated() {
                 for (oi, op) in block.all_ops().enumerate() {
@@ -1128,13 +1526,19 @@ impl<'a> DropPruner<'a> {
                             root,
                             path,
                             glue: DropGlue::Direct(target),
-                        } if interns
-                            .str(target.link_name)
-                            .is_some_and(|s| noop_funcs.contains(s))
-                            || resolve_drop_place_ty(func, root, path, &interns.types)
-                                .is_some_and(|t| self.is_noop_box_or_dyn_ty(&interns.types, t)) =>
-                        {
-                            to_clear.push((bi, oi));
+                        } => {
+                            let target_str = interns.str(target.link_name);
+                            if skip_empty_direct_target
+                                && target_str.is_some_and(|s| empty_ok_funcs.contains(s))
+                            {
+                                continue;
+                            }
+                            if target_str.is_some_and(|s| noop_funcs.contains(s))
+                                || resolve_drop_place_ty(func, root, path, &interns.types)
+                                    .is_some_and(|t| self.is_noop_box_or_dyn_ty(&interns.types, t))
+                            {
+                                to_clear.push((bi, oi));
+                            }
                         }
                         OpKind::Drop {
                             root,
@@ -1147,22 +1551,30 @@ impl<'a> DropPruner<'a> {
                     }
                 }
             }
-            if !to_clear.is_empty() {
-                if let Some((verified, ())) =
-                    verify_mutated_func(func, Some(interns), |candidate| {
-                        for (bi, oi) in to_clear {
-                            if let Some(mut op) = candidate.blocks[bi].op_mut(oi) {
-                                if let Some(ThrowingOpMut::Drop { glue, .. }) = op.as_throwing_mut()
-                                {
-                                    *glue = DropGlue::None;
-                                }
+            (!to_clear.is_empty()).then(|| (name.clone(), to_clear))
+        };
+        type DropPatchEntry = (JsName, Vec<(RBlockId, usize)>);
+        let to_patch: Vec<Option<DropPatchEntry>> =
+            if candidates.len() > 16 && crate::par::num_threads() > 1 {
+                crate::par::map(&candidates, scan_one)
+            } else {
+                candidates.iter().map(scan_one).collect()
+            };
+        for (name, to_clear) in to_patch.into_iter().flatten() {
+            let interns = self.table.get(&name).and_then(|i| i.jir.interns());
+            if let Some(Ok(func)) = funcs.get_mut(&name) {
+                if let Some((verified, ())) = verify_mutated_func(func, interns, |candidate| {
+                    for (bi, oi) in to_clear {
+                        if let Some(mut op) = candidate.blocks[bi].op_mut(oi) {
+                            if let Some(ThrowingOpMut::Drop { glue, .. }) = op.as_throwing_mut() {
+                                *glue = DropGlue::None;
                             }
                         }
-                        Some(())
-                    })
-                {
+                    }
+                    Some(())
+                }) {
                     *func = verified;
-                    modified.insert(name.clone());
+                    modified.insert(name);
                 }
             }
         }
@@ -1312,18 +1724,32 @@ impl<'a> DropPruner<'a> {
     fn elide_dead_region_rc_drops<S: FuncStage>(
         &self,
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
+        metas: &BTreeMap<JsName, crate::link::thin_lto::stage2::post_o_cache::PruneDropsFnMeta>,
         modified: &mut BTreeSet<JsName>,
+        scope: Option<PruneDropsScope<'_>>,
     ) {
         if !self.typed_dealloc.allows_typed() {
             return;
         }
-        // Fast scan: collect functions containing at least one candidate `Rc`/`Arc` drop.
-        let mut candidate_funcs: BTreeMap<JsName, BTreeSet<TypeId>> = BTreeMap::new();
-        for (name, res) in funcs.iter() {
-            let Ok(func) = res else { continue };
-            let Some(interns) = self.table.get(name).and_then(|i| i.jir.interns()) else {
-                continue;
-            };
+        // Fast parallel scan: collect functions containing at least one candidate `Rc`/`Arc` drop,
+        // skipping drop-free functions in O(1) via cached `PruneDropsFnMeta` (and skipping
+        // non-`mutate` functions when `skip_non_mutate_drop_rewrites` is set).
+        let skip_non_mutate = scope.is_some_and(|sc| sc.skip_non_mutate_drop_rewrites);
+        let drop_work: Vec<(&JsName, &Func, &Interns)> = funcs
+            .iter()
+            .filter_map(|(name, res)| {
+                let Ok(func) = res else { return None };
+                if skip_non_mutate && scope.is_some_and(|sc| !sc.mutate.contains(name)) {
+                    return None;
+                }
+                if metas.get(name).is_some_and(|m| !m.has_non_none_drop) {
+                    return None;
+                }
+                let interns = self.table.get(name)?.jir.interns()?;
+                Some((name, func.as_func(), interns))
+            })
+            .collect();
+        let scan_rc_drops = |&(name, func, interns): &(&JsName, &Func, &Interns)| {
             let mut fn_rcs = BTreeSet::new();
             for block in &func.blocks {
                 for op in block.all_ops() {
@@ -1342,10 +1768,17 @@ impl<'a> DropPruner<'a> {
                     }
                 }
             }
-            if !fn_rcs.is_empty() {
-                candidate_funcs.insert(name.clone(), fn_rcs);
-            }
-        }
+            (!fn_rcs.is_empty()).then(|| (name.clone(), fn_rcs))
+        };
+        let candidate_funcs: BTreeMap<JsName, BTreeSet<TypeId>> =
+            if drop_work.len() > 16 && crate::par::num_threads() > 1 {
+                crate::par::map(&drop_work, scan_rc_drops)
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            } else {
+                drop_work.iter().filter_map(scan_rc_drops).collect()
+            };
         if candidate_funcs.is_empty() {
             return;
         }
@@ -1429,13 +1862,31 @@ impl<'a> DropPruner<'a> {
         let mut edges: BTreeMap<JsName, Vec<(JsName, TypeRcMention)>> = BTreeMap::new();
         let mut rev_edges: BTreeMap<JsName, Vec<JsName>> = BTreeMap::new();
 
-        for (name, res) in funcs {
-            let Ok(func) = res else { continue };
-            let Some(interns) = self.table.get(name).and_then(|i| i.jir.interns()) else {
-                continue;
-            };
-            let (local_summary, callee_deps) =
-                self.scan_func_local_rc_effects(func, interns, funcs);
+        let rc_work: Vec<(&JsName, &Func, &Interns)> = funcs
+            .iter()
+            .filter_map(|(name, res)| {
+                let Ok(func) = res else { return None };
+                let interns = self.table.get(name)?.jir.interns()?;
+                Some((name, func.as_func(), interns))
+            })
+            .collect();
+        let scanned_rc = if rc_work.len() > 16 && crate::par::num_threads() > 1 {
+            crate::par::map(&rc_work, |&(name, func, interns)| {
+                let (local_summary, callee_deps) =
+                    self.scan_func_local_rc_effects(func, interns, funcs);
+                (name, local_summary, callee_deps)
+            })
+        } else {
+            rc_work
+                .iter()
+                .map(|&(name, func, interns)| {
+                    let (local_summary, callee_deps) =
+                        self.scan_func_local_rc_effects(func, interns, funcs);
+                    (name, local_summary, callee_deps)
+                })
+                .collect()
+        };
+        for (name, local_summary, callee_deps) in scanned_rc {
             for (callee, _) in &callee_deps {
                 rev_edges
                     .entry(callee.clone())
@@ -2023,14 +2474,46 @@ impl<'a> DropPruner<'a> {
         &self,
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
         noop_funcs: &BTreeSet<JsName>,
+        metas: &BTreeMap<JsName, crate::link::thin_lto::stage2::post_o_cache::PruneDropsFnMeta>,
         modified: &mut BTreeSet<JsName>,
+        scope: Option<PruneDropsScope<'_>>,
     ) {
-        for (name, res) in funcs.iter_mut() {
-            let Ok(func) = res else { continue };
-            if !Cfg::of(func).has_cycle() {
+        let cyclic_work: Vec<(&JsName, &Func, &Interns)> = funcs
+            .iter()
+            .filter_map(|(name, res)| {
+                let Ok(func) = res else { return None };
+                if scope.is_some_and(|sc| !sc.mutate.contains(name)) {
+                    return None;
+                }
+                if metas.get(name).is_some_and(|m| !m.has_cycle) {
+                    return None;
+                }
+                let interns = self.table.get(name)?.jir.interns()?;
+                Some((name, func.as_func(), interns))
+            })
+            .collect();
+        if cyclic_work.is_empty() {
+            return;
+        }
+        let check_one = |&(name, func, interns): &(&JsName, &Func, &Interns)| {
+            self.find_prunable_dead_loop(func, interns, noop_funcs)
+                .is_some()
+                .then(|| name.clone())
+        };
+        let prunable_names: Vec<JsName> = if cyclic_work.len() > 8 && crate::par::num_threads() > 1
+        {
+            crate::par::map(&cyclic_work, check_one)
+                .into_iter()
+                .flatten()
+                .collect()
+        } else {
+            cyclic_work.iter().filter_map(check_one).collect()
+        };
+        for name in prunable_names {
+            let Some(interns) = self.table.get(&name).and_then(|i| i.jir.interns()) else {
                 continue;
-            }
-            let Some(interns) = self.table.get(name).and_then(|i| i.jir.interns()) else {
+            };
+            let Some(Ok(func)) = funcs.get_mut(&name) else {
                 continue;
             };
             if let Some((verified, witnesses)) =
@@ -2053,7 +2536,7 @@ impl<'a> DropPruner<'a> {
                     || crate::opt::witness::check_closed(&witnesses, &interns.types).is_ok();
                 if witnesses_ok {
                     *func = verified;
-                    modified.insert(name.clone());
+                    modified.insert(name);
                 }
             }
         }
@@ -7562,5 +8045,431 @@ mod tests {
         // 4. Negative: open-world exported fn taking `Box<dyn Trait>` fails closed!
         let (mod3, caller_none3) = run_case(3);
         assert!(!mod3.contains("dg_box_dyn") && !caller_none3);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies scoped prune_drops coinductive parity across both skip_non_mutate_drop_rewrites modes"
+    )]
+    fn scoped_prune_drops_preserves_exact_coinductive_noops_and_skips_non_mutate_rewrites() {
+        use mires_jir_ssa::repr::FuncBuilder;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, DirectItemRef, FnBody, ItemId, Signature,
+        };
+        use mires_object::jir::summary::ItemSummary;
+        use mires_object::jir::types::{
+            DropKind, JsFacts, LayoutFacts, NominalAbi, StructCandidate, StructMeta, TypeDescriptor,
+        };
+        use mires_object::object::ItemKind;
+        use std::num::NonZeroU64;
+        use std::sync::Arc;
+
+        use crate::analysis::heap::HeapPlan;
+        use crate::item::{ItemMap, LinkJir, Linkage};
+        use crate::jir::repr::PreAbi;
+
+        const NO_ORIGIN: OriginId = OriginId(0);
+        const UNIT: TypeId = TypeId(40);
+        const STR_TY: TypeId = TypeId(41);
+        const WRAP_TY: TypeId = TypeId(42);
+        const PTR_WRAP: TypeId = TypeId(43);
+
+        let build_fixture = || {
+            let mut interns = test_interns();
+            let s_str = interns.intern_str("String");
+            let s_wrap = interns.intern_str("Wrap");
+            let s_ext_str_dg = interns.intern_str("ext_str_dg");
+            let s_dg_wrap = interns.intern_str("dg_wrap");
+            let s_ro_helper = interns.intern_str("ro_helper");
+
+            interns.intern_type(TypeDescriptor {
+                id: UNIT,
+                name: None,
+                kind: TypeKind::Tuple(Vec::new()),
+                layout: LayoutFacts::sized(0, NonZeroU64::MIN),
+                js: JsFacts::plain(UNIT),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: STR_TY,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 801,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_str,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            candidate: StructCandidate::String,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap())
+                    .with_drop(DropKind::Structural),
+                js: JsFacts::plain(STR_TY),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: WRAP_TY,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 802,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_wrap,
+                        fields: IndexVec::new(),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap())
+                    .with_drop(DropKind::Structural),
+                js: JsFacts::plain(WRAP_TY),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: PTR_WRAP,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: WRAP_TY,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                js: JsFacts::plain(PTR_WRAP),
+            });
+
+            let shared_interns = Arc::new(interns);
+            let ty_table = &shared_interns.types;
+            let mk_item = |name: &str, hash: u64, semantic: BodySemantic| {
+                let item_id = ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    instantiation: 0,
+                };
+                LinkItem {
+                    name: JsName::new(name.to_owned()),
+                    kind: ItemKind::Fn,
+                    js: String::new(),
+                    refs: BTreeSet::new(),
+                    zombies: Vec::new(),
+                    linkage: Linkage::internal(),
+                    debug_path: name.to_owned(),
+                    crate_name: "test".to_owned(),
+                    synthesized: None,
+                    map: ItemMap::default(),
+                    dts: None,
+                    optimization: Default::default(),
+                    allocator_provider: mires_object::item::AllocatorProvider::Unknown,
+                    jir: LinkJir::Decoded {
+                        summary: Arc::new(ItemSummary::synthetic_available(
+                            JsName::new(name.to_owned()),
+                            Some(item_id),
+                        )),
+                        object: None,
+                        linked_interns: Some(Arc::clone(&shared_interns)),
+                        body: Box::new(Body::Function(FnBody {
+                            item: item_id,
+                            locals: IndexVec::new(),
+                            blocks: IndexVec::new(),
+                            semantic,
+                            signature: Signature {
+                                arguments: Vec::new(),
+                                result: UNIT,
+                                abi: AbiSignature::default(),
+                            },
+                        })),
+                        origins: None,
+                    },
+                }
+            };
+
+            let d_ext_str = DirectItemRef {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 899,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_ext_str_dg,
+            };
+            let d_dg_wrap = DirectItemRef {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 810,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_dg_wrap,
+            };
+
+            // `ro_helper` (OUTSIDE `mutate`): drops a native `String` whose drop glue `ext_str_dg`
+            // is NOT in `funcs`. Coinductive `dg_wrap` calls `ro_helper`, so `is_pure_drop_op`
+            // must still recognize `ro_helper`'s native-String drop without mutating `ro_helper`.
+            let mut b_helper = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 811,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![STR_TY],
+                    result: UNIT,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let hp = b_helper.param(STR_TY, NO_ORIGIN);
+            let hp_cell = b_helper.cell(STR_TY, false, NO_ORIGIN);
+            b_helper.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(hp_cell), NO_ORIGIN);
+            b_helper.effect(
+                FuncBuilder::ENTRY,
+                OpKind::CellStore {
+                    cell: hp_cell,
+                    v: hp,
+                },
+                NO_ORIGIN,
+            );
+            b_helper.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Drop {
+                    root: Root::Cell(hp_cell),
+                    path: Vec::new(),
+                    glue: DropGlue::Direct(d_ext_str),
+                },
+                NO_ORIGIN,
+            );
+            b_helper.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+
+            // `dg_wrap`: composite DropGlue calling `ro_helper`.
+            let mut b_dg = FuncBuilder::new(
+                d_dg_wrap.item,
+                Signature {
+                    arguments: vec![PTR_WRAP, STR_TY],
+                    result: UNIT,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let _ = b_dg.param(PTR_WRAP, NO_ORIGIN);
+            let dg_s = b_dg.param(STR_TY, NO_ORIGIN);
+            b_dg.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 811,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_ro_helper,
+                    },
+                    args: vec![dg_s],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                NO_ORIGIN,
+            );
+            b_dg.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+
+            // Multi-block caller helper (built identically for `work_caller` and `ro_caller`).
+            let mk_caller = |hash: u64, include_ext_str_drop: bool| {
+                let mut b = FuncBuilder::new(
+                    ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: hash,
+                        },
+                        instantiation: 0,
+                    },
+                    Signature {
+                        arguments: vec![WRAP_TY, STR_TY],
+                        result: UNIT,
+                        abi: AbiSignature {
+                            parameters: 2,
+                            ..AbiSignature::default()
+                        },
+                    },
+                );
+                let w = b.param(WRAP_TY, NO_ORIGIN);
+                let s = b.param(STR_TY, NO_ORIGIN);
+                let w_cell = b.cell(WRAP_TY, false, NO_ORIGIN);
+                let s_cell = b.cell(STR_TY, false, NO_ORIGIN);
+                b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(w_cell), NO_ORIGIN);
+                b.effect(
+                    FuncBuilder::ENTRY,
+                    OpKind::CellStore { cell: w_cell, v: w },
+                    NO_ORIGIN,
+                );
+                b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(s_cell), NO_ORIGIN);
+                b.effect(
+                    FuncBuilder::ENTRY,
+                    OpKind::CellStore { cell: s_cell, v: s },
+                    NO_ORIGIN,
+                );
+                let bb1 = b.block();
+                b.terminate(
+                    FuncBuilder::ENTRY,
+                    RTerm::Goto(BlockTarget::new(bb1, Vec::new())),
+                );
+                b.effect(
+                    bb1,
+                    OpKind::Drop {
+                        root: Root::Cell(w_cell),
+                        path: Vec::new(),
+                        glue: DropGlue::Direct(d_dg_wrap),
+                    },
+                    NO_ORIGIN,
+                );
+                if include_ext_str_drop {
+                    b.effect(
+                        bb1,
+                        OpKind::Drop {
+                            root: Root::Cell(s_cell),
+                            path: Vec::new(),
+                            glue: DropGlue::Direct(d_ext_str),
+                        },
+                        NO_ORIGIN,
+                    );
+                }
+                b.terminate(bb1, RTerm::Return(None));
+                b.finish().into_verified::<PreAbi>(ty_table).unwrap()
+            };
+
+            let mut table = BTreeMap::new();
+            table.insert(
+                JsName::new("ro_helper".to_owned()),
+                mk_item("ro_helper", 811, BodySemantic::Ordinary),
+            );
+            table.insert(
+                JsName::new("dg_wrap".to_owned()),
+                mk_item(
+                    "dg_wrap",
+                    810,
+                    BodySemantic::DropGlue {
+                        ty: WRAP_TY,
+                        loop_bound: DropGlueLoop::General,
+                    },
+                ),
+            );
+            table.insert(
+                JsName::new("work_caller".to_owned()),
+                mk_item("work_caller", 812, BodySemantic::Ordinary),
+            );
+            table.insert(
+                JsName::new("ro_caller_in_funcs".to_owned()),
+                mk_item("ro_caller_in_funcs", 813, BodySemantic::Ordinary),
+            );
+            table.insert(
+                JsName::new("ro_caller_ext_str".to_owned()),
+                mk_item("ro_caller_ext_str", 814, BodySemantic::Ordinary),
+            );
+
+            let mut funcs = BTreeMap::new();
+            funcs.insert(
+                JsName::new("ro_helper".to_owned()),
+                Ok(b_helper.finish().into_verified::<PreAbi>(ty_table).unwrap()),
+            );
+            funcs.insert(
+                JsName::new("dg_wrap".to_owned()),
+                Ok(b_dg.finish().into_verified::<PreAbi>(ty_table).unwrap()),
+            );
+            funcs.insert(
+                JsName::new("work_caller".to_owned()),
+                Ok(mk_caller(812, true)),
+            );
+            funcs.insert(
+                JsName::new("ro_caller_in_funcs".to_owned()),
+                Ok(mk_caller(813, false)),
+            );
+            funcs.insert(
+                JsName::new("ro_caller_ext_str".to_owned()),
+                Ok(mk_caller(814, true)),
+            );
+            (table, funcs)
+        };
+
+        let heap = HeapPlan::default().with_native_string(true);
+        let mutate = BTreeSet::from([
+            JsName::new("work_caller".to_owned()),
+            JsName::new("dg_wrap".to_owned()),
+        ]);
+
+        // Unscoped reference run.
+        let (table_ref, mut funcs_ref) = build_fixture();
+        let mod_ref = run(&table_ref, &mut funcs_ref, &heap);
+        assert!(mod_ref.contains("dg_wrap"));
+        assert!(mod_ref.contains("work_caller"));
+
+        // Mode A: `skip_non_mutate_drop_rewrites = true` (no pre-inline `prune_invoke`).
+        let (table_a, mut funcs_a) = build_fixture();
+        let mod_a = run_with_scope(
+            &table_a,
+            &mut funcs_a,
+            &heap,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            Some(PruneDropsScope {
+                mutate: &mutate,
+                skip_non_mutate_drop_rewrites: true,
+            }),
+        );
+        assert_eq!(funcs_a["dg_wrap"], funcs_ref["dg_wrap"]);
+        assert_eq!(funcs_a["work_caller"], funcs_ref["work_caller"]);
+        assert!(
+            !mod_a.contains("ro_helper")
+                && !mod_a.contains("ro_caller_in_funcs")
+                && !mod_a.contains("ro_caller_ext_str"),
+            "non-mutate callers must not be rewritten when skip_non_mutate_drop_rewrites=true: {mod_a:?}"
+        );
+
+        // Mode B: `skip_non_mutate_drop_rewrites = false` (pre-inline `prune_invoke` active).
+        // `ro_caller_in_funcs` only drops `dg_wrap` (already empty-return in `funcs`), so it skips
+        // rewrite while preserving exact `may_throw`; `ro_caller_ext_str` drops external
+        // `ext_str_dg` (absent from `funcs`), so that op IS rewritten for `prune_invoke` soundness!
+        let (table_b, mut funcs_b) = build_fixture();
+        let mod_b = run_with_scope(
+            &table_b,
+            &mut funcs_b,
+            &heap,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            Some(PruneDropsScope {
+                mutate: &mutate,
+                skip_non_mutate_drop_rewrites: false,
+            }),
+        );
+        assert_eq!(funcs_b["dg_wrap"], funcs_ref["dg_wrap"]);
+        assert_eq!(funcs_b["work_caller"], funcs_ref["work_caller"]);
+        assert!(
+            !mod_b.contains("ro_caller_in_funcs"),
+            "multi-block non-mutate caller dropping only empty-return in-funcs glue skips rewrite"
+        );
+        assert!(
+            mod_b.contains("ro_caller_ext_str"),
+            "non-mutate caller dropping missing external String glue must rewrite for prune_invoke soundness"
+        );
     }
 }

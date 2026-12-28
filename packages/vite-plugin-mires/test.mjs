@@ -2332,5 +2332,401 @@ test("Vite HMR fails closed to full-reload for non-React logic chunks, removed c
   }
 });
 
+test("selective .parts/*.mjs invalidation skips unchanged partitions, invalidates dirty parts, and propagates non-boundary dirty parts to boundary importers", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "vite-plugin-mires-selective-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const srcDir = path.join(root, "src");
+  const outDir = path.join(root, "target", "mires");
+  const partsDir = path.join(outDir, "demo.parts");
+  fs.mkdirSync(srcDir, { recursive: true });
+  fs.mkdirSync(partsDir, { recursive: true });
+
+  const cargoToml = path.join(root, "Cargo.toml");
+  const libRs = path.join(srcDir, "lib.rs");
+  fs.writeFileSync(cargoToml, '[package]\nname = "demo"\nversion = "0.1.0"\n');
+  fs.writeFileSync(libRs, "// rust\n");
+
+  const entryPath = path.join(outDir, "demo.mjs");
+  const runtimePartPath = path.join(partsDir, "runtime.mjs");
+  const globalsPartPath = path.join(partsDir, "globals.mjs");
+  const appPartPath = path.join(partsDir, "p_demo_00.mjs");
+  const counterPartPath = path.join(partsDir, "p_demo_01.mjs");
+  const helperPartPath = path.join(partsDir, "p_helper_02.mjs");
+  const corePartPath = path.join(partsDir, "p_core_03.mjs");
+  const ssrPartPath = path.join(partsDir, "p_ssr_04.mjs");
+  const plainPartPath = path.join(partsDir, "p_plain_05.mjs");
+  const plainUnchangedPath = path.join(partsDir, "p_plain_06.mjs");
+  const cycAPath = path.join(partsDir, "p_cyc_a.mjs");
+  const cycBPath = path.join(partsDir, "p_cyc_b.mjs");
+
+  const hashLine = (hex32) => `// mires-dev-hash:${hex32}\n`;
+
+  fs.writeFileSync(
+    entryPath,
+    [
+      'import { App } from "./demo.parts/p_demo_00.mjs";',
+      'import { Counter } from "./demo.parts/p_demo_01.mjs";',
+      'import "./demo.parts/globals.mjs";',
+      "export { App, Counter };",
+      "",
+    ].join("\n")
+  );
+  fs.writeFileSync(runtimePartPath, `${hashLine("0".repeat(32))}export const __rt = {};\n`);
+  fs.writeFileSync(globalsPartPath, `${hashLine("1".repeat(32))}export const TITLE = "v1";\n`);
+  fs.writeFileSync(
+    appPartPath,
+    `${hashLine("a".repeat(32))}import { jsx } from "react/jsx-runtime";\nexport function App() { return jsx("h1", { children: "v1" }); }\n`
+  );
+  fs.writeFileSync(
+    counterPartPath,
+    `${hashLine("b".repeat(32))}import { jsx } from "react/jsx-runtime";\nimport { fmt } from "./p_helper_02.mjs";\nexport function Counter() { return jsx("span", { children: fmt(1) }); }\n`
+  );
+  fs.writeFileSync(
+    helperPartPath,
+    `${hashLine("c".repeat(32))}export function fmt(n) { return "n=" + n; }\n`
+  );
+  fs.writeFileSync(
+    corePartPath,
+    `${hashLine("d".repeat(32))}export function core_id(x) { return x; }\n`
+  );
+  fs.writeFileSync(
+    ssrPartPath,
+    `${hashLine("e".repeat(32))}import { fmt } from "./p_helper_02.mjs";\nexport function renderSsr() { return fmt(0); }\n`
+  );
+  // Non-header `.parts/*.mjs` fixtures verify sha256 fallback when `// mires-dev-hash:` is absent.
+  fs.writeFileSync(plainPartPath, "export function plainA() { return 1; }\n");
+  fs.writeFileSync(plainUnchangedPath, "export function plainB() { return 2; }\n");
+  // Mutually recursive non-boundary partitions verify upward invalidation terminates on cycles.
+  fs.writeFileSync(cycAPath, `${hashLine("f".repeat(32))}export function cycA() { return 1; }\n`);
+  fs.writeFileSync(cycBPath, `${hashLine("9".repeat(32))}export function cycB() { return 2; }\n`);
+
+  const report = {
+    schema: 2,
+    package: "demo",
+    profile: "dev",
+    format: "esm",
+    runtime: "inline",
+    out_dir: outDir,
+    program: entryPath,
+    source_map: null,
+    dts: null,
+    runtime_file: null,
+    package_json: null,
+    manifest_path: null,
+    manifest: null,
+    chunks: [],
+    external_imports: ["react", "react/jsx-runtime"],
+    dep_files: [cargoToml, srcDir, libRs],
+  };
+
+  const watcher = new EventEmitter();
+  watcher.add = () => {};
+  const httpServer = new EventEmitter();
+  const invalidatedIds = [];
+  const wsPayloads = [];
+
+  const appTsx = { id: path.join(srcDir, "App.tsx"), file: path.join(srcDir, "App.tsx"), importers: new Set() };
+  const entryMod = { id: entryPath, file: entryPath, url: "/target/mires/demo.mjs", importers: new Set([appTsx]), transformResult: { code: "" } };
+  const runtimeMod = { id: runtimePartPath, file: runtimePartPath, url: "/target/mires/demo.parts/runtime.mjs", importers: new Set([entryMod]), transformResult: { code: "" } };
+  const globalsMod = { id: globalsPartPath, file: globalsPartPath, url: "/target/mires/demo.parts/globals.mjs", importers: new Set([entryMod]), transformResult: { code: "" } };
+  const appPartMod = { id: appPartPath, file: appPartPath, url: "/target/mires/demo.parts/p_demo_00.mjs", importers: new Set([entryMod]), transformResult: { code: "" } };
+  const counterPartMod = { id: counterPartPath, file: counterPartPath, url: "/target/mires/demo.parts/p_demo_01.mjs", importers: new Set([entryMod]), transformResult: { code: "" } };
+  const ssrPartMod = { id: ssrPartPath, file: ssrPartPath, url: "/target/mires/demo.parts/p_ssr_04.mjs", importers: new Set(), transformResult: null, ssrTransformResult: { code: "" } };
+  const helperPartMod = { id: helperPartPath, file: helperPartPath, url: "/target/mires/demo.parts/p_helper_02.mjs", importers: new Set([counterPartMod, ssrPartMod]), transformResult: { code: "" } };
+  const corePartMod = { id: corePartPath, file: corePartPath, url: "/target/mires/demo.parts/p_core_03.mjs", importers: new Set([appPartMod, counterPartMod]), transformResult: { code: "" } };
+  const plainPartMod = { id: plainPartPath, file: plainPartPath, url: "/target/mires/demo.parts/p_plain_05.mjs", importers: new Set([appPartMod]), transformResult: { code: "" } };
+  const plainUnchangedMod = { id: plainUnchangedPath, file: plainUnchangedPath, url: "/target/mires/demo.parts/p_plain_06.mjs", importers: new Set([counterPartMod]), transformResult: { code: "" } };
+  const cycAMod = { id: cycAPath, file: cycAPath, url: "/target/mires/demo.parts/p_cyc_a.mjs", importers: new Set([appPartMod]), transformResult: { code: "" } };
+  const cycBMod = { id: cycBPath, file: cycBPath, url: "/target/mires/demo.parts/p_cyc_b.mjs", importers: new Set([cycAMod]), transformResult: { code: "" } };
+  cycAMod.importers.add(cycBMod);
+
+  const modules = new Map([
+    [entryPath, entryMod],
+    [runtimePartPath, runtimeMod],
+    [globalsPartPath, globalsMod],
+    [appPartPath, appPartMod],
+    [counterPartPath, counterPartMod],
+    [helperPartPath, helperPartMod],
+    [corePartPath, corePartMod],
+    [ssrPartPath, ssrPartMod],
+    [plainPartPath, plainPartMod],
+    [plainUnchangedPath, plainUnchangedMod],
+    [cycAPath, cycAMod],
+    [cycBPath, cycBMod],
+    ["virtual:mires", { id: "virtual:mires" }],
+  ]);
+
+  const plugin = miresPlugin({
+    crateDir: root,
+    debounceMs: 10,
+    execBuild: async () => report,
+  });
+
+  plugin.configResolved({ command: "serve", root });
+  plugin.configureServer({
+    watcher,
+    httpServer,
+    moduleGraph: {
+      getModuleById: (id) => modules.get(id),
+      getModulesByFile: (file) => (modules.has(file) ? new Set([modules.get(file)]) : undefined),
+      invalidateModule: (mod) => invalidatedIds.push(mod.id),
+    },
+    ws: { send: (payload) => wsPayloads.push(payload) },
+    config: { logger: { error() {} } },
+  });
+  await plugin.buildStart.call({});
+
+  // Initial client & SSR loads so clientRefreshStatus and ssrLoadedPaths mirror live Vite.
+  for (const p of [
+    entryPath,
+    runtimePartPath,
+    globalsPartPath,
+    appPartPath,
+    counterPartPath,
+    helperPartPath,
+    corePartPath,
+    plainPartPath,
+    plainUnchangedPath,
+    cycAPath,
+    cycBPath,
+  ]) {
+    await plugin.load(p, { ssr: false });
+  }
+  const ssrLoaded = await plugin.load(ssrPartPath, { ssr: true });
+  assert.ok(!ssrLoaded.code.includes("import.meta.hot"), "SSR part load must not be wrapped");
+
+  // 1. Edit ONLY boundary partition `p_demo_00.mjs` (same byte length & same mtime, updated dev-hash).
+  const prevAppStat = fs.statSync(appPartPath);
+  fs.writeFileSync(
+    appPartPath,
+    `${hashLine("2".repeat(32))}import { jsx } from "react/jsx-runtime";\nexport function App() { return jsx("h1", { children: "v2" }); }\n`
+  );
+  fs.utimesSync(appPartPath, prevAppStat.atime, prevAppStat.mtime);
+
+  watcher.emit("change", libRs);
+  await new Promise((r) => setTimeout(r, 45));
+
+  assert.equal(wsPayloads.length, 1);
+  assert.equal(wsPayloads[0].type, "update");
+  assert.deepEqual(
+    wsPayloads[0].updates.map((u) => u.path).sort(),
+    ["/target/mires/demo.mjs", "/target/mires/demo.parts/p_demo_00.mjs"],
+    "only entry barrel and dirty boundary partition should receive js-update"
+  );
+  assert.ok(invalidatedIds.includes(entryPath));
+  assert.ok(invalidatedIds.includes(appPartPath));
+  for (const untouched of [
+    counterPartPath,
+    helperPartPath,
+    corePartPath,
+    globalsPartPath,
+    ssrPartPath,
+    plainPartPath,
+    plainUnchangedPath,
+    cycAPath,
+    cycBPath,
+    runtimePartPath,
+  ]) {
+    assert.ok(
+      !invalidatedIds.includes(untouched),
+      `untouched part ${path.basename(untouched)} must NOT be invalidated`
+    );
+  }
+
+  // 2. Edit ONLY non-boundary `p_helper_02.mjs` -> propagates to boundary importer `p_demo_01.mjs`
+  //    and SSR-only importer `p_ssr_04.mjs`, while skipping unrelated parts like `p_demo_00.mjs`!
+  invalidatedIds.length = 0;
+  fs.writeFileSync(
+    helperPartPath,
+    `${hashLine("3".repeat(32))}export function fmt(n) { return "v2=" + n; }\n`
+  );
+  watcher.emit("change", libRs);
+  await new Promise((r) => setTimeout(r, 45));
+
+  assert.equal(wsPayloads.length, 2);
+  assert.equal(wsPayloads[1].type, "update");
+  assert.deepEqual(
+    wsPayloads[1].updates.map((u) => u.path).sort(),
+    ["/target/mires/demo.mjs", "/target/mires/demo.parts/p_demo_01.mjs"],
+    "dirty non-boundary helper must propagate js-update to its importing boundary partition only"
+  );
+  assert.ok(invalidatedIds.includes(helperPartPath));
+  assert.ok(invalidatedIds.includes(counterPartPath));
+  assert.ok(invalidatedIds.includes(ssrPartPath), "SSR importer of dirty helper must be invalidated");
+  assert.ok(!invalidatedIds.includes(appPartPath), "unrelated boundary p_demo_00 must stay cached");
+  assert.ok(!invalidatedIds.includes(corePartPath), "unrelated p_core_03 must stay cached");
+  assert.ok(!invalidatedIds.includes(globalsPartPath), "untouched globals.mjs must stay cached");
+  assert.ok(!invalidatedIds.includes(runtimePartPath), "untouched runtime.mjs must stay cached");
+
+  // 3. Edit non-header part `p_plain_05.mjs` with identical length & mtime -> sha256 fallback detects it!
+  invalidatedIds.length = 0;
+  const prevPlainStat = fs.statSync(plainPartPath);
+  fs.writeFileSync(plainPartPath, "export function plainA() { return 9; }\n");
+  fs.utimesSync(plainPartPath, prevPlainStat.atime, prevPlainStat.mtime);
+  watcher.emit("change", libRs);
+  await new Promise((r) => setTimeout(r, 45));
+
+  assert.equal(wsPayloads.length, 3);
+  assert.equal(wsPayloads[2].type, "update");
+  assert.deepEqual(
+    wsPayloads[2].updates.map((u) => u.path).sort(),
+    ["/target/mires/demo.mjs", "/target/mires/demo.parts/p_demo_00.mjs"]
+  );
+  assert.ok(invalidatedIds.includes(plainPartPath));
+  assert.ok(invalidatedIds.includes(appPartPath));
+  assert.ok(!invalidatedIds.includes(plainUnchangedPath), "unchanged non-header part must stay cached");
+  assert.ok(!invalidatedIds.includes(counterPartPath));
+
+  // 4. Cyclic non-boundary parts (`p_cyc_b` <-> `p_cyc_a` -> `p_demo_00`) terminate cleanly and update boundary!
+  invalidatedIds.length = 0;
+  fs.writeFileSync(cycBPath, `${hashLine("8".repeat(32))}export function cycB() { return 99; }\n`);
+  watcher.emit("change", libRs);
+  await new Promise((r) => setTimeout(r, 45));
+
+  assert.equal(wsPayloads.length, 4);
+  assert.equal(wsPayloads[3].type, "update");
+  assert.ok(invalidatedIds.includes(cycBPath));
+  assert.ok(invalidatedIds.includes(cycAPath));
+  assert.ok(invalidatedIds.includes(appPartPath));
+  assert.ok(!invalidatedIds.includes(counterPartPath));
+
+  // 5. Removing an old `.parts/*.mjs` file invalidates it cleanly.
+  invalidatedIds.length = 0;
+  fs.rmSync(plainUnchangedPath);
+  watcher.emit("change", libRs);
+  await new Promise((r) => setTimeout(r, 45));
+  assert.ok(invalidatedIds.includes(plainUnchangedPath), "removed part must be invalidated");
+
+  // 6. Changing `.parts/runtime.mjs` invalidates runtime and falls back to `full-reload`.
+  invalidatedIds.length = 0;
+  fs.writeFileSync(runtimePartPath, `${hashLine("7".repeat(32))}export const __rt = { v: 2 };\n`);
+  watcher.emit("change", libRs);
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(wsPayloads.length, 6);
+  assert.deepEqual(wsPayloads[5], { type: "full-reload", path: "*" });
+  assert.ok(invalidatedIds.includes(runtimePartPath));
+
+  httpServer.emit("close");
+});
+
+test("Vite HMR caches inspectReactRefreshTargets and raw module text between rebuild boundary check and load()", async (t) => {
+  const fx = createFixtureDir(t);
+  fs.writeFileSync(
+    fx.entryPath,
+    [
+      'import { jsx } from "react/jsx-runtime";',
+      'export function App() { return jsx("div", { children: "v1" }); }',
+      "//# sourceMappingURL=demo.mjs.map",
+      "",
+    ].join("\n")
+  );
+
+  const reactReport = {
+    ...fx.report,
+    chunks: [],
+    external_imports: ["react", "react/jsx-runtime"],
+  };
+
+  const watcher = new EventEmitter();
+  watcher.add = () => {};
+  const httpServer = new EventEmitter();
+  const wsPayloads = [];
+  const entryMod = { id: fx.entryPath, file: fx.entryPath, url: "/@fs/dist/demo.mjs", importers: new Set() };
+  const modules = new Map([[fx.entryPath, entryMod]]);
+
+  const plugin = miresPlugin({
+    crateDir: fx.root,
+    debounceMs: 10,
+    execBuild: async () => reactReport,
+  });
+
+  plugin.configResolved({ command: "serve", root: fx.root });
+  plugin.configureServer({
+    watcher,
+    httpServer,
+    moduleGraph: {
+      getModuleById: (id) => modules.get(id),
+      getModulesByFile: (file) => (modules.has(file) ? new Set([modules.get(file)]) : undefined),
+      invalidateModule() {},
+    },
+    ws: { send: (p) => wsPayloads.push(p) },
+    config: { logger: { error() {} } },
+  });
+  await plugin.buildStart.call({});
+
+  // Initial client load sets clientRefreshStatus[entryPath] = true.
+  const loadedV1 = await plugin.load(fx.entryPath);
+  assert.ok(loadedV1.code.includes("import.meta.hot.accept"));
+
+  // Update entry file on disk and spy on fs reads across rebuild boundary check -> Vite load().
+  fs.writeFileSync(
+    fx.entryPath,
+    [
+      'import { jsx } from "react/jsx-runtime";',
+      'export function App() { return jsx("div", { children: "v2" }); }',
+      "//# sourceMappingURL=demo.mjs.map",
+      "",
+    ].join("\n")
+  );
+
+  let syncReads = 0;
+  let asyncReads = 0;
+  const origReadFileSync = fs.readFileSync;
+  const origAsyncReadFile = fs.promises.readFile;
+  fs.readFileSync = function spiedReadFileSync(filePath, ...rest) {
+    if (typeof filePath === "string" && path.resolve(filePath) === fx.entryPath) {
+      syncReads += 1;
+    }
+    return origReadFileSync.call(this, filePath, ...rest);
+  };
+  fs.promises.readFile = async function spiedReadFile(filePath, ...rest) {
+    if (typeof filePath === "string" && path.resolve(filePath) === fx.entryPath) {
+      asyncReads += 1;
+    }
+    return origAsyncReadFile.call(this, filePath, ...rest);
+  };
+
+  try {
+    watcher.emit("change", fx.libRs);
+    await new Promise((r) => setTimeout(r, 45));
+
+    assert.equal(wsPayloads.length, 1);
+    assert.equal(wsPayloads[0].type, "update");
+    assert.equal(syncReads, 1, "isRefreshBoundaryModuleNode should read entryPath once");
+    assert.equal(asyncReads, 0);
+
+    // Immediate Vite load() for the exact same rebuilt module must reuse cached rawCode + targets!
+    const loadedV2 = await plugin.load(fx.entryPath);
+    assert.equal(asyncReads, 0, "load() must reuse cached rawCode without a second disk read");
+    assert.equal(syncReads, 1, "load() must reuse cached targets without re-reading disk");
+    assert.ok(loadedV2.code.includes('children: "v2"'));
+    assert.ok(loadedV2.code.includes("import.meta.hot.accept"));
+    assert.deepEqual(loadedV2.map, fx.entryMap);
+
+    // Subsequent edit + rebuild invalidates cache and serves fresh v3 content cleanly.
+    fs.writeFileSync(
+      fx.entryPath,
+      [
+        'import { jsx } from "react/jsx-runtime";',
+        'export function App() { return jsx("div", { children: "v3" }); }',
+        "//# sourceMappingURL=demo.mjs.map",
+        "",
+      ].join("\n")
+    );
+    watcher.emit("change", fx.libRs);
+    await new Promise((r) => setTimeout(r, 45));
+    const loadedV3 = await plugin.load(fx.entryPath);
+    assert.ok(loadedV3.code.includes('children: "v3"'));
+    assert.equal(syncReads, 2);
+    assert.equal(asyncReads, 0);
+  } finally {
+    fs.readFileSync = origReadFileSync;
+    fs.promises.readFile = origAsyncReadFile;
+    httpServer.emit("close");
+  }
+});
+
+
 
 

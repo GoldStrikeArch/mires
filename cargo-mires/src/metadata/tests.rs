@@ -1247,3 +1247,971 @@ fn parses_and_resolves_js_dir_metadata_kebab_and_snake_case() {
     .unwrap();
     assert_eq!(ctx.js_dir, Some(PathBuf::from("/ws").join("shop ui")));
 }
+
+#[test]
+fn metadata_cache_hits_and_invalidates_on_manifest_lock_target_dir_and_flag_changes() {
+    use std::time::{Duration, SystemTime};
+
+    use super::cache::{load_or_run_cargo_metadata_with, MetadataCacheRequest};
+
+    let guard =
+        crate::util::TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-meta-cache")
+            .unwrap();
+    let ws = guard.path();
+    let app_dir = ws.join("crates").join("app");
+    let app_src = app_dir.join("src");
+    fs::create_dir_all(&app_src).unwrap();
+
+    let root_toml = ws.join("Cargo.toml");
+    let app_toml = app_dir.join("Cargo.toml");
+    fs::write(
+        &root_toml,
+        "[workspace]\nmembers = [\"crates/app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        &app_toml,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(app_src.join("lib.rs"), "pub fn hi() {}\n").unwrap();
+
+    let target_dir = ws.join("target");
+    let make_json = |tag: &str| {
+        serde_json::json!({
+            "packages": [
+                {
+                    "id": format!("app 0.1.0 ({tag})"),
+                    "name": "app",
+                    "version": "0.1.0",
+                    "edition": "2021",
+                    "manifest_path": app_toml,
+                    "targets": [{ "name": "app", "kind": ["lib"], "crate_types": ["lib"] }],
+                    "metadata": {}
+                }
+            ],
+            "workspace_members": [format!("app 0.1.0 ({tag})")],
+            "workspace_default_members": [format!("app 0.1.0 ({tag})")],
+            "target_directory": target_dir,
+            "workspace_root": ws
+        })
+        .to_string()
+        .into_bytes()
+    };
+
+    let no_env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> =
+        std::collections::BTreeMap::new();
+    let default_home = guard.path().join("default-cargo-home");
+    let flags_no_deps = vec!["--no-deps".to_owned()];
+    let req = MetadataCacheRequest {
+        manifest_path: Some(&app_toml),
+        target_dir_override: None,
+        flags: &flags_no_deps,
+        need_dep_graph: false,
+        allow_create_target_dir: true,
+    };
+
+    // 1. Cold miss populates `<target_dir>/mires-meta-cache/`.
+    let mut invocations = 0usize;
+    let t0 = SystemTime::now();
+    let first =
+        load_or_run_cargo_metadata_with(&req, Some(ws), &no_env, Some(&default_home), t0, || {
+            invocations += 1;
+            Ok(make_json("v1"))
+        })
+        .unwrap();
+    assert_eq!(invocations, 1);
+    assert!(target_dir.join("mires-meta-cache").is_dir());
+
+    // 2. Immediate repeat hits cache (even within racy window via racy sha256/entries).
+    let second = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            invocations += 1;
+            Ok(make_json("should-not-run"))
+        },
+    )
+    .unwrap();
+    assert_eq!(invocations, 1);
+    assert_eq!(second, first);
+
+    // 3. Same-length immediate edit to member `Cargo.toml` invalidates cache (fail-closed!).
+    fs::write(
+        &app_toml,
+        "[package]\nname = \"app\"\nversion = \"0.2.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let third = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            invocations += 1;
+            Ok(make_json("v2"))
+        },
+    )
+    .unwrap();
+    assert_eq!(invocations, 2);
+    assert!(String::from_utf8(third).unwrap().contains("v2"));
+
+    // 4. Settled cache hit works with zero file reads.
+    let settled = SystemTime::now() + Duration::from_secs(10);
+    let _populated_settled = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        settled,
+        || {
+            invocations += 1;
+            Ok(make_json("v3-settled"))
+        },
+    )
+    .unwrap();
+    let before_hit = invocations;
+    let hit = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        settled,
+        || {
+            invocations += 1;
+            Ok(make_json("should-not-run"))
+        },
+    )
+    .unwrap();
+    assert_eq!(invocations, before_hit);
+    assert!(String::from_utf8(hit).unwrap().contains("v2") || before_hit == 3);
+
+    // 5. Creating `Cargo.lock` invalidates cache.
+    fs::write(ws.join("Cargo.lock"), "# lock\n").unwrap();
+    let after_lock = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            invocations += 1;
+            Ok(make_json("v4-lock"))
+        },
+    )
+    .unwrap();
+    assert!(String::from_utf8(after_lock).unwrap().contains("v4-lock"));
+    let count_after_lock = invocations;
+
+    // 6. Creating `src/bin/tool.rs` (target auto-discovery change) invalidates cache.
+    fs::create_dir_all(app_src.join("bin")).unwrap();
+    fs::write(app_src.join("bin").join("tool.rs"), "fn main() {}\n").unwrap();
+    let after_bin = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            invocations += 1;
+            Ok(make_json("v5-bin"))
+        },
+    )
+    .unwrap();
+    assert_eq!(invocations, count_after_lock + 1);
+    assert!(String::from_utf8(after_bin).unwrap().contains("v5-bin"));
+
+    // 7. Distinct flags (`--offline`, `--features`, etc.) use a distinct cache key.
+    let flags_offline = vec!["--no-deps".to_owned(), "--offline".to_owned()];
+    let req_offline = MetadataCacheRequest {
+        flags: &flags_offline,
+        ..req
+    };
+    let offline_res = load_or_run_cargo_metadata_with(
+        &req_offline,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            invocations += 1;
+            Ok(make_json("v6-offline"))
+        },
+    )
+    .unwrap();
+    assert_eq!(invocations, count_after_lock + 2);
+    assert!(String::from_utf8(offline_res)
+        .unwrap()
+        .contains("v6-offline"));
+
+    // 8. Corrupt cache files fail closed and recover cleanly.
+    for entry in fs::read_dir(target_dir.join("mires-meta-cache"))
+        .unwrap()
+        .flatten()
+    {
+        fs::write(entry.path(), b"not-valid-json").unwrap();
+    }
+    let recovered = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            invocations += 1;
+            Ok(make_json("v7-recovered"))
+        },
+    )
+    .unwrap();
+    assert_eq!(invocations, count_after_lock + 3);
+    assert!(String::from_utf8(recovered)
+        .unwrap()
+        .contains("v7-recovered"));
+}
+
+#[test]
+fn metadata_cache_invalidates_on_cwd_default_cargo_home_sub_targets_and_env() {
+    use std::time::SystemTime;
+
+    use super::cache::{load_or_run_cargo_metadata_with, MetadataCacheRequest};
+
+    let guard = crate::util::TempDirGuard::create_unique(
+        &std::env::temp_dir(),
+        "cargo-mires-meta-cache-extra",
+    )
+    .unwrap();
+    let ws = guard.path();
+    let app_dir = ws.join("crates").join("app");
+    let test_sub = app_dir.join("tests").join("sub");
+    fs::create_dir_all(app_dir.join("src")).unwrap();
+    fs::create_dir_all(&test_sub).unwrap();
+    let app_toml = app_dir.join("Cargo.toml");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        &app_toml,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(app_dir.join("src").join("lib.rs"), "pub fn hi() {}\n").unwrap();
+
+    let target_dir = ws.join("target");
+    let make_json = |tag: &str| {
+        serde_json::json!({
+            "packages": [{
+                "id": format!("app 0.1.0 ({tag})"),
+                "name": "app",
+                "version": "0.1.0",
+                "edition": "2021",
+                "manifest_path": app_toml,
+                "targets": [{ "name": "app", "kind": ["lib"], "crate_types": ["lib"] }],
+                "metadata": {}
+            }],
+            "workspace_members": [format!("app 0.1.0 ({tag})")],
+            "workspace_default_members": [format!("app 0.1.0 ({tag})")],
+            "target_directory": target_dir,
+            "workspace_root": ws
+        })
+        .to_string()
+        .into_bytes()
+    };
+
+    let no_env = std::collections::BTreeMap::new();
+    let default_home = guard.path().join("default-cargo-home");
+    let flags = vec!["--no-deps".to_owned()];
+    let req = MetadataCacheRequest {
+        manifest_path: Some(&app_toml),
+        target_dir_override: None,
+        flags: &flags,
+        need_dep_graph: false,
+        allow_create_target_dir: true,
+    };
+
+    let mut calls = 0usize;
+    let _ = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v1"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 1);
+
+    // Adding `tests/sub/main.rs` inside an existing `tests/sub/` subdirectory invalidates cache.
+    fs::write(test_sub.join("main.rs"), "fn main() {}\n").unwrap();
+    let res = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v2-test-sub"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 2);
+    assert!(String::from_utf8(res).unwrap().contains("v2-test-sub"));
+
+    // Editing default `$HOME/.cargo/config.toml` invalidates cache.
+    fs::create_dir_all(&default_home).unwrap();
+    fs::write(default_home.join("config.toml"), "[net]\noffline = true\n").unwrap();
+    let res = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v3-home-cfg"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 3);
+    assert!(String::from_utf8(res).unwrap().contains("v3-home-cfg"));
+
+    // Distinct `cwd` and arbitrary `RUSTUP_TOOLCHAIN` / `CARGO_*` env overrides get distinct keys.
+    let other_cwd = guard.path().join("other-cwd");
+    fs::create_dir_all(&other_cwd).unwrap();
+    let _ = load_or_run_cargo_metadata_with(
+        &req,
+        Some(&other_cwd),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v4-cwd"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 4);
+
+    let mut env_with_tc = no_env;
+    env_with_tc.insert(
+        std::ffi::OsString::from("RUSTUP_TOOLCHAIN"),
+        std::ffi::OsString::from("nightly"),
+    );
+    let _ = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &env_with_tc,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v5-tc"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 5);
+}
+
+#[test]
+fn metadata_cache_survives_atomic_saves_in_src_and_invalidates_on_auto_target_changes() {
+    use std::time::{Duration, SystemTime};
+
+    use super::cache::{load_or_run_cargo_metadata_with, MetadataCacheRequest};
+
+    let guard = crate::util::TempDirGuard::create_unique(
+        &std::env::temp_dir(),
+        "cargo-mires-meta-atomic-save",
+    )
+    .unwrap();
+    let ws = guard.path();
+    let app_dir = ws.join("app");
+    let app_src = app_dir.join("src");
+    fs::create_dir_all(&app_src).unwrap();
+
+    let app_toml = app_dir.join("Cargo.toml");
+    let lib_rs = app_src.join("lib.rs");
+    let components_rs = app_src.join("components.rs");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        &app_toml,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(&lib_rs, "pub mod components;\n").unwrap();
+    fs::write(&components_rs, "pub fn view() -> i32 { 1 }\n").unwrap();
+
+    let target_dir = ws.join("target");
+    let make_json = |tag: &str| {
+        serde_json::json!({
+            "packages": [{
+                "id": format!("app 0.1.0 ({tag})"),
+                "name": "app",
+                "version": "0.1.0",
+                "edition": "2021",
+                "manifest_path": app_toml,
+                "targets": [{ "name": "app", "kind": ["lib"], "crate_types": ["lib"] }],
+                "metadata": {}
+            }],
+            "workspace_members": [format!("app 0.1.0 ({tag})")],
+            "workspace_default_members": [format!("app 0.1.0 ({tag})")],
+            "target_directory": target_dir,
+            "workspace_root": ws
+        })
+        .to_string()
+        .into_bytes()
+    };
+
+    let no_env = std::collections::BTreeMap::new();
+    let default_home = guard.path().join("cargo-home");
+    let flags = vec!["--no-deps".to_owned()];
+    let req = MetadataCacheRequest {
+        manifest_path: Some(&app_toml),
+        target_dir_override: None,
+        flags: &flags,
+        need_dep_graph: false,
+        allow_create_target_dir: true,
+    };
+
+    let mut calls = 0usize;
+    let t0 = SystemTime::now();
+    let v1 =
+        load_or_run_cargo_metadata_with(&req, Some(ws), &no_env, Some(&default_home), t0, || {
+            calls += 1;
+            Ok(make_json("v1"))
+        })
+        .unwrap();
+    assert_eq!(calls, 1);
+
+    // Simulate real-editor atomic save of `src/lib.rs` and `src/components.rs`
+    // (create temp file in `src/` -> rename over target, bumping `src/` directory mtime!).
+    let src_mtime_before = fs::metadata(&app_src).unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    let tmp_lib = app_src.join(".lib.rs.tmp");
+    fs::write(&tmp_lib, "pub mod components;\npub fn v2() -> i32 { 2 }\n").unwrap();
+    fs::rename(&tmp_lib, &lib_rs).unwrap();
+    let tmp_comp = app_src.join(".components.rs.tmp");
+    fs::write(&tmp_comp, "pub fn view() -> i32 { 99 }\n").unwrap();
+    fs::rename(&tmp_comp, &components_rs).unwrap();
+    let src_mtime_after = fs::metadata(&app_src).unwrap().modified().unwrap();
+    assert_ne!(
+        src_mtime_before, src_mtime_after,
+        "atomic save in src/ should advance src/ directory mtime"
+    );
+
+    // Cache MUST STILL HIT despite `src/` mtime change!
+    let hit = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("should-not-run"))
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        calls, 1,
+        "atomic save in src/ must not thrash metadata cache"
+    );
+    assert_eq!(hit, v1);
+
+    // Creating `src/main.rs` MUST invalidate immediately!
+    let main_rs = app_src.join("main.rs");
+    fs::write(&main_rs, "fn main() {}\n").unwrap();
+    let after_main = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v2-main"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 2);
+    assert!(String::from_utf8(after_main).unwrap().contains("v2-main"));
+
+    // Creating `src/bin/foo.rs` MUST invalidate immediately!
+    fs::create_dir_all(app_src.join("bin")).unwrap();
+    let foo_bin = app_src.join("bin").join("foo.rs");
+    fs::write(&foo_bin, "fn main() {}\n").unwrap();
+    let after_bin = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v3-bin"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 3);
+    assert!(String::from_utf8(after_bin).unwrap().contains("v3-bin"));
+
+    // Atomic save of `src/bin/foo.rs` MUST STILL HIT!
+    std::thread::sleep(Duration::from_millis(30));
+    let tmp_bin = app_src.join("bin").join(".foo.rs.tmp");
+    fs::write(&tmp_bin, "fn main() { println!(\"hi\"); }\n").unwrap();
+    fs::rename(&tmp_bin, &foo_bin).unwrap();
+    let hit_after_bin_edit = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("should-not-run"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 3);
+    assert!(String::from_utf8(hit_after_bin_edit)
+        .unwrap()
+        .contains("v3-bin"));
+
+    // Creating `src/bin/sub/main.rs` MUST invalidate immediately!
+    fs::create_dir_all(app_src.join("bin").join("sub")).unwrap();
+    fs::write(
+        app_src.join("bin").join("sub").join("main.rs"),
+        "fn main() {}\n",
+    )
+    .unwrap();
+    let _ = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v4-sub-bin"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 4);
+
+    // Deleting `src/lib.rs` MUST invalidate immediately!
+    fs::remove_file(&lib_rs).unwrap();
+    let _ = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v5-no-lib"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 5);
+}
+
+#[cfg(unix)]
+#[test]
+fn metadata_cache_handles_non_utf8_env_vars_without_panicking() {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::SystemTime;
+
+    use super::cache::{
+        collect_metadata_env_from, load_or_run_cargo_metadata_with, MetadataCacheRequest,
+    };
+
+    let bad_val = OsStr::from_bytes(b"val-\xff-non-utf8").to_os_string();
+    let bad_key = OsStr::from_bytes(b"UNRELATED_\xfe").to_os_string();
+    let non_utf8_cargo_val = OsStr::from_bytes(b"/tmp/cargo-\xff").to_os_string();
+
+    let collected = collect_metadata_env_from([
+        (OsString::from("BAD_VAR"), bad_val),
+        (bad_key, OsString::from("ignored")),
+        (
+            OsString::from("CARGO_CUSTOM_RAW"),
+            non_utf8_cargo_val.clone(),
+        ),
+        (
+            OsString::from("RUSTUP_TOOLCHAIN"),
+            OsString::from("nightly"),
+        ),
+    ]);
+    assert!(
+        !collected.contains_key(OsStr::new("BAD_VAR")),
+        "unrelated non-UTF-8 env vars must be ignored without panicking"
+    );
+    assert_eq!(
+        collected.get(OsStr::new("CARGO_CUSTOM_RAW")),
+        Some(&non_utf8_cargo_val)
+    );
+    assert_eq!(
+        collected.get(OsStr::new("RUSTUP_TOOLCHAIN")),
+        Some(&OsString::from("nightly"))
+    );
+
+    let guard = crate::util::TempDirGuard::create_unique(
+        &std::env::temp_dir(),
+        "cargo-mires-meta-non-utf8",
+    )
+    .unwrap();
+    let ws = guard.path();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    let toml = ws.join("Cargo.toml");
+    fs::write(
+        &toml,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(ws.join("src").join("lib.rs"), "pub fn hi() {}\n").unwrap();
+    let target_dir = ws.join("target");
+    let make_json = |tag: &str| {
+        serde_json::json!({
+            "packages": [{
+                "id": format!("app 0.1.0 ({tag})"),
+                "name": "app",
+                "version": "0.1.0",
+                "edition": "2021",
+                "manifest_path": toml,
+                "targets": [{ "name": "app", "kind": ["lib"], "crate_types": ["lib"] }],
+                "metadata": {}
+            }],
+            "workspace_members": [format!("app 0.1.0 ({tag})")],
+            "workspace_default_members": [format!("app 0.1.0 ({tag})")],
+            "target_directory": target_dir,
+            "workspace_root": ws
+        })
+        .to_string()
+        .into_bytes()
+    };
+
+    let flags = vec!["--no-deps".to_owned()];
+    let req = MetadataCacheRequest {
+        manifest_path: Some(&toml),
+        target_dir_override: None,
+        flags: &flags,
+        need_dep_graph: false,
+        allow_create_target_dir: true,
+    };
+
+    let mut calls = 0usize;
+    let first = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &collected,
+        None,
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v1"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 1);
+
+    // Identical non-UTF-8 env hits cache.
+    let second = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &collected,
+        None,
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("should-not-run"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(first, second);
+
+    // Distinct non-UTF-8 bytes in CARGO_* produce a distinct cache key.
+    let mut mutated = collected;
+    mutated.insert(
+        OsString::from("CARGO_CUSTOM_RAW"),
+        OsStr::from_bytes(b"/tmp/cargo-\xfe").to_os_string(),
+    );
+    let third =
+        load_or_run_cargo_metadata_with(&req, Some(ws), &mutated, None, SystemTime::now(), || {
+            calls += 1;
+            Ok(make_json("v2"))
+        })
+        .unwrap();
+    assert_eq!(calls, 2);
+    assert!(String::from_utf8(third).unwrap().contains("v2"));
+}
+
+#[test]
+fn metadata_cache_tracks_recursive_cargo_config_includes_and_fails_closed() {
+    use std::time::SystemTime;
+
+    use crate::cargo_config::MAX_CARGO_CONFIG_INCLUDE_DEPTH;
+
+    use super::cache::{load_or_run_cargo_metadata_with, MetadataCacheRequest};
+
+    let guard = crate::util::TempDirGuard::create_unique(
+        &std::env::temp_dir(),
+        "cargo-mires-meta-cfg-includes",
+    )
+    .unwrap();
+    let ws = guard.path();
+    let app_dir = ws.join("app");
+    let cargo_dir = ws.join(".cargo");
+    let nested_dir = cargo_dir.join("sub");
+    fs::create_dir_all(app_dir.join("src")).unwrap();
+    fs::create_dir_all(&nested_dir).unwrap();
+
+    let app_toml = app_dir.join("Cargo.toml");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        &app_toml,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(app_dir.join("src").join("lib.rs"), "pub fn hi() {}\n").unwrap();
+
+    let root_cfg = cargo_dir.join("config.toml");
+    let mid_cfg = nested_dir.join("mid.toml");
+    let leaf_cfg = nested_dir.join("leaf.toml");
+    let opt_cfg = ws.join("optional-extra.toml");
+
+    fs::write(
+        &root_cfg,
+        "include = [\n  \"sub/mid.toml\",\n  { path = \"../optional-extra.toml\", optional = true },\n]\n",
+    )
+    .unwrap();
+    fs::write(&mid_cfg, "[[include]]\npath = \"leaf.toml\"\n").unwrap();
+    fs::write(&leaf_cfg, "[net]\noffline = false\n").unwrap();
+
+    let target_dir = ws.join("target");
+    let make_json = |tag: &str| {
+        serde_json::json!({
+            "packages": [{
+                "id": format!("app 0.1.0 ({tag})"),
+                "name": "app",
+                "version": "0.1.0",
+                "edition": "2021",
+                "manifest_path": app_toml,
+                "targets": [{ "name": "app", "kind": ["lib"], "crate_types": ["lib"] }],
+                "metadata": {}
+            }],
+            "workspace_members": [format!("app 0.1.0 ({tag})")],
+            "workspace_default_members": [format!("app 0.1.0 ({tag})")],
+            "target_directory": target_dir,
+            "workspace_root": ws
+        })
+        .to_string()
+        .into_bytes()
+    };
+
+    let no_env = std::collections::BTreeMap::new();
+    let default_home = guard.path().join("cargo-home");
+    let flags = vec!["--no-deps".to_owned()];
+    let req = MetadataCacheRequest {
+        manifest_path: Some(&app_toml),
+        target_dir_override: None,
+        flags: &flags,
+        need_dep_graph: false,
+        allow_create_target_dir: true,
+    };
+
+    let mut calls = 0usize;
+    let v1 = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v1"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 1);
+
+    // Unchanged hits cache.
+    let v1_hit = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("should-not-run"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(v1_hit, v1);
+
+    // 1. Editing deeply nested included file invalidates cache immediately.
+    fs::write(&leaf_cfg, "[net]\noffline = true\n").unwrap();
+    let v2 = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v2-leaf-edit"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 2);
+    assert!(String::from_utf8(v2).unwrap().contains("v2-leaf-edit"));
+
+    // 2. Creating previously absent `optional = true` include target invalidates cache.
+    fs::write(&opt_cfg, "[env]\nEXTRA = \"1\"\n").unwrap();
+    let v3 = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v3-opt-created"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 3);
+    assert!(String::from_utf8(v3).unwrap().contains("v3-opt-created"));
+
+    // 3. Deleting the optional include target invalidates cache again.
+    fs::remove_file(&opt_cfg).unwrap();
+    let v4 = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v4-opt-removed"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 4);
+    assert!(String::from_utf8(v4).unwrap().contains("v4-opt-removed"));
+
+    // Clear existing cache entry before testing fail-closed refusal cases.
+    let cache_dir = target_dir.join("mires-meta-cache");
+    let clear_cache = || {
+        if cache_dir.is_dir() {
+            for entry in fs::read_dir(&cache_dir).unwrap().flatten() {
+                fs::remove_file(entry.path()).unwrap();
+            }
+        }
+    };
+
+    // 4. Malformed config refuses to cache (two consecutive runs both invoke `run_fn`).
+    clear_cache();
+    fs::write(&root_cfg, "include = [\"unclosed\n").unwrap();
+    let before_bad = calls;
+    for _ in 0..2 {
+        let _ = load_or_run_cargo_metadata_with(
+            &req,
+            Some(ws),
+            &no_env,
+            Some(&default_home),
+            SystemTime::now(),
+            || {
+                calls += 1;
+                Ok(make_json("bad-toml"))
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        calls,
+        before_bad + 2,
+        "malformed .cargo/config.toml must refuse caching (fail closed)"
+    );
+
+    // 5. Cyclic includes refuse to cache.
+    clear_cache();
+    fs::write(&root_cfg, "include = \"sub/mid.toml\"\n").unwrap();
+    fs::write(&mid_cfg, "include = \"../config.toml\"\n").unwrap();
+    let before_cycle = calls;
+    for _ in 0..2 {
+        let _ = load_or_run_cargo_metadata_with(
+            &req,
+            Some(ws),
+            &no_env,
+            Some(&default_home),
+            SystemTime::now(),
+            || {
+                calls += 1;
+                Ok(make_json("cyclic"))
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        calls,
+        before_cycle + 2,
+        "cyclic .cargo/config.toml includes must refuse caching (fail closed)"
+    );
+
+    // 6. Excessive include nesting depth refuses to cache.
+    clear_cache();
+    let chain_dir = cargo_dir.join("chain");
+    fs::create_dir_all(&chain_dir).unwrap();
+    fs::write(&root_cfg, "include = \"chain/c1.toml\"\n").unwrap();
+    for lvl in 1..=MAX_CARGO_CONFIG_INCLUDE_DEPTH {
+        fs::write(
+            chain_dir.join(format!("c{lvl}.toml")),
+            format!("include = \"c{}.toml\"\n", lvl + 1),
+        )
+        .unwrap();
+    }
+    fs::write(
+        chain_dir.join(format!("c{}.toml", MAX_CARGO_CONFIG_INCLUDE_DEPTH + 1)),
+        "[net]\noffline = false\n",
+    )
+    .unwrap();
+    let before_deep = calls;
+    for _ in 0..2 {
+        let _ = load_or_run_cargo_metadata_with(
+            &req,
+            Some(ws),
+            &no_env,
+            Some(&default_home),
+            SystemTime::now(),
+            || {
+                calls += 1;
+                Ok(make_json("too-deep"))
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        calls,
+        before_deep + 2,
+        "overly deep .cargo/config.toml include chain must refuse caching (fail closed)"
+    );
+}

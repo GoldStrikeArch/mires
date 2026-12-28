@@ -93,9 +93,10 @@ use array_identity::{compute_identity_free_array_params, compute_windowed_chunk_
 pub(crate) use array_identity::{
     compute_windowed_chunk_slice_params_post_abi, compute_windowed_chunk_slice_params_post_abi_with,
 };
+pub(crate) use boxes::BoxScanAcc;
 use boxes::{
     compute_safe_field_ref_params, scan_func_for_boxes_with_tails, zst_key_of, BoxFinalizeCtx,
-    BoxScanAcc, BoxScanEnv,
+    BoxScanEnv,
 };
 use containers::{
     bare_eligible_vec_ty, collect_adt_contained_smi_vecs, collect_embedded_arr_vecs,
@@ -437,6 +438,19 @@ impl HeapReachFlags {
     }
 
     #[inline]
+    pub(super) const fn bits(self) -> u16 {
+        self.bits
+    }
+
+    #[inline]
+    pub(super) const fn from_bits(bits: u16, raw_alloc_reach: RawAllocReach) -> Self {
+        Self {
+            raw_alloc_reach,
+            bits,
+        }
+    }
+
+    #[inline]
     pub(super) fn set(&mut self, mask: u16) {
         self.bits |= mask;
     }
@@ -588,6 +602,13 @@ impl HeapPlanFlags {
     pub(in crate::analysis::heap) const RC_RETYPE_REACHABLE: u8 = 1 << 4;
     /// Whole-program `&str` provenance analysis promoted `&str` to `{ $b, $o, $l }` fat slices.
     pub(in crate::analysis::heap) const FAT_STR: u8 = 1 << 5;
+    /// Bitmask of every defined flag bit (used to fail closed on corrupt cache payloads).
+    pub(crate) const KNOWN_MASK: u8 = Self::NATIVE_STRING
+        | Self::STRING_CAPACITY_OBSERVED
+        | Self::NATIVE_VEC
+        | Self::UTF16_STR
+        | Self::RC_RETYPE_REACHABLE
+        | Self::FAT_STR;
 
     #[inline]
     pub(in crate::analysis::heap) const fn empty() -> Self {
@@ -597,6 +618,20 @@ impl HeapPlanFlags {
     #[inline]
     pub(in crate::analysis::heap) const fn from_bits(bits: u8) -> Self {
         Self(bits)
+    }
+
+    #[inline]
+    pub(crate) const fn bits(self) -> u8 {
+        self.0
+    }
+
+    #[inline]
+    pub(crate) const fn from_checked_bits(bits: u8) -> Option<Self> {
+        if (bits & !Self::KNOWN_MASK) == 0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -694,6 +729,125 @@ pub struct HeapPlan {
     pub(in crate::analysis::heap) ext: Option<Arc<HeapPlanExt>>,
 }
 
+/// Post-ThinLTO facade-observable projection of [`HeapPlan`] persisted in `ProgramB1Meta` and
+/// restored on 100%-hit `WholeProgramB1` links so link-time boundary facades and reports match
+/// cold builds exactly even when post-O whole-program B1 passes upgrade `HeapPlan` relative to
+/// Stage 1.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct HeapB1FacadeSnapshot {
+    pub(crate) typed_heap_mode: TypedHeapMode,
+    pub(crate) world2_mode: World2Mode,
+    pub(crate) flags: u8,
+    pub(crate) boxed_defs: TrackedSet<DefinitionId>,
+    pub(crate) boxed_non_adt_keys: TrackedSet<NonAdtBoxKey>,
+}
+
+impl HeapB1FacadeSnapshot {
+    pub(crate) fn hash_into(&self, h: &mut Hasher128) {
+        let typed_tag = match self.typed_heap_mode {
+            TypedHeapMode::Off => 0u8,
+            TypedHeapMode::BlkRegistered => 1u8,
+            TypedHeapMode::Unregistered => 2u8,
+        };
+        h.write(&[typed_tag, self.world2_mode.tag(), self.flags]);
+        match &self.boxed_defs {
+            TrackedSet::All => h.write(&[1]),
+            TrackedSet::Exact(set) => {
+                h.write(&[0]);
+                h.write(&(set.len() as u64).to_le_bytes());
+                for def in set {
+                    h.write(&def.crate_id.to_le_bytes());
+                    h.write(&def.local_hash.to_le_bytes());
+                }
+            }
+        }
+        match &self.boxed_non_adt_keys {
+            TrackedSet::All => h.write(&[1]),
+            TrackedSet::Exact(set) => {
+                h.write(&[0]);
+                h.write(&(set.len() as u64).to_le_bytes());
+                for key in set {
+                    hash_non_adt_box_key(key, h);
+                }
+            }
+        }
+    }
+}
+
+fn hash_non_adt_elem_key(elem: NonAdtElemKey, h: &mut Hasher128) {
+    match elem {
+        NonAdtElemKey::Adt(def) => {
+            h.write(&[0]);
+            h.write(&def.crate_id.to_le_bytes());
+            h.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtElemKey::Int(signed, width) => {
+            h.write(&[1, u8::from(signed), width.bytes()]);
+        }
+        NonAdtElemKey::Float(width) => {
+            h.write(&[2, width.bytes()]);
+        }
+        NonAdtElemKey::Bool => h.write(&[3]),
+        NonAdtElemKey::Char => h.write(&[4]),
+        NonAdtElemKey::Str => h.write(&[5]),
+        NonAdtElemKey::Ref => h.write(&[6]),
+        NonAdtElemKey::Raw => h.write(&[7]),
+        NonAdtElemKey::Array(len) => {
+            h.write(&[8]);
+            h.write(&len.to_le_bytes());
+        }
+        NonAdtElemKey::Slice => h.write(&[9]),
+        NonAdtElemKey::Tuple(arity) => {
+            h.write(&[10]);
+            h.write(&(arity as u64).to_le_bytes());
+        }
+        NonAdtElemKey::Closure(def) => {
+            h.write(&[11]);
+            h.write(&def.crate_id.to_le_bytes());
+            h.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtElemKey::Coroutine(def) => {
+            h.write(&[12]);
+            h.write(&def.crate_id.to_le_bytes());
+            h.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtElemKey::CoroutineClosure(def) => {
+            h.write(&[13]);
+            h.write(&def.crate_id.to_le_bytes());
+            h.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtElemKey::Other => h.write(&[14]),
+    }
+}
+
+fn hash_non_adt_box_key(key: &NonAdtBoxKey, h: &mut Hasher128) {
+    match key {
+        NonAdtBoxKey::Tuple(elems) => {
+            h.write(&[0]);
+            h.write(&(elems.len() as u64).to_le_bytes());
+            for &elem in elems {
+                hash_non_adt_elem_key(elem, h);
+            }
+        }
+        NonAdtBoxKey::Closure(def) => {
+            h.write(&[1]);
+            h.write(&def.crate_id.to_le_bytes());
+            h.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtBoxKey::Coroutine(def) => {
+            h.write(&[2]);
+            h.write(&def.crate_id.to_le_bytes());
+            h.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtBoxKey::CoroutineClosure(def) => {
+            h.write(&[3]);
+            h.write(&def.crate_id.to_le_bytes());
+            h.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtBoxKey::Other => h.write(&[4]),
+    }
+}
+
 /// Summary-only Stage 1 inputs for constructing a conservative [`HeapPlan`] without body decoding.
 #[derive(Clone, Copy, Debug)]
 #[expect(
@@ -739,15 +893,6 @@ pub struct HeapFacadeKey<'a> {
 }
 
 impl HeapFacadeKey<'_> {
-    /// Returns a copy ignoring [`HeapPlanExt`] (`ptr_world`, per-type `Vec`/`Rc`/array sets),
-    /// used under all-or-nothing `whole_program_b1_active` caching (`program_b1_key`) where
-    /// Stage 2 recomputes whole-program `ptr_world` over post-O functions and `repr.bodies`.
-    #[inline]
-    pub const fn without_ext(mut self) -> Self {
-        self.ext = None;
-        self
-    }
-
     /// Hashes the global scalar/mode facade fields into `h` for Stage 1 partition cache keys.
     ///
     /// Narrow per-partition slices of the collection fields (`boxed_defs`, `packed_arr_vec_types`,
@@ -1026,6 +1171,27 @@ impl HeapPlan {
         }
     }
 
+    /// Captures the post-ThinLTO facade-observable fields of this [`HeapPlan`] for atomic
+    /// `WholeProgramB1` cache persistence in `ProgramB1Meta`.
+    pub(crate) fn b1_facade_snapshot(&self) -> HeapB1FacadeSnapshot {
+        HeapB1FacadeSnapshot {
+            typed_heap_mode: self.typed_heap_mode,
+            world2_mode: self.world2_mode,
+            flags: self.flags.bits(),
+            boxed_defs: self.boxed_defs.clone(),
+            boxed_non_adt_keys: self.boxed_non_adt_keys.clone(),
+        }
+    }
+
+    /// Restores post-ThinLTO facade-observable fields from a verified `ProgramB1Meta` hit.
+    pub(crate) fn apply_b1_facade_snapshot(&mut self, snap: HeapB1FacadeSnapshot) {
+        self.typed_heap_mode = snap.typed_heap_mode;
+        self.world2_mode = snap.world2_mode;
+        self.flags = HeapPlanFlags::from_bits(snap.flags);
+        self.boxed_defs = snap.boxed_defs;
+        self.boxed_non_adt_keys = snap.boxed_non_adt_keys;
+    }
+
     /// Single-source-of-truth cache-observable facade projection of this [`HeapPlan`].
     ///
     /// Uses exhaustive struct destructuring (no `..`) so adding any new field to [`HeapPlan`] is a
@@ -1077,6 +1243,224 @@ impl HeapPlan {
             std_crate_ids,
             ext: ext.as_deref(),
         }
+    }
+
+    /// Computes a deterministic 128-bit digest of every observable field of this [`HeapPlan`]
+    /// (including `ext` and `ptr_world`) for daemon-RAM snapshot validation.
+    pub(crate) fn content_digest(&self) -> mires_object::jir::hash::Hash128 {
+        use std::hash::Hash;
+
+        struct Adapter<'a>(&'a mut Hasher128);
+        impl std::hash::Hasher for Adapter<'_> {
+            fn write(&mut self, bytes: &[u8]) {
+                self.0.write(bytes);
+            }
+            fn finish(&self) -> u64 {
+                0
+            }
+        }
+        fn hash_tracked_defs(set: &TrackedSet<DefinitionId>, h: &mut Hasher128) {
+            match set {
+                TrackedSet::All => h.write(&[1]),
+                TrackedSet::Exact(s) => {
+                    h.write(&[0]);
+                    h.write(&(s.len() as u64).to_le_bytes());
+                    for def in s {
+                        h.write(&def.crate_id.to_le_bytes());
+                        h.write(&def.local_hash.to_le_bytes());
+                    }
+                }
+            }
+        }
+        fn hash_tracked_tys(set: &TrackedSet<TypeId>, h: &mut Hasher128) {
+            match set {
+                TrackedSet::All => h.write(&[1]),
+                TrackedSet::Exact(s) => {
+                    h.write(&[0]);
+                    h.write(&(s.len() as u64).to_le_bytes());
+                    for ty in s {
+                        h.write(&ty.0.to_le_bytes());
+                    }
+                }
+            }
+        }
+        fn hash_ty_set(s: &BTreeSet<TypeId>, h: &mut Hasher128) {
+            h.write(&(s.len() as u64).to_le_bytes());
+            for ty in s {
+                h.write(&ty.0.to_le_bytes());
+            }
+        }
+        fn hash_field_set(s: &BTreeSet<(TypeId, u32)>, h: &mut Hasher128) {
+            h.write(&(s.len() as u64).to_le_bytes());
+            for &(ty, f) in s {
+                h.write(&ty.0.to_le_bytes());
+                h.write(&f.to_le_bytes());
+            }
+        }
+
+        let mut h = Hasher128::new();
+        h.write(b"mires.heap_plan.content_digest.v1\0");
+        let obs = self.cache_observable();
+        obs.hash_into(&mut h);
+        hash_tracked_defs(obs.boxed_defs, &mut h);
+        match obs.boxed_non_adt_keys {
+            TrackedSet::All => h.write(&[1]),
+            TrackedSet::Exact(s) => {
+                h.write(&[0]);
+                h.write(&(s.len() as u64).to_le_bytes());
+                for k in s {
+                    hash_non_adt_box_key(k, &mut h);
+                }
+            }
+        }
+        h.write(&(obs.raw_field_projected_defs.len() as u64).to_le_bytes());
+        for def in obs.raw_field_projected_defs {
+            h.write(&def.crate_id.to_le_bytes());
+            h.write(&def.local_hash.to_le_bytes());
+        }
+        h.write(&(obs.raw_field_projected_non_adt_keys.len() as u64).to_le_bytes());
+        for k in obs.raw_field_projected_non_adt_keys {
+            hash_non_adt_box_key(k, &mut h);
+        }
+        match obs.observed_zst_fields {
+            TrackedSet::All => h.write(&[1]),
+            TrackedSet::Exact(s) => {
+                h.write(&[0]);
+                h.write(&(s.len() as u64).to_le_bytes());
+                for k in s {
+                    match *k {
+                        ZstKey::Unit => h.write(&[0]),
+                        ZstKey::Adt(def) => {
+                            h.write(&[1]);
+                            h.write(&def.crate_id.to_le_bytes());
+                            h.write(&def.local_hash.to_le_bytes());
+                        }
+                        ZstKey::Array0 => h.write(&[2]),
+                        ZstKey::Other => h.write(&[3]),
+                    }
+                }
+            }
+        }
+        hash_ty_set(obs.packed_arr_vec_types, &mut h);
+        hash_ty_set(obs.smi_arr_vec_types, &mut h);
+        hash_ty_set(obs.bare_arr_vec_types, &mut h);
+        hash_ty_set(obs.unboxed_box_types, &mut h);
+        hash_field_set(obs.smi_u32_fields, &mut h);
+        hash_field_set(obs.split_i64_fields, &mut h);
+        h.write(&(self.identity_free_array_params.len() as u64).to_le_bytes());
+        for (name, &mask) in &self.identity_free_array_params {
+            h.write(&(name.as_str().len() as u64).to_le_bytes());
+            h.write(name.as_str().as_bytes());
+            h.write(&mask.to_le_bytes());
+        }
+        h.write(&(obs.addr_free_ref_params.inner.no_addr_no_ret.len() as u64).to_le_bytes());
+        for (name, &mask) in &obs.addr_free_ref_params.inner.no_addr_no_ret {
+            h.write(&(name.as_str().len() as u64).to_le_bytes());
+            h.write(name.as_str().as_bytes());
+            h.write(&mask.to_le_bytes());
+        }
+        h.write(&(obs.addr_free_ref_params.inner.no_addr_may_ret.len() as u64).to_le_bytes());
+        for (name, &mask) in &obs.addr_free_ref_params.inner.no_addr_may_ret {
+            h.write(&(name.as_str().len() as u64).to_le_bytes());
+            h.write(name.as_str().as_bytes());
+            h.write(&mask.to_le_bytes());
+        }
+        h.write(&(obs.addr_free_ref_params.offset0_only_read.len() as u64).to_le_bytes());
+        for (name, &mask) in &obs.addr_free_ref_params.offset0_only_read {
+            h.write(&(name.as_str().len() as u64).to_le_bytes());
+            h.write(name.as_str().as_bytes());
+            h.write(&mask.to_le_bytes());
+        }
+        h.write(&(obs.addr_free_ref_params.offset0_only_rw.len() as u64).to_le_bytes());
+        for (name, &mask) in &obs.addr_free_ref_params.offset0_only_rw {
+            h.write(&(name.as_str().len() as u64).to_le_bytes());
+            h.write(name.as_str().as_bytes());
+            h.write(&mask.to_le_bytes());
+        }
+        h.write(&(obs.unsize_vtables.len() as u64).to_le_bytes());
+        for (&(ty, principal), &mask) in obs.unsize_vtables {
+            h.write(&ty.0.to_le_bytes());
+            match principal {
+                Some(def) => {
+                    h.write(&[1]);
+                    h.write(&def.crate_id.to_le_bytes());
+                    h.write(&def.local_hash.to_le_bytes());
+                }
+                None => h.write(&[0]),
+            }
+            h.write(&[mask]);
+        }
+        h.write(&(obs.std_crate_ids.len() as u64).to_le_bytes());
+        for &cid in obs.std_crate_ids {
+            h.write(&cid.to_le_bytes());
+        }
+        match obs.ext {
+            None => h.write(&[0]),
+            Some(ext) => {
+                h.write(&[1, u8::from(ext.isolated_raw_alloc_needs_byte_slice_ref)]);
+                hash_tracked_tys(&ext.vec_internally_accessed, &mut h);
+                hash_tracked_tys(&ext.vec_from_raw_disqualified, &mut h);
+                hash_tracked_tys(&ext.rc_retyped, &mut h);
+                match &ext.boxed_array_elems {
+                    TrackedSet::All => h.write(&[1]),
+                    TrackedSet::Exact(s) => {
+                        h.write(&[0]);
+                        h.write(&(s.len() as u64).to_le_bytes());
+                        for &el in s {
+                            hash_non_adt_elem_key(el, &mut h);
+                        }
+                    }
+                }
+                match &ext.ptr_world {
+                    None => h.write(&[0]),
+                    Some(pw) => {
+                        h.write(&[
+                            1,
+                            u8::from(pw.u16_pure_world1),
+                            u8::from(pw.any_world2_linear),
+                        ]);
+                        h.write(&pw.opaque_component.0.to_le_bytes());
+                        h.write(&(pw.escaped_raw_byte_structs.len() as u64).to_le_bytes());
+                        for def in &pw.escaped_raw_byte_structs {
+                            h.write(&def.crate_id.to_le_bytes());
+                            h.write(&def.local_hash.to_le_bytes());
+                        }
+                        h.write(&(pw.components.len() as u64).to_le_bytes());
+                        for c in &pw.components {
+                            c.world.hash(&mut Adapter(&mut h));
+                            c.byte_view.hash(&mut Adapter(&mut h));
+                            h.write(&[
+                                u8::from(c.may_be_raw_alloc),
+                                u8::from(c.has_int_to_ptr),
+                                u8::from(c.touches_raw_bytes),
+                                u8::from(c.scalar_only_raw_alloc),
+                            ]);
+                        }
+                        h.write(&(pw.node_to_component.len() as u64).to_le_bytes());
+                        for (node, cid) in &pw.node_to_component {
+                            node.hash(&mut Adapter(&mut h));
+                            h.write(&cid.0.to_le_bytes());
+                        }
+                        h.write(&(pw.item_summaries.len() as u64).to_le_bytes());
+                        for (id, (arity, c)) in &pw.item_summaries {
+                            h.write(&id.definition.crate_id.to_le_bytes());
+                            h.write(&id.definition.local_hash.to_le_bytes());
+                            h.write(&id.instantiation.to_le_bytes());
+                            h.write(&arity.to_le_bytes());
+                            c.world.hash(&mut Adapter(&mut h));
+                            c.byte_view.hash(&mut Adapter(&mut h));
+                            h.write(&[
+                                u8::from(c.may_be_raw_alloc),
+                                u8::from(c.has_int_to_ptr),
+                                u8::from(c.touches_raw_bytes),
+                                u8::from(c.scalar_only_raw_alloc),
+                            ]);
+                        }
+                    }
+                }
+            }
+        }
+        h.finish()
     }
 
     /// Whether any reachable non-hook item reaches raw `__rust_alloc*`/`__rust_realloc`/`__rust_dealloc`.
@@ -1691,12 +2075,12 @@ impl HeapPlan {
     }
 
     /// Whether any Tier-A native heap/string/vec lowering mode is enabled.
-    fn any_native_enabled(&self) -> bool {
+    pub(crate) fn any_native_enabled(&self) -> bool {
         self.has_typed_heap() || self.native_string_enabled() || self.native_vec_enabled()
     }
 
     /// Whether `item` is a no-op `String` or `Vec<T, Global>` drop glue bypassed under this plan.
-    fn skips_drop_glue(&self, item: Option<&LinkItem>) -> bool {
+    pub(crate) fn skips_drop_glue(&self, item: Option<&LinkItem>) -> bool {
         if self.native_string_enabled() && is_string_drop_glue(item) {
             return true;
         }
@@ -2184,10 +2568,53 @@ pub fn analyze_reachable_with_str_prov_ex<F: std::borrow::Borrow<Func> + Sync>(
     })
 }
 
+/// Controls optional whole-program side analyses run by
+/// [`analyze_reachable_with_str_prov_and_pod_flat_with_extras`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum HeapAnalysisExtras {
+    /// Run every whole-program side analysis (`addr_free_ref_params`,
+    /// `identity_free_array_params`, and `windowed_chunk_slice_params`).
+    #[default]
+    Full,
+    /// ThinLTO post-Phase-O refresh mode: skips `addr_free_ref_params` (restored verbatim from
+    /// Stage 1's `ThinLtoPlan::heap` via [`HeapPlan::copy_addr_free_maps_from`]) and skips
+    /// `identity_free_array_params` / `windowed_chunk_slice_params` (computed on post-O functions
+    /// in ThinLTO Stage 2 Step 3b-1b).
+    PostOThinLto,
+}
+
 /// Computes the whole-program [`HeapAnalysis`], threading selected [`PodFlatPlan`] flat byte
 /// structs/tuples into Tier-A isolation, box tracking, and array/chunk-slice analyses.
 pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Func> + Sync>(
     input: HeapAnalysisInput<'_, F>,
+) -> HeapAnalysis {
+    analyze_reachable_with_str_prov_and_pod_flat_with_extras(input, HeapAnalysisExtras::Full)
+}
+
+/// Like [`analyze_reachable_with_str_prov_and_pod_flat_ex`], with explicit control over optional
+/// whole-program side analyses via [`HeapAnalysisExtras`].
+pub fn analyze_reachable_with_str_prov_and_pod_flat_with_extras<
+    F: std::borrow::Borrow<Func> + Sync,
+>(
+    input: HeapAnalysisInput<'_, F>,
+    extras: HeapAnalysisExtras,
+) -> HeapAnalysis {
+    analyze_reachable_with_str_prov_and_pod_flat_cached(input, extras, None, None)
+}
+
+/// Like [`analyze_reachable_with_str_prov_and_pod_flat_with_extras`], reusing per-function
+/// fixpoint and post-convergence scan results from `ram_cache` on warm incremental edits.
+#[expect(
+    clippy::too_many_lines,
+    reason = "whole-program heap analysis orchestrator combining reachability fixpoint, post-convergence scans, and mode finalization"
+)]
+pub(crate) fn analyze_reachable_with_str_prov_and_pod_flat_cached<
+    F: std::borrow::Borrow<Func> + Sync,
+>(
+    input: HeapAnalysisInput<'_, F>,
+    extras: HeapAnalysisExtras,
+    ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
 ) -> HeapAnalysis {
     let HeapAnalysisInput {
         table,
@@ -2213,6 +2640,7 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
     let mut disqualified_vecs: BTreeSet<TypeId> = BTreeSet::new();
     let mut retyped_rc_types: BTreeSet<TypeId> = BTreeSet::new();
     let mut observed_tier_a_byte_retype = false;
+    let vtables = build_vtable_ref_map(table);
 
     loop {
         let skip_fast_str_hooks = typed_heap_enabled;
@@ -2226,16 +2654,18 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
                 InterceptedOpPolicy::SKIP_FAST_STR_HOOKS,
                 skip_fast_str_hooks,
             );
-        let reach = run_reachability(ReachInputs {
+        let mut reach = run_reachability(ReachInputs {
             table,
             funcs,
             native_bodies,
+            vtables: &vtables,
             opts,
             byte_views,
             op_policy: policy,
-            pod_flat,
             disqualified_vecs: &disqualified_vecs,
             retyped_rc_types: &retyped_rc_types,
+            ram_cache,
+            digests,
         });
         let isolation = if typed_heap_enabled {
             let iso =
@@ -2327,7 +2757,10 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
                 );
             }
             let (identity_free_array_params, windowed_chunk_slice_params) =
-                if opts.is_optimized() && !byte_views.raw_byte_derefs() {
+                if matches!(extras, HeapAnalysisExtras::Full)
+                    && opts.is_optimized()
+                    && !byte_views.raw_byte_derefs()
+                {
                     (
                         compute_identity_free_array_params(
                             table,
@@ -2345,6 +2778,15 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
                 } else {
                     (BTreeMap::new(), BTreeMap::new())
                 };
+            reach.finish_post_convergence_scans(PostConvergenceScanInput {
+                table,
+                funcs,
+                op_policy: policy,
+                pod_flat,
+                compute_addr_free: matches!(extras, HeapAnalysisExtras::Full),
+                ram_cache,
+                digests,
+            });
             let reachable_all = reach.reachable_all.clone();
             let mut analysis = reach.finalize_plan(FinalizePlanInput {
                 flags: FinalizePlanFlags::empty()
@@ -2454,6 +2896,7 @@ pub(crate) fn run_exact_tier_a_isolation<F: std::borrow::Borrow<Func> + Sync>(
     let mut skip_native_vec = true;
     let mut disqualified_vecs: BTreeSet<TypeId> = BTreeSet::new();
     let mut retyped_rc_types: BTreeSet<TypeId> = BTreeSet::new();
+    let vtables = build_vtable_ref_map(table);
     loop {
         let policy = InterceptedOpPolicy::baseline()
             .with_flag(InterceptedOpPolicy::TYPED_HEAP, true)
@@ -2466,12 +2909,14 @@ pub(crate) fn run_exact_tier_a_isolation<F: std::borrow::Borrow<Func> + Sync>(
             table,
             funcs,
             native_bodies,
+            vtables: &vtables,
             opts,
             byte_views,
             op_policy: policy,
-            pod_flat,
             disqualified_vecs: &disqualified_vecs,
             retyped_rc_types: &retyped_rc_types,
+            ram_cache: None,
+            digests: None,
         });
         let iso = verify_tier_a_isolation(table, funcs, opts, byte_views, policy, &reach, pod_flat);
         let mut next_disq_vecs = disqualified_vecs.clone();
@@ -2551,8 +2996,8 @@ impl TwoColorBfs {
         }
     }
 
-    pub(super) fn pop(&mut self) -> Option<(JsName, bool)> {
-        self.queue.pop_front()
+    fn drain_wave(&mut self) -> VecDeque<(JsName, bool)> {
+        std::mem::take(&mut self.queue)
     }
 }
 
@@ -2560,7 +3005,7 @@ struct HeapReachState<'a, F> {
     table: &'a BTreeMap<JsName, LinkItem>,
     funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &'a BTreeMap<JsName, NativeBody>,
-    vtables: BTreeMap<(TypeId, Option<DefinitionId>), &'a JsName>,
+    vtables: &'a BTreeMap<(TypeId, Option<DefinitionId>), &'a JsName>,
     byte_views: ByteViewPlan,
     op_policy: InterceptedOpPolicy,
     disqualified_vecs: &'a BTreeSet<TypeId>,
@@ -2603,6 +3048,7 @@ pub(super) struct ReachOutcome {
     pub(super) reachable_jir: BTreeSet<JsName>,
     pub(super) reachable_non_rc_jir: BTreeSet<JsName>,
     pub(super) addr_taken_items: BTreeSet<JsName>,
+    visited_vtables: Vec<((TypeId, Option<DefinitionId>), JsName)>,
     packed_arr_candidates: BTreeSet<TypeId>,
     packed_arr_disqualified: TrackedSet<TypeId>,
     smi_arr_adt_contained: BTreeSet<TypeId>,
@@ -2615,6 +3061,16 @@ pub(super) struct ReachOutcome {
     unboxed_box_candidates: BTreeMap<TypeId, UnboxedBoxMeta>,
     unboxed_box_disqualified: TrackedSet<TypeId>,
     solved_addr_free: addr_free::SolvedAddrFreeRefParams,
+}
+
+struct PostConvergenceScanInput<'a, F> {
+    table: &'a BTreeMap<JsName, LinkItem>,
+    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
+    op_policy: InterceptedOpPolicy,
+    pod_flat: Option<&'a PodFlatPlan>,
+    compute_addr_free: bool,
+    ram_cache: Option<&'a crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    digests: Option<&'a crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2875,12 +3331,11 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
         }
     }
 
-    fn visit_jir_item(
+    fn apply_jir_reach_edges(
         &mut self,
         name: &JsName,
         item: &LinkItem,
-        func: &Func,
-        interns: &Interns,
+        edges: JirReachEdges<'_>,
         role: ItemReachRole,
     ) {
         let ItemReachRole {
@@ -2894,9 +3349,7 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
         }
         // Traverse callees from JIR so we skip dead fallback bodies of intercepted hooks when
         // enabled.
-        for callee in jir_callees(func, interns, self.op_policy, |vt| {
-            self.disqualified_vecs.contains(&vt)
-        }) {
+        for callee in edges.callees {
             let target_entry = self.table.get_key_value(callee);
             let target_item = target_entry.map(|(_, v)| v);
             if self.op_policy.native_string() && is_string_drop_glue(target_item) {
@@ -2912,84 +3365,7 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
                 self.bfs.enqueue(key, next_non_rc);
             }
         }
-        // Follow any vtables, statics, or function references introduced by post-inline
-        // `CastKind::PointerCoercion` (unsizing / fn-ptr reification) or `OpKind::Const` whose
-        // pre-inline `item.refs` on the caller did not yet include them.
-        let mut inlined_refs: BTreeSet<&str> = BTreeSet::new();
-        for b_id in reachable_blocks(func, &interns.types) {
-            let Some(block) = func.blocks.get(b_id) else {
-                continue;
-            };
-            for op in block.all_ops() {
-                match &op.kind {
-                    OpKind::Cast {
-                        kind: CastKind::PointerCoercion,
-                        from,
-                        to,
-                        ..
-                    } => {
-                        collect_unsize_vtables_with(
-                            &interns.types,
-                            *from,
-                            *to,
-                            &mut |concrete, principal| {
-                                self.vtables.get(&(concrete, principal)).map(|n| n.as_str())
-                            },
-                            &mut inlined_refs,
-                            0,
-                        );
-                        if let Some(desc) = interns.types.get(interns.types.peeled(*from)) {
-                            match &desc.kind {
-                                TypeKind::FnDef {
-                                    instance: Some(r), ..
-                                }
-                                | TypeKind::Closure {
-                                    fn_pointer_shim: Some(r),
-                                    ..
-                                } => {
-                                    if let Some(s) = interns.str(r.link_name) {
-                                        inlined_refs.insert(s);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    OpKind::Const(tree) => {
-                        let _ = crate::analysis::std_index::visit_const_tree_refs(tree, &mut |r| {
-                            let link = match r {
-                                crate::analysis::std_index::ConstTreeRef::Global(
-                                    mires_object::jir::semantic::GlobalReference::Function(d),
-                                ) => interns.str(d.link_name),
-                                crate::analysis::std_index::ConstTreeRef::Global(
-                                    mires_object::jir::semantic::GlobalReference::Static(d),
-                                )
-                                | crate::analysis::std_index::ConstTreeRef::StaticAccess(d) => {
-                                    interns.str(d.link_name)
-                                }
-                                crate::analysis::std_index::ConstTreeRef::Vtable(v) => {
-                                    interns.str(v)
-                                }
-                                crate::analysis::std_index::ConstTreeRef::Global(
-                                    mires_object::jir::semantic::GlobalReference::Type(_),
-                                ) => None,
-                            };
-                            if let Some(s) = link {
-                                inlined_refs.insert(s);
-                            }
-                            std::ops::ControlFlow::<()>::Continue(())
-                        });
-                    }
-                    OpKind::VtableEq { vtable, .. } => {
-                        if let Some(s) = interns.str(*vtable) {
-                            inlined_refs.insert(s);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        for rname in inlined_refs {
+        for rname in edges.inlined_refs {
             if let Some((key, ref_item)) = self.table.get_key_value(rname) {
                 if self.skips_hook_item(Some(ref_item), self.op_policy) {
                     continue;
@@ -3006,9 +3382,8 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
         // Also follow non-call references (vtables, statics, fn pointers, drop glue) recorded
         // on the item, excluding intercepted fallback hook symbols and dead MIR fallbacks of
         // natively-lowered intrinsics (e.g. `typed_swap_nonoverlapping`).
-        let dead_fallbacks = dead_inline_intrinsic_fallbacks(func, interns);
         for r in &item.refs {
-            if dead_fallbacks.contains(r.as_str()) {
+            if edges.dead_fallbacks.contains(r.as_str()) {
                 continue;
             }
             let Some(ref_item) = self.table.get(r) else {
@@ -3239,7 +3614,17 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
         }
     }
 
-    fn scan_reachable_jir_items(&mut self, pod_flat: Option<&PodFlatPlan>) {
+    /// Runs ONLY the per-function scans whose outputs feed the fixpoint loop condition or
+    /// `verify_tier_a_isolation` (conversion hooks / `addr_taken_items`, unsized dyn byte access,
+    /// `String` internals, and `Vec` internals / unowned consumers). All remaining whole-program
+    /// scans (`box_acc`, `safe_field_ref_params`, `addr_free`, `packed_arr`, `smi_arr`, `bare_arr`,
+    /// `unboxed_box`, `int_to_ptr`, `world2_flags`) run once after convergence via
+    /// [`ReachOutcome::finish_post_convergence_scans`].
+    fn scan_fixpoint_jir_items(
+        &mut self,
+        ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+        digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
+    ) {
         if self.reachable_jir.is_empty() {
             return;
         }
@@ -3253,88 +3638,175 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
                 Some((name, item, func, interns))
             })
             .collect();
-        let mut tail_ptr_maps: HashMap<TypeTableKey<'_>, HashMap<TypeId, TypeId>> = HashMap::new();
-        for &(_, _, _, interns) in &jir_items {
-            let key = TypeTableKey::of(&interns.types);
-            tail_ptr_maps.entry(key).or_insert_with(|| {
-                let ty_table = &interns.types;
-                let mut map = HashMap::new();
-                for desc in ty_table.iter() {
-                    if let Some(pt) = value::pointee_of(ty_table, desc.id) {
-                        if ty_table.unsized_tail(pt).is_some() {
-                            map.insert(desc.id, pt);
-                        }
-                    }
-                }
-                if self.op_policy.native_vec() {
-                    collect_adt_contained_smi_vecs(
-                        ty_table,
-                        interns,
-                        &mut self.smi_arr_adt_contained,
-                    );
-                }
-                map
-            });
-        }
-        let safe_field_ref_params = compute_safe_field_ref_params(&jir_items);
-        let reachable_vtables: Vec<((TypeId, Option<DefinitionId>), &LinkItem)> = self
-            .vtables
-            .iter()
-            .filter_map(|(&key, &vname)| {
-                if self.bfs.visited_rc.contains(vname) || self.bfs.visited_non_rc.contains(vname) {
-                    self.table.get(vname).map(|item| (key, item))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let std_crate_ids = collect_std_crate_ids(self.table);
-        self.solved_addr_free = addr_free::compute_addr_free_ref_params_with_vtables(
-            &jir_items,
-            &reachable_vtables,
-            &std_crate_ids,
-        );
         let skip_native_string = self.op_policy.native_string();
         let skip_native_vec = self.op_policy.native_vec();
-        let typed_heap_enabled = self.op_policy.typed_heap();
+        let table = self.table;
+
+        if let (Some(cache), Some(d)) = (ram_cache, digests) {
+            if !debug_verbose() {
+                use crate::link::thin_lto::stage2::post_o_cache::{
+                    combine_hash, CachedHeapFixpointFnScan,
+                };
+                use mires_object::jir::hash::Hash128;
+
+                let env_hash = {
+                    let mut h = Hasher128::new();
+                    h.write(b"mires.heap.fixpoint_env.v1\0");
+                    h.write(&[u8::from(skip_native_string), u8::from(skip_native_vec)]);
+                    h.write(&(table.len() as u64).to_le_bytes());
+                    for (name, item) in table {
+                        h.write(&(name.as_str().len() as u64).to_le_bytes());
+                        h.write(name.as_str().as_bytes());
+                        let conv_tag = match item_std_op(Some(item)) {
+                            Some(StandardOperation::NativeVecFromRawParts) => 1u8,
+                            Some(StandardOperation::NativeStrIntoBytes) => 2,
+                            Some(StandardOperation::NativeStrFromVec) => 3,
+                            Some(StandardOperation::NativeStrCapacity) => 4,
+                            _ => 0,
+                        };
+                        h.write(&[conv_tag]);
+                    }
+                    h.finish()
+                };
+                let keys: Vec<Option<Hash128>> = jir_items
+                    .iter()
+                    .map(|&(name, _, _, _)| {
+                        d.exact_of(name)
+                            .map(|fh| combine_hash(b"mires.heap.fixpoint.fn.v1\0", fh, env_hash))
+                    })
+                    .collect();
+                let probe_keys: Vec<Hash128> = keys.iter().copied().flatten().collect();
+                let cached_hits = cache.get_heap_fixpoint_fn_batch(&probe_keys);
+                let mut hit_iter = cached_hits.into_iter();
+                let mut hit_entries: Vec<std::sync::Arc<CachedHeapFixpointFnScan>> = Vec::new();
+                let mut misses: Vec<(usize, Option<Hash128>)> = Vec::new();
+                for (idx, key_opt) in keys.into_iter().enumerate() {
+                    let hit = key_opt.and_then(|_| hit_iter.next().flatten());
+                    if let Some(entry) = hit {
+                        hit_entries.push(entry);
+                    } else {
+                        misses.push((idx, key_opt));
+                    }
+                }
+                let mut pending_chunks: Vec<FixpointScanChunk> = Vec::new();
+                if !misses.is_empty() {
+                    let jir_ref = &jir_items;
+                    let scan_one = |&(idx, key_opt): &(usize, Option<Hash128>)| {
+                        let (_, item, func, interns) = jir_ref[idx];
+                        let mut local = FixpointScanChunk::default();
+                        scan_fixpoint_item_into_chunk(
+                            FixpointItemScanCtx {
+                                item,
+                                func,
+                                interns,
+                                table,
+                                skip_native_string,
+                                skip_native_vec,
+                            },
+                            &mut local,
+                        );
+                        (key_opt, local)
+                    };
+                    let scanned: Vec<(Option<Hash128>, FixpointScanChunk)> =
+                        if misses.len() > 16 && crate::par::num_threads() > 1 {
+                            crate::par::map(&misses, scan_one)
+                        } else {
+                            misses.iter().map(scan_one).collect()
+                        };
+                    let mut to_insert: Vec<(Hash128, std::sync::Arc<CachedHeapFixpointFnScan>)> =
+                        Vec::with_capacity(scanned.len());
+                    for (key_opt, local) in scanned {
+                        if let Some(k) = key_opt {
+                            let arc = std::sync::Arc::new(CachedHeapFixpointFnScan {
+                                flags_bits: local.flags.bits(),
+                                raw_alloc_reach: local.flags.raw_alloc_reach,
+                                vec_internally_accessed: local.vec_internally_accessed,
+                                unowned_vec_consumers: local.unowned_vec_consumers,
+                                hook_bits: local.hooks.bits(),
+                                rc_retyped_types: local.hooks.rc_retyped_types,
+                                addr_taken_items: local.addr_taken_items,
+                            });
+                            hit_entries.push(std::sync::Arc::clone(&arc));
+                            to_insert.push((k, arc));
+                        } else {
+                            pending_chunks.push(local);
+                        }
+                    }
+                    if !to_insert.is_empty() {
+                        cache.insert_heap_fixpoint_fn_batch(to_insert);
+                    }
+                }
+                drop(jir_items);
+                for entry in hit_entries {
+                    self.flags.merge(HeapReachFlags::from_bits(
+                        entry.flags_bits,
+                        entry.raw_alloc_reach,
+                    ));
+                    let mut hooks = ConversionHookFlags::default();
+                    hooks.set_bits(entry.hook_bits);
+                    self.flags.set_if(
+                        HeapReachFlags::NATIVE_VEC_FROM_RAW_PARTS,
+                        hooks.has(ConversionHookFlags::NATIVE_VEC_FROM_RAW_PARTS),
+                    );
+                    self.flags.set_if(
+                        HeapReachFlags::NATIVE_STR_INTO_BYTES,
+                        hooks.has(ConversionHookFlags::NATIVE_STR_INTO_BYTES),
+                    );
+                    self.flags.set_if(
+                        HeapReachFlags::NATIVE_STR_FROM_VEC,
+                        hooks.has(ConversionHookFlags::NATIVE_STR_FROM_VEC),
+                    );
+                    self.flags.set_if(
+                        HeapReachFlags::NATIVE_STR_CAPACITY,
+                        hooks.has(ConversionHookFlags::NATIVE_STR_CAPACITY),
+                    );
+                    match &entry.vec_internally_accessed {
+                        TrackedSet::All => self.vec_internally_accessed.mark_all(),
+                        TrackedSet::Exact(set) => {
+                            if !set.is_empty() {
+                                self.vec_internally_accessed
+                                    .extend_exact(set.iter().copied());
+                            }
+                        }
+                    }
+                    if !entry.unowned_vec_consumers.is_empty() {
+                        self.unowned_vec_consumers
+                            .extend(entry.unowned_vec_consumers.iter().copied());
+                    }
+                    if !entry.rc_retyped_types.is_empty() {
+                        self.rc_retyped
+                            .extend_exact(entry.rc_retyped_types.iter().copied());
+                    }
+                    if !entry.addr_taken_items.is_empty() {
+                        self.addr_taken_items
+                            .extend(entry.addr_taken_items.iter().cloned());
+                    }
+                }
+                for chunk in pending_chunks {
+                    self.merge_fixpoint_scan_chunk(chunk);
+                }
+                return;
+            }
+        }
+
         let n_chunks = (crate::par::num_threads() * 4).clamp(1, jir_items.len().max(1));
         let chunk_size = jir_items.len().div_ceil(n_chunks);
         let chunks: Vec<std::ops::Range<usize>> = (0..jir_items.len())
             .step_by(chunk_size)
             .map(|start| start..(start + chunk_size).min(jir_items.len()))
             .collect();
-        let table = self.table;
         let jir_ref = &jir_items;
-        let tail_ref = &tail_ptr_maps;
-        let safe_refs = &safe_field_ref_params;
-        let partials: Vec<JirScanChunk<'_>> = crate::par::map(&chunks, |range| {
-            let mut local = JirScanChunk::default();
+        let partials: Vec<FixpointScanChunk> = crate::par::map(&chunks, |range| {
+            let mut local = FixpointScanChunk::default();
             for &(_, item, func, interns) in &jir_ref[range.clone()] {
-                let is_drop_glue =
-                    matches!(item.jir.semantic(), Some(BodySemantic::DropGlue { .. }));
-                let tail_key = TypeTableKey::of(&interns.types);
-                scan_func_for_boxes_with_tails(
-                    BoxScanEnv {
-                        func,
-                        table: &interns.types,
-                        interns,
-                        is_drop_glue,
-                        tail_ptrs: tail_ref.get(&tail_key),
-                        pod_flat,
-                    },
-                    Some(safe_refs),
-                    &mut local.box_acc,
-                );
-                scan_jir_item_into_chunk(
-                    JirItemScanCtx {
+                scan_fixpoint_item_into_chunk(
+                    FixpointItemScanCtx {
                         item,
                         func,
                         interns,
                         table,
                         skip_native_string,
                         skip_native_vec,
-                        typed_heap_enabled,
-                        pod_flat,
                     },
                     &mut local,
                 );
@@ -3342,14 +3814,12 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
             local
         });
         for partial in partials {
-            self.merge_jir_scan_chunk(partial);
+            self.merge_fixpoint_scan_chunk(partial);
         }
     }
 
-    fn merge_jir_scan_chunk(&mut self, partial: JirScanChunk<'_>) {
-        self.box_acc.merge(partial.box_acc);
+    fn merge_fixpoint_scan_chunk(&mut self, partial: FixpointScanChunk) {
         self.flags.merge(partial.flags);
-        self.flags.merge_world2(partial.world2_flags);
         self.flags.set_if(
             HeapReachFlags::NATIVE_VEC_FROM_RAW_PARTS,
             partial
@@ -3376,6 +3846,364 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
             .extend(partial.unowned_vec_consumers);
         self.rc_retyped.extend_exact(partial.hooks.rc_retyped_types);
         self.addr_taken_items.extend(partial.addr_taken_items);
+    }
+
+    fn into_outcome(self) -> ReachOutcome {
+        let visited_vtables = self
+            .vtables
+            .iter()
+            .filter(|&(_, &vname)| {
+                self.bfs.visited_rc.contains(vname) || self.bfs.visited_non_rc.contains(vname)
+            })
+            .map(|(&key, &vname)| (key, vname.clone()))
+            .collect();
+        ReachOutcome {
+            byte_views: self.byte_views,
+            typed_heap_enabled: self.op_policy.typed_heap(),
+            fat_str: self.op_policy.fat_str(),
+            flags: self.flags,
+            box_acc: self.box_acc,
+            vec_internally_accessed: self.vec_internally_accessed,
+            unowned_vec_consumers: self.unowned_vec_consumers,
+            rc_retyped: self.rc_retyped,
+            reachable_all: self.reachable_all,
+            reachable_jir: self.reachable_jir,
+            reachable_non_rc_jir: self.reachable_non_rc_jir,
+            addr_taken_items: self.addr_taken_items,
+            visited_vtables,
+            packed_arr_candidates: self.packed_arr_candidates,
+            packed_arr_disqualified: self.packed_arr_disqualified,
+            smi_arr_adt_contained: self.smi_arr_adt_contained,
+            smi_arr_cloned: self.smi_arr_cloned,
+            smi_arr_stack_pushed: self.smi_arr_stack_pushed,
+            smi_arr_stack_popped: self.smi_arr_stack_popped,
+            smi_arr_stack_bulk: self.smi_arr_stack_bulk,
+            smi_arr_disqualified: self.smi_arr_disqualified,
+            bare_arr_disqualified: self.bare_arr_disqualified,
+            unboxed_box_candidates: self.unboxed_box_candidates,
+            unboxed_box_disqualified: self.unboxed_box_disqualified,
+            solved_addr_free: self.solved_addr_free,
+        }
+    }
+}
+
+impl ReachOutcome {
+    /// Runs the post-convergence whole-program scans (`box_acc`, `safe_field_ref_params`,
+    /// `addr_free`, `packed_arr`, `smi_arr`, `bare_arr`, `unboxed_box`, `int_to_ptr`,
+    /// `world2_flags`) once after the heap mode fixpoint has converged.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "batched post-convergence per-function scan with daemon RAM cache lookup and deterministic merge"
+    )]
+    fn finish_post_convergence_scans<F: std::borrow::Borrow<Func>>(
+        &mut self,
+        input: PostConvergenceScanInput<'_, F>,
+    ) {
+        if self.reachable_jir.is_empty() {
+            return;
+        }
+        let PostConvergenceScanInput {
+            table,
+            funcs,
+            op_policy,
+            pod_flat,
+            compute_addr_free,
+            ram_cache,
+            digests,
+        } = input;
+        let jir_items: Vec<(&JsName, &LinkItem, &Func, &Interns)> = self
+            .reachable_jir
+            .iter()
+            .filter_map(|name| {
+                let item = table.get(name)?;
+                let func: &Func = std::borrow::Borrow::borrow(funcs.get(name)?.as_ref().ok()?);
+                let interns = item.jir.interns()?;
+                Some((name, item, func, interns))
+            })
+            .collect();
+        let mut tail_ptr_maps: HashMap<TypeTableKey<'_>, HashMap<TypeId, TypeId>> = HashMap::new();
+        for &(_, _, _, interns) in &jir_items {
+            let key = TypeTableKey::of(&interns.types);
+            tail_ptr_maps.entry(key).or_insert_with(|| {
+                let ty_table = &interns.types;
+                let mut map = HashMap::new();
+                for desc in ty_table.iter() {
+                    if let Some(pt) = value::pointee_of(ty_table, desc.id) {
+                        if ty_table.unsized_tail(pt).is_some() {
+                            map.insert(desc.id, pt);
+                        }
+                    }
+                }
+                if op_policy.native_vec() {
+                    collect_adt_contained_smi_vecs(
+                        ty_table,
+                        interns,
+                        &mut self.smi_arr_adt_contained,
+                    );
+                }
+                map
+            });
+        }
+        let safe_field_ref_params = compute_safe_field_ref_params(&jir_items);
+        if compute_addr_free {
+            let reachable_vtables: Vec<((TypeId, Option<DefinitionId>), &LinkItem)> = self
+                .visited_vtables
+                .iter()
+                .filter_map(|(key, vname)| table.get(vname).map(|item| (*key, item)))
+                .collect();
+            let std_crate_ids = collect_std_crate_ids(table);
+            self.solved_addr_free = addr_free::compute_addr_free_ref_params_with_vtables(
+                &jir_items,
+                &reachable_vtables,
+                &std_crate_ids,
+            );
+        }
+        let skip_native_vec = op_policy.native_vec();
+        let typed_heap_enabled = op_policy.typed_heap();
+
+        if let (Some(cache), Some(d)) = (ram_cache, digests) {
+            if !debug_verbose() {
+                use crate::link::thin_lto::stage2::post_o_cache::{
+                    combine_hash, hash_pod_flat_plan, CachedHeapPostConvFnScan,
+                };
+                use mires_object::jir::hash::Hash128;
+
+                let env_hash = {
+                    let mut h = Hasher128::new();
+                    h.write(b"mires.heap.post_conv_env.v1\0");
+                    h.write(&[u8::from(skip_native_vec), u8::from(typed_heap_enabled)]);
+                    match pod_flat {
+                        Some(pf) => {
+                            h.write(&[1]);
+                            hash_pod_flat_plan(&mut h, pf);
+                        }
+                        None => h.write(&[0]),
+                    }
+                    let mask_bits = |mask: crate::analysis::vocab::ParamMask<_>| -> u64 {
+                        let mut bits = 0u64;
+                        for i in 0..64usize {
+                            if mask.contains(i) {
+                                bits |= 1u64 << i;
+                            }
+                        }
+                        bits
+                    };
+                    h.write(&(safe_field_ref_params.no_raw_no_ret.len() as u64).to_le_bytes());
+                    for (name, &mask) in &safe_field_ref_params.no_raw_no_ret {
+                        h.write(&(name.as_str().len() as u64).to_le_bytes());
+                        h.write(name.as_str().as_bytes());
+                        h.write(&mask_bits(mask).to_le_bytes());
+                    }
+                    h.write(&(safe_field_ref_params.no_raw_may_ret.len() as u64).to_le_bytes());
+                    for (name, &mask) in &safe_field_ref_params.no_raw_may_ret {
+                        h.write(&(name.as_str().len() as u64).to_le_bytes());
+                        h.write(name.as_str().as_bytes());
+                        h.write(&mask_bits(mask).to_le_bytes());
+                    }
+                    h.finish()
+                };
+                let keys: Vec<Option<Hash128>> = jir_items
+                    .iter()
+                    .map(|&(name, _, _, _)| {
+                        d.exact_of(name)
+                            .map(|fh| combine_hash(b"mires.heap.post_conv.fn.v1\0", fh, env_hash))
+                    })
+                    .collect();
+                let probe_keys: Vec<Hash128> = keys.iter().copied().flatten().collect();
+                let cached_hits = cache.get_heap_post_conv_fn_batch(&probe_keys);
+                let mut hit_iter = cached_hits.into_iter();
+                let mut hit_entries: Vec<std::sync::Arc<CachedHeapPostConvFnScan>> = Vec::new();
+                let mut misses: Vec<(usize, Option<Hash128>)> = Vec::new();
+                for (idx, key_opt) in keys.into_iter().enumerate() {
+                    let hit = key_opt.and_then(|_| hit_iter.next().flatten());
+                    if let Some(entry) = hit {
+                        hit_entries.push(entry);
+                    } else {
+                        misses.push((idx, key_opt));
+                    }
+                }
+                let scanned_misses: Vec<(Option<Hash128>, PostConvScanChunk<'_>)> =
+                    if !misses.is_empty() {
+                        let jir_ref = &jir_items;
+                        let tail_ref = &tail_ptr_maps;
+                        let safe_refs = &safe_field_ref_params;
+                        let scan_one = |&(idx, key_opt): &(usize, Option<Hash128>)| {
+                            let (_, item, func, interns) = jir_ref[idx];
+                            let mut local = PostConvScanChunk::default();
+                            let is_drop_glue =
+                                matches!(item.jir.semantic(), Some(BodySemantic::DropGlue { .. }));
+                            let tail_key = TypeTableKey::of(&interns.types);
+                            scan_func_for_boxes_with_tails(
+                                BoxScanEnv {
+                                    func,
+                                    table: &interns.types,
+                                    interns,
+                                    is_drop_glue,
+                                    tail_ptrs: tail_ref.get(&tail_key),
+                                    pod_flat,
+                                },
+                                Some(safe_refs),
+                                &mut local.box_acc,
+                            );
+                            scan_post_conv_item_into_chunk(
+                                PostConvItemScanCtx {
+                                    item,
+                                    func,
+                                    interns,
+                                    skip_native_vec,
+                                    typed_heap_enabled,
+                                    pod_flat,
+                                },
+                                &mut local,
+                            );
+                            (key_opt, local)
+                        };
+                        if misses.len() > 16 && crate::par::num_threads() > 1 {
+                            crate::par::map(&misses, scan_one)
+                        } else {
+                            misses.iter().map(scan_one).collect()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                let mut to_insert: Vec<(Hash128, std::sync::Arc<CachedHeapPostConvFnScan>)> =
+                    Vec::with_capacity(scanned_misses.len());
+                for (key_opt, local) in scanned_misses {
+                    let unboxed_cands: BTreeMap<TypeId, (DefinitionId, Vec<TypeId>)> = local
+                        .unboxed_box_candidates
+                        .iter()
+                        .map(|(&ty, meta)| (ty, (meta.pointee_def, meta.inner_boxes.clone())))
+                        .collect();
+                    let arc = std::sync::Arc::new(CachedHeapPostConvFnScan {
+                        box_acc: local.box_acc,
+                        has_int_to_ptr: local.flags.has(HeapReachFlags::HAS_INT_TO_PTR),
+                        world2_flags: local.world2_flags,
+                        packed_arr_candidates: local.packed_arr_candidates,
+                        packed_arr_disqualified: local.packed_arr_disqualified,
+                        smi_arr_cloned: local.smi_arr_cloned,
+                        smi_arr_stack_pushed: local.smi_arr_stack_pushed,
+                        smi_arr_stack_popped: local.smi_arr_stack_popped,
+                        smi_arr_stack_bulk: local.smi_arr_stack_bulk,
+                        smi_arr_disqualified: local.smi_arr_disqualified,
+                        bare_arr_disqualified: local.bare_arr_disqualified,
+                        unboxed_box_candidates: unboxed_cands,
+                        unboxed_box_disqualified: local.unboxed_box_disqualified,
+                    });
+                    if let Some(k) = key_opt {
+                        to_insert.push((k, std::sync::Arc::clone(&arc)));
+                    }
+                    hit_entries.push(arc);
+                }
+                if !to_insert.is_empty() {
+                    cache.insert_heap_post_conv_fn_batch(to_insert);
+                }
+                drop(tail_ptr_maps);
+                drop(jir_items);
+                for entry in hit_entries {
+                    self.box_acc.merge_ref(&entry.box_acc);
+                    if entry.has_int_to_ptr {
+                        self.flags.set(HeapReachFlags::HAS_INT_TO_PTR);
+                    }
+                    self.flags.merge_world2(entry.world2_flags);
+                    if !entry.packed_arr_candidates.is_empty() {
+                        self.packed_arr_candidates
+                            .extend(entry.packed_arr_candidates.iter().copied());
+                    }
+                    if !entry.packed_arr_disqualified.is_empty() {
+                        self.packed_arr_disqualified
+                            .extend_exact(entry.packed_arr_disqualified.iter().copied());
+                    }
+                    if !entry.smi_arr_cloned.is_empty() {
+                        self.smi_arr_cloned
+                            .extend(entry.smi_arr_cloned.iter().copied());
+                    }
+                    if !entry.smi_arr_stack_pushed.is_empty() {
+                        self.smi_arr_stack_pushed
+                            .extend(entry.smi_arr_stack_pushed.iter().copied());
+                    }
+                    if !entry.smi_arr_stack_popped.is_empty() {
+                        self.smi_arr_stack_popped
+                            .extend(entry.smi_arr_stack_popped.iter().copied());
+                    }
+                    if !entry.smi_arr_stack_bulk.is_empty() {
+                        self.smi_arr_stack_bulk
+                            .extend(entry.smi_arr_stack_bulk.iter().copied());
+                    }
+                    if !entry.smi_arr_disqualified.is_empty() {
+                        self.smi_arr_disqualified
+                            .extend_exact(entry.smi_arr_disqualified.iter().copied());
+                    }
+                    if !entry.bare_arr_disqualified.is_empty() {
+                        self.bare_arr_disqualified
+                            .extend_exact(entry.bare_arr_disqualified.iter().copied());
+                    }
+                    for (&box_ty, (pointee_def, inner_boxes)) in &entry.unboxed_box_candidates {
+                        self.unboxed_box_candidates
+                            .entry(box_ty)
+                            .or_insert_with(|| UnboxedBoxMeta {
+                                pointee_def: *pointee_def,
+                                inner_boxes: inner_boxes.clone(),
+                            });
+                    }
+                    if !entry.unboxed_box_disqualified.is_empty() {
+                        self.unboxed_box_disqualified
+                            .extend_exact(entry.unboxed_box_disqualified.iter().copied());
+                    }
+                }
+                return;
+            }
+        }
+
+        let n_chunks = (crate::par::num_threads() * 4).clamp(1, jir_items.len().max(1));
+        let chunk_size = jir_items.len().div_ceil(n_chunks);
+        let chunks: Vec<std::ops::Range<usize>> = (0..jir_items.len())
+            .step_by(chunk_size)
+            .map(|start| start..(start + chunk_size).min(jir_items.len()))
+            .collect();
+        let jir_ref = &jir_items;
+        let tail_ref = &tail_ptr_maps;
+        let safe_refs = &safe_field_ref_params;
+        let partials: Vec<PostConvScanChunk<'_>> = crate::par::map(&chunks, |range| {
+            let mut local = PostConvScanChunk::default();
+            for &(_, item, func, interns) in &jir_ref[range.clone()] {
+                let is_drop_glue =
+                    matches!(item.jir.semantic(), Some(BodySemantic::DropGlue { .. }));
+                let tail_key = TypeTableKey::of(&interns.types);
+                scan_func_for_boxes_with_tails(
+                    BoxScanEnv {
+                        func,
+                        table: &interns.types,
+                        interns,
+                        is_drop_glue,
+                        tail_ptrs: tail_ref.get(&tail_key),
+                        pod_flat,
+                    },
+                    Some(safe_refs),
+                    &mut local.box_acc,
+                );
+                scan_post_conv_item_into_chunk(
+                    PostConvItemScanCtx {
+                        item,
+                        func,
+                        interns,
+                        skip_native_vec,
+                        typed_heap_enabled,
+                        pod_flat,
+                    },
+                    &mut local,
+                );
+            }
+            local
+        });
+        for partial in partials {
+            self.merge_post_conv_scan_chunk(partial);
+        }
+    }
+
+    fn merge_post_conv_scan_chunk(&mut self, partial: PostConvScanChunk<'_>) {
+        self.box_acc.merge(partial.box_acc);
+        self.flags.merge(partial.flags);
+        self.flags.merge_world2(partial.world2_flags);
         self.packed_arr_candidates
             .extend(partial.packed_arr_candidates);
         self.packed_arr_disqualified
@@ -3397,74 +4225,27 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
         self.unboxed_box_disqualified
             .extend_exact(partial.unboxed_box_disqualified);
     }
-
-    fn into_outcome(self) -> ReachOutcome {
-        ReachOutcome {
-            byte_views: self.byte_views,
-            typed_heap_enabled: self.op_policy.typed_heap(),
-            fat_str: self.op_policy.fat_str(),
-            flags: self.flags,
-            box_acc: self.box_acc,
-            vec_internally_accessed: self.vec_internally_accessed,
-            unowned_vec_consumers: self.unowned_vec_consumers,
-            rc_retyped: self.rc_retyped,
-            reachable_all: self.reachable_all,
-            reachable_jir: self.reachable_jir,
-            reachable_non_rc_jir: self.reachable_non_rc_jir,
-            addr_taken_items: self.addr_taken_items,
-            packed_arr_candidates: self.packed_arr_candidates,
-            packed_arr_disqualified: self.packed_arr_disqualified,
-            smi_arr_adt_contained: self.smi_arr_adt_contained,
-            smi_arr_cloned: self.smi_arr_cloned,
-            smi_arr_stack_pushed: self.smi_arr_stack_pushed,
-            smi_arr_stack_popped: self.smi_arr_stack_popped,
-            smi_arr_stack_bulk: self.smi_arr_stack_bulk,
-            smi_arr_disqualified: self.smi_arr_disqualified,
-            bare_arr_disqualified: self.bare_arr_disqualified,
-            unboxed_box_candidates: self.unboxed_box_candidates,
-            unboxed_box_disqualified: self.unboxed_box_disqualified,
-            solved_addr_free: self.solved_addr_free,
-        }
-    }
 }
 
 #[derive(Default)]
-struct JirScanChunk<'a> {
-    box_acc: BoxScanAcc,
+struct FixpointScanChunk {
     flags: HeapReachFlags,
     vec_internally_accessed: TrackedSet<TypeId>,
     unowned_vec_consumers: BTreeSet<TypeId>,
     hooks: ConversionHookFlags,
-    world2_flags: World2FuncFlags,
     addr_taken_items: BTreeSet<JsName>,
-    packed_arr_candidates: BTreeSet<TypeId>,
-    packed_arr_disqualified: BTreeSet<TypeId>,
-    smi_arr_cloned: BTreeSet<TypeId>,
-    smi_arr_stack_pushed: BTreeSet<TypeId>,
-    smi_arr_stack_popped: BTreeSet<TypeId>,
-    smi_arr_stack_bulk: BTreeSet<TypeId>,
-    smi_arr_disqualified: BTreeSet<TypeId>,
-    bare_arr_disqualified: BTreeSet<TypeId>,
-    has_react_memo_anchor: bool,
-    unboxed_box_candidates: BTreeMap<TypeId, UnboxedBoxMeta>,
-    unboxed_box_disqualified: BTreeSet<TypeId>,
-    embedded_arr_vec_cache: EmbeddedArrVecCache<'a>,
-    embedded_smi_vec_cache: EmbeddedSmiVecCache<'a>,
-    embedded_box_cache: EmbeddedGlobalBoxCache<'a>,
 }
 
-struct JirItemScanCtx<'a> {
+struct FixpointItemScanCtx<'a> {
     item: &'a LinkItem,
     func: &'a Func,
     interns: &'a Interns,
     table: &'a BTreeMap<JsName, LinkItem>,
     skip_native_string: bool,
     skip_native_vec: bool,
-    typed_heap_enabled: bool,
-    pod_flat: Option<&'a PodFlatPlan>,
 }
 
-fn scan_jir_item_into_chunk<'a>(ctx: JirItemScanCtx<'a>, local: &mut JirScanChunk<'a>) {
+fn scan_fixpoint_item_into_chunk(ctx: FixpointItemScanCtx<'_>, local: &mut FixpointScanChunk) {
     scan_func_for_conversion_hooks_and_addr_taken(
         ctx.func,
         ctx.interns,
@@ -3472,22 +4253,10 @@ fn scan_jir_item_into_chunk<'a>(ctx: JirItemScanCtx<'a>, local: &mut JirScanChun
         &mut local.hooks,
         &mut local.addr_taken_items,
     );
-    if !local.flags.has(HeapReachFlags::HAS_INT_TO_PTR)
-        && scan_func_for_int_to_ptr(ctx.func, &ctx.interns.types, ctx.interns)
-    {
-        local.flags.set(HeapReachFlags::HAS_INT_TO_PTR);
-    }
     if !local.flags.has(HeapReachFlags::HAS_FALLBACK_BYTE_RETYPE)
         && func_has_unsized_dyn_byte_access(ctx.func, &ctx.interns.types, ctx.interns)
     {
         local.flags.set(HeapReachFlags::HAS_FALLBACK_BYTE_RETYPE);
-    }
-    if !local.world2_flags.is_all() {
-        local.world2_flags.merge(scan_func_for_world2_flags(
-            ctx.func,
-            &ctx.interns.types,
-            ctx.interns,
-        ));
     }
     if ctx.skip_native_string
         && !matches!(
@@ -3545,6 +4314,56 @@ fn scan_jir_item_into_chunk<'a>(ctx: JirItemScanCtx<'a>, local: &mut JirScanChun
             ctx.interns,
             &mut local.unowned_vec_consumers,
         );
+    }
+}
+
+#[derive(Default)]
+struct PostConvScanChunk<'a> {
+    box_acc: BoxScanAcc,
+    flags: HeapReachFlags,
+    world2_flags: World2FuncFlags,
+    packed_arr_candidates: BTreeSet<TypeId>,
+    packed_arr_disqualified: BTreeSet<TypeId>,
+    smi_arr_cloned: BTreeSet<TypeId>,
+    smi_arr_stack_pushed: BTreeSet<TypeId>,
+    smi_arr_stack_popped: BTreeSet<TypeId>,
+    smi_arr_stack_bulk: BTreeSet<TypeId>,
+    smi_arr_disqualified: BTreeSet<TypeId>,
+    bare_arr_disqualified: BTreeSet<TypeId>,
+    has_react_memo_anchor: bool,
+    unboxed_box_candidates: BTreeMap<TypeId, UnboxedBoxMeta>,
+    unboxed_box_disqualified: BTreeSet<TypeId>,
+    embedded_arr_vec_cache: EmbeddedArrVecCache<'a>,
+    embedded_smi_vec_cache: EmbeddedSmiVecCache<'a>,
+    embedded_box_cache: EmbeddedGlobalBoxCache<'a>,
+}
+
+struct PostConvItemScanCtx<'a> {
+    item: &'a LinkItem,
+    func: &'a Func,
+    interns: &'a Interns,
+    skip_native_vec: bool,
+    typed_heap_enabled: bool,
+    pod_flat: Option<&'a PodFlatPlan>,
+}
+
+fn scan_post_conv_item_into_chunk<'a>(
+    ctx: PostConvItemScanCtx<'a>,
+    local: &mut PostConvScanChunk<'a>,
+) {
+    if !local.flags.has(HeapReachFlags::HAS_INT_TO_PTR)
+        && scan_func_for_int_to_ptr(ctx.func, &ctx.interns.types, ctx.interns)
+    {
+        local.flags.set(HeapReachFlags::HAS_INT_TO_PTR);
+    }
+    if !local.world2_flags.is_all() {
+        local.world2_flags.merge(scan_func_for_world2_flags(
+            ctx.func,
+            &ctx.interns.types,
+            ctx.interns,
+        ));
+    }
+    if ctx.skip_native_vec {
         scan_func_for_packed_arr_vecs_cached(
             ctx.func,
             &ctx.interns.types,
@@ -3601,12 +4420,111 @@ struct ReachInputs<'a, F> {
     table: &'a BTreeMap<JsName, LinkItem>,
     funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &'a BTreeMap<JsName, NativeBody>,
+    vtables: &'a BTreeMap<(TypeId, Option<DefinitionId>), &'a JsName>,
     opts: &'a Opts,
     byte_views: ByteViewPlan,
     op_policy: InterceptedOpPolicy,
-    pod_flat: Option<&'a PodFlatPlan>,
     disqualified_vecs: &'a BTreeSet<TypeId>,
     retyped_rc_types: &'a BTreeSet<TypeId>,
+    ram_cache: Option<&'a crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+    digests: Option<&'a crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
+}
+
+struct JirReachEdges<'a> {
+    callees: Vec<&'a str>,
+    inlined_refs: BTreeSet<&'a str>,
+    dead_fallbacks: BTreeSet<&'a str>,
+}
+
+fn extract_jir_reach_edges<'a>(
+    func: &Func,
+    interns: &'a Interns,
+    op_policy: InterceptedOpPolicy,
+    disqualified_vecs: &BTreeSet<TypeId>,
+    vtables: &BTreeMap<(TypeId, Option<DefinitionId>), &'a JsName>,
+) -> JirReachEdges<'a> {
+    let reached = reachable_blocks(func, &interns.types);
+    let callees = jir_callees_with_reached(func, interns, &reached, op_policy, |vt| {
+        disqualified_vecs.contains(&vt)
+    });
+    let mut inlined_refs: BTreeSet<&'a str> = BTreeSet::new();
+    for &b_id in &reached {
+        let Some(block) = func.blocks.get(b_id) else {
+            continue;
+        };
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    from,
+                    to,
+                    ..
+                } => {
+                    collect_unsize_vtables_with(
+                        &interns.types,
+                        *from,
+                        *to,
+                        &mut |concrete, principal| {
+                            vtables.get(&(concrete, principal)).map(|n| n.as_str())
+                        },
+                        &mut inlined_refs,
+                        0,
+                    );
+                    if let Some(desc) = interns.types.get(interns.types.peeled(*from)) {
+                        match &desc.kind {
+                            TypeKind::FnDef {
+                                instance: Some(r), ..
+                            }
+                            | TypeKind::Closure {
+                                fn_pointer_shim: Some(r),
+                                ..
+                            } => {
+                                if let Some(s) = interns.str(r.link_name) {
+                                    inlined_refs.insert(s);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                OpKind::Const(tree) => {
+                    let _ = crate::analysis::std_index::visit_const_tree_refs(tree, &mut |r| {
+                        let link = match r {
+                            crate::analysis::std_index::ConstTreeRef::Global(
+                                mires_object::jir::semantic::GlobalReference::Function(d),
+                            ) => interns.str(d.link_name),
+                            crate::analysis::std_index::ConstTreeRef::Global(
+                                mires_object::jir::semantic::GlobalReference::Static(d),
+                            )
+                            | crate::analysis::std_index::ConstTreeRef::StaticAccess(d) => {
+                                interns.str(d.link_name)
+                            }
+                            crate::analysis::std_index::ConstTreeRef::Vtable(v) => interns.str(v),
+                            crate::analysis::std_index::ConstTreeRef::Global(
+                                mires_object::jir::semantic::GlobalReference::Type(_),
+                            ) => None,
+                        };
+                        if let Some(s) = link {
+                            inlined_refs.insert(s);
+                        }
+                        std::ops::ControlFlow::<()>::Continue(())
+                    });
+                }
+                OpKind::VtableEq { vtable, .. } => {
+                    if let Some(s) = interns.str(*vtable) {
+                        inlined_refs.insert(s);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let dead_fallbacks = dead_inline_intrinsic_fallbacks_with_reached(func, interns, &reached);
+    JirReachEdges {
+        callees,
+        inlined_refs,
+        dead_fallbacks,
+    }
 }
 
 fn run_reachability<F: std::borrow::Borrow<Func>>(inputs: ReachInputs<'_, F>) -> ReachOutcome {
@@ -3614,7 +4532,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(inputs: ReachInputs<'_, F>) ->
         table: inputs.table,
         funcs: inputs.funcs,
         native_bodies: inputs.native_bodies,
-        vtables: build_vtable_ref_map(inputs.table),
+        vtables: inputs.vtables,
         byte_views: inputs.byte_views,
         op_policy: inputs.op_policy,
         disqualified_vecs: inputs.disqualified_vecs,
@@ -3644,66 +4562,116 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(inputs: ReachInputs<'_, F>) ->
         scanned_funcs: BTreeSet::new(),
     };
 
-    while let Some((name, from_non_rc)) = state.bfs.pop() {
-        if let Some(body) = state.native_bodies.get(&name) {
-            state.visit_native_body(body, from_non_rc);
-            continue;
+    let pop_policy = state.op_policy.with_typed_heap(false);
+    let par_enabled = crate::par::num_threads() > 1;
+    loop {
+        let wave = state.bfs.drain_wave();
+        if wave.is_empty() {
+            break;
         }
-        let Some(item) = state.table.get(&name) else {
-            continue;
-        };
-        if item.kind == ItemKind::Alloc {
-            if is_raw_alloc_shim_name(name.as_str()) {
-                state.flags.raw_alloc_reach.record(from_non_rc);
+        // Pre-identify JIR items in this BFS wave so `extract_jir_reach_edges` runs in parallel
+        // without changing FIFO traversal order.
+        let mut jir_targets: Vec<(&Func, &Interns)> = Vec::new();
+        for (name, _) in &wave {
+            if state.native_bodies.contains_key(name) {
+                continue;
             }
-            continue;
+            let Some(item) = state.table.get(name) else {
+                continue;
+            };
+            if item.kind == ItemKind::Alloc
+                || state.skips_hook_item(Some(item), pop_policy)
+                || (state.op_policy.native_string() && is_string_drop_glue(Some(item)))
+                || state.skips_vec_drop(Some(item))
+            {
+                continue;
+            }
+            let func_opt = state
+                .funcs
+                .get(name)
+                .and_then(|r| r.as_ref().ok())
+                .map(std::borrow::Borrow::borrow);
+            if let (Some(func), Some(interns)) = (func_opt, item.jir.interns()) {
+                jir_targets.push((func, interns));
+            }
         }
-        let pop_policy = state.op_policy.with_typed_heap(false);
-        if state.skips_hook_item(Some(item), pop_policy)
-            || (state.op_policy.native_string() && is_string_drop_glue(Some(item)))
-            || state.skips_vec_drop(Some(item))
-        {
-            continue;
-        }
-        state.reachable_all.insert(name.clone());
-
-        let in_rc_or_sync = is_rc_or_sync_item(item);
-        let in_alloc_global_impl = is_global_alloc_impl_item(item);
-        let is_drop_glue = matches!(item.jir.semantic(), Some(BodySemantic::DropGlue { .. }));
-        let next_non_rc = if in_rc_or_sync {
-            false
-        } else if in_alloc_global_impl || is_drop_glue {
-            from_non_rc
+        let op_policy = state.op_policy;
+        let disqualified_vecs = state.disqualified_vecs;
+        let vtables = state.vtables;
+        let mut extracted_edges = if par_enabled && jir_targets.len() >= 16 {
+            crate::par::map(&jir_targets, |&(func, interns)| {
+                extract_jir_reach_edges(func, interns, op_policy, disqualified_vecs, vtables)
+            })
         } else {
-            true
-        };
-
-        let func_opt = state
-            .funcs
-            .get(&name)
-            .and_then(|r| r.as_ref().ok())
-            .map(std::borrow::Borrow::borrow);
-        if let (Some(func), Some(interns)) = (func_opt, item.jir.interns()) {
-            state.visit_jir_item(
-                &name,
-                item,
-                func,
-                interns,
-                ItemReachRole {
-                    next_non_rc,
-                    in_rc_or_sync,
-                    in_alloc_global_impl,
-                },
-            );
-        } else {
-            state.visit_fallback_item(&name, item, next_non_rc);
+            jir_targets
+                .iter()
+                .map(|&(func, interns)| {
+                    extract_jir_reach_edges(func, interns, op_policy, disqualified_vecs, vtables)
+                })
+                .collect()
         }
+        .into_iter();
+
+        for (name, from_non_rc) in wave {
+            if let Some(body) = state.native_bodies.get(&name) {
+                state.visit_native_body(body, from_non_rc);
+                continue;
+            }
+            let Some(item) = state.table.get(&name) else {
+                continue;
+            };
+            if item.kind == ItemKind::Alloc {
+                if is_raw_alloc_shim_name(name.as_str()) {
+                    state.flags.raw_alloc_reach.record(from_non_rc);
+                }
+                continue;
+            }
+            if state.skips_hook_item(Some(item), pop_policy)
+                || (state.op_policy.native_string() && is_string_drop_glue(Some(item)))
+                || state.skips_vec_drop(Some(item))
+            {
+                continue;
+            }
+            state.reachable_all.insert(name.clone());
+
+            let in_rc_or_sync = is_rc_or_sync_item(item);
+            let in_alloc_global_impl = is_global_alloc_impl_item(item);
+            let is_drop_glue = matches!(item.jir.semantic(), Some(BodySemantic::DropGlue { .. }));
+            let next_non_rc = if in_rc_or_sync {
+                false
+            } else if in_alloc_global_impl || is_drop_glue {
+                from_non_rc
+            } else {
+                true
+            };
+
+            let has_jir =
+                state.funcs.get(&name).is_some_and(Result::is_ok) && item.jir.interns().is_some();
+            if has_jir {
+                let edges = extracted_edges
+                    .next()
+                    .expect("invariant: wave JIR target count must match extracted edges");
+                state.apply_jir_reach_edges(
+                    &name,
+                    item,
+                    edges,
+                    ItemReachRole {
+                        next_non_rc,
+                        in_rc_or_sync,
+                        in_alloc_global_impl,
+                    },
+                );
+            } else {
+                state.visit_fallback_item(&name, item, next_non_rc);
+            }
+        }
+        debug_assert!(extracted_edges.next().is_none());
     }
 
-    // Per-function box / conversion-hook / internal-access / packed-array scans are completely
-    // independent of BFS reachability; run them in parallel chunks over `reachable_jir` with a
-    // per-`TypeTable` unsized-tail pointer index built once per unique `TypeTable`.
-    state.scan_reachable_jir_items(inputs.pod_flat);
+    // Run fixpoint-relevant per-function scans in parallel chunks over `reachable_jir`; heavy
+    // post-convergence scans (`boxes`, `addr_free`, `packed_arr`, `unboxed_box`, `world2`) are
+    // deferred until the outer heap mode fixpoint converges.
+    state.scan_fixpoint_jir_items(inputs.ram_cache, inputs.digests);
 
     state.into_outcome()
 }
@@ -3849,8 +4817,19 @@ fn jir_callees<'a>(
     policy: InterceptedOpPolicy,
     vec_disqualified: impl Fn(TypeId) -> bool,
 ) -> Vec<&'a str> {
+    let reached = reachable_blocks(func, &interns.types);
+    jir_callees_with_reached(func, interns, &reached, policy, vec_disqualified)
+}
+
+fn jir_callees_with_reached<'a>(
+    func: &Func,
+    interns: &'a Interns,
+    reached: &BTreeSet<mires_jir_ssa::repr::RBlockId>,
+    policy: InterceptedOpPolicy,
+    vec_disqualified: impl Fn(TypeId) -> bool,
+) -> Vec<&'a str> {
     let mut out = Vec::new();
-    for b_id in reachable_blocks(func, &interns.types) {
+    for &b_id in reached {
         let Some(block) = func.blocks.get(b_id) else {
             continue;
         };
@@ -3954,10 +4933,18 @@ pub(super) fn dead_inline_intrinsic_fallbacks<'a>(
     func: &Func,
     interns: &'a Interns,
 ) -> BTreeSet<&'a str> {
+    let reached = reachable_blocks(func, &interns.types);
+    dead_inline_intrinsic_fallbacks_with_reached(func, interns, &reached)
+}
+
+fn dead_inline_intrinsic_fallbacks_with_reached<'a>(
+    func: &Func,
+    interns: &'a Interns,
+    reached: &BTreeSet<mires_jir_ssa::repr::RBlockId>,
+) -> BTreeSet<&'a str> {
     let mut dead: BTreeSet<&'a str> = BTreeSet::new();
     let mut live: BTreeSet<&'a str> = BTreeSet::new();
     let mut has_host = false;
-    let reached = reachable_blocks(func, &interns.types);
     for (b_id, block) in func.blocks.iter_enumerated() {
         let is_reached = reached.contains(&b_id);
         for op in block.all_ops() {

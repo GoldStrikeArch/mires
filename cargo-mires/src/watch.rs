@@ -6,41 +6,106 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
 
-use crate::build_cmd;
-use crate::cli::BuildCliOptions;
+use crate::build_cmd::{self, BuildPlan};
+use crate::cli::{BuildCliOptions, PanicFmt, PanicMode, Profile};
+use crate::daemon_client::{is_daemon_disabled, ENV_DAEMON_SOCK, MAX_UNIX_SOCK_PATH_LEN};
+#[cfg(unix)]
+use crate::daemon_client::{probe_daemon_ping, send_daemon_shutdown};
 use crate::error::Result;
 use crate::link;
 use crate::metadata;
+use crate::sysroot::ToolchainInfo;
+use crate::toolchain::{self, ToolchainSource};
+use crate::util::canonicalize_clean;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(300);
+/// Responsive active poll interval (~25ms median edit-detection latency).
+const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Relaxed poll interval once the workspace has been idle for [`IDLE_BACKOFF_AFTER`].
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(150);
+/// Idle duration before backing off from [`ACTIVE_POLL_INTERVAL`] to [`IDLE_POLL_INTERVAL`].
+const IDLE_BACKOFF_AFTER: Duration = Duration::from_secs(5);
+
+fn poll_interval_for_idle(idle_for: Duration) -> Duration {
+    if idle_for >= IDLE_BACKOFF_AFTER {
+        IDLE_POLL_INTERVAL
+    } else {
+        ACTIVE_POLL_INTERVAL
+    }
+}
+
+/// Retained [`ToolchainInfo`] across watch rebuilds so `cargo mires watch` skips re-hashing
+/// `mires-link` and `librustc_codegen_mires` on every edit, while invalidating immediately if
+/// either binary changes on disk or if sysroot settings (`profile`, `panic`, `panic_fmt`) change.
+struct RetainedToolchain {
+    info: ToolchainInfo,
+    profile: Profile,
+    panic: PanicMode,
+    panic_fmt: PanicFmt,
+    dylib_stamp: FileStamp,
+    linker_stamp: FileStamp,
+}
+
+impl RetainedToolchain {
+    fn capture(ctx: &metadata::PackageContext, info: ToolchainInfo) -> Option<Self> {
+        let dylib_stamp = stat_file_stamp(&info.dylib_path)?;
+        let linker_stamp = stat_file_stamp(&info.mires_link_path)?;
+        Some(Self {
+            info,
+            profile: ctx.config.profile(),
+            panic: ctx.config.panic,
+            panic_fmt: ctx.config.panic_fmt,
+            dylib_stamp,
+            linker_stamp,
+        })
+    }
+
+    fn matches(&self, ctx: &metadata::PackageContext) -> bool {
+        self.profile == ctx.config.profile()
+            && self.panic == ctx.config.panic
+            && self.panic_fmt == ctx.config.panic_fmt
+            && stat_file_stamp(&self.info.dylib_path) == Some(self.dylib_stamp)
+            && stat_file_stamp(&self.info.mires_link_path) == Some(self.linker_stamp)
+    }
+}
+
+/// Maximum watched file size (256 KiB) hashed for same-length/same-mtime edit detection.
+/// Manifests (`Cargo.toml`, `Cargo.lock`) are always hashed regardless of size.
+const MAX_WATCH_CONTENT_HASH_BYTES: u64 = 256 * 1024;
+
+fn stat_file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    meta.is_file().then(|| FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        content_sha256: None,
+    })
+}
+
+fn watched_file_stamp(path: &Path, meta: &fs::Metadata) -> FileStamp {
+    let len = meta.len();
+    let is_manifest = matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("Cargo.toml" | "Cargo.lock")
+    );
+    let content_sha256 = if is_manifest || len <= MAX_WATCH_CONTENT_HASH_BYTES {
+        fs::read(path)
+            .ok()
+            .map(|bytes| Sha256::digest(&bytes).into())
+    } else {
+        None
+    };
+    FileStamp {
+        len,
+        modified: meta.modified().ok(),
+        content_sha256,
+    }
+}
 
 const SKIP_DIRS: [&str; 6] = ["target", "build", ".git", "node_modules", ".hg", ".svn"];
-
-/// Environment variable consumed by `mires-link` clients to forward links to a running daemon.
-pub const ENV_DAEMON_SOCK: &str = "MIRES_DAEMON_SOCK";
-
-/// Environment variable disabling automatic daemon startup in `cargo mires watch`.
-pub const ENV_DAEMON_DISABLE: &str = "MIRES_DAEMON_DISABLE";
-
-/// Safe upper bound below macOS's 104-byte `sockaddr_un.sun_path` limit.
-const MAX_UNIX_SOCK_PATH_LEN: usize = 96;
-
-/// Framed `DaemonRequest::Ping` (`len=2`, protocol v2, `WireDaemonRequest::Ping`).
-#[cfg(unix)]
-const PING_FRAME: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x02, 0x00];
-
-/// Framed `DaemonRequest::Shutdown` (`len=2`, protocol v2, `WireDaemonRequest::Shutdown`).
-#[cfg(unix)]
-const SHUTDOWN_FRAME: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x02, 0x01];
-
-#[cfg(unix)]
-const DAEMON_PROTOCOL_VERSION: u8 = 2;
-#[cfg(unix)]
-const DAEMON_RESP_PONG_TAG: u8 = 0;
 
 #[cfg(unix)]
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -48,14 +113,15 @@ const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(2);
 const DAEMON_POLL_STEP: Duration = Duration::from_millis(10);
 #[cfg(unix)]
 const DAEMON_SHUTDOWN_WAIT: Duration = Duration::from_millis(500);
-#[cfg(unix)]
-const DAEMON_CONTROL_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Lightweight metadata stamp used to detect source edits without hashing file bodies.
+/// Metadata and content-digest stamp used to detect source and manifest edits reliably even
+/// when file length and coarse filesystem timestamps (e.g. Windows NTFS ticks or preserved
+/// mtimes) do not change.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileStamp {
     pub len: u64,
     pub modified: Option<SystemTime>,
+    pub content_sha256: Option<[u8; 32]>,
 }
 
 /// Snapshot of watched `.rs` and `Cargo.toml` files mapped to their metadata stamps.
@@ -71,12 +137,26 @@ struct WatchState {
 }
 
 impl WatchState {
+    #[cfg(test)]
     fn from_context(ctx: &metadata::PackageContext) -> Self {
-        let roots = watched_roots(
+        Self::from_context_with_std(ctx, None)
+    }
+
+    fn from_context_with_std(ctx: &metadata::PackageContext, mires_std_src: Option<&Path>) -> Self {
+        let mut roots = watched_roots(
             &ctx.workspace_root,
             &ctx.package.manifest_dir,
             &ctx.dep_files,
         );
+        if let Some(std_src) = mires_std_src {
+            let std_canon = canonicalize_clean(std_src);
+            if !roots
+                .iter()
+                .any(|existing| std_canon.starts_with(canonicalize_clean(existing)))
+            {
+                roots.push(std_canon);
+            }
+        }
         let ignore_dirs = vec![ctx.config.out_dir.clone(), ctx.target_directory.clone()];
         Self::new(ctx.workspace_root.clone(), &roots, &ignore_dirs)
     }
@@ -109,50 +189,148 @@ impl WatchState {
     }
 }
 
-/// Run an initial build and then poll workspace/crate sources every 300ms for changes.
-pub fn run(opts: &BuildCliOptions) -> Result<()> {
-    let ctx = metadata::load_package_context(opts)?;
-    let mut watch_state = WatchState::from_context(&ctx);
+/// Locate local `<mires_root>/mires-std/src` when developing against a local Mires checkout
+/// (`--mires-root`, `MIRES_ROOT`, or auto-detected sibling source checkout) so editing `mires-std`
+/// clears `retained_toolchain` and triggers a sysroot + app rebuild in `cargo mires watch`.
+fn resolve_mires_std_src_dir(mires_root_override: Option<&Path>) -> Option<PathBuf> {
+    if let Some(root) = mires_root_override {
+        let std_src = root.join("mires-std").join("src");
+        return std_src.is_dir().then(|| canonicalize_clean(&std_src));
+    }
+    if let Some(env_root) = env::var_os("MIRES_ROOT").filter(|v| !v.is_empty()) {
+        let std_src = PathBuf::from(env_root).join("mires-std").join("src");
+        return std_src.is_dir().then(|| canonicalize_clean(&std_src));
+    }
+    if let Ok(ToolchainSource::SourceCheckout(checkout_root)) =
+        toolchain::resolve_toolchain_source(None)
+    {
+        let std_src = checkout_root.join("mires-std").join("src");
+        return std_src.is_dir().then(|| canonicalize_clean(&std_src));
+    }
+    None
+}
 
-    let mut daemon = start_watch_daemon(opts, &ctx.target_directory);
+struct ReloadOutcome {
+    next_snapshot: Snapshot,
+    metadata_valid: bool,
+}
 
-    let mut last_snapshot = watch_state.snapshot();
-    run_once(opts);
-    eprintln!("watching for changes in Rust sources, crate assets, and Cargo manifests (Ctrl-C to stop)...");
+struct WatchSession {
+    ctx: metadata::PackageContext,
+    watch_state: WatchState,
+    last_snapshot: Snapshot,
+    metadata_valid: bool,
+    retained_toolchain: Option<RetainedToolchain>,
+    mires_std_src: Option<PathBuf>,
+}
 
-    loop {
-        thread::sleep(POLL_INTERVAL);
-        let current = watch_state.snapshot();
-        if current == last_snapshot {
-            continue;
+impl WatchSession {
+    fn new(ctx: metadata::PackageContext, mires_std_src: Option<PathBuf>) -> Self {
+        let watch_state = WatchState::from_context_with_std(&ctx, mires_std_src.as_deref());
+        let last_snapshot = watch_state.snapshot();
+        Self {
+            ctx,
+            watch_state,
+            last_snapshot,
+            metadata_valid: true,
+            retained_toolchain: None,
+            mires_std_src,
         }
-        let changed = diff_snapshots(&last_snapshot, &current);
-        let manifest_changed = changed
-            .iter()
-            .any(|path| path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml"));
+    }
 
-        if manifest_changed {
-            match metadata::load_package_context(opts) {
-                Ok(reloaded) => {
-                    watch_state = WatchState::from_context(&reloaded);
-                    last_snapshot = watch_state.snapshot();
-                }
-                Err(err) => {
-                    if opts.compile.verbose {
-                        eprintln!(
-                            "cargo-mires (watch): keeping previous watch roots after Cargo.toml reload error: {err}"
-                        );
-                    }
-                    last_snapshot = current;
-                }
+    /// Process a detected filesystem snapshot change.
+    ///
+    /// Returns `Some(changed_paths)` when metadata is valid and a rebuild should run, or `None`
+    /// when metadata validation failed (keeping previous watch roots for recovery and skipping
+    /// `run_once_warm` until a subsequent edit makes metadata valid again).
+    fn handle_change(
+        &mut self,
+        current: Snapshot,
+        reload_fn: impl FnOnce() -> Result<metadata::PackageContext>,
+        err_out: &mut impl std::io::Write,
+    ) -> Option<Vec<PathBuf>> {
+        let changed = diff_snapshots(&self.last_snapshot, &current);
+        let in_mires_std = |path: &Path| {
+            self.mires_std_src
+                .as_deref()
+                .is_some_and(|dir| canonicalize_clean(path).starts_with(dir))
+        };
+        let mires_std_changed = changed.iter().any(|path| in_mires_std(path));
+        let manifest_changed = changed.iter().any(|path| {
+            !in_mires_std(path)
+                && matches!(
+                    path.file_name().and_then(|n| n.to_str()),
+                    Some("Cargo.toml" | "Cargo.lock")
+                )
+        });
+        let structure_changed = changed.iter().any(|path| {
+            !in_mires_std(path)
+                && self.last_snapshot.contains_key(path) != current.contains_key(path)
+        });
+
+        if manifest_changed || mires_std_changed {
+            self.retained_toolchain = None;
+        }
+
+        if !self.metadata_valid || manifest_changed || structure_changed {
+            let was_invalid = !self.metadata_valid;
+            let outcome = apply_metadata_reload(
+                reload_fn(),
+                &mut self.ctx,
+                &mut self.watch_state,
+                self.mires_std_src.as_deref(),
+                current,
+                err_out,
+            );
+            self.last_snapshot = outcome.next_snapshot;
+            self.metadata_valid = outcome.metadata_valid;
+            if !self.metadata_valid {
+                return None;
+            }
+            if was_invalid {
+                self.retained_toolchain = None;
             }
         } else {
-            last_snapshot = current;
+            self.last_snapshot = current;
         }
+
+        Some(changed)
+    }
+}
+
+/// Run an initial build and then poll workspace/crate sources with adaptive backoff (50ms active,
+/// 150ms idle), retaining validated `ToolchainInfo` across rebuilds.
+pub fn run(opts: &BuildCliOptions) -> Result<()> {
+    let ctx = metadata::load_package_context(opts)?;
+    let mires_std_src = resolve_mires_std_src_dir(opts.compile.mires_root.as_deref());
+    let mut session = WatchSession::new(ctx, mires_std_src);
+
+    let mut daemon = start_watch_daemon(opts, &session.ctx.target_directory);
+
+    run_once_warm(opts, &session.ctx, &mut session.retained_toolchain);
+    eprintln!("watching for changes in Rust sources, crate assets, and Cargo manifests (Ctrl-C to stop)...");
+
+    let mut last_activity = Instant::now();
+    loop {
+        thread::sleep(poll_interval_for_idle(last_activity.elapsed()));
+        let current = session.watch_state.snapshot();
+        if current == session.last_snapshot {
+            continue;
+        }
+        last_activity = Instant::now();
+
+        let mut stderr = std::io::stderr();
+        let Some(changed) = session.handle_change(
+            current,
+            || metadata::load_package_context(opts),
+            &mut stderr,
+        ) else {
+            continue;
+        };
 
         if let Some(first) = changed.first() {
             let display = first
-                .strip_prefix(&watch_state.workspace_root)
+                .strip_prefix(&session.watch_state.workspace_root)
                 .unwrap_or(first)
                 .display();
             if changed.len() == 1 {
@@ -169,7 +347,43 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
         if let Some(guard) = daemon.as_mut() {
             guard.restart_if_exited(opts.compile.verbose);
         }
-        run_once(opts);
+        run_once_warm(opts, &session.ctx, &mut session.retained_toolchain);
+    }
+}
+
+/// Apply a metadata reload result in `cargo mires watch`, unconditionally writing reload errors
+/// to `err_out` (never gated on `--verbose`) while keeping previous watch roots intact.
+fn apply_metadata_reload(
+    reload_result: Result<metadata::PackageContext>,
+    ctx: &mut metadata::PackageContext,
+    watch_state: &mut WatchState,
+    mires_std_src: Option<&Path>,
+    current_snapshot: Snapshot,
+    err_out: &mut impl std::io::Write,
+) -> ReloadOutcome {
+    match reload_result {
+        Ok(reloaded) => {
+            *watch_state = WatchState::from_context_with_std(&reloaded, mires_std_src);
+            *ctx = reloaded;
+            ReloadOutcome {
+                next_snapshot: watch_state.snapshot(),
+                metadata_valid: true,
+            }
+        }
+        Err(err) => {
+            if writeln!(
+                err_out,
+                "cargo-mires (watch): keeping previous watch roots after metadata reload error: {err}"
+            )
+            .is_err()
+            {
+                // Best-effort diagnostic output; keep watching even if stderr is closed.
+            }
+            ReloadOutcome {
+                next_snapshot: current_snapshot,
+                metadata_valid: false,
+            }
+        }
     }
 }
 
@@ -204,19 +418,8 @@ pub fn daemon_socket_path(target_directory: &Path, pid: u32) -> PathBuf {
     }
 }
 
-fn daemon_disabled_in_env() -> bool {
-    env::var(ENV_DAEMON_DISABLE).ok().is_some_and(|raw| {
-        let trimmed = raw.trim();
-        !(trimmed.is_empty()
-            || trimmed == "0"
-            || trimmed.eq_ignore_ascii_case("false")
-            || trimmed.eq_ignore_ascii_case("off")
-            || trimmed.eq_ignore_ascii_case("no"))
-    })
-}
-
 fn start_watch_daemon(opts: &BuildCliOptions, target_directory: &Path) -> Option<DaemonGuard> {
-    if daemon_disabled_in_env() {
+    if is_daemon_disabled() {
         return None;
     }
     if env::var_os(ENV_DAEMON_SOCK).is_some_and(|v| !v.is_empty()) {
@@ -427,70 +630,27 @@ fn spawn_and_wait_daemon(
     None
 }
 
-#[cfg(unix)]
-fn probe_daemon_ping(socket_path: &Path) -> bool {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
-
-    let Ok(mut stream) = UnixStream::connect(socket_path) else {
-        return false;
+fn run_once_warm(
+    opts: &BuildCliOptions,
+    ctx: &metadata::PackageContext,
+    retained_toolchain: &mut Option<RetainedToolchain>,
+) {
+    let started = Instant::now();
+    let plan = BuildPlan::from_context(opts, ctx.clone());
+    let toolchain = match retained_toolchain.as_ref().filter(|tc| tc.matches(ctx)) {
+        Some(cached) => cached.info.clone(),
+        None => match build_cmd::ensure_toolchain_for_plan(&plan) {
+            Ok(fresh) => {
+                *retained_toolchain = RetainedToolchain::capture(ctx, fresh.clone());
+                fresh
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                return;
+            }
+        },
     };
-    if stream
-        .set_read_timeout(Some(DAEMON_CONTROL_TIMEOUT))
-        .is_err()
-        || stream
-            .set_write_timeout(Some(DAEMON_CONTROL_TIMEOUT))
-            .is_err()
-    {
-        return false;
-    }
-    if stream.write_all(&PING_FRAME).is_err() || stream.flush().is_err() {
-        return false;
-    }
-    let mut len_buf = [0u8; 4];
-    if stream.read_exact(&mut len_buf).is_err() {
-        return false;
-    }
-    let len = u32::from_le_bytes(len_buf) as usize;
-    if !(3..=4096).contains(&len) {
-        return false;
-    }
-    let mut payload = vec![0u8; len];
-    if stream.read_exact(&mut payload).is_err() {
-        return false;
-    }
-    payload[0] == DAEMON_PROTOCOL_VERSION && payload[1] == DAEMON_RESP_PONG_TAG
-}
-
-#[cfg(unix)]
-fn send_daemon_shutdown(socket_path: &Path) -> bool {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
-
-    let Ok(mut stream) = UnixStream::connect(socket_path) else {
-        return false;
-    };
-    if stream
-        .set_read_timeout(Some(DAEMON_CONTROL_TIMEOUT))
-        .is_err()
-        || stream
-            .set_write_timeout(Some(DAEMON_CONTROL_TIMEOUT))
-            .is_err()
-    {
-        return false;
-    }
-    if stream.write_all(&SHUTDOWN_FRAME).is_err() || stream.flush().is_err() {
-        return false;
-    }
-    let mut len_buf = [0u8; 4];
-    if stream.read_exact(&mut len_buf).is_err() {
-        // Daemon may close immediately while shutting down.
-    }
-    true
-}
-
-fn run_once(opts: &BuildCliOptions) {
-    if let Err(err) = build_cmd::run_build(opts) {
+    if let Err(err) = build_cmd::run_build_with_plan(plan, toolchain, started) {
         eprintln!("error: {err}");
     }
 }
@@ -556,13 +716,8 @@ fn scan_dir_iterative(
                 }
             } else if file_type.is_file() && is_watched_file(&path) {
                 if let Ok(meta) = entry.metadata() {
-                    snapshot.insert(
-                        path,
-                        FileStamp {
-                            len: meta.len(),
-                            modified: meta.modified().ok(),
-                        },
-                    );
+                    let stamp = watched_file_stamp(&path, &meta);
+                    snapshot.insert(path, stamp);
                 }
             }
         }
@@ -706,6 +861,121 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_poll_interval_uses_50ms_active_and_150ms_idle() {
+        assert_eq!(
+            poll_interval_for_idle(Duration::from_millis(0)),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            poll_interval_for_idle(Duration::from_secs(4)),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            poll_interval_for_idle(Duration::from_secs(5)),
+            Duration::from_millis(150)
+        );
+        assert_eq!(
+            poll_interval_for_idle(Duration::from_secs(60)),
+            Duration::from_millis(150)
+        );
+    }
+
+    #[test]
+    fn retained_toolchain_reuses_unchanged_binaries_and_invalidates_on_edit_or_config_change() {
+        use crate::cli::{
+            DiscoverChunks, EcmaTarget, MessageFormat, OutputFormat, RuntimeDelivery,
+        };
+        use crate::metadata::{
+            BuildMode, ChunkPlan, PackageContext, PackageInfo, ResolvedBuildConfig, SelectedTarget,
+        };
+        use crate::sysroot::TargetSpec;
+
+        let root = unique_temp_dir("retained-tc");
+        let dylib = root.join("librustc_codegen_mires.dylib");
+        let linker = root.join("mires-link");
+        fs::write(&dylib, b"dylib-v1").unwrap();
+        fs::write(&linker, b"linker-v1").unwrap();
+
+        let mut ctx = PackageContext {
+            workspace_root: root.clone(),
+            target_directory: root.join("target"),
+            package: PackageInfo {
+                id: "app 0.1.0".to_owned(),
+                name: "app".to_owned(),
+                version: "0.1.0".to_owned(),
+                description: None,
+                license: None,
+                repository: None,
+                homepage: None,
+                keywords: Vec::new(),
+                readme: None,
+                edition: "2021".to_owned(),
+                manifest_path: root.join("Cargo.toml"),
+                manifest_dir: root.clone(),
+                has_build_script: false,
+            },
+            target: SelectedTarget::Lib {
+                name: "app".to_owned(),
+            },
+            config: ResolvedBuildConfig {
+                mode: BuildMode::Dev {
+                    cargo_release: false,
+                    dev_esm: false,
+                },
+                ecma_target: EcmaTarget::Latest,
+                format: OutputFormat::Esm,
+                runtime: RuntimeDelivery::Inline,
+                dts: true,
+                source_map: true,
+                boundary_checks: true,
+                use_client: false,
+                npm: None,
+                panic: PanicMode::Abort,
+                panic_fmt: PanicFmt::Full,
+                out_dir: root.join("dist"),
+                chunks: ChunkPlan::Enabled {
+                    chunks: Vec::new(),
+                    discover: DiscoverChunks::Auto,
+                    shared_chunk: None,
+                },
+                cfgs: Vec::new(),
+                reexport: Vec::new(),
+                message_format: MessageFormat::Human,
+            },
+            js_dir: None,
+            dep_files: Vec::new(),
+            workspace_package_dirs: Vec::new(),
+        };
+
+        let info = ToolchainInfo {
+            channel: "nightly".to_owned(),
+            dylib_path: dylib,
+            dylib_sha256: mires_config::sha256_bytes(b"dylib-v1"),
+            mires_link_path: linker.clone(),
+            mires_link_sha256: mires_config::sha256_bytes(b"linker-v1"),
+            sysroot_dir: root.join("sysroot"),
+            target: TargetSpec::Builtin {
+                name: "wasm32-unknown-unknown".to_owned(),
+            },
+        };
+
+        let retained = RetainedToolchain::capture(&ctx, info).expect("capture retained toolchain");
+        assert!(retained.matches(&ctx));
+
+        // Changing panic mode invalidates retained toolchain.
+        ctx.config.panic = PanicMode::Unwind;
+        assert!(!retained.matches(&ctx));
+        ctx.config.panic = PanicMode::Abort;
+        assert!(retained.matches(&ctx));
+
+        // Rebuilding mires-link invalidates retained toolchain immediately.
+        fs::write(&linker, b"linker-v2-rebuilt").unwrap();
+        assert!(!retained.matches(&ctx));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn daemon_socket_path_uses_target_dir_and_bounds_long_paths() {
         let short_target = PathBuf::from("proj").join("target");
         let short_sock = daemon_socket_path(&short_target, 4242);
@@ -733,6 +1003,10 @@ mod tests {
         use std::os::unix::net::UnixListener;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
+
+        use crate::daemon_client::{
+            DAEMON_PROTOCOL_VERSION, DAEMON_RESP_PONG_TAG, PING_FRAME, SHUTDOWN_FRAME,
+        };
 
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -823,6 +1097,369 @@ mod tests {
             env::var_os(ENV_DAEMON_SOCK),
             prev_env,
             "DaemonGuard::drop should restore previous MIRES_DAEMON_SOCK"
+        );
+    }
+
+    #[test]
+    fn metadata_reload_error_is_always_reported_without_verbose_and_preserves_roots() {
+        use crate::cli::{
+            DiscoverChunks, EcmaTarget, MessageFormat, OutputFormat, RuntimeDelivery,
+        };
+        use crate::error::MiresError;
+        use crate::metadata::{
+            BuildMode, ChunkPlan, PackageContext, PackageInfo, ResolvedBuildConfig, SelectedTarget,
+        };
+
+        let guard =
+            crate::util::TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-reload-err")
+                .unwrap();
+        let root = guard.path().to_path_buf();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let lib_rs = root.join("src").join("lib.rs");
+        fs::write(&lib_rs, "pub fn hi() {}\n").unwrap();
+
+        let mut ctx = PackageContext {
+            workspace_root: root.clone(),
+            target_directory: root.join("target"),
+            package: PackageInfo {
+                id: "app 0.1.0".to_owned(),
+                name: "app".to_owned(),
+                version: "0.1.0".to_owned(),
+                description: None,
+                license: None,
+                repository: None,
+                homepage: None,
+                keywords: Vec::new(),
+                readme: None,
+                edition: "2021".to_owned(),
+                manifest_path: root.join("Cargo.toml"),
+                manifest_dir: root.clone(),
+                has_build_script: false,
+            },
+            target: SelectedTarget::Lib {
+                name: "app".to_owned(),
+            },
+            config: ResolvedBuildConfig {
+                mode: BuildMode::Dev {
+                    cargo_release: false,
+                    dev_esm: false,
+                },
+                ecma_target: EcmaTarget::Latest,
+                format: OutputFormat::Esm,
+                runtime: RuntimeDelivery::Inline,
+                dts: true,
+                source_map: true,
+                boundary_checks: true,
+                use_client: false,
+                npm: None,
+                panic: PanicMode::Abort,
+                panic_fmt: PanicFmt::Full,
+                out_dir: root.join("dist"),
+                chunks: ChunkPlan::Enabled {
+                    chunks: Vec::new(),
+                    discover: DiscoverChunks::Auto,
+                    shared_chunk: None,
+                },
+                cfgs: Vec::new(),
+                reexport: Vec::new(),
+                message_format: MessageFormat::Human,
+            },
+            js_dir: None,
+            dep_files: Vec::new(),
+            workspace_package_dirs: Vec::new(),
+        };
+        let mut watch_state = WatchState::from_context(&ctx);
+        let current_snapshot = watch_state.snapshot();
+        let mut err_buf = Vec::new();
+
+        let outcome = apply_metadata_reload(
+            Err(MiresError::Config(
+                "failed to parse broken Cargo.toml".to_owned(),
+            )),
+            &mut ctx,
+            &mut watch_state,
+            None,
+            current_snapshot.clone(),
+            &mut err_buf,
+        );
+
+        let err_text = String::from_utf8(err_buf).expect("UTF-8 watch diagnostic");
+        assert!(
+            err_text.contains("metadata reload error")
+                && err_text.contains("failed to parse broken Cargo.toml"),
+            "expected reload error to be reported unconditionally, got: {err_text:?}"
+        );
+        assert!(!outcome.metadata_valid);
+        assert_eq!(outcome.next_snapshot, current_snapshot);
+        assert_eq!(ctx.package.name, "app");
+    }
+
+    #[test]
+    fn watch_skips_build_while_metadata_invalid_retries_on_next_edit_and_resumes_on_recovery() {
+        use crate::cli::{
+            DiscoverChunks, EcmaTarget, MessageFormat, OutputFormat, RuntimeDelivery,
+        };
+        use crate::error::MiresError;
+        use crate::metadata::{
+            BuildMode, ChunkPlan, PackageContext, PackageInfo, ResolvedBuildConfig, SelectedTarget,
+        };
+
+        let guard =
+            crate::util::TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-watch-invalid")
+                .unwrap();
+        let root = guard.path().to_path_buf();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let cargo_toml = root.join("Cargo.toml");
+        let lib_rs = root.join("src").join("lib.rs");
+        fs::write(&cargo_toml, "[package]\nname = \"app\"\n").unwrap();
+        fs::write(&lib_rs, "pub fn hi() -> i32 { 1 }\n").unwrap();
+
+        let make_ctx = |version: &str| PackageContext {
+            workspace_root: root.clone(),
+            target_directory: root.join("target"),
+            package: PackageInfo {
+                id: format!("app {version}"),
+                name: "app".to_owned(),
+                version: version.to_owned(),
+                description: None,
+                license: None,
+                repository: None,
+                homepage: None,
+                keywords: Vec::new(),
+                readme: None,
+                edition: "2021".to_owned(),
+                manifest_path: cargo_toml.clone(),
+                manifest_dir: root.clone(),
+                has_build_script: false,
+            },
+            target: SelectedTarget::Lib {
+                name: "app".to_owned(),
+            },
+            config: ResolvedBuildConfig {
+                mode: BuildMode::Dev {
+                    cargo_release: false,
+                    dev_esm: false,
+                },
+                ecma_target: EcmaTarget::Latest,
+                format: OutputFormat::Esm,
+                runtime: RuntimeDelivery::Inline,
+                dts: true,
+                source_map: true,
+                boundary_checks: true,
+                use_client: false,
+                npm: None,
+                panic: PanicMode::Abort,
+                panic_fmt: PanicFmt::Full,
+                out_dir: root.join("dist"),
+                chunks: ChunkPlan::Enabled {
+                    chunks: Vec::new(),
+                    discover: DiscoverChunks::Auto,
+                    shared_chunk: None,
+                },
+                cfgs: Vec::new(),
+                reexport: Vec::new(),
+                message_format: MessageFormat::Human,
+            },
+            js_dir: None,
+            dep_files: Vec::new(),
+            workspace_package_dirs: Vec::new(),
+        };
+
+        let mut session = WatchSession::new(make_ctx("0.1.0"), None);
+        assert!(session.metadata_valid);
+
+        // 1. Corrupt Cargo.toml with the exact same 23-byte length and preserved mtime (matching
+        //    Windows NTFS coarse timestamp ticks and tools that preserve mtime) -> content hash
+        //    must detect the edit, reload metadata, skip building (`None`), and stay invalid.
+        let orig_mtime = fs::metadata(&cargo_toml).unwrap().modified().unwrap();
+        let corrupt = "[package\nbroken = true\n";
+        assert_eq!(corrupt.len(), "[package]\nname = \"app\"\n".len());
+        fs::write(&cargo_toml, corrupt).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&cargo_toml)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        let snap1 = session.watch_state.snapshot();
+        let mut err_buf = Vec::new();
+        let mut reload_calls = 0usize;
+        let res1 = session.handle_change(
+            snap1,
+            || {
+                reload_calls += 1;
+                Err(MiresError::Config("invalid Cargo.toml".to_owned()))
+            },
+            &mut err_buf,
+        );
+        assert_eq!(reload_calls, 1);
+        assert!(
+            res1.is_none(),
+            "must skip build after metadata reload error"
+        );
+        assert!(!session.metadata_valid);
+
+        // 2. Subsequent `.rs` edit while metadata is still invalid MUST retry metadata reload and
+        //    still refuse to build until metadata validates!
+        fs::write(&lib_rs, "pub fn hi() -> i32 { 222 }\n").unwrap();
+        let snap2 = session.watch_state.snapshot();
+        let res2 = session.handle_change(
+            snap2,
+            || {
+                reload_calls += 1;
+                Err(MiresError::Config("still invalid".to_owned()))
+            },
+            &mut err_buf,
+        );
+        assert_eq!(reload_calls, 2);
+        assert!(
+            res2.is_none(),
+            "must keep skipping build on source edits while metadata is invalid"
+        );
+        assert!(!session.metadata_valid);
+
+        // 3. Fix Cargo.toml -> metadata validates -> resumes building with updated context!
+        fs::write(
+            &cargo_toml,
+            "[package]\nname = \"app\"\nversion = \"0.2.0\"\n",
+        )
+        .unwrap();
+        let snap3 = session.watch_state.snapshot();
+        let res3 = session.handle_change(
+            snap3,
+            || {
+                reload_calls += 1;
+                Ok(make_ctx("0.2.0"))
+            },
+            &mut err_buf,
+        );
+        assert_eq!(reload_calls, 3);
+        assert!(
+            res3.is_some(),
+            "must resume building once metadata validates"
+        );
+        assert!(session.metadata_valid);
+        assert_eq!(session.ctx.package.version, "0.2.0");
+    }
+
+    #[test]
+    fn watch_mires_std_src_edit_clears_retained_toolchain_and_triggers_rebuild() {
+        use crate::cli::{
+            DiscoverChunks, EcmaTarget, MessageFormat, OutputFormat, RuntimeDelivery,
+        };
+        use crate::metadata::{
+            BuildMode, ChunkPlan, PackageContext, PackageInfo, ResolvedBuildConfig, SelectedTarget,
+        };
+        use crate::sysroot::TargetSpec;
+
+        let guard =
+            crate::util::TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-watch-std")
+                .unwrap();
+        let root = guard.path();
+        let app_root = root.join("app");
+        let mires_root = root.join("mires-checkout");
+        let std_src = mires_root.join("mires-std").join("src");
+        fs::create_dir_all(app_root.join("src")).unwrap();
+        fs::create_dir_all(&std_src).unwrap();
+        fs::write(app_root.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+        fs::write(app_root.join("src").join("lib.rs"), "pub fn hi() {}\n").unwrap();
+        let std_lib = std_src.join("lib.rs");
+        fs::write(&std_lib, "pub fn std_v1() {}\n").unwrap();
+
+        let dylib = root.join("librustc_codegen_mires.dylib");
+        let linker = root.join("mires-link");
+        fs::write(&dylib, b"dylib").unwrap();
+        fs::write(&linker, b"linker").unwrap();
+
+        let ctx = PackageContext {
+            workspace_root: app_root.clone(),
+            target_directory: app_root.join("target"),
+            package: PackageInfo {
+                id: "app 0.1.0".to_owned(),
+                name: "app".to_owned(),
+                version: "0.1.0".to_owned(),
+                description: None,
+                license: None,
+                repository: None,
+                homepage: None,
+                keywords: Vec::new(),
+                readme: None,
+                edition: "2021".to_owned(),
+                manifest_path: app_root.join("Cargo.toml"),
+                manifest_dir: app_root,
+                has_build_script: false,
+            },
+            target: SelectedTarget::Lib {
+                name: "app".to_owned(),
+            },
+            config: ResolvedBuildConfig {
+                mode: BuildMode::Dev {
+                    cargo_release: false,
+                    dev_esm: false,
+                },
+                ecma_target: EcmaTarget::Latest,
+                format: OutputFormat::Esm,
+                runtime: RuntimeDelivery::Inline,
+                dts: true,
+                source_map: true,
+                boundary_checks: true,
+                use_client: false,
+                npm: None,
+                panic: PanicMode::Abort,
+                panic_fmt: PanicFmt::Full,
+                out_dir: root.join("dist"),
+                chunks: ChunkPlan::Enabled {
+                    chunks: Vec::new(),
+                    discover: DiscoverChunks::Auto,
+                    shared_chunk: None,
+                },
+                cfgs: Vec::new(),
+                reexport: Vec::new(),
+                message_format: MessageFormat::Human,
+            },
+            js_dir: None,
+            dep_files: Vec::new(),
+            workspace_package_dirs: Vec::new(),
+        };
+
+        let resolved_std = resolve_mires_std_src_dir(Some(&mires_root));
+        assert_eq!(resolved_std, Some(canonicalize_clean(&std_src)));
+
+        let mut session = WatchSession::new(ctx.clone(), resolved_std);
+        let tc = ToolchainInfo {
+            channel: "nightly".to_owned(),
+            dylib_path: dylib,
+            dylib_sha256: mires_config::sha256_bytes(b"dylib"),
+            mires_link_path: linker,
+            mires_link_sha256: mires_config::sha256_bytes(b"linker"),
+            sysroot_dir: root.join("sysroot"),
+            target: TargetSpec::Builtin {
+                name: "wasm32-unknown-unknown".to_owned(),
+            },
+        };
+        session.retained_toolchain = RetainedToolchain::capture(&ctx, tc);
+        assert!(session.retained_toolchain.is_some());
+
+        // Editing `<mires_root>/mires-std/src/lib.rs` must be detected, clear `retained_toolchain`,
+        // avoid triggering a redundant app metadata reload, and return `Some(changed)` for rebuild!
+        fs::write(&std_lib, "pub fn std_v2_changed() {}\n").unwrap();
+        let current = session.watch_state.snapshot();
+        assert_ne!(current, session.last_snapshot);
+        let mut err_buf = Vec::new();
+        let mut reload_calls = 0usize;
+        let changed = session.handle_change(
+            current,
+            || {
+                reload_calls += 1;
+                Ok(ctx.clone())
+            },
+            &mut err_buf,
+        );
+        assert_eq!(reload_calls, 0);
+        assert!(changed.is_some());
+        assert!(
+            session.retained_toolchain.is_none(),
+            "editing mires-std/src must clear retained_toolchain so sysroot is rebuilt"
         );
     }
 }

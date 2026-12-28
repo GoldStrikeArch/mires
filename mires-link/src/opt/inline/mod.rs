@@ -292,6 +292,9 @@ pub struct InlineStats {
     pub recheck_next_round: BTreeSet<JsName>,
     /// Whether any site or caller hit the whole-program growth budget during this run.
     pub hit_program_budget: bool,
+    /// Peak `CostModel::growth` reached across inlining rounds in this run (monotonic sum of
+    /// non-negative site charges; sound upper bound for incremental budget checks).
+    pub max_round_growth: i64,
     /// Fresh `(compact_bytes, refs)` measurements for every modified caller, returned so `o_group`
     /// can update its cache directly without re-measuring already-measured callers.
     pub(crate) measurements: BTreeMap<JsName, (u64, BTreeSet<JsName>)>,
@@ -316,6 +319,7 @@ impl InlineStats {
         self.items.extend(other.items);
         self.recheck_next_round.extend(other.recheck_next_round);
         self.hit_program_budget |= other.hit_program_budget;
+        self.max_round_growth = self.max_round_growth.max(other.max_round_growth);
         self.measurements.extend(other.measurements);
     }
 
@@ -872,6 +876,340 @@ pub(crate) fn run_with_shared_interns(
     InlineCx::new(config, true, None).run(funcs, metadata)
 }
 
+/// Per-item canonical wave commit record for exact rank-ordered incremental budget replay.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct WaveItemEntry {
+    pub(crate) name: JsName,
+    pub(crate) start_growth: i64,
+    pub(crate) delta: i64,
+    /// Maximum post-site `growth_after` of any accepted `BudgetChecked` (or `SpeedFirst`
+    /// non-exceeded) check committed in this item, or `i64::MIN` if none.
+    pub(crate) max_accepted: i64,
+    /// Minimum post-site `growth_after` of any `ProgramBudget` rejection evaluated in this item,
+    /// or `i64::MAX` if none.
+    pub(crate) min_rejected: i64,
+}
+
+/// Specific branch that caused [`InlineIncrementalOutcome::verified_exact`] to fail closed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BudgetReplayFail {
+    FixupHit,
+    EmptyTraceBudget,
+    NonWaveWorkGrowth,
+    NonWaveBudget,
+    NotWaves,
+    SingleNodeMismatch,
+    KeepDeltaNeg,
+    EntryGrowth,
+    KeepLvlMaxAcc,
+    KeepLvlMinRej,
+    KeepLvlGrowth,
+    WorkKeepDelta,
+    WorkLvlMaxAcc,
+    WorkLvlMinRej,
+    WorkLvlGrowth,
+    NewFixup,
+    DynamicExternal,
+    PostWave,
+    FixupEnv,
+}
+
+impl BudgetReplayFail {
+    pub(crate) const fn as_profile_key(self) -> &'static str {
+        match self {
+            Self::FixupHit => "daemon.phase_o_bail.budget_replay.fixup_hit",
+            Self::EmptyTraceBudget => "daemon.phase_o_bail.budget_replay.empty_trace_budget",
+            Self::NonWaveWorkGrowth => "daemon.phase_o_bail.budget_replay.non_wave_work_growth",
+            Self::NonWaveBudget => "daemon.phase_o_bail.budget_replay.non_wave_budget",
+            Self::NotWaves => "daemon.phase_o_bail.budget_replay.not_waves",
+            Self::SingleNodeMismatch => "daemon.phase_o_bail.budget_replay.single_node_mismatch",
+            Self::KeepDeltaNeg => "daemon.phase_o_bail.budget_replay.keep_delta_neg",
+            Self::EntryGrowth => "daemon.phase_o_bail.budget_replay.entry_growth",
+            Self::KeepLvlMaxAcc => "daemon.phase_o_bail.budget_replay.keep_lvl_max_acc",
+            Self::KeepLvlMinRej => "daemon.phase_o_bail.budget_replay.keep_lvl_min_rej",
+            Self::KeepLvlGrowth => "daemon.phase_o_bail.budget_replay.keep_lvl_growth",
+            Self::WorkKeepDelta => "daemon.phase_o_bail.budget_replay.work_keep_delta",
+            Self::WorkLvlMaxAcc => "daemon.phase_o_bail.budget_replay.work_lvl_max_acc",
+            Self::WorkLvlMinRej => "daemon.phase_o_bail.budget_replay.work_lvl_min_rej",
+            Self::WorkLvlGrowth => "daemon.phase_o_bail.budget_replay.work_lvl_growth",
+            Self::NewFixup => "daemon.phase_o_bail.budget_replay.new_fixup",
+            Self::DynamicExternal => "daemon.phase_o_bail.budget_replay.dynamic_external",
+            Self::PostWave => "daemon.phase_o_bail.budget_replay.post_wave",
+            Self::FixupEnv => "daemon.phase_o_bail.budget_replay.fixup_env",
+        }
+    }
+}
+
+/// Per-round topological-level growth ledger recorded during full-partition Phase-O inlining so
+/// dirty-closure incremental Phase O can replay `work_set` at each level's exact `cost.growth`
+/// even when the partition saturated its program growth budget (`ReleaseSize`) or shifted its
+/// program budget within proven accepted/rejected headroom bounds.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct InlineBudgetTrace {
+    /// True iff `run_inline_dag_waves` executed (bounded level-by-level commits).
+    pub(crate) used_waves: bool,
+    /// Program growth budget active when this trace was recorded.
+    pub(crate) budget: u64,
+    /// Per topological level `L`: `(start_growth, end_growth)` observed in canonical commit order.
+    pub(crate) level_growth: Vec<(i64, i64)>,
+    /// Per topological level `L`: exact canonical commit sequence of [`WaveItemEntry`]s (populated
+    /// ONLY when `used_waves && hit_program_budget`).
+    pub(crate) level_items: Vec<Vec<WaveItemEntry>>,
+    /// Per-item digest of in-graph `Callgraph::callees` (populated ONLY when `used_waves &&
+    /// hit_program_budget` so exact rank-ordered replay proves `Callgraph::sccs` invariance).
+    pub(crate) item_callees_hash: BTreeMap<JsName, mires_object::jir::hash::Hash128>,
+    /// Per-item digest of sorted `InlineDag::hard_edges` target names (populated ONLY when
+    /// `used_waves && hit_program_budget` so exact rank-ordered replay proves `levels` invariance).
+    pub(crate) item_hard_edges_hash: BTreeMap<JsName, mires_object::jir::hash::Hash128>,
+    /// Per-item digest of `(func.item, reified fn pointers)` (populated ONLY when `used_waves &&
+    /// hit_program_budget` so `Callgraph::fn_pointer_targets` invariance is proven for `keep_set`).
+    pub(crate) item_fn_ptrs_hash: BTreeMap<JsName, mires_object::jir::hash::Hash128>,
+    /// Per topological level `L`: maximum post-site `growth_after` of any accepted
+    /// `BudgetChecked` site (or `SpeedFirst` non-exceeded check) committed at level `L`.
+    pub(crate) level_max_accepted: BTreeMap<u32, i64>,
+    /// Per topological level `L`: minimum post-site `growth_after` of any program-budget
+    /// rejected site evaluated at level `L`.
+    pub(crate) level_min_rejected: BTreeMap<u32, i64>,
+    /// Maximum post-site `growth_after` of any accepted `BudgetChecked` site during
+    /// post-wave `fixup_callers`.
+    pub(crate) fixup_max_accepted: Option<i64>,
+    /// Minimum post-site `growth_after` of any program-budget rejected site during
+    /// post-wave `fixup_callers`.
+    pub(crate) fixup_min_rejected: Option<i64>,
+    /// Maximum post-site `growth_after` across all accepted `BudgetChecked` sites in this round
+    /// (`0` if none).
+    pub(crate) max_accepted_budget_after: i64,
+    /// Minimum post-site `growth_after` across all program-budget rejected sites in this round
+    /// (`i64::MAX` if none).
+    pub(crate) min_rejected_budget_after: i64,
+    /// Topological level (`> 0` only; absent implies level `0`) of every DAG node (`own_fn_set` +
+    /// callees/imports present in `InlineDag::nodes`).
+    pub(crate) item_level: BTreeMap<JsName, u32>,
+    /// Exact positive `net_growth_charged` (`> 0` only; absent implies `0`) committed per caller.
+    pub(crate) item_growth_delta: BTreeMap<JsName, i64>,
+    /// `CostModel::growth` immediately after all DAG waves finished (before any post-wave
+    /// `fixup_callers` loop ran).
+    pub(crate) post_wave_growth: i64,
+    /// Final `CostModel::growth` after the round (and any `fixup_callers` loop) completed.
+    pub(crate) final_growth: i64,
+    /// Whether any site or the final growth hit the program budget in this round.
+    pub(crate) hit_program_budget: bool,
+    /// Exact callers evaluated in the post-wave `fixup_callers` loop (empty when no deferred
+    /// callee shrank below the qualifying footprint).
+    pub(crate) fixup_callers: BTreeSet<JsName>,
+    /// Exact deferred callees whose shrink populated `fixup_callers` in this round.
+    pub(crate) fixup_shrunk_callees: BTreeSet<JsName>,
+}
+
+impl Default for InlineBudgetTrace {
+    fn default() -> Self {
+        Self {
+            used_waves: false,
+            budget: 0,
+            level_growth: Vec::new(),
+            level_items: Vec::new(),
+            item_callees_hash: BTreeMap::new(),
+            item_hard_edges_hash: BTreeMap::new(),
+            item_fn_ptrs_hash: BTreeMap::new(),
+            level_max_accepted: BTreeMap::new(),
+            level_min_rejected: BTreeMap::new(),
+            fixup_max_accepted: None,
+            fixup_min_rejected: None,
+            max_accepted_budget_after: 0,
+            min_rejected_budget_after: i64::MAX,
+            item_level: BTreeMap::new(),
+            item_growth_delta: BTreeMap::new(),
+            post_wave_growth: 0,
+            final_growth: 0,
+            hit_program_budget: false,
+            fixup_callers: BTreeSet::new(),
+            fixup_shrunk_callees: BTreeSet::new(),
+        }
+    }
+}
+
+impl InlineBudgetTrace {
+    /// Returns `true` iff every budget decision recorded in this trace is proven invariant under
+    /// `new_budget` (every accepted `BudgetChecked` site stays `<= new_budget`, every rejected
+    /// site stays `> new_budget`, and a non-budget-hit round stays `<= new_budget`).
+    #[inline]
+    pub(crate) fn allows_budget(&self, new_budget: u64) -> bool {
+        let nb = new_budget as i64;
+        self.max_accepted_budget_after <= nb
+            && nb < self.min_rejected_budget_after
+            && (self.hit_program_budget || self.final_growth <= nb)
+    }
+
+    /// Returns `true` iff every budget decision of `keep_set` items (and post-wave `fixup_callers`)
+    /// recorded in this trace stays invariant under `new_budget` (assuming zero growth shift `d = 0`),
+    /// excluding stale `work_set` bounds when per-item `level_items` were captured.
+    pub(crate) fn allows_budget_for_keep(
+        &self,
+        new_budget: u64,
+        keep_set: &BTreeSet<JsName>,
+    ) -> bool {
+        if self.level_items.is_empty() {
+            return self.allows_budget(new_budget);
+        }
+        let nb = new_budget as i64;
+        for level in &self.level_items {
+            for entry in level {
+                if !keep_set.contains(&entry.name) {
+                    continue;
+                }
+                if entry.start_growth + entry.delta > nb {
+                    return false;
+                }
+                if entry.max_accepted != i64::MIN && entry.max_accepted > nb {
+                    return false;
+                }
+                if entry.min_rejected != i64::MAX && entry.min_rejected <= nb {
+                    return false;
+                }
+            }
+        }
+        !(self.had_fixup_callers()
+            && (self.final_growth > nb
+                || self.fixup_max_accepted.is_some_and(|m| m > nb)
+                || self.fixup_min_rejected.is_some_and(|r| r <= nb)))
+    }
+
+    #[inline]
+    pub(crate) fn had_fixup_callers(&self) -> bool {
+        !self.fixup_callers.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn level_of(&self, name: &JsName) -> u32 {
+        self.item_level.get(name).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub(crate) fn level_start_growth(&self, level: u32) -> i64 {
+        self.level_growth
+            .get(level as usize)
+            .map_or(self.post_wave_growth, |&(start, _)| start)
+    }
+
+    #[inline]
+    pub(crate) fn level_end_growth(&self, level: u32) -> i64 {
+        self.level_growth
+            .get(level as usize)
+            .map_or(self.post_wave_growth, |&(_, end)| end)
+    }
+}
+
+/// Optional incremental budget-replay context passed into `opt::inline` during dirty-closure
+/// Phase O when the cached baseline hit its program budget.
+pub(crate) struct InlineIncrementalBudget<'a> {
+    pub(crate) prev_trace: &'a InlineBudgetTrace,
+    pub(crate) prev_work_growth: i64,
+    /// True iff `own_fn_set` and `inline_imports` keys are identical to `prev` and no `work_set`
+    /// item flipped `Ok`/`Err` (enabling exact rank-ordered wave replay when call edges match).
+    pub(crate) same_partition_scope: bool,
+}
+
+/// Exact verification outcome from running `opt::inline` under [`InlineIncrementalBudget`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct InlineIncrementalOutcome {
+    /// True iff every topological level's growth bounds and intra-level sensitivity checks proved
+    /// 100% bit-exact equivalence with a full-partition run.
+    pub(crate) verified_exact: bool,
+    /// Specific branch that rejected replay when `verified_exact == false`.
+    pub(crate) fail_reason: Option<BudgetReplayFail>,
+    /// Total positive growth charged by `work_set` during this round.
+    pub(crate) work_growth: i64,
+    /// Exact full-partition topological level (`> 0` only) computed for each `work_set` item.
+    pub(crate) work_item_levels: BTreeMap<JsName, u32>,
+    /// Positive growth delta (`> 0` only) committed by each `work_set` item.
+    pub(crate) work_item_growth_delta: BTreeMap<JsName, i64>,
+    /// Reconstructed exact per-level `(start, end)` growth when `verified_exact && used_waves`.
+    pub(crate) merged_level_growth: Vec<(i64, i64)>,
+    /// Reconstructed exact per-level canonical [`WaveItemEntry`] list when exact rank-ordered
+    /// replay succeeded (empty when conservative interval fallback was used).
+    pub(crate) merged_level_items: Vec<Vec<WaveItemEntry>>,
+    /// Fresh per-item call-edge digests for `work_set` when `merged_level_items` is non-empty.
+    pub(crate) work_callees_hash: BTreeMap<JsName, mires_object::jir::hash::Hash128>,
+    /// Fresh per-item hard-edge digests for `work_set` when `merged_level_items` is non-empty.
+    pub(crate) work_hard_edges_hash: BTreeMap<JsName, mires_object::jir::hash::Hash128>,
+    /// Fresh per-item fn-pointer digests for `work_set` when `merged_level_items` is non-empty.
+    pub(crate) work_fn_ptrs_hash: BTreeMap<JsName, mires_object::jir::hash::Hash128>,
+    /// Conservatively merged per-level `max_accepted` envelope when `verified_exact && used_waves`.
+    pub(crate) merged_level_max_accepted: BTreeMap<u32, i64>,
+    /// Conservatively merged per-level `min_rejected` envelope when `verified_exact && used_waves`.
+    pub(crate) merged_level_min_rejected: BTreeMap<u32, i64>,
+    /// Conservatively shifted post-wave `fixup_callers` `max_accepted` envelope.
+    pub(crate) merged_fixup_max_accepted: Option<i64>,
+    /// Conservatively shifted post-wave `fixup_callers` `min_rejected` envelope.
+    pub(crate) merged_fixup_min_rejected: Option<i64>,
+    /// Round-wide maximum accepted `BudgetChecked` `growth_after` (`0` if none).
+    pub(crate) max_accepted_budget_after: i64,
+    /// Round-wide minimum rejected program-budget `growth_after` (`i64::MAX` if none).
+    pub(crate) min_rejected_budget_after: i64,
+}
+
+impl Default for InlineIncrementalOutcome {
+    fn default() -> Self {
+        Self {
+            verified_exact: false,
+            fail_reason: None,
+            work_growth: 0,
+            work_item_levels: BTreeMap::new(),
+            work_item_growth_delta: BTreeMap::new(),
+            merged_level_growth: Vec::new(),
+            merged_level_items: Vec::new(),
+            work_callees_hash: BTreeMap::new(),
+            work_hard_edges_hash: BTreeMap::new(),
+            work_fn_ptrs_hash: BTreeMap::new(),
+            merged_level_max_accepted: BTreeMap::new(),
+            merged_level_min_rejected: BTreeMap::new(),
+            merged_fixup_max_accepted: None,
+            merged_fixup_min_rejected: None,
+            max_accepted_budget_after: 0,
+            min_rejected_budget_after: i64::MAX,
+        }
+    }
+}
+
+/// Extended execution options for [`run_with_shared_interns_filtered_opts`].
+#[derive(Default)]
+pub(crate) struct InlineRunOpts<'a> {
+    pub(crate) eligible_callers: Option<BTreeSet<JsName>>,
+    /// Full upward-closed `work_set` during dirty-closure incremental Phase O (superset of
+    /// `eligible_callers` in inner rounds >= 1 where `eligible_callers` holds only
+    /// `recheck_next_round`). When `Some`, waking a `parent ∈ dirty_work_set` during wave replay
+    /// does not trigger a false `dynamic_external_eligible` bailout when wave ordering is proven
+    /// identical to full-partition execution.
+    pub(crate) dirty_work_set: Option<&'a BTreeSet<JsName>>,
+    /// Post-inline byte sizes for read-only `keep_set` callees already optimized in `prev`
+    /// (applied to mutable `self.sizes` right after `build_inline_dag` while `config.sizes`
+    /// keeps pre-inline sizes for recursive-callee eligibility checks).
+    pub(crate) read_only_post_sizes: Option<&'a BTreeMap<JsName, u64>>,
+    /// Cached full-partition wave levels (`prev_trace.item_level`) for read-only `keep_set`
+    /// nodes when `same_partition_scope && prev_trace.used_waves` on a non-budget-hit wave round,
+    /// allowing `build_inline_dag` to skip unreachable read-only nodes while preserving exact
+    /// topological wave levels for every `work_set` node.
+    pub(crate) prev_item_levels: Option<&'a BTreeMap<JsName, u32>>,
+    /// Record an [`InlineBudgetTrace`] for this round.
+    pub(crate) record_budget_trace: bool,
+    /// Replay `work_set` against `prev_trace`'s exact per-level growth ledger.
+    pub(crate) incremental_budget: Option<InlineIncrementalBudget<'a>>,
+    /// Move each mutated caller's pre-mutation `VerifiedFunc<PreAbi>` out of `funcs` via
+    /// `std::mem::replace` (zero clones) into [`InlineRunOutput::pre_mutation_funcs`].
+    pub(crate) record_pre_mutation: bool,
+}
+
+/// Output of [`run_with_shared_interns_filtered_opts`].
+pub(crate) struct InlineRunOutput {
+    pub(crate) stats: InlineStats,
+    pub(crate) shared_interns: BTreeMap<usize, Arc<Interns>>,
+    pub(crate) budget_trace: Option<InlineBudgetTrace>,
+    pub(crate) incremental_outcome: Option<InlineIncrementalOutcome>,
+    /// Pre-mutation `VerifiedFunc<PreAbi>`s moved out of `funcs` for callers mutated during this
+    /// round (populated only when [`InlineRunOpts::record_pre_mutation`] is `true`).
+    pub(crate) pre_mutation_funcs: BTreeMap<JsName, VerifiedFunc<PreAbi>>,
+}
+
 /// Runs the inliner over `Ok` funcs in place, restricting initial caller evaluation to
 /// `eligible_callers` when `Some` (and dynamically propagating eligibility upward to callers of
 /// any function modified during this round).
@@ -882,4 +1220,26 @@ pub(crate) fn run_with_shared_interns_filtered(
     eligible_callers: Option<BTreeSet<JsName>>,
 ) -> (InlineStats, BTreeMap<usize, Arc<Interns>>) {
     InlineCx::new(config, true, eligible_callers).run(funcs, metadata)
+}
+
+/// Runs the inliner with extended ThinLTO dirty-closure options (read-only post-inline callee
+/// sizes, per-level budget trace recording, and exact per-level incremental budget replay).
+pub(crate) fn run_with_shared_interns_filtered_opts(
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    metadata: &mut BTreeMap<JsName, Metadata<'_>>,
+    config: InlineConfig<'_>,
+    opts: InlineRunOpts<'_>,
+) -> InlineRunOutput {
+    InlineCx::new(config, true, opts.eligible_callers)
+        .with_dirty_work_set(opts.dirty_work_set)
+        .with_prev_item_levels(opts.prev_item_levels)
+        .run_with_opts(
+            funcs,
+            metadata,
+            crate::par::num_threads(),
+            opts.read_only_post_sizes,
+            opts.record_budget_trace,
+            opts.incremental_budget.as_ref(),
+            opts.record_pre_mutation,
+        )
 }

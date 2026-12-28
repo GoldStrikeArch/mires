@@ -11,12 +11,216 @@ use mires_jsast::ptr;
 use mires_runtime::rt_helper::ShimHelper;
 
 use super::super::ast_util::{
-    any_local_expr_in_stmts, exact_f64_lit, exact_i32, exact_int_lit, exact_u32,
-    expr_has_side_effect, expr_mentions_ident, expr_reads_ident, has_unlabeled_switch_break,
-    is_one_num, is_pos_zero, is_pure_math_callee, math_member, negate_bool_expr, num_expr_i32,
-    rt_shim_member, scan_local_rw_usage, to_i32_bits, visit_local_writes_stmts, LocalWrite,
-    TypedArrayKind,
+    exact_f64_lit, exact_i32, exact_int_lit, exact_u32, expr_has_side_effect, expr_mentions_ident,
+    expr_reads_ident, has_unlabeled_switch_break, is_one_num, is_pos_zero, is_pure_math_callee,
+    math_member, negate_bool_expr, num_expr_i32, rt_shim_member, to_i32_bits,
+    visit_local_writes_stmts, TypedArrayKind,
 };
+
+/// Compact dense bitset over function-local variable IDs (`0..N`): inline `[u64; 2]` for up to
+/// 128 locals (zero heap allocations on clone/set-ops for the vast majority of functions), with
+/// automatic `Vec<u64>` fallback for larger functions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum SmallBitSet {
+    Inline([u64; 2]),
+    Heap(Vec<u64>),
+}
+
+impl SmallBitSet {
+    #[inline]
+    fn new(len: usize) -> Self {
+        if len <= 128 {
+            Self::Inline([0, 0])
+        } else {
+            Self::Heap(vec![0; len.div_ceil(64)])
+        }
+    }
+
+    #[inline]
+    const fn empty_inline() -> Self {
+        Self::Inline([0, 0])
+    }
+
+    #[inline]
+    fn words(&self) -> &[u64] {
+        match self {
+            Self::Inline(w) => w,
+            Self::Heap(v) => v,
+        }
+    }
+
+    #[inline]
+    fn words_mut(&mut self) -> &mut [u64] {
+        match self {
+            Self::Inline(w) => w,
+            Self::Heap(v) => v,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.words().iter().all(|&w| w == 0)
+    }
+
+    #[inline]
+    fn contains(&self, id: u32) -> bool {
+        let idx = (id as usize) >> 6;
+        let bit = 1u64 << (id & 63);
+        self.words().get(idx).is_some_and(|&w| (w & bit) != 0)
+    }
+
+    #[inline]
+    fn insert(&mut self, id: u32) {
+        let idx = (id as usize) >> 6;
+        let bit = 1u64 << (id & 63);
+        if let Some(w) = self.words_mut().get_mut(idx) {
+            *w |= bit;
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, id: u32) {
+        let idx = (id as usize) >> 6;
+        let bit = 1u64 << (id & 63);
+        if let Some(w) = self.words_mut().get_mut(idx) {
+            *w &= !bit;
+        }
+    }
+
+    #[inline]
+    fn or_assign(&mut self, other: &Self) {
+        for (a, &b) in self.words_mut().iter_mut().zip(other.words()) {
+            *a |= b;
+        }
+    }
+
+    #[inline]
+    fn and_assign(&mut self, other: &Self) {
+        for (a, &b) in self.words_mut().iter_mut().zip(other.words()) {
+            *a &= b;
+        }
+    }
+
+    #[inline]
+    fn and_not_assign(&mut self, other: &Self) {
+        for (a, &b) in self.words_mut().iter_mut().zip(other.words()) {
+            *a &= !b;
+        }
+    }
+
+    /// Returns `true` iff `self` has at least one bit set that is NOT set in `base`.
+    #[inline]
+    fn has_extra_beyond(&self, base: &Self) -> bool {
+        self.words()
+            .iter()
+            .zip(base.words())
+            .any(|(&w, &b)| (w & !b) != 0)
+    }
+
+    /// Returns `true` iff `self` has at least one bit set that is in neither `base` nor `excluded`.
+    #[inline]
+    fn has_any_unchecked(&self, base: &Self, excluded: &Self) -> bool {
+        self.words()
+            .iter()
+            .zip(base.words())
+            .zip(excluded.words())
+            .any(|((&w, &b), &e)| (w & !b & !e) != 0)
+    }
+
+    /// Sets every bit in `self` whose index is `< len` and NOT set in `written`.
+    #[inline]
+    fn or_complement_of(&mut self, written: &Self, len: usize) {
+        let full_words = len >> 6;
+        let rem = len & 63;
+        let dst = self.words_mut();
+        let src = written.words();
+        for i in 0..full_words {
+            dst[i] |= !src[i];
+        }
+        if rem > 0 {
+            let mask = (1u64 << rem) - 1;
+            dst[full_words] |= (!src[full_words]) & mask;
+        }
+    }
+}
+
+/// Dense `u32` interner borrowing `&str` keys from a function's `local_names: &HashSet<String>`.
+struct LocalIdMap<'a> {
+    by_name: HashMap<&'a str, u32>,
+    len: usize,
+}
+
+impl<'a> LocalIdMap<'a> {
+    fn new(local_names: &'a HashSet<String>) -> Self {
+        if local_names.is_empty() {
+            return Self::empty();
+        }
+        let mut by_name = HashMap::with_capacity(local_names.len());
+        for (idx, name) in local_names.iter().enumerate() {
+            let Ok(id) = u32::try_from(idx) else {
+                break;
+            };
+            by_name.insert(name.as_str(), id);
+        }
+        let len = by_name.len();
+        Self { by_name, len }
+    }
+
+    fn empty() -> Self {
+        Self {
+            by_name: HashMap::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn get(&self, name: &str) -> Option<u32> {
+        self.by_name.get(name).copied()
+    }
+
+    #[inline]
+    fn view<'b>(&'b self, bits: &'b SmallBitSet) -> LocalSetRef<'b> {
+        if self.len == 0 || bits.is_empty() {
+            LocalSetRef::EMPTY
+        } else {
+            LocalSetRef {
+                ids: Some(self),
+                bits: Some(bits),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LocalSetRef<'a> {
+    ids: Option<&'a LocalIdMap<'a>>,
+    bits: Option<&'a SmallBitSet>,
+}
+
+impl LocalSetRef<'_> {
+    const EMPTY: Self = Self {
+        ids: None,
+        bits: None,
+    };
+
+    #[inline]
+    fn is_empty(self) -> bool {
+        self.bits.is_none()
+    }
+
+    #[inline]
+    fn contains(self, name: &str) -> bool {
+        let (Some(ids), Some(bits)) = (self.ids, self.bits) else {
+            return false;
+        };
+        ids.get(name).is_some_and(|id| bits.contains(id))
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum SimpleLitRef<'a> {
@@ -314,7 +518,7 @@ pub(super) fn is_guaranteed_int_expr(expr: &Expr) -> bool {
     }
 }
 
-fn is_proven_number_expr_with(expr: &Expr, int_locals: &HashSet<String>) -> bool {
+fn is_proven_number_expr_with(expr: &Expr, int_locals: LocalSetRef<'_>) -> bool {
     if is_proven_number_expr(expr) {
         return true;
     }
@@ -353,7 +557,7 @@ fn is_proven_number_expr_with(expr: &Expr, int_locals: &HashSet<String>) -> bool
 /// numeric local / arithmetic over proven non-`-0.0` numbers, never a string, bool, `-0.0`,
 /// BigInt, or object), so `0 + expr`, `expr + 0`, and `expr - 0` are `Object.is`-identical to
 /// `expr`.
-fn is_guaranteed_int_expr_with(expr: &Expr, int_locals: &HashSet<String>) -> bool {
+fn is_guaranteed_int_expr_with(expr: &Expr, int_locals: LocalSetRef<'_>) -> bool {
     if is_guaranteed_int_expr(expr) {
         return true;
     }
@@ -381,7 +585,7 @@ fn is_guaranteed_int_expr_with(expr: &Expr, int_locals: &HashSet<String>) -> boo
 /// Returns `true` iff `expr` inside `arr[0 + expr]` / `arr[expr + 0]` (or `(0 + expr) >>> 0` /
 /// `(0 + expr) | 0`) is proven to be a non-`-0.0` JS `Number` expression (rejecting arbitrary
 /// `Ident`/`Member`/string/BigInt/bool/object expressions where `0 + expr` coerces differently).
-fn is_numeric_index_subexpr_with(expr: &Expr, int_locals: &HashSet<String>) -> bool {
+fn is_numeric_index_subexpr_with(expr: &Expr, int_locals: LocalSetRef<'_>) -> bool {
     if is_guaranteed_int_expr_with(expr, int_locals) {
         return true;
     }
@@ -481,15 +685,15 @@ fn unwrap_double_not_cond(cond: &mut Expr) -> bool {
     changed
 }
 
-fn is_pos_zero_or_zero_local(expr: &Expr, zero_locals: &HashSet<String>) -> bool {
+fn is_pos_zero_or_zero_local(expr: &Expr, zero_locals: LocalSetRef<'_>) -> bool {
     is_pos_zero(expr)
         || (!zero_locals.is_empty() && matches!(expr, Expr::Ident(id) if zero_locals.contains(id)))
 }
 
 fn strip_zero_add_index(
     idx: &mut Expr,
-    zero_locals: &HashSet<String>,
-    int_locals: &HashSet<String>,
+    zero_locals: LocalSetRef<'_>,
+    int_locals: LocalSetRef<'_>,
 ) -> bool {
     match idx {
         Expr::Ident(id) if !zero_locals.is_empty() && zero_locals.contains(id) => {
@@ -526,8 +730,8 @@ fn strip_zero_add_index(
 /// (enforced structurally by [`AssignTarget`]).
 fn fold_assign_target(
     lhs: &mut AssignTarget,
-    zero_locals: &HashSet<String>,
-    int_locals: &HashSet<String>,
+    zero_locals: LocalSetRef<'_>,
+    int_locals: LocalSetRef<'_>,
     immutable_slices: &HashSet<String>,
 ) -> bool {
     match lhs {
@@ -626,8 +830,8 @@ fn fold_index(
     arr: &mut Expr,
     idx: &mut Expr,
     changed: &mut bool,
-    zero_locals: &HashSet<String>,
-    int_locals: &HashSet<String>,
+    zero_locals: LocalSetRef<'_>,
+    int_locals: LocalSetRef<'_>,
 ) -> Option<Expr> {
     *changed |= strip_zero_add_index(idx, zero_locals, int_locals);
     let k = exact_u32(idx)? as usize;
@@ -693,8 +897,8 @@ fn is_full_tail_slice_end(end: &Expr, recv: &str, start: &Expr) -> bool {
 fn fold_call(
     callee: &mut Expr,
     args: &mut [ArgOrElem],
-    zero_locals: &HashSet<String>,
-    int_locals: &HashSet<String>,
+    zero_locals: LocalSetRef<'_>,
+    int_locals: LocalSetRef<'_>,
     immutable_slices: &HashSet<String>,
 ) -> Option<Expr> {
     if let Expr::Arrow(params, ArrowBody::Expr(body)) = callee {
@@ -964,8 +1168,8 @@ fn fold_single_arg_arrow_iife(
     param: &str,
     body: &mut Expr,
     arg: &mut Expr,
-    zero_locals: &HashSet<String>,
-    int_locals: &HashSet<String>,
+    zero_locals: LocalSetRef<'_>,
+    int_locals: LocalSetRef<'_>,
     immutable_slices: &HashSet<String>,
 ) -> Option<Expr> {
     // 1. Identity zero-guard IIFE: `(e => e === 0 ? 0 : e)(arg)` -> `arg` (for non-`-0.0` int).
@@ -1224,7 +1428,7 @@ fn is_immutable_slice_int_prop(expr: &Expr, immutable_slices: &HashSet<String>) 
 
 fn is_guaranteed_int_expr_with_slices(
     expr: &Expr,
-    int_locals: &HashSet<String>,
+    int_locals: LocalSetRef<'_>,
     immutable_slices: &HashSet<String>,
 ) -> bool {
     is_guaranteed_int_expr_with(expr, int_locals)
@@ -1233,8 +1437,8 @@ fn is_guaranteed_int_expr_with_slices(
 
 fn is_pure_non_neg_zero_num(
     expr: &Expr,
-    zero_locals: &HashSet<String>,
-    int_locals: &HashSet<String>,
+    zero_locals: LocalSetRef<'_>,
+    int_locals: LocalSetRef<'_>,
     immutable_slices: &HashSet<String>,
 ) -> bool {
     match expr {
@@ -1257,8 +1461,8 @@ fn fold_cond(
     cond: &mut Expr,
     then_e: &mut Expr,
     else_e: &mut Expr,
-    zero_locals: &HashSet<String>,
-    int_locals: &HashSet<String>,
+    zero_locals: LocalSetRef<'_>,
+    int_locals: LocalSetRef<'_>,
     immutable_slices: &HashSet<String>,
 ) -> Option<Expr> {
     match cond {
@@ -1439,8 +1643,8 @@ fn fold_add_sub(
     op: BinOp,
     l: &mut Expr,
     r: &mut Expr,
-    zero_locals: &HashSet<String>,
-    int_locals: &HashSet<String>,
+    zero_locals: LocalSetRef<'_>,
+    int_locals: LocalSetRef<'_>,
     immutable_slices: &HashSet<String>,
 ) -> Option<Expr> {
     match op {
@@ -1489,8 +1693,8 @@ fn fold_add_sub(
 
 fn fold_bit_or_zero(
     other: &Expr,
-    zero_locals: &HashSet<String>,
-    int_locals: &HashSet<String>,
+    zero_locals: LocalSetRef<'_>,
+    int_locals: LocalSetRef<'_>,
 ) -> Option<Expr> {
     if is_already_i32_expr(other) {
         return Some(other.clone());
@@ -1565,8 +1769,8 @@ fn fold_nested_bit_and(other: &Expr, outer_mask: i32) -> Option<Expr> {
 fn fold_ushr(
     l: &Expr,
     r: &Expr,
-    zero_locals: &HashSet<String>,
-    int_locals: &HashSet<String>,
+    zero_locals: LocalSetRef<'_>,
+    int_locals: LocalSetRef<'_>,
 ) -> Option<Expr> {
     if let (Some(a), Some(b)) = (to_i32_bits(l), to_i32_bits(r)) {
         return Some(Expr::Num(((a as u32).wrapping_shr(b as u32)) as f64));
@@ -1931,8 +2135,8 @@ fn fold_binary(
     op: BinOp,
     l: &mut Expr,
     r: &mut Expr,
-    zero_locals: &HashSet<String>,
-    int_locals: &HashSet<String>,
+    zero_locals: LocalSetRef<'_>,
+    int_locals: LocalSetRef<'_>,
     immutable_slices: &HashSet<String>,
 ) -> Option<Expr> {
     match op {
@@ -2007,8 +2211,8 @@ fn fold_binary(
 
 fn fold_expr_with_locals(
     expr: &mut Expr,
-    zero_locals: &HashSet<String>,
-    int_locals: &HashSet<String>,
+    zero_locals: LocalSetRef<'_>,
+    int_locals: LocalSetRef<'_>,
     immutable_slices: &HashSet<String>,
 ) -> bool {
     let mut changed = false;
@@ -2092,7 +2296,7 @@ fn fold_expr_with_locals(
         }
         Expr::Arrow(_, ArrowBody::Expr(b)) => {
             let empty = HashSet::new();
-            changed |= fold_expr_with_locals(b, &empty, &empty, &empty);
+            changed |= fold_expr_with_locals(b, LocalSetRef::EMPTY, LocalSetRef::EMPTY, &empty);
             None
         }
         Expr::Arrow(_, ArrowBody::Block(stmts)) => {
@@ -2113,7 +2317,7 @@ fn fold_expr_with_locals(
 #[cfg(test)]
 pub(super) fn fold_expr(expr: &mut Expr) -> bool {
     let empty = HashSet::new();
-    fold_expr_with_locals(expr, &empty, &empty, &empty)
+    fold_expr_with_locals(expr, LocalSetRef::EMPTY, LocalSetRef::EMPTY, &empty)
 }
 
 fn stmt_definitely_exits_switch(stmt: &Stmt) -> bool {
@@ -2179,525 +2383,349 @@ pub(super) fn is_modular_int_typed_array_ctor(ctor: &str) -> bool {
     modular_int_typed_array_bits(ctor).is_some()
 }
 
-/// Collects non-parameter local variables declared at the top level of `stmts` whose EVERY
-/// assignment in `stmts` produces a modular integer TypedArray (`Uint32Array`, `Int32Array`,
-/// `Uint16Array`, `Int16Array`, `Uint8Array`, or `Int8Array` — excluding `Uint8ClampedArray` and
-/// float/BigInt views), mapped to their exact element bit-width (`8`, `16`, or `32`).
-fn collect_modular_int_typed_arrays(
-    stmts: &[Stmt],
-    local_names: &HashSet<String>,
-    known_has_new: Option<bool>,
-) -> HashMap<String, u8> {
-    if local_names.is_empty() || !known_has_new.unwrap_or_else(|| {
-        any_local_expr_in_stmts(stmts, |e| {
-            matches!(
-                e,
-                Expr::New(c, _)
-                    if matches!(c.as_ref(), Expr::Ident(id) if is_modular_int_typed_array_ctor(id))
-            )
-        })
-    }) {
-        return HashMap::new();
-    }
-    let mut declared_counts: HashMap<&str, usize> = HashMap::new();
-    for stmt in stmts {
-        match stmt {
-            Stmt::Let(n, _) | Stmt::Const(n, _) => {
-                *declared_counts.entry(n.as_str()).or_default() += 1;
-            }
-            Stmt::Lets(decls) => {
-                for (n, _) in decls {
-                    *declared_counts.entry(n.as_str()).or_default() += 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    if declared_counts.is_empty() {
-        return HashMap::new();
-    }
-    let mut disqualified: HashSet<&str> = HashSet::new();
-    let mut has_write: HashSet<&str> = HashSet::new();
-    let mut total_decls: HashMap<&str, usize> = HashMap::new();
-    let mut direct_bits: HashMap<&str, u8> = HashMap::new();
-    let mut deps: HashMap<&str, Vec<&str>> = HashMap::new();
-    let scan = visit_local_writes_stmts(stmts, |name, kind, ctx| {
-        if !local_names.contains(name) {
-            return;
-        }
-        let Some(&key) = local_names.get(name).map(|s| s.as_str()).as_ref() else {
-            return;
-        };
-        if ctx.scope.in_closure() {
-            if ctx.scope.targets_outer() {
-                disqualified.insert(key);
-            }
-            return;
-        }
-        match kind {
-            LocalWrite::LetUninit => {
-                *total_decls.entry(key).or_default() += 1;
-            }
-            LocalWrite::CatchBinding | LocalWrite::CompoundAssign | LocalWrite::FunctionDecl => {
-                disqualified.insert(key);
-            }
-            LocalWrite::LetInit(rhs) | LocalWrite::ConstInit(rhs) | LocalWrite::Assign(rhs) => {
-                if matches!(kind, LocalWrite::LetInit(_) | LocalWrite::ConstInit(_)) {
-                    *total_decls.entry(key).or_default() += 1;
-                }
-                has_write.insert(key);
-                match rhs {
-                    Expr::New(callee, _)
-                        if matches!(
-                            callee.as_ref(),
-                            Expr::Ident(ctor)
-                                if is_modular_int_typed_array_ctor(ctor)
-                                    && !local_names.contains(ctor)
-                        ) =>
-                    {
-                        if let Expr::Ident(ctor) = callee.as_ref() {
-                            if let Some(bits) = modular_int_typed_array_bits(ctor) {
-                                if let Some(&prev) = direct_bits.get(key) {
-                                    if prev != bits {
-                                        disqualified.insert(key);
-                                    }
-                                } else {
-                                    direct_bits.insert(key, bits);
-                                }
-                            }
-                        }
-                    }
-                    Expr::Ident(src) => {
-                        if let Some(src_key) = local_names.get(src.as_str()) {
-                            deps.entry(key).or_default().push(src_key.as_str());
-                        } else {
-                            disqualified.insert(key);
-                        }
-                    }
-                    Expr::Call(callee, _)
-                        if matches!(
-                            callee.as_ref(),
-                            Expr::Member(obj, m)
-                                if (m == "slice" || m == "subarray")
-                                    && matches!(obj.as_ref(), Expr::Ident(_))
-                        ) =>
-                    {
-                        if let Expr::Member(obj, _) = callee.as_ref() {
-                            if let Expr::Ident(src) = obj.as_ref() {
-                                if let Some(src_key) = local_names.get(src.as_str()) {
-                                    deps.entry(key).or_default().push(src_key.as_str());
-                                } else {
-                                    disqualified.insert(key);
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        disqualified.insert(key);
-                    }
-                }
-            }
-        }
-    });
-    if scan.has_raw {
-        return HashMap::new();
-    }
-    let candidates: HashSet<String> = has_write
-        .into_iter()
-        .filter(|&n| {
-            declared_counts.get(n).copied().unwrap_or(0) == 1
-                && total_decls.get(n).copied().unwrap_or(0) == 1
-                && !disqualified.contains(n)
-        })
-        .map(str::to_owned)
-        .collect();
-    if candidates.is_empty() {
-        return HashMap::new();
-    }
-    // Check nested block shadowing (`let`/`const` inside child blocks) on surviving candidates only.
-    let rw = scan_local_rw_usage(stmts, Some(&candidates));
-    if rw.has_raw {
-        return HashMap::new();
-    }
-    let mut proven: HashMap<String, Option<u8>> = candidates
-        .into_iter()
-        .filter(|n| {
-            rw.usage
-                .get(n)
-                .is_some_and(|u| !u.shadowed && !u.in_closure)
-        })
-        .map(|n| {
-            let bits = direct_bits.get(n.as_str()).copied();
-            (n, bits)
-        })
-        .collect();
-    if !deps.is_empty() && !proven.is_empty() {
-        loop {
-            let mut changed = false;
-            let snapshot = proven.clone();
-            let mut to_remove: Vec<String> = Vec::new();
-            for (name, bits) in &mut proven {
-                let Some(sources) = deps.get(name.as_str()) else {
-                    continue;
-                };
-                for &s in sources {
-                    let Some(&src_bits) = snapshot.get(s) else {
-                        to_remove.push(name.clone());
-                        break;
-                    };
-                    if let Some(sb) = src_bits {
-                        match *bits {
-                            None => {
-                                *bits = Some(sb);
-                                changed = true;
-                            }
-                            Some(cur) if cur != sb => {
-                                to_remove.push(name.clone());
-                                break;
-                            }
-                            Some(_) => {}
-                        }
-                    }
-                }
-            }
-            if !to_remove.is_empty() {
-                changed = true;
-                for name in to_remove {
-                    proven.remove(&name);
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-    }
-    proven
-        .into_iter()
-        .filter_map(|(name, bits)| bits.map(|b| (name, b)))
-        .collect()
+struct FusedFoldPreScan {
+    zero_locals: SmallBitSet,
+    base_int_locals: SmallBitSet,
+    flow_unsafe_locals: SmallBitSet,
+    int_typed_arrays: Vec<u8>,
+    has_int_typed_arrays: bool,
+    has_raw: bool,
 }
 
-/// Collects single-write local variables initialized to `+0.0` at top-level whose definition
-/// strictly dominates every read in `stmts`, enabling `q + k -> k` and `arr[q + idx] -> arr[idx]`
-/// folding even for `let q = 0;` / `const q = 0;` bindings.
-fn collect_const_zero_locals(stmts: &[Stmt], local_names: &HashSet<String>) -> HashSet<String> {
-    if local_names.is_empty() || stmts.len() < 2 {
-        return HashSet::new();
-    }
-    // Cheap top-level pre-filter: only top-level bindings initialized to `+0.0` with at least one
-    // trailing statement can qualify. Avoids any AST walk on the vast majority of functions.
-    struct ZeroCandInfo {
-        def_stmt_idx: usize,
-        writes: usize,
-        reads: usize,
-        decls: usize,
-        first_read_stmt_idx: usize,
-        in_closure: bool,
-        shadowed: bool,
-    }
-    let mut cands: HashMap<&str, ZeroCandInfo> = HashMap::new();
-    for (i, stmt) in stmts[..stmts.len() - 1].iter().enumerate() {
-        let mut add = |name: &str, rhs: &Expr| {
-            if is_pos_zero(rhs) && local_names.contains(name) {
-                if let Some(key) = local_names.get(name) {
-                    cands.entry(key.as_str()).or_insert(ZeroCandInfo {
-                        def_stmt_idx: i,
-                        writes: 0,
-                        reads: 0,
-                        decls: 0,
-                        first_read_stmt_idx: usize::MAX,
-                        in_closure: false,
-                        shadowed: false,
-                    });
-                }
-            }
-        };
-        match stmt {
-            Stmt::Let(name, Some(rhs)) | Stmt::Const(name, rhs) => add(name, rhs),
-            Stmt::Lets(decls) => {
-                for (name, init) in decls {
-                    if let Some(rhs) = init {
-                        add(name, rhs);
-                    }
-                }
-            }
-            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs)) => add(name, rhs),
-            _ => {}
-        }
-    }
-    if cands.is_empty() {
-        return HashSet::new();
-    }
-    struct ZeroScan<'a> {
-        cands: HashMap<&'a str, ZeroCandInfo>,
-        cur_stmt_idx: usize,
-        in_closure: bool,
-        has_raw: bool,
-    }
-    impl ZeroScan<'_> {
-        fn note_write(&mut self, name: &str) {
-            if let Some(u) = self.cands.get_mut(name) {
-                u.writes += 1;
-                u.in_closure |= self.in_closure;
-            }
-        }
-        fn note_read(&mut self, name: &str) {
-            if let Some(u) = self.cands.get_mut(name) {
-                u.reads += 1;
-                if self.cur_stmt_idx < u.first_read_stmt_idx {
-                    u.first_read_stmt_idx = self.cur_stmt_idx;
-                }
-                u.in_closure |= self.in_closure;
-            }
-        }
-        fn note_decl(&mut self, name: &str) {
-            if !self.in_closure {
-                if let Some(u) = self.cands.get_mut(name) {
-                    u.decls += 1;
-                }
-            }
-        }
-        fn note_shadow(&mut self, name: &str, in_cl: bool) {
-            if let Some(u) = self.cands.get_mut(name) {
-                u.shadowed = true;
-                u.in_closure |= in_cl;
-            }
-        }
-        fn enter_closure(&mut self, params: &[String], body: impl FnOnce(&mut Self)) {
-            for p in params {
-                self.note_shadow(p, true);
-            }
-            let prev = self.in_closure;
-            self.in_closure = true;
-            body(self);
-            self.in_closure = prev;
-        }
-    }
-    impl Visit for ZeroScan<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            if self.has_raw {
-                return;
-            }
-            match stmt {
-                Stmt::Let(n, None) => self.note_decl(n),
-                Stmt::Let(n, Some(e)) | Stmt::Const(n, e) => {
-                    self.note_decl(n);
-                    self.note_write(n);
-                    self.visit_expr(e);
-                }
-                Stmt::Lets(decls) => {
-                    for (n, init) in decls {
-                        self.note_decl(n);
-                        if let Some(e) = init {
-                            self.note_write(n);
-                            self.visit_expr(e);
-                        }
-                    }
-                }
-                Stmt::TryCatch {
-                    body,
-                    binding,
-                    handler,
-                } => {
-                    self.note_shadow(binding, self.in_closure);
-                    self.visit_stmts(body);
-                    self.visit_stmts(handler);
-                }
-                Stmt::FunctionDecl { name, params, body } => {
-                    self.note_shadow(name, self.in_closure);
-                    self.enter_closure(params, |s| s.visit_stmts(body));
-                }
-                _ => jsast::walk_stmt(self, stmt),
-            }
-        }
-        fn visit_expr(&mut self, expr: &Expr) {
-            if self.has_raw {
-                return;
-            }
-            match expr {
-                Expr::Raw(_) => self.has_raw = true,
-                Expr::Ident(n) => self.note_read(n),
-                Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
-                    if let AssignTarget::Ident(n) = lhs {
-                        self.note_write(n);
-                        if matches!(expr, Expr::CompoundAssign(..)) {
-                            self.note_read(n);
-                        }
-                    } else {
-                        self.visit_assign_target(lhs);
-                    }
-                    self.visit_expr(rhs);
-                }
-                Expr::Arrow(params, body) => self.enter_closure(params, |s| match body {
-                    ArrowBody::Expr(e) => s.visit_expr(e),
-                    ArrowBody::Block(stmts) => s.visit_stmts(stmts),
-                }),
-                _ => jsast::walk_expr(self, expr),
-            }
-        }
-    }
-    let mut scan = ZeroScan {
-        cands,
-        cur_stmt_idx: 0,
-        in_closure: false,
-        has_raw: false,
-    };
-    for (i, stmt) in stmts.iter().enumerate() {
-        scan.cur_stmt_idx = i;
-        scan.visit_stmt(stmt);
-        if scan.has_raw {
-            return HashSet::new();
-        }
-    }
-    scan.cands
-        .into_iter()
-        .filter_map(|(name, u)| {
-            (u.writes == 1
-                && u.reads >= 1
-                && u.decls <= 1
-                && !u.in_closure
-                && !u.shadowed
-                && u.first_read_stmt_idx > u.def_stmt_idx)
-                .then(|| name.to_owned())
-        })
-        .collect()
-}
-
-/// Collects non-parameter local variables with a dominating top-level initialization whose EVERY
-/// write in `stmts` produces a proven non-`-0.0` JS `Number` (typically loop counters and integer
-/// indices initialized to `0` and updated by `+`/`-`/`+=`/`-=`/bitwise ops).
+/// Single-pass fused AST pre-scan computing all four local-analysis facts for
+/// [`fold_stmt_list_with_slices`] using dense `u32` local IDs and [`SmallBitSet`]s:
+/// 1. `zero_locals` (dominating single-write `+0.0` locals),
+/// 2. `base_int_locals` (dominating proven non-`-0.0` numeric/integer locals + nested slice props),
+/// 3. `flow_unsafe_locals` + `has_raw` (closure-captured / redeclared / shadowed locals),
+/// 4. `int_typed_arrays` (modular integer TypedArray locals mapped to bit-width 8/16/32).
 #[expect(
     clippy::too_many_lines,
-    reason = "single-pass AST write/read collector paired with greatest-fixed-point numeric pruning"
+    reason = "single fused AST pass replaces 4 separate full-AST pre-scans while preserving exact semantics"
 )]
-fn collect_proven_int_locals(
+fn fused_fold_prescan(
     stmts: &[Stmt],
+    local_ids: &LocalIdMap<'_>,
     local_names: &HashSet<String>,
+    known_has_int_typed_array_new: Option<bool>,
     immutable_slices: &HashSet<String>,
-) -> HashSet<String> {
-    if local_names.is_empty() || stmts.len() < 2 {
-        return HashSet::new();
+) -> FusedFoldPreScan {
+    let n = local_ids.len();
+    if n == 0 {
+        return FusedFoldPreScan {
+            zero_locals: SmallBitSet::empty_inline(),
+            base_int_locals: SmallBitSet::empty_inline(),
+            flow_unsafe_locals: SmallBitSet::empty_inline(),
+            int_typed_arrays: Vec::new(),
+            has_int_typed_arrays: false,
+            has_raw: false,
+        };
     }
+
+    // Top-level O(top_stmts) pre-scan: record first top-level definition index for zero/int
+    // candidates and top-level declaration counts for modular integer TypedArray candidates.
+    let mut zero_def_stmt_idx = vec![usize::MAX; n];
+    let mut int_def_stmt_idx = vec![usize::MAX; n];
+    let mut top_level_decls = vec![0usize; n];
+    let want_ta_scan = known_has_int_typed_array_new != Some(false);
+    let mut any_top_level_decl = false;
+    let last_top = stmts.len().saturating_sub(1);
+
+    for (i, stmt) in stmts.iter().enumerate() {
+        let can_dominate = i < last_top;
+        match stmt {
+            Stmt::Let(name, None) => {
+                if want_ta_scan {
+                    if let Some(id) = local_ids.get(name) {
+                        top_level_decls[id as usize] += 1;
+                        any_top_level_decl = true;
+                    }
+                }
+            }
+            Stmt::Let(name, Some(rhs)) | Stmt::Const(name, rhs) => {
+                if let Some(id) = local_ids.get(name) {
+                    let idx = id as usize;
+                    if want_ta_scan {
+                        top_level_decls[idx] += 1;
+                        any_top_level_decl = true;
+                    }
+                    if can_dominate {
+                        if int_def_stmt_idx[idx] == usize::MAX {
+                            int_def_stmt_idx[idx] = i;
+                        }
+                        if zero_def_stmt_idx[idx] == usize::MAX && is_pos_zero(rhs) {
+                            zero_def_stmt_idx[idx] = i;
+                        }
+                    }
+                }
+            }
+            Stmt::Lets(decls) => {
+                for (name, init) in decls {
+                    if let Some(id) = local_ids.get(name) {
+                        let idx = id as usize;
+                        if want_ta_scan {
+                            top_level_decls[idx] += 1;
+                            any_top_level_decl = true;
+                        }
+                        if let Some(rhs) = init {
+                            if can_dominate {
+                                if int_def_stmt_idx[idx] == usize::MAX {
+                                    int_def_stmt_idx[idx] = i;
+                                }
+                                if zero_def_stmt_idx[idx] == usize::MAX && is_pos_zero(rhs) {
+                                    zero_def_stmt_idx[idx] = i;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs)) if can_dominate => {
+                if let Some(id) = local_ids.get(name) {
+                    let idx = id as usize;
+                    if int_def_stmt_idx[idx] == usize::MAX {
+                        int_def_stmt_idx[idx] = i;
+                    }
+                    if zero_def_stmt_idx[idx] == usize::MAX && is_pos_zero(rhs) {
+                        zero_def_stmt_idx[idx] = i;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let track_ta = want_ta_scan && any_top_level_decl;
+
     enum IntWrite<'a> {
         Assign(&'a Expr),
         CompoundAddSub(&'a Expr),
     }
-    struct IntCandInfo<'a> {
-        def_stmt_idx: usize,
-        writes: Vec<IntWrite<'a>>,
-        has_invalid_write: bool,
-        reads: usize,
-        decls: usize,
-        first_read_stmt_idx: usize,
-        in_closure: bool,
-        shadowed: bool,
-    }
-    let mut cands: HashMap<&str, IntCandInfo<'_>> = HashMap::new();
-    for (i, stmt) in stmts[..stmts.len() - 1].iter().enumerate() {
-        let mut add = |name: &str| {
-            if let Some(key) = local_names.get(name) {
-                cands.entry(key.as_str()).or_insert(IntCandInfo {
-                    def_stmt_idx: i,
-                    writes: Vec::new(),
-                    has_invalid_write: false,
-                    reads: 0,
-                    decls: 0,
-                    first_read_stmt_idx: usize::MAX,
-                    in_closure: false,
-                    shadowed: false,
-                });
+
+    struct ScanFlags(u8);
+    impl ScanFlags {
+        const TRACK_TA: u8 = 1 << 0;
+        const SAW_TA_NEW: u8 = 1 << 1;
+        const SAW_NESTED_SLICE_ASSIGN: u8 = 1 << 2;
+        const IN_CLOSURE: u8 = 1 << 3;
+        const HAS_RAW: u8 = 1 << 4;
+        #[inline]
+        fn has(&self, bit: u8) -> bool {
+            (self.0 & bit) != 0
+        }
+        #[inline]
+        fn set(&mut self, bit: u8) {
+            self.0 |= bit;
+        }
+        #[inline]
+        fn set_to(&mut self, bit: u8, val: bool) {
+            if val {
+                self.0 |= bit;
+            } else {
+                self.0 &= !bit;
             }
-        };
-        match stmt {
-            Stmt::Let(name, Some(_)) | Stmt::Const(name, _) => add(name),
-            Stmt::Lets(decls) => {
-                for (name, init) in decls {
-                    if init.is_some() {
-                        add(name);
+        }
+    }
+
+    struct Scan<'a> {
+        local_ids: &'a LocalIdMap<'a>,
+        local_names: &'a HashSet<String>,
+        immutable_slices: &'a HashSet<String>,
+        int_def_stmt_idx: &'a [usize],
+        writes: Vec<usize>,
+        reads: Vec<usize>,
+        first_read_stmt_idx: Vec<usize>,
+        non_closure_decls: Vec<usize>,
+        in_closure_mask: SmallBitSet,
+        shadowed_mask: SmallBitSet,
+        flow_unsafe: SmallBitSet,
+        int_writes: Vec<Vec<IntWrite<'a>>>,
+        int_invalid_write: SmallBitSet,
+        ta_has_write: SmallBitSet,
+        ta_disqualified: SmallBitSet,
+        ta_direct_bits: Vec<u8>,
+        ta_deps: Vec<Vec<u32>>,
+        cur_stmt_idx: usize,
+        flags: ScanFlags,
+    }
+
+    impl<'a> Scan<'a> {
+        #[inline]
+        fn note_decl(&mut self, name: &str) {
+            if let Some(id) = self.local_ids.get(name) {
+                if self.flags.has(ScanFlags::IN_CLOSURE) {
+                    self.flow_unsafe.insert(id);
+                } else {
+                    let c = &mut self.non_closure_decls[id as usize];
+                    *c += 1;
+                    if *c > 1 {
+                        self.flow_unsafe.insert(id);
                     }
                 }
             }
-            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), _)) => add(name),
-            _ => {}
         }
-    }
-    if cands.is_empty() && immutable_slices.is_empty() {
-        return HashSet::new();
-    }
 
-    struct IntScan<'a> {
-        cands: HashMap<&'a str, IntCandInfo<'a>>,
-        cur_stmt_idx: usize,
-        in_closure: bool,
-        has_raw: bool,
-    }
-    impl<'a> IntScan<'a> {
-        fn note_assign(&mut self, name: &str, rhs: &'a Expr) {
-            if let Some(u) = self.cands.get_mut(name) {
-                u.writes.push(IntWrite::Assign(rhs));
-                u.in_closure |= self.in_closure;
-            }
-        }
-        fn note_compound(&mut self, name: &str, op: CompoundOp, rhs: &'a Expr) {
-            if let Some(u) = self.cands.get_mut(name) {
-                if matches!(op, CompoundOp::Add | CompoundOp::Sub) {
-                    u.writes.push(IntWrite::CompoundAddSub(rhs));
-                } else {
-                    u.has_invalid_write = true;
-                }
-                u.in_closure |= self.in_closure;
-            }
-        }
-        fn note_read(&mut self, name: &str) {
-            if let Some(u) = self.cands.get_mut(name) {
-                u.reads += 1;
-                if self.cur_stmt_idx < u.first_read_stmt_idx {
-                    u.first_read_stmt_idx = self.cur_stmt_idx;
-                }
-                u.in_closure |= self.in_closure;
-            }
-        }
-        fn note_decl(&mut self, name: &str) {
-            if !self.in_closure {
-                if let Some(u) = self.cands.get_mut(name) {
-                    u.decls += 1;
-                }
-            }
-        }
+        #[inline]
         fn note_shadow(&mut self, name: &str, in_cl: bool) {
-            if let Some(u) = self.cands.get_mut(name) {
-                u.shadowed = true;
-                u.in_closure |= in_cl;
+            if let Some(id) = self.local_ids.get(name) {
+                self.shadowed_mask.insert(id);
+                self.flow_unsafe.insert(id);
+                if in_cl {
+                    self.in_closure_mask.insert(id);
+                }
             }
         }
+
+        #[inline]
+        fn note_read(&mut self, name: &str) {
+            if let Some(id) = self.local_ids.get(name) {
+                let idx = id as usize;
+                self.reads[idx] += 1;
+                if self.cur_stmt_idx < self.first_read_stmt_idx[idx] {
+                    self.first_read_stmt_idx[idx] = self.cur_stmt_idx;
+                }
+                if self.flags.has(ScanFlags::IN_CLOSURE) {
+                    self.in_closure_mask.insert(id);
+                    self.flow_unsafe.insert(id);
+                }
+            }
+        }
+
+        fn note_ta_rhs(&mut self, id: u32, rhs: &Expr) {
+            let idx = id as usize;
+            self.ta_has_write.insert(id);
+            match rhs {
+                Expr::New(callee, _)
+                    if matches!(
+                        callee.as_ref(),
+                        Expr::Ident(ctor)
+                            if is_modular_int_typed_array_ctor(ctor)
+                                && !self.local_names.contains(ctor)
+                    ) =>
+                {
+                    if let Expr::Ident(ctor) = callee.as_ref() {
+                        if let Some(bits) = modular_int_typed_array_bits(ctor) {
+                            let prev = self.ta_direct_bits[idx];
+                            if prev != 0 && prev != bits {
+                                self.ta_disqualified.insert(id);
+                            } else {
+                                self.ta_direct_bits[idx] = bits;
+                            }
+                        }
+                    }
+                }
+                Expr::Ident(src) => {
+                    if let Some(src_id) = self.local_ids.get(src) {
+                        self.ta_deps[idx].push(src_id);
+                    } else {
+                        self.ta_disqualified.insert(id);
+                    }
+                }
+                Expr::Call(callee, _)
+                    if matches!(
+                        callee.as_ref(),
+                        Expr::Member(obj, m)
+                            if (m == "slice" || m == "subarray")
+                                && matches!(obj.as_ref(), Expr::Ident(_))
+                    ) =>
+                {
+                    if let Expr::Member(obj, _) = callee.as_ref() {
+                        if let Expr::Ident(src) = obj.as_ref() {
+                            if let Some(src_id) = self.local_ids.get(src) {
+                                self.ta_deps[idx].push(src_id);
+                            } else {
+                                self.ta_disqualified.insert(id);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    self.ta_disqualified.insert(id);
+                }
+            }
+        }
+
+        fn note_assign(&mut self, name: &str, rhs: &'a Expr, is_assign_stmt: bool) {
+            if let Some(id) = self.local_ids.get(name) {
+                let idx = id as usize;
+                self.writes[idx] += 1;
+                if self.flags.has(ScanFlags::IN_CLOSURE) {
+                    self.in_closure_mask.insert(id);
+                    self.flow_unsafe.insert(id);
+                } else {
+                    if self.flags.has(ScanFlags::TRACK_TA) {
+                        self.note_ta_rhs(id, rhs);
+                    }
+                    if is_assign_stmt
+                        && !self.flags.has(ScanFlags::SAW_NESTED_SLICE_ASSIGN)
+                        && !self.immutable_slices.is_empty()
+                        && is_immutable_slice_int_prop(rhs, self.immutable_slices)
+                    {
+                        self.flags.set(ScanFlags::SAW_NESTED_SLICE_ASSIGN);
+                    }
+                }
+                if self.int_def_stmt_idx[idx] != usize::MAX {
+                    self.int_writes[idx].push(IntWrite::Assign(rhs));
+                }
+            }
+        }
+
+        fn note_compound(&mut self, name: &str, op: CompoundOp, rhs: &'a Expr) {
+            if let Some(id) = self.local_ids.get(name) {
+                let idx = id as usize;
+                self.writes[idx] += 1;
+                self.reads[idx] += 1;
+                if self.cur_stmt_idx < self.first_read_stmt_idx[idx] {
+                    self.first_read_stmt_idx[idx] = self.cur_stmt_idx;
+                }
+                if self.flags.has(ScanFlags::IN_CLOSURE) {
+                    self.in_closure_mask.insert(id);
+                    self.flow_unsafe.insert(id);
+                } else if self.flags.has(ScanFlags::TRACK_TA) {
+                    self.ta_disqualified.insert(id);
+                }
+                if self.int_def_stmt_idx[idx] != usize::MAX {
+                    if matches!(op, CompoundOp::Add | CompoundOp::Sub) {
+                        self.int_writes[idx].push(IntWrite::CompoundAddSub(rhs));
+                    } else {
+                        self.int_invalid_write.insert(id);
+                    }
+                }
+            }
+        }
+
         fn enter_closure(&mut self, params: &[String], body: impl FnOnce(&mut Self)) {
             for p in params {
                 self.note_shadow(p, true);
             }
-            let prev = self.in_closure;
-            self.in_closure = true;
+            let prev = self.flags.has(ScanFlags::IN_CLOSURE);
+            self.flags.set(ScanFlags::IN_CLOSURE);
             body(self);
-            self.in_closure = prev;
+            self.flags.set_to(ScanFlags::IN_CLOSURE, prev);
         }
+
         fn scan_stmt(&mut self, stmt: &'a Stmt) {
-            if self.has_raw {
+            if self.flags.has(ScanFlags::HAS_RAW) {
                 return;
             }
             match stmt {
                 Stmt::Let(n, None) => self.note_decl(n),
                 Stmt::Let(n, Some(e)) | Stmt::Const(n, e) => {
                     self.note_decl(n);
-                    self.note_assign(n, e);
+                    self.note_assign(n, e, false);
                     self.scan_expr(e);
                 }
                 Stmt::Lets(decls) => {
                     for (n, init) in decls {
                         self.note_decl(n);
                         if let Some(e) = init {
-                            self.note_assign(n, e);
+                            self.note_assign(n, e, false);
                             self.scan_expr(e);
                         }
                     }
+                }
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(n), rhs)) => {
+                    self.note_assign(n, rhs, true);
+                    self.scan_expr(rhs);
                 }
                 Stmt::ExprStmt(e) | Stmt::Throw(e) => self.scan_expr(e),
                 Stmt::Return(Some(e)) => self.scan_expr(e),
@@ -2746,7 +2774,13 @@ fn collect_proven_int_locals(
                     binding,
                     handler,
                 } => {
-                    self.note_shadow(binding, self.in_closure);
+                    let in_cl = self.flags.has(ScanFlags::IN_CLOSURE);
+                    self.note_shadow(binding, in_cl);
+                    if self.flags.has(ScanFlags::TRACK_TA) && !in_cl {
+                        if let Some(id) = self.local_ids.get(binding) {
+                            self.ta_disqualified.insert(id);
+                        }
+                    }
                     for s in body {
                         self.scan_stmt(s);
                     }
@@ -2755,7 +2789,13 @@ fn collect_proven_int_locals(
                     }
                 }
                 Stmt::FunctionDecl { name, params, body } => {
-                    self.note_shadow(name, self.in_closure);
+                    let in_cl = self.flags.has(ScanFlags::IN_CLOSURE);
+                    self.note_shadow(name, in_cl);
+                    if self.flags.has(ScanFlags::TRACK_TA) && !in_cl {
+                        if let Some(id) = self.local_ids.get(name) {
+                            self.ta_disqualified.insert(id);
+                        }
+                    }
                     self.enter_closure(params, |s| {
                         for st in body {
                             s.scan_stmt(st);
@@ -2764,6 +2804,7 @@ fn collect_proven_int_locals(
                 }
             }
         }
+
         fn scan_target(&mut self, lhs: &'a AssignTarget) {
             match lhs {
                 AssignTarget::Ident(_) => {}
@@ -2774,12 +2815,13 @@ fn collect_proven_int_locals(
                 }
             }
         }
+
         fn scan_expr(&mut self, expr: &'a Expr) {
-            if self.has_raw {
+            if self.flags.has(ScanFlags::HAS_RAW) {
                 return;
             }
             match expr {
-                Expr::Raw(_) => self.has_raw = true,
+                Expr::Raw(_) => self.flags.set(ScanFlags::HAS_RAW),
                 Expr::Ident(n) => self.note_read(n),
                 Expr::Num(_)
                 | Expr::BigInt(_)
@@ -2797,7 +2839,23 @@ fn collect_proven_int_locals(
                     self.scan_expr(t);
                     self.scan_expr(e);
                 }
-                Expr::Call(callee, args) | Expr::New(callee, args) => {
+                Expr::Call(callee, args) => {
+                    self.scan_expr(callee);
+                    for a in args {
+                        self.scan_expr(a.expr());
+                    }
+                }
+                Expr::New(callee, args) => {
+                    if self.flags.has(ScanFlags::TRACK_TA)
+                        && !self.flags.has(ScanFlags::IN_CLOSURE)
+                        && !self.flags.has(ScanFlags::SAW_TA_NEW)
+                        && matches!(
+                            callee.as_ref(),
+                            Expr::Ident(id) if is_modular_int_typed_array_ctor(id)
+                        )
+                    {
+                        self.flags.set(ScanFlags::SAW_TA_NEW);
+                    }
                     self.scan_expr(callee);
                     for a in args {
                         self.scan_expr(a.expr());
@@ -2820,7 +2878,7 @@ fn collect_proven_int_locals(
                 }
                 Expr::Assign(lhs, rhs) => {
                     if let AssignTarget::Ident(n) = lhs {
-                        self.note_assign(n, rhs);
+                        self.note_assign(n, rhs, false);
                     } else {
                         self.scan_target(lhs);
                     }
@@ -2829,7 +2887,6 @@ fn collect_proven_int_locals(
                 Expr::CompoundAssign(op, lhs, rhs) => {
                     if let AssignTarget::Ident(n) = lhs {
                         self.note_compound(n, *op, rhs);
-                        self.note_read(n);
                     } else {
                         self.scan_target(lhs);
                     }
@@ -2847,278 +2904,318 @@ fn collect_proven_int_locals(
         }
     }
 
-    let mut proven: HashSet<String> = HashSet::new();
-    if !cands.is_empty() {
-        let mut scan = IntScan {
-            cands,
-            cur_stmt_idx: 0,
-            in_closure: false,
-            has_raw: false,
-        };
-        for (i, stmt) in stmts.iter().enumerate() {
-            scan.cur_stmt_idx = i;
-            scan.scan_stmt(stmt);
-            if scan.has_raw {
-                return HashSet::new();
-            }
-        }
+    let mut scan = Scan {
+        local_ids,
+        local_names,
+        immutable_slices,
+        int_def_stmt_idx: &int_def_stmt_idx,
+        writes: vec![0; n],
+        reads: vec![0; n],
+        first_read_stmt_idx: vec![usize::MAX; n],
+        non_closure_decls: vec![0; n],
+        in_closure_mask: SmallBitSet::new(n),
+        shadowed_mask: SmallBitSet::new(n),
+        flow_unsafe: SmallBitSet::new(n),
+        int_writes: (0..n).map(|_| Vec::new()).collect(),
+        int_invalid_write: SmallBitSet::new(n),
+        ta_has_write: SmallBitSet::new(n),
+        ta_disqualified: SmallBitSet::new(n),
+        ta_direct_bits: if track_ta { vec![0; n] } else { Vec::new() },
+        ta_deps: if track_ta {
+            (0..n).map(|_| Vec::new()).collect()
+        } else {
+            Vec::new()
+        },
+        cur_stmt_idx: 0,
+        flags: ScanFlags(if track_ta { ScanFlags::TRACK_TA } else { 0 }),
+    };
 
-        // Greatest fixed point over dominating-initialized candidates: because every candidate has
-        // `first_read_stmt_idx > def_stmt_idx`, the initial-value dependency graph is acyclic.
-        let mut active: Vec<(&str, Vec<IntWrite<'_>>)> = scan
-            .cands
-            .into_iter()
-            .filter_map(|(name, u)| {
-                (!u.writes.is_empty()
-                    && !u.has_invalid_write
-                    && u.reads >= 1
-                    && u.decls <= 1
-                    && !u.in_closure
-                    && !u.shadowed
-                    && u.first_read_stmt_idx > u.def_stmt_idx)
-                    .then_some((name, u.writes))
-            })
-            .collect();
-        proven = active.iter().map(|(n, _)| (*n).to_owned()).collect();
+    for (i, stmt) in stmts.iter().enumerate() {
+        scan.cur_stmt_idx = i;
+        scan.scan_stmt(stmt);
+        if scan.flags.has(ScanFlags::HAS_RAW) {
+            return FusedFoldPreScan {
+                zero_locals: SmallBitSet::new(n),
+                base_int_locals: SmallBitSet::new(n),
+                flow_unsafe_locals: scan.flow_unsafe,
+                int_typed_arrays: Vec::new(),
+                has_int_typed_arrays: false,
+                has_raw: true,
+            };
+        }
+    }
+
+    // 1. Resolve `zero_locals`.
+    let mut zero_locals = SmallBitSet::new(n);
+    for idx in 0..n {
+        let id = idx as u32;
+        if zero_def_stmt_idx[idx] != usize::MAX
+            && scan.writes[idx] == 1
+            && scan.reads[idx] >= 1
+            && scan.non_closure_decls[idx] <= 1
+            && !scan.in_closure_mask.contains(id)
+            && !scan.shadowed_mask.contains(id)
+            && scan.first_read_stmt_idx[idx] > zero_def_stmt_idx[idx]
+        {
+            zero_locals.insert(id);
+        }
+    }
+
+    // 2. Resolve `base_int_locals` via greatest fixed point over dominating-initialized locals.
+    let mut base_int_locals = SmallBitSet::new(n);
+    let mut active_int: Vec<u32> = Vec::new();
+    for idx in 0..n {
+        let id = idx as u32;
+        if int_def_stmt_idx[idx] != usize::MAX
+            && !scan.int_writes[idx].is_empty()
+            && !scan.int_invalid_write.contains(id)
+            && scan.reads[idx] >= 1
+            && scan.non_closure_decls[idx] <= 1
+            && !scan.in_closure_mask.contains(id)
+            && !scan.shadowed_mask.contains(id)
+            && scan.first_read_stmt_idx[idx] > int_def_stmt_idx[idx]
+        {
+            base_int_locals.insert(id);
+            active_int.push(id);
+        }
+    }
+    if !active_int.is_empty() {
+        let mut to_drop: Vec<u32> = Vec::new();
         loop {
-            let mut removed = false;
-            active.retain(|(name, writes)| {
-                let ok = writes.iter().all(|w| match w {
-                    IntWrite::Assign(rhs) | IntWrite::CompoundAddSub(rhs) => {
-                        is_guaranteed_int_expr_with_slices(rhs, &proven, immutable_slices)
+            to_drop.clear();
+            {
+                let int_view = local_ids.view(&base_int_locals);
+                active_int.retain(|&id| {
+                    let ok = scan.int_writes[id as usize].iter().all(|w| match w {
+                        IntWrite::Assign(rhs) | IntWrite::CompoundAddSub(rhs) => {
+                            is_guaranteed_int_expr_with_slices(rhs, int_view, immutable_slices)
+                        }
+                    });
+                    if !ok {
+                        to_drop.push(id);
                     }
+                    ok
                 });
-                if !ok {
-                    proven.remove(*name);
-                    removed = true;
-                }
-                ok
-            });
-            if !removed {
+            }
+            if to_drop.is_empty() {
                 break;
+            }
+            for id in &to_drop {
+                base_int_locals.remove(*id);
             }
         }
     }
 
-    // Also include single-write hoisted slice `$o`/`$l` aliases defined inside nested blocks
-    // (e.g. `if (cond) { v = d.$o; for (;;) { ... t[j === 0 ? v : v + j] } }`) whose every read
-    // in the function occurs strictly in the trailing statements of that defining block.
-    if !immutable_slices.is_empty() {
-        let mut nested_cands: HashSet<String> = HashSet::new();
-        fn find_nested_slice_int_cands(
+    // Also include single-write hoisted slice `$o`/`$l` aliases defined inside nested blocks whose
+    // every read occurs strictly in the trailing statements of that defining block (using an O(S)
+    // backward suffix scan per block and reusing the fused walk's read/write/closure counts).
+    if scan.flags.has(ScanFlags::SAW_NESTED_SLICE_ASSIGN) && stmts.len() >= 2 {
+        struct NestedSliceCtx<'a> {
+            local_ids: &'a LocalIdMap<'a>,
+            immutable_slices: &'a HashSet<String>,
+            writes: &'a [usize],
+            reads: &'a [usize],
+            in_closure_mask: &'a SmallBitSet,
+            shadowed_mask: &'a SmallBitSet,
+        }
+        fn verify_nested_slice_int_block(
             block: &[Stmt],
-            local_names: &HashSet<String>,
-            immutable_slices: &HashSet<String>,
-            proven: &HashSet<String>,
-            out: &mut HashSet<String>,
+            ctx: &NestedSliceCtx<'_>,
+            proven: &mut SmallBitSet,
         ) {
-            for (i, stmt) in block.iter().enumerate() {
-                if i + 1 < block.len() {
+            let mut block_defs: Vec<(usize, u32)> = Vec::new();
+            let mut watched: HashMap<u32, usize> = HashMap::new();
+            let mut watched_totals: Vec<usize> = Vec::new();
+            if block.len() >= 2 {
+                for (i, stmt) in block[..block.len() - 1].iter().enumerate() {
                     if let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(n), rhs)) = stmt {
-                        if local_names.contains(n)
-                            && !proven.contains(n)
-                            && is_immutable_slice_int_prop(rhs, immutable_slices)
-                        {
-                            out.insert(n.clone());
+                        if let Some(id) = ctx.local_ids.get(n) {
+                            let idx = id as usize;
+                            if !proven.contains(id)
+                                && ctx.writes[idx] == 1
+                                && ctx.reads[idx] >= 1
+                                && !ctx.in_closure_mask.contains(id)
+                                && !ctx.shadowed_mask.contains(id)
+                                && is_immutable_slice_int_prop(rhs, ctx.immutable_slices)
+                            {
+                                watched.entry(id).or_insert_with(|| {
+                                    let slot = watched_totals.len();
+                                    watched_totals.push(ctx.reads[idx]);
+                                    slot
+                                });
+                                block_defs.push((i, id));
+                            }
                         }
                     }
                 }
+            }
+            if !block_defs.is_empty() {
+                struct BlockReadCount<'a> {
+                    local_ids: &'a LocalIdMap<'a>,
+                    watched: &'a HashMap<u32, usize>,
+                    counts: &'a mut [usize],
+                }
+                impl Visit for BlockReadCount<'_> {
+                    fn visit_expr(&mut self, expr: &Expr) {
+                        match expr {
+                            Expr::Ident(id_name) => {
+                                if let Some(id) = self.local_ids.get(id_name) {
+                                    if let Some(&slot) = self.watched.get(&id) {
+                                        self.counts[slot] += 1;
+                                    }
+                                }
+                            }
+                            Expr::Assign(lhs, rhs) => {
+                                jsast::walk_assign_target(self, lhs);
+                                self.visit_expr(rhs);
+                            }
+                            _ => jsast::walk_expr(self, expr),
+                        }
+                    }
+                }
+                let mut suffix_counts = vec![0usize; watched_totals.len()];
+                let mut cursor = block_defs.len();
+                let min_i = block_defs[0].0;
+                for j in (min_i..block.len()).rev() {
+                    while cursor > 0 && block_defs[cursor - 1].0 == j {
+                        cursor -= 1;
+                        let id = block_defs[cursor].1;
+                        let slot = watched[&id];
+                        if suffix_counts[slot] == watched_totals[slot] {
+                            proven.insert(id);
+                        }
+                    }
+                    if j > min_i {
+                        let mut counter = BlockReadCount {
+                            local_ids: ctx.local_ids,
+                            watched: &watched,
+                            counts: &mut suffix_counts,
+                        };
+                        counter.visit_stmt(&block[j]);
+                    }
+                }
+            }
+            for stmt in block {
                 match stmt {
                     Stmt::FunctionDecl { .. } => {}
                     Stmt::Block(b) | Stmt::While(_, b) | Stmt::LoopForever(b) => {
-                        find_nested_slice_int_cands(b, local_names, immutable_slices, proven, out);
+                        verify_nested_slice_int_block(b, ctx, proven);
                     }
                     Stmt::If(_, tb, eb) => {
-                        find_nested_slice_int_cands(tb, local_names, immutable_slices, proven, out);
+                        verify_nested_slice_int_block(tb, ctx, proven);
                         if let Some(e) = eb {
-                            find_nested_slice_int_cands(
-                                e,
-                                local_names,
-                                immutable_slices,
-                                proven,
-                                out,
-                            );
+                            verify_nested_slice_int_block(e, ctx, proven);
                         }
                     }
-                    Stmt::Labeled(_, inner) => find_nested_slice_int_cands(
+                    Stmt::Labeled(_, inner) => verify_nested_slice_int_block(
                         std::slice::from_ref(inner.as_ref()),
-                        local_names,
-                        immutable_slices,
+                        ctx,
                         proven,
-                        out,
                     ),
                     Stmt::Switch(_, cases) => {
                         for c in cases {
-                            find_nested_slice_int_cands(
-                                c.body(),
-                                local_names,
-                                immutable_slices,
-                                proven,
-                                out,
-                            );
+                            verify_nested_slice_int_block(c.body(), ctx, proven);
                         }
                     }
                     Stmt::TryCatch { body, handler, .. } => {
-                        find_nested_slice_int_cands(
-                            body,
-                            local_names,
-                            immutable_slices,
-                            proven,
-                            out,
-                        );
-                        find_nested_slice_int_cands(
-                            handler,
-                            local_names,
-                            immutable_slices,
-                            proven,
-                            out,
-                        );
+                        verify_nested_slice_int_block(body, ctx, proven);
+                        verify_nested_slice_int_block(handler, ctx, proven);
                     }
                     _ => {}
                 }
             }
         }
-        find_nested_slice_int_cands(
-            stmts,
-            local_names,
+        let nested_ctx = NestedSliceCtx {
+            local_ids,
             immutable_slices,
-            &proven,
-            &mut nested_cands,
-        );
-        if !nested_cands.is_empty() {
-            let rw = scan_local_rw_usage(stmts, Some(&nested_cands));
-            if !rw.has_raw {
-                fn verify_nested_slice_int_cands(
-                    block: &[Stmt],
-                    nested_cands: &HashSet<String>,
-                    immutable_slices: &HashSet<String>,
-                    rw: &super::super::ast_util::LocalRwSummary,
-                    proven: &mut HashSet<String>,
-                ) {
-                    for (i, stmt) in block.iter().enumerate() {
-                        if i + 1 < block.len() {
-                            if let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(n), rhs)) = stmt
-                            {
-                                if nested_cands.contains(n)
-                                    && is_immutable_slice_int_prop(rhs, immutable_slices)
-                                {
-                                    if let Some(u) = rw.usage.get(n) {
-                                        if u.writes == 1
-                                            && u.reads >= 1
-                                            && !u.in_closure
-                                            && !u.shadowed
-                                        {
-                                            let mut trailing_reads = 0usize;
-                                            struct Counter<'a> {
-                                                target: &'a str,
-                                                count: usize,
-                                            }
-                                            impl Visit for Counter<'_> {
-                                                fn visit_expr(&mut self, expr: &Expr) {
-                                                    match expr {
-                                                        Expr::Ident(id) if id == self.target => {
-                                                            self.count += 1;
-                                                        }
-                                                        Expr::Assign(lhs, rhs) => {
-                                                            jsast::walk_assign_target(self, lhs);
-                                                            self.visit_expr(rhs);
-                                                        }
-                                                        _ => jsast::walk_expr(self, expr),
-                                                    }
-                                                }
-                                            }
-                                            let mut c = Counter {
-                                                target: n,
-                                                count: 0,
-                                            };
-                                            c.visit_stmts(&block[i + 1..]);
-                                            trailing_reads += c.count;
-                                            if trailing_reads == u.reads {
-                                                proven.insert(n.clone());
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        match stmt {
-                            Stmt::FunctionDecl { .. } => {}
-                            Stmt::Block(b) | Stmt::While(_, b) | Stmt::LoopForever(b) => {
-                                verify_nested_slice_int_cands(
-                                    b,
-                                    nested_cands,
-                                    immutable_slices,
-                                    rw,
-                                    proven,
-                                );
-                            }
-                            Stmt::If(_, tb, eb) => {
-                                verify_nested_slice_int_cands(
-                                    tb,
-                                    nested_cands,
-                                    immutable_slices,
-                                    rw,
-                                    proven,
-                                );
-                                if let Some(e) = eb {
-                                    verify_nested_slice_int_cands(
-                                        e,
-                                        nested_cands,
-                                        immutable_slices,
-                                        rw,
-                                        proven,
-                                    );
-                                }
-                            }
-                            Stmt::Labeled(_, inner) => verify_nested_slice_int_cands(
-                                std::slice::from_ref(inner.as_ref()),
-                                nested_cands,
-                                immutable_slices,
-                                rw,
-                                proven,
-                            ),
-                            Stmt::Switch(_, cases) => {
-                                for c in cases {
-                                    verify_nested_slice_int_cands(
-                                        c.body(),
-                                        nested_cands,
-                                        immutable_slices,
-                                        rw,
-                                        proven,
-                                    );
-                                }
-                            }
-                            Stmt::TryCatch { body, handler, .. } => {
-                                verify_nested_slice_int_cands(
-                                    body,
-                                    nested_cands,
-                                    immutable_slices,
-                                    rw,
-                                    proven,
-                                );
-                                verify_nested_slice_int_cands(
-                                    handler,
-                                    nested_cands,
-                                    immutable_slices,
-                                    rw,
-                                    proven,
-                                );
-                            }
-                            _ => {}
-                        }
-                    }
+            writes: &scan.writes,
+            reads: &scan.reads,
+            in_closure_mask: &scan.in_closure_mask,
+            shadowed_mask: &scan.shadowed_mask,
+        };
+        verify_nested_slice_int_block(stmts, &nested_ctx, &mut base_int_locals);
+    }
+
+    // 3. Resolve modular integer TypedArray locals on dense `u32` IDs.
+    let mut int_typed_arrays: Vec<u8> = Vec::new();
+    let mut has_int_typed_arrays = false;
+    if track_ta
+        && known_has_int_typed_array_new.unwrap_or_else(|| scan.flags.has(ScanFlags::SAW_TA_NEW))
+    {
+        // `None` = disqualified / not a candidate; `Some(0)` = candidate awaiting bit-width;
+        // `Some(8 | 16 | 32)` = resolved modular integer TypedArray bit-width.
+        let mut ta_state: Vec<Option<u8>> = vec![None; n];
+        let mut any_ta_cand = false;
+        let mut any_ta_dep = false;
+        for idx in 0..n {
+            let id = idx as u32;
+            if scan.ta_has_write.contains(id)
+                && top_level_decls[idx] == 1
+                && scan.non_closure_decls[idx] == 1
+                && !scan.ta_disqualified.contains(id)
+                && !scan.in_closure_mask.contains(id)
+                && !scan.shadowed_mask.contains(id)
+            {
+                ta_state[idx] = Some(scan.ta_direct_bits[idx]);
+                any_ta_cand = true;
+                if !scan.ta_deps[idx].is_empty() {
+                    any_ta_dep = true;
                 }
-                verify_nested_slice_int_cands(
-                    stmts,
-                    &nested_cands,
-                    immutable_slices,
-                    &rw,
-                    &mut proven,
-                );
             }
         }
+        if any_ta_cand {
+            if any_ta_dep {
+                loop {
+                    let mut changed = false;
+                    let snapshot = ta_state.clone();
+                    for idx in 0..n {
+                        let Some(mut cur_bits) = ta_state[idx] else {
+                            continue;
+                        };
+                        if scan.ta_deps[idx].is_empty() {
+                            continue;
+                        }
+                        let mut drop_cand = false;
+                        for &src_id in &scan.ta_deps[idx] {
+                            let Some(src_bits) = snapshot[src_id as usize] else {
+                                drop_cand = true;
+                                break;
+                            };
+                            if src_bits != 0 {
+                                if cur_bits == 0 {
+                                    cur_bits = src_bits;
+                                    changed = true;
+                                } else if cur_bits != src_bits {
+                                    drop_cand = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if drop_cand {
+                            ta_state[idx] = None;
+                            changed = true;
+                        } else {
+                            ta_state[idx] = Some(cur_bits);
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+            }
+            int_typed_arrays = ta_state.into_iter().map(|st| st.unwrap_or(0)).collect();
+            has_int_typed_arrays = int_typed_arrays.iter().any(|&b| b != 0);
+        }
     }
-    proven
+
+    FusedFoldPreScan {
+        zero_locals,
+        base_int_locals,
+        flow_unsafe_locals: scan.flow_unsafe,
+        int_typed_arrays,
+        has_int_typed_arrays,
+        has_raw: false,
+    }
 }
 
 /// Simplifies discarded-result stores into a proven modular integer TypedArray (`Uint32Array`,
@@ -3129,9 +3226,10 @@ fn collect_proven_int_locals(
 /// - `u8_or_i8[i] = (x << 24) >> 24` -> `u8_or_i8[i] = x` (likewise `<< 16 >> 16` on 16-bit views).
 fn simplify_typed_array_store_ushr(
     expr: &mut Expr,
-    int_typed_arrays: &HashMap<String, u8>,
-    zero_locals: &HashSet<String>,
-    int_locals: &HashSet<String>,
+    local_ids: &LocalIdMap<'_>,
+    int_typed_arrays: &[u8],
+    zero_locals: LocalSetRef<'_>,
+    int_locals: LocalSetRef<'_>,
     immutable_slices: &HashSet<String>,
 ) -> bool {
     let Expr::Assign(AssignTarget::Index(arr, _), rhs) = expr else {
@@ -3140,9 +3238,13 @@ fn simplify_typed_array_store_ushr(
     let Expr::Ident(arr_name) = arr.as_ref() else {
         return false;
     };
-    let Some(&bits) = int_typed_arrays.get(arr_name) else {
+    let Some(arr_id) = local_ids.get(arr_name) else {
         return false;
     };
+    let bits = int_typed_arrays.get(arr_id as usize).copied().unwrap_or(0);
+    if bits == 0 {
+        return false;
+    }
     let mut changed = false;
     loop {
         if bits < 32 {
@@ -3842,112 +3944,6 @@ fn update_proven_str_locals_for_stmt(
     }
 }
 
-/// Collects locals unsafe for flow-sensitive guaranteed-int tracking (captured in any nested
-/// closure/function, declared more than once/shadowed, or catch-bound) plus whether `stmts`
-/// contains opaque `Expr::Raw(_)`.
-fn collect_flow_int_unsafe_locals(stmts: &[Stmt]) -> (HashSet<String>, bool) {
-    struct Scan {
-        decls: HashMap<String, usize>,
-        unsafe_locals: HashSet<String>,
-        in_closure: bool,
-        has_raw: bool,
-    }
-    impl Scan {
-        fn note_decl(&mut self, name: &str) {
-            if self.in_closure {
-                self.unsafe_locals.insert(name.to_owned());
-                return;
-            }
-            let c = self.decls.entry(name.to_owned()).or_default();
-            *c += 1;
-            if *c > 1 {
-                self.unsafe_locals.insert(name.to_owned());
-            }
-        }
-        fn enter_closure(&mut self, params: &[String], body: impl FnOnce(&mut Self)) {
-            for p in params {
-                self.unsafe_locals.insert(p.clone());
-            }
-            let prev = self.in_closure;
-            self.in_closure = true;
-            body(self);
-            self.in_closure = prev;
-        }
-    }
-    impl Visit for Scan {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            if self.has_raw {
-                return;
-            }
-            match stmt {
-                Stmt::Let(n, init) => {
-                    self.note_decl(n);
-                    if let Some(e) = init {
-                        self.visit_expr(e);
-                    }
-                }
-                Stmt::Const(n, e) => {
-                    self.note_decl(n);
-                    self.visit_expr(e);
-                }
-                Stmt::Lets(decls) => {
-                    for (n, init) in decls {
-                        self.note_decl(n);
-                        if let Some(e) = init {
-                            self.visit_expr(e);
-                        }
-                    }
-                }
-                Stmt::TryCatch {
-                    body,
-                    binding,
-                    handler,
-                } => {
-                    self.unsafe_locals.insert(binding.clone());
-                    self.visit_stmts(body);
-                    self.visit_stmts(handler);
-                }
-                Stmt::FunctionDecl { name, params, body } => {
-                    self.unsafe_locals.insert(name.clone());
-                    self.enter_closure(params, |s| s.visit_stmts(body));
-                }
-                _ => jsast::walk_stmt(self, stmt),
-            }
-        }
-        fn visit_expr(&mut self, expr: &Expr) {
-            if self.has_raw {
-                return;
-            }
-            match expr {
-                Expr::Raw(_) => self.has_raw = true,
-                Expr::Ident(id) if self.in_closure => {
-                    self.unsafe_locals.insert(id.clone());
-                }
-                Expr::Assign(AssignTarget::Ident(id), rhs)
-                | Expr::CompoundAssign(_, AssignTarget::Ident(id), rhs)
-                    if self.in_closure =>
-                {
-                    self.unsafe_locals.insert(id.clone());
-                    self.visit_expr(rhs);
-                }
-                Expr::Arrow(params, body) => self.enter_closure(params, |s| match body {
-                    ArrowBody::Expr(e) => s.visit_expr(e),
-                    ArrowBody::Block(stmts) => s.visit_stmts(stmts),
-                }),
-                _ => jsast::walk_expr(self, expr),
-            }
-        }
-    }
-    let mut scan = Scan {
-        decls: HashMap::new(),
-        unsafe_locals: HashSet::new(),
-        in_closure: false,
-        has_raw: false,
-    };
-    scan.visit_stmts(stmts);
-    (scan.unsafe_locals, scan.has_raw)
-}
-
 fn stmt_list_always_exits(stmts: &[Stmt]) -> bool {
     let Some(last) = stmts.last() else {
         return false;
@@ -3960,9 +3956,9 @@ fn stmt_list_always_exits(stmts: &[Stmt]) -> bool {
     }
 }
 
-fn collect_assigned_idents_in_expr(expr: &Expr, out: &mut Vec<String>) {
-    struct AssignFinder<'a>(&'a mut Vec<String>);
-    impl Visit for AssignFinder<'_> {
+fn visit_assigned_idents_in_expr(expr: &Expr, mut f: impl FnMut(&str)) {
+    struct AssignFinder<F>(F);
+    impl<F: FnMut(&str)> Visit for AssignFinder<F> {
         fn visit_stmt(&mut self, stmt: &Stmt) {
             if !matches!(stmt, Stmt::FunctionDecl { .. }) {
                 jsast::walk_stmt(self, stmt);
@@ -3973,58 +3969,98 @@ fn collect_assigned_idents_in_expr(expr: &Expr, out: &mut Vec<String>) {
                 Expr::Arrow(..) => {}
                 Expr::Assign(AssignTarget::Ident(id), rhs)
                 | Expr::CompoundAssign(_, AssignTarget::Ident(id), rhs) => {
-                    self.0.push(id.clone());
+                    (self.0)(id);
                     self.visit_expr(rhs);
                 }
                 _ => jsast::walk_expr(self, expr),
             }
         }
     }
-    AssignFinder(out).visit_expr(expr);
+    AssignFinder(&mut f).visit_expr(expr);
 }
 
 struct StmtFolder<'a> {
     local_names: &'a HashSet<String>,
-    zero_locals: &'a HashSet<String>,
-    base_int_locals: &'a HashSet<String>,
-    cur_int_locals: HashSet<String>,
-    non_int_writes: HashSet<String>,
-    flow_unsafe_locals: &'a HashSet<String>,
+    local_ids: &'a LocalIdMap<'a>,
+    zero_locals: &'a SmallBitSet,
+    base_int_locals: &'a SmallBitSet,
+    cur_int_locals: SmallBitSet,
+    non_int_writes: SmallBitSet,
+    /// Union of `pre_loop \ base_int_locals` across all currently enclosing loops; when empty,
+    /// `non_int_writes` is never observed and need not be updated.
+    enclosing_loop_flow_mask: SmallBitSet,
+    /// Locals already proven not written anywhere in an enclosing control-flow subtree, avoiding
+    /// repeated O(D·N) write re-walks on nested `While`/`LoopForever`/`Switch`/`Labeled`/`TryCatch`.
+    known_unwritten: SmallBitSet,
+    /// Union of unchecked `entry \ base_int_locals` across enclosing `Labeled`/`TryCatch` frames
+    /// requiring post-fold write tracking (eliminating post-fold `visit_local_writes_stmts` re-walks).
+    post_write_interest: SmallBitSet,
+    /// Bottom-up accumulated post-fold writes for the current statement/block when
+    /// `post_write_interest` is non-empty.
+    post_writes: SmallBitSet,
+    /// Stashed `(then_writes, else_writes)` for the most recently folded `Stmt::If` when
+    /// `post_write_interest` is non-empty, so `visit_block_mut` picks the surviving branch in O(1)
+    /// when splicing `if (true)` / `if (false)`.
+    last_if_branch_writes: Option<(SmallBitSet, SmallBitSet)>,
+    flow_unsafe_locals: &'a SmallBitSet,
     allow_flow_ints: bool,
     immutable_slices: &'a HashSet<String>,
-    int_typed_arrays: &'a HashMap<String, u8>,
+    int_typed_arrays: &'a [u8],
+    has_int_typed_arrays: bool,
     changed: bool,
 }
 
 impl StmtFolder<'_> {
     #[inline]
-    fn can_flow_track(&self, name: &str) -> bool {
-        self.allow_flow_ints
-            && self.local_names.contains(name)
-            && !self.flow_unsafe_locals.contains(name)
+    fn can_flow_track_id(&self, id: u32) -> bool {
+        self.allow_flow_ints && !self.flow_unsafe_locals.contains(id)
     }
 
-    fn invalidate_flow_local(&mut self, name: &str) {
-        if !self.base_int_locals.contains(name) {
-            self.cur_int_locals.remove(name);
+    #[inline]
+    fn invalidate_flow_id(&mut self, id: u32) {
+        if !self.base_int_locals.contains(id) {
+            self.cur_int_locals.remove(id);
             if self.allow_flow_ints {
-                self.non_int_writes.insert(name.to_owned());
+                self.non_int_writes.insert(id);
             }
         }
     }
 
-    fn invalidate_flow_writes_in_stmts(&mut self, stmts: &[Stmt]) {
-        if !self.allow_flow_ints || self.cur_int_locals.len() <= self.base_int_locals.len() {
-            return;
+    #[inline]
+    fn note_post_write_id(&mut self, id: u32) {
+        if !self.post_write_interest.is_empty() && self.post_write_interest.contains(id) {
+            self.post_writes.insert(id);
         }
+    }
+
+    /// Invalidates flow-sensitive bits written inside `stmts` and returns an updated
+    /// `known_unwritten` mask if `stmts` was scanned (proving every unwritten local stays unwritten
+    /// throughout nested control flow inside `stmts`).
+    fn invalidate_flow_writes_in_stmts(&mut self, stmts: &[Stmt]) -> Option<SmallBitSet> {
+        if !self.allow_flow_ints
+            || !self
+                .cur_int_locals
+                .has_any_unchecked(self.base_int_locals, &self.known_unwritten)
+        {
+            return None;
+        }
+        let n = self.local_ids.len();
+        let mut written = SmallBitSet::new(n);
+        let local_ids = self.local_ids;
         let res = visit_local_writes_stmts(stmts, |name, _, _| {
-            if !self.base_int_locals.contains(name) {
-                self.cur_int_locals.remove(name);
+            if let Some(id) = local_ids.get(name) {
+                written.insert(id);
             }
         });
         if res.has_raw {
             self.cur_int_locals = self.base_int_locals.clone();
+            return None;
         }
+        self.cur_int_locals.and_not_assign(&written);
+        self.cur_int_locals.or_assign(self.base_int_locals);
+        let mut next_unwritten = self.known_unwritten.clone();
+        next_unwritten.or_complement_of(&written, n);
+        Some(next_unwritten)
     }
 
     /// Folds `expr` under `self.cur_int_locals`, stripping any non-base local mutated inside
@@ -4032,26 +4068,160 @@ impl StmtFolder<'_> {
     /// invalidates those mutated locals in `self.cur_int_locals` and records them in
     /// `self.non_int_writes` for enclosing loop-exit soundness.
     fn fold_expr_flow(&mut self, expr: &mut Expr) {
+        let zero_ref = self.local_ids.view(self.zero_locals);
         if !self.allow_flow_ints {
-            self.changed |= fold_expr_with_locals(
-                expr,
-                self.zero_locals,
-                self.base_int_locals,
-                self.immutable_slices,
-            );
+            let base_ref = self.local_ids.view(self.base_int_locals);
+            self.changed |= fold_expr_with_locals(expr, zero_ref, base_ref, self.immutable_slices);
             return;
         }
-        let mut mutated = Vec::new();
-        collect_assigned_idents_in_expr(expr, &mut mutated);
-        for name in &mutated {
-            self.invalidate_flow_local(name);
+        let has_extra = self.cur_int_locals.has_extra_beyond(self.base_int_locals);
+        let need_pre_scan = has_extra || !self.enclosing_loop_flow_mask.is_empty();
+        let need_post_writes = !self.post_write_interest.is_empty();
+
+        if !need_pre_scan && !need_post_writes {
+            let base_ref = self.local_ids.view(self.base_int_locals);
+            self.changed |= fold_expr_with_locals(expr, zero_ref, base_ref, self.immutable_slices);
+            return;
         }
-        self.changed |= fold_expr_with_locals(
-            expr,
-            self.zero_locals,
-            &self.cur_int_locals,
-            self.immutable_slices,
+
+        let mut pre_post_writes = if need_pre_scan && need_post_writes {
+            Some(SmallBitSet::new(self.local_ids.len()))
+        } else {
+            None
+        };
+        if need_pre_scan {
+            let local_ids = self.local_ids;
+            let base = self.base_int_locals;
+            let interest = &self.post_write_interest;
+            let cur = &mut self.cur_int_locals;
+            let non_int = &mut self.non_int_writes;
+            visit_assigned_idents_in_expr(expr, |name| {
+                if let Some(id) = local_ids.get(name) {
+                    if !base.contains(id) {
+                        cur.remove(id);
+                        non_int.insert(id);
+                    }
+                    if let Some(pw) = pre_post_writes.as_mut() {
+                        if interest.contains(id) {
+                            pw.insert(id);
+                        }
+                    }
+                }
+            });
+        }
+        let cur_ref = self.local_ids.view(&self.cur_int_locals);
+        let expr_changed = fold_expr_with_locals(expr, zero_ref, cur_ref, self.immutable_slices);
+        self.changed |= expr_changed;
+
+        if need_post_writes {
+            if let Some(pw) = pre_post_writes.filter(|_| !expr_changed) {
+                self.post_writes.or_assign(&pw);
+            } else {
+                let local_ids = self.local_ids;
+                let interest = &self.post_write_interest;
+                let post_writes = &mut self.post_writes;
+                visit_assigned_idents_in_expr(expr, |name| {
+                    if let Some(id) = local_ids.get(name) {
+                        if interest.contains(id) {
+                            post_writes.insert(id);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    fn update_assigned_flow(&mut self, id: u32, rhs: &Expr) {
+        self.note_post_write_id(id);
+        if self.can_flow_track_id(id)
+            && is_guaranteed_int_expr_with_slices(
+                rhs,
+                self.local_ids.view(&self.cur_int_locals),
+                self.immutable_slices,
+            )
+        {
+            self.cur_int_locals.insert(id);
+        } else {
+            self.invalidate_flow_id(id);
+        }
+    }
+
+    fn fold_loop_flow(&mut self, cond: Option<&mut Expr>, body: &mut Vec<Stmt>) {
+        if let Some(c) = cond.as_deref() {
+            if self.allow_flow_ints
+                && (self.cur_int_locals.has_extra_beyond(self.base_int_locals)
+                    || !self.enclosing_loop_flow_mask.is_empty())
+            {
+                let local_ids = self.local_ids;
+                let base = self.base_int_locals;
+                let cur = &mut self.cur_int_locals;
+                let non_int = &mut self.non_int_writes;
+                visit_assigned_idents_in_expr(c, |name| {
+                    if let Some(id) = local_ids.get(name) {
+                        if !base.contains(id) {
+                            cur.remove(id);
+                            non_int.insert(id);
+                        }
+                    }
+                });
+            }
+        }
+        let pre_loop = self.cur_int_locals.clone();
+        let prev_unwritten = self.known_unwritten.clone();
+        if let Some(next_unwritten) = self.invalidate_flow_writes_in_stmts(body) {
+            self.known_unwritten = next_unwritten;
+        }
+        let loop_entry = self.cur_int_locals.clone();
+        let prev_non_int = std::mem::replace(
+            &mut self.non_int_writes,
+            SmallBitSet::new(self.local_ids.len()),
         );
+        let prev_loop_mask = self.enclosing_loop_flow_mask.clone();
+        if self.allow_flow_ints {
+            let mut pre_extra = pre_loop.clone();
+            pre_extra.and_not_assign(self.base_int_locals);
+            self.enclosing_loop_flow_mask.or_assign(&pre_extra);
+        }
+        if let Some(c) = cond {
+            self.fold_expr_flow(c);
+            self.changed |= unwrap_double_not_cond(c);
+        }
+        self.visit_block_mut(body);
+        self.known_unwritten = prev_unwritten;
+        self.enclosing_loop_flow_mask = prev_loop_mask;
+        let body_non_int = std::mem::replace(&mut self.non_int_writes, prev_non_int);
+        self.cur_int_locals = loop_entry;
+        if self.allow_flow_ints {
+            let mut preserved = pre_loop;
+            preserved.and_not_assign(&body_non_int);
+            preserved.and_not_assign(self.flow_unsafe_locals);
+            self.cur_int_locals.or_assign(&preserved);
+            self.non_int_writes.or_assign(&body_non_int);
+        }
+    }
+
+    fn fold_post_write_scope(&mut self, entry: &mut SmallBitSet, f: impl FnOnce(&mut Self)) {
+        if self.allow_flow_ints
+            && entry.has_any_unchecked(self.base_int_locals, &self.known_unwritten)
+        {
+            let prev_interest = self.post_write_interest.clone();
+            let prev_writes = std::mem::replace(
+                &mut self.post_writes,
+                SmallBitSet::new(self.local_ids.len()),
+            );
+            let mut extra = entry.clone();
+            extra.and_not_assign(self.base_int_locals);
+            extra.and_not_assign(&self.known_unwritten);
+            self.post_write_interest.or_assign(&extra);
+            f(self);
+            self.post_write_interest = prev_interest;
+            let child_writes = std::mem::replace(&mut self.post_writes, prev_writes);
+            self.post_writes.or_assign(&child_writes);
+            entry.and_not_assign(&child_writes);
+            entry.or_assign(self.base_int_locals);
+        } else {
+            f(self);
+        }
     }
 
     fn fold_stmt_flow(&mut self, stmt: &mut Stmt) {
@@ -4059,72 +4229,52 @@ impl StmtFolder<'_> {
             Stmt::FunctionDecl { .. } => {}
             Stmt::Block(b) => self.visit_block_mut(b),
             Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs)) => {
-                let target_name = name.clone();
+                let target_id = self.local_ids.get(name);
                 self.fold_expr_flow(rhs);
-                if self.can_flow_track(&target_name)
-                    && is_guaranteed_int_expr_with_slices(
-                        rhs,
-                        &self.cur_int_locals,
-                        self.immutable_slices,
-                    )
-                {
-                    self.cur_int_locals.insert(target_name);
-                } else {
-                    self.invalidate_flow_local(&target_name);
+                if let Some(id) = target_id {
+                    self.update_assigned_flow(id, rhs);
                 }
             }
             Stmt::ExprStmt(Expr::CompoundAssign(op, AssignTarget::Ident(name), rhs)) => {
                 let op = *op;
-                let target_name = name.clone();
-                let was_int = self.cur_int_locals.contains(&target_name);
+                let target_id = self.local_ids.get(name);
+                let was_int = target_id.is_some_and(|id| self.cur_int_locals.contains(id));
                 self.fold_expr_flow(rhs);
-                if matches!(op, CompoundOp::Add | CompoundOp::Sub)
-                    && was_int
-                    && self.can_flow_track(&target_name)
-                    && is_guaranteed_int_expr_with_slices(
-                        rhs,
-                        &self.cur_int_locals,
-                        self.immutable_slices,
-                    )
-                {
-                    self.cur_int_locals.insert(target_name);
-                } else {
-                    self.invalidate_flow_local(&target_name);
+                if let Some(id) = target_id {
+                    self.note_post_write_id(id);
+                    if matches!(op, CompoundOp::Add | CompoundOp::Sub)
+                        && was_int
+                        && self.can_flow_track_id(id)
+                        && is_guaranteed_int_expr_with_slices(
+                            rhs,
+                            self.local_ids.view(&self.cur_int_locals),
+                            self.immutable_slices,
+                        )
+                    {
+                        self.cur_int_locals.insert(id);
+                    } else {
+                        self.invalidate_flow_id(id);
+                    }
                 }
             }
             Stmt::Let(name, Some(rhs)) | Stmt::Const(name, rhs) => {
-                let target_name = name.clone();
+                let target_id = self.local_ids.get(name);
                 self.fold_expr_flow(rhs);
-                if self.can_flow_track(&target_name)
-                    && is_guaranteed_int_expr_with_slices(
-                        rhs,
-                        &self.cur_int_locals,
-                        self.immutable_slices,
-                    )
-                {
-                    self.cur_int_locals.insert(target_name);
-                } else {
-                    self.invalidate_flow_local(&target_name);
+                if let Some(id) = target_id {
+                    self.update_assigned_flow(id, rhs);
                 }
             }
             Stmt::Lets(decls) => {
                 for (name, init) in decls.iter_mut() {
-                    let target_name = name.clone();
+                    let target_id = self.local_ids.get(name);
                     if let Some(rhs) = init {
                         self.fold_expr_flow(rhs);
-                        if self.can_flow_track(&target_name)
-                            && is_guaranteed_int_expr_with_slices(
-                                rhs,
-                                &self.cur_int_locals,
-                                self.immutable_slices,
-                            )
-                        {
-                            self.cur_int_locals.insert(target_name);
-                        } else {
-                            self.invalidate_flow_local(&target_name);
+                        if let Some(id) = target_id {
+                            self.update_assigned_flow(id, rhs);
                         }
-                    } else {
-                        self.invalidate_flow_local(&target_name);
+                    } else if let Some(id) = target_id {
+                        self.note_post_write_id(id);
+                        self.invalidate_flow_id(id);
                     }
                 }
             }
@@ -4132,7 +4282,20 @@ impl StmtFolder<'_> {
                 self.fold_expr_flow(cond);
                 self.changed |= unwrap_double_not_cond(cond);
                 let entry = self.cur_int_locals.clone();
+                let track_post = !self.post_write_interest.is_empty();
+                let prev_writes = track_post.then(|| {
+                    std::mem::replace(
+                        &mut self.post_writes,
+                        SmallBitSet::new(self.local_ids.len()),
+                    )
+                });
                 self.visit_block_mut(tb);
+                let then_writes = track_post.then(|| {
+                    std::mem::replace(
+                        &mut self.post_writes,
+                        SmallBitSet::new(self.local_ids.len()),
+                    )
+                });
                 let after_then = std::mem::replace(&mut self.cur_int_locals, entry.clone());
                 let then_exits = stmt_list_always_exits(tb);
                 if let Some(else_b) = eb {
@@ -4143,83 +4306,63 @@ impl StmtFolder<'_> {
                     } else if !then_exits && else_exits {
                         self.cur_int_locals = after_then;
                     } else {
-                        self.cur_int_locals
-                            .retain(|k| after_then.contains(k) || self.base_int_locals.contains(k));
+                        self.cur_int_locals.and_assign(&after_then);
+                        self.cur_int_locals.or_assign(self.base_int_locals);
                     }
                 } else if then_exits {
                     self.cur_int_locals = entry;
                 } else {
-                    self.cur_int_locals
-                        .retain(|k| after_then.contains(k) || self.base_int_locals.contains(k));
+                    self.cur_int_locals.and_assign(&after_then);
+                    self.cur_int_locals.or_assign(self.base_int_locals);
+                }
+                if let (Some(prev_w), Some(tw)) = (prev_writes, then_writes) {
+                    let ew = std::mem::replace(&mut self.post_writes, prev_w);
+                    self.post_writes.or_assign(&tw);
+                    self.post_writes.or_assign(&ew);
+                    self.last_if_branch_writes = Some((tw, ew));
                 }
             }
-            Stmt::While(cond, body) => {
-                let mut cond_mutated = Vec::new();
-                collect_assigned_idents_in_expr(cond, &mut cond_mutated);
-                for name in &cond_mutated {
-                    self.invalidate_flow_local(name);
-                }
-                let pre_loop = self.cur_int_locals.clone();
-                self.invalidate_flow_writes_in_stmts(body);
-                let loop_entry = self.cur_int_locals.clone();
-                let prev_non_int = std::mem::take(&mut self.non_int_writes);
-                self.fold_expr_flow(cond);
-                self.changed |= unwrap_double_not_cond(cond);
-                self.visit_block_mut(body);
-                let body_non_int = std::mem::replace(&mut self.non_int_writes, prev_non_int);
-                self.cur_int_locals = loop_entry;
-                if self.allow_flow_ints {
-                    for name in pre_loop {
-                        if !body_non_int.contains(&name) && self.can_flow_track(&name) {
-                            self.cur_int_locals.insert(name);
-                        }
-                    }
-                    self.non_int_writes.extend(body_non_int);
-                }
-            }
-            Stmt::LoopForever(body) => {
-                let pre_loop = self.cur_int_locals.clone();
-                self.invalidate_flow_writes_in_stmts(body);
-                let loop_entry = self.cur_int_locals.clone();
-                let prev_non_int = std::mem::take(&mut self.non_int_writes);
-                self.visit_block_mut(body);
-                let body_non_int = std::mem::replace(&mut self.non_int_writes, prev_non_int);
-                self.cur_int_locals = loop_entry;
-                if self.allow_flow_ints {
-                    for name in pre_loop {
-                        if !body_non_int.contains(&name) && self.can_flow_track(&name) {
-                            self.cur_int_locals.insert(name);
-                        }
-                    }
-                    self.non_int_writes.extend(body_non_int);
-                }
-            }
+            Stmt::While(cond, body) => self.fold_loop_flow(Some(cond), body),
+            Stmt::LoopForever(body) => self.fold_loop_flow(None, body),
             Stmt::Labeled(_, inner) => {
                 let mut entry = self.cur_int_locals.clone();
-                self.visit_stmt_mut(inner);
-                let res =
-                    visit_local_writes_stmts(std::slice::from_ref(inner.as_ref()), |name, _, _| {
-                        if !self.base_int_locals.contains(name) {
-                            entry.remove(name);
-                        }
-                    });
-                if res.has_raw {
-                    self.cur_int_locals = self.base_int_locals.clone();
-                } else {
-                    self.cur_int_locals = entry;
-                }
+                self.fold_post_write_scope(&mut entry, |s| s.visit_stmt_mut(inner));
+                self.cur_int_locals = entry;
             }
             Stmt::Switch(disc, cases) => {
                 self.fold_expr_flow(disc);
-                for case in cases.iter() {
-                    for t in case.tests() {
-                        let mut m = Vec::new();
-                        collect_assigned_idents_in_expr(t, &mut m);
-                        for name in &m {
-                            self.invalidate_flow_local(name);
+                let prev_unwritten = self.known_unwritten.clone();
+                if self.allow_flow_ints
+                    && self
+                        .cur_int_locals
+                        .has_any_unchecked(self.base_int_locals, &self.known_unwritten)
+                {
+                    let n = self.local_ids.len();
+                    let mut written = SmallBitSet::new(n);
+                    let mut any_raw = false;
+                    let local_ids = self.local_ids;
+                    for case in cases.iter() {
+                        for t in case.tests() {
+                            visit_assigned_idents_in_expr(t, |name| {
+                                if let Some(id) = local_ids.get(name) {
+                                    written.insert(id);
+                                }
+                            });
                         }
+                        let res = visit_local_writes_stmts(case.body(), |name, _, _| {
+                            if let Some(id) = local_ids.get(name) {
+                                written.insert(id);
+                            }
+                        });
+                        any_raw |= res.has_raw;
                     }
-                    self.invalidate_flow_writes_in_stmts(case.body());
+                    if any_raw {
+                        self.cur_int_locals = self.base_int_locals.clone();
+                    } else {
+                        self.cur_int_locals.and_not_assign(&written);
+                        self.cur_int_locals.or_assign(self.base_int_locals);
+                        self.known_unwritten.or_complement_of(&written, n);
+                    }
                 }
                 let switch_entry = self.cur_int_locals.clone();
                 for case in cases.iter_mut() {
@@ -4229,41 +4372,30 @@ impl StmtFolder<'_> {
                     self.cur_int_locals = switch_entry.clone();
                     self.visit_block_mut(case.body_mut());
                 }
+                self.known_unwritten = prev_unwritten;
                 self.cur_int_locals = switch_entry;
             }
-            Stmt::TryCatch { body, handler, .. } => {
+            Stmt::TryCatch {
+                body,
+                binding,
+                handler,
+            } => {
                 let mut entry = self.cur_int_locals.clone();
-                self.visit_block_mut(body);
-                let r1 = visit_local_writes_stmts(body, |name, _, _| {
-                    if !self.base_int_locals.contains(name) {
-                        entry.remove(name);
-                    }
-                });
-                if r1.has_raw {
-                    entry = self.base_int_locals.clone();
+                self.fold_post_write_scope(&mut entry, |s| s.visit_block_mut(body));
+                if let Some(bid) = self.local_ids.get(binding) {
+                    self.note_post_write_id(bid);
                 }
                 self.cur_int_locals = entry.clone();
-                self.visit_block_mut(handler);
-                let r2 = visit_local_writes_stmts(handler, |name, _, _| {
-                    if !self.base_int_locals.contains(name) {
-                        entry.remove(name);
-                    }
-                });
-                self.cur_int_locals = if r2.has_raw {
-                    self.base_int_locals.clone()
-                } else {
-                    entry
-                };
+                self.fold_post_write_scope(&mut entry, |s| s.visit_block_mut(handler));
+                self.cur_int_locals = entry;
             }
-            Stmt::ExprStmt(e) | Stmt::Throw(e) => {
-                self.fold_expr_flow(e);
-            }
-            Stmt::Return(Some(e)) => {
-                self.fold_expr_flow(e);
-            }
+            Stmt::ExprStmt(e) | Stmt::Throw(e) => self.fold_expr_flow(e),
+            Stmt::Return(Some(e)) => self.fold_expr_flow(e),
             Stmt::Let(name, None) => {
-                let target_name = name.clone();
-                self.invalidate_flow_local(&target_name);
+                if let Some(id) = self.local_ids.get(name) {
+                    self.note_post_write_id(id);
+                    self.invalidate_flow_id(id);
+                }
             }
             Stmt::Return(None)
             | Stmt::Break(_)
@@ -4276,6 +4408,118 @@ impl StmtFolder<'_> {
 }
 
 impl StmtFolder<'_> {
+    fn record_post_writes_in_stmts(&mut self, stmts: &[Stmt]) {
+        if self.post_write_interest.is_empty() {
+            return;
+        }
+        let local_ids = self.local_ids;
+        let interest = &self.post_write_interest;
+        let post_writes = &mut self.post_writes;
+        visit_local_writes_stmts(stmts, |name, _, _| {
+            if let Some(id) = local_ids.get(name) {
+                if interest.contains(id) {
+                    post_writes.insert(id);
+                }
+            }
+        });
+    }
+
+    fn try_merge_adjacent_string_append(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        i: usize,
+        proven_str_locals: &HashSet<String>,
+    ) -> bool {
+        if i + 1 >= stmts.len() {
+            return false;
+        }
+        match &stmts[i] {
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(x), e0))
+                if self.local_names.contains(x) =>
+            {
+                let can_merge = matches!(
+                    &stmts[i + 1],
+                    Stmt::ExprStmt(Expr::CompoundAssign(
+                        CompoundOp::Add,
+                        AssignTarget::Ident(x2),
+                        e1,
+                    )) if x2 == x
+                        && is_pure_non_throwing_append_rhs(e1, self.local_names)
+                        && !expr_reads_ident(e1, x)
+                        && (is_proven_string_expr(e0, proven_str_locals)
+                            || is_proven_string_expr(e1, proven_str_locals))
+                );
+                if !can_merge {
+                    return false;
+                }
+                let next = stmts.remove(i + 1);
+                let Stmt::ExprStmt(Expr::CompoundAssign(CompoundOp::Add, _, e1)) = next else {
+                    unreachable!()
+                };
+                if let Stmt::ExprStmt(Expr::Assign(_, e0_mut)) = &mut stmts[i] {
+                    let prev_e0 = std::mem::replace(e0_mut.as_mut(), Expr::Undefined);
+                    let mut combined = combine_string_add(prev_e0, *e1);
+                    fold_expr_with_locals(
+                        &mut combined,
+                        self.local_ids.view(self.zero_locals),
+                        self.local_ids.view(&self.cur_int_locals),
+                        self.immutable_slices,
+                    );
+                    *e0_mut.as_mut() = combined;
+                }
+                self.changed = true;
+                true
+            }
+            Stmt::ExprStmt(Expr::CompoundAssign(CompoundOp::Add, t1, e1))
+                if !expr_has_side_effect(e1) =>
+            {
+                let can_merge = string_append_target_base(t1, self.local_names).is_some_and(
+                    |(base, is_member)| {
+                        matches!(
+                            &stmts[i + 1],
+                            Stmt::ExprStmt(Expr::CompoundAssign(CompoundOp::Add, t2, e2))
+                                if t2 == t1
+                                    && !expr_has_side_effect(e2)
+                                    && !expr_reads_ident(e2, base)
+                                    && (!is_member
+                                        || is_pure_non_throwing_append_rhs(
+                                            e2,
+                                            self.local_names,
+                                        ))
+                                    && (is_proven_string_expr(e1, proven_str_locals)
+                                        || (!is_member
+                                            && proven_str_locals.contains(base)
+                                            && is_proven_string_expr(e2, proven_str_locals)))
+                        )
+                    },
+                );
+                if !can_merge {
+                    return false;
+                }
+                let next = stmts.remove(i + 1);
+                let Stmt::ExprStmt(Expr::CompoundAssign(CompoundOp::Add, _, e2)) = next else {
+                    unreachable!()
+                };
+                if let Stmt::ExprStmt(Expr::CompoundAssign(CompoundOp::Add, _, e1_mut)) =
+                    &mut stmts[i]
+                {
+                    let prev_e1 = std::mem::replace(e1_mut.as_mut(), Expr::Undefined);
+                    let mut combined = combine_string_add(prev_e1, *e2);
+                    fold_expr_with_locals(
+                        &mut combined,
+                        self.local_ids.view(self.zero_locals),
+                        self.local_ids.view(&self.cur_int_locals),
+                        self.immutable_slices,
+                    );
+                    *e1_mut.as_mut() = combined;
+                }
+                self.changed = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn try_fold_trailing_rc_stmt(&mut self, stmts: &mut Vec<Stmt>, i: usize) -> bool {
         let Stmt::ExprStmt(Expr::Assign(AssignTarget::Member { object, prop }, rhs)) = &stmts[i]
         else {
@@ -4300,9 +4544,19 @@ impl StmtFolder<'_> {
 impl VisitMut for StmtFolder<'_> {
     fn visit_block_mut(&mut self, stmts: &mut Vec<Stmt>) {
         let mut proven_str_locals: HashSet<String> = HashSet::new();
+        let track_post = !self.post_write_interest.is_empty();
         let mut i = 0;
         while i < stmts.len() {
+            self.last_if_branch_writes = None;
+            let saved_block_writes = track_post.then(|| {
+                std::mem::replace(
+                    &mut self.post_writes,
+                    SmallBitSet::new(self.local_ids.len()),
+                )
+            });
             self.visit_stmt_mut(&mut stmts[i]);
+            let stmt_writes =
+                saved_block_writes.map(|prev| std::mem::replace(&mut self.post_writes, prev));
             match &stmts[i] {
                 // Eliminate no-op local self-assignments `x = x;` (exposing empty `then`/`else`
                 // arms such as `if (x < y) { x = x; } else x = y;`).
@@ -4317,6 +4571,7 @@ impl VisitMut for StmtFolder<'_> {
                         let count = inlined.len();
                         stmts.splice(i..=i, inlined);
                         self.changed = true;
+                        self.record_post_writes_in_stmts(&stmts[i..i + count]);
                         for s in &stmts[i..i + count] {
                             update_proven_str_locals_for_stmt(
                                 s,
@@ -4333,6 +4588,9 @@ impl VisitMut for StmtFolder<'_> {
                     let Stmt::If(Expr::Bool(b), then_b, else_b) = taken else {
                         unreachable!()
                     };
+                    if let Some((tw, ew)) = self.last_if_branch_writes.take() {
+                        self.post_writes.or_assign(if b { &tw } else { &ew });
+                    }
                     let replacement = if b {
                         then_b
                     } else {
@@ -4355,6 +4613,9 @@ impl VisitMut for StmtFolder<'_> {
                     if then_b.is_empty() && else_b.as_ref().is_none_or(Vec::is_empty) =>
                 {
                     if expr_has_side_effect(cond) {
+                        if let Some(sw) = stmt_writes {
+                            self.post_writes.or_assign(&sw);
+                        }
                         let taken = std::mem::replace(&mut stmts[i], Stmt::Block(Vec::new()));
                         let Stmt::If(cond, _, _) = taken else {
                             unreachable!()
@@ -4381,8 +4642,8 @@ impl VisitMut for StmtFolder<'_> {
                     let mut neg = negate_bool_expr(&cond);
                     fold_expr_with_locals(
                         &mut neg,
-                        self.zero_locals,
-                        &self.cur_int_locals,
+                        self.local_ids.view(self.zero_locals),
+                        self.local_ids.view(&self.cur_int_locals),
                         self.immutable_slices,
                     );
                     unwrap_double_not_cond(&mut neg);
@@ -4440,8 +4701,8 @@ impl VisitMut for StmtFolder<'_> {
                         let mut combined = jsast::binary(BinOp::Or, prev_c1, c2);
                         fold_expr_with_locals(
                             &mut combined,
-                            self.zero_locals,
-                            &self.cur_int_locals,
+                            self.local_ids.view(self.zero_locals),
+                            self.local_ids.view(&self.cur_int_locals),
                             self.immutable_slices,
                         );
                         *c1 = combined;
@@ -4449,93 +4710,20 @@ impl VisitMut for StmtFolder<'_> {
                     self.changed = true;
                     continue;
                 }
-                // Coalesce `x = e0; x += e1;` -> `x = e0 + e1;` for local `x` when string
-                // concatenation is proven and `e1` is pure, non-throwing, and does not read `x`.
-                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(x), e0))
-                    if i + 1 < stmts.len() && self.local_names.contains(x) =>
-                {
-                    let can_merge = matches!(
-                        &stmts[i + 1],
-                        Stmt::ExprStmt(Expr::CompoundAssign(
-                            CompoundOp::Add,
-                            AssignTarget::Ident(x2),
-                            e1,
-                        )) if x2 == x
-                            && is_pure_non_throwing_append_rhs(e1, self.local_names)
-                            && !expr_reads_ident(e1, x)
-                            && (is_proven_string_expr(e0, &proven_str_locals)
-                                || is_proven_string_expr(e1, &proven_str_locals))
-                    );
-                    if can_merge {
-                        let next = stmts.remove(i + 1);
-                        let Stmt::ExprStmt(Expr::CompoundAssign(CompoundOp::Add, _, e1)) = next
-                        else {
-                            unreachable!()
-                        };
-                        if let Stmt::ExprStmt(Expr::Assign(_, e0_mut)) = &mut stmts[i] {
-                            let prev_e0 = std::mem::replace(e0_mut.as_mut(), Expr::Undefined);
-                            let mut combined = combine_string_add(prev_e0, *e1);
-                            fold_expr_with_locals(
-                                &mut combined,
-                                self.zero_locals,
-                                &self.cur_int_locals,
-                                self.immutable_slices,
-                            );
-                            *e0_mut.as_mut() = combined;
-                        }
-                        self.changed = true;
-                        continue;
-                    }
-                }
-                // Coalesce consecutive string appends `t += e1; t += e2;` -> `t += e1 + e2;` when
-                // string concatenation (never numeric addition) and evaluation order are proven.
-                Stmt::ExprStmt(Expr::CompoundAssign(CompoundOp::Add, t1, e1))
-                    if i + 1 < stmts.len() && !expr_has_side_effect(e1) =>
-                {
-                    let can_merge = string_append_target_base(t1, self.local_names).is_some_and(
-                        |(base, is_member)| {
-                            matches!(
-                                &stmts[i + 1],
-                                Stmt::ExprStmt(Expr::CompoundAssign(CompoundOp::Add, t2, e2))
-                                    if t2 == t1
-                                        && !expr_has_side_effect(e2)
-                                        && !expr_reads_ident(e2, base)
-                                        && (!is_member
-                                            || is_pure_non_throwing_append_rhs(
-                                                e2,
-                                                self.local_names,
-                                            ))
-                                        && (is_proven_string_expr(e1, &proven_str_locals)
-                                            || (!is_member
-                                                && proven_str_locals.contains(base)
-                                                && is_proven_string_expr(e2, &proven_str_locals)))
-                            )
-                        },
-                    );
-                    if can_merge {
-                        let next = stmts.remove(i + 1);
-                        let Stmt::ExprStmt(Expr::CompoundAssign(CompoundOp::Add, _, e2)) = next
-                        else {
-                            unreachable!()
-                        };
-                        if let Stmt::ExprStmt(Expr::CompoundAssign(CompoundOp::Add, _, e1_mut)) =
-                            &mut stmts[i]
-                        {
-                            let prev_e1 = std::mem::replace(e1_mut.as_mut(), Expr::Undefined);
-                            let mut combined = combine_string_add(prev_e1, *e2);
-                            fold_expr_with_locals(
-                                &mut combined,
-                                self.zero_locals,
-                                &self.cur_int_locals,
-                                self.immutable_slices,
-                            );
-                            *e1_mut.as_mut() = combined;
-                        }
-                        self.changed = true;
+                // Coalesce `x = e0; x += e1;` -> `x = e0 + e1;` and consecutive string appends
+                // `t += e1; t += e2;` -> `t += e1 + e2;` when string concatenation is proven.
+                Stmt::ExprStmt(
+                    Expr::Assign(AssignTarget::Ident(_), _)
+                    | Expr::CompoundAssign(CompoundOp::Add, _, _),
+                ) if i + 1 < stmts.len() => {
+                    if self.try_merge_adjacent_string_append(stmts, i, &proven_str_locals) {
                         continue;
                     }
                 }
                 _ => {}
+            }
+            if let Some(sw) = stmt_writes {
+                self.post_writes.or_assign(&sw);
             }
             update_proven_str_locals_for_stmt(&stmts[i], self.local_names, &mut proven_str_locals);
             i += 1;
@@ -4547,15 +4735,18 @@ impl VisitMut for StmtFolder<'_> {
             return;
         }
         self.fold_stmt_flow(stmt);
-        if !self.int_typed_arrays.is_empty() {
+        if self.has_int_typed_arrays {
             if let Stmt::ExprStmt(expr) = stmt {
+                let zero_ref = self.local_ids.view(self.zero_locals);
+                let cur_ref = self.local_ids.view(&self.cur_int_locals);
                 match expr {
                     Expr::Assign(..) => {
                         self.changed |= simplify_typed_array_store_ushr(
                             expr,
+                            self.local_ids,
                             self.int_typed_arrays,
-                            self.zero_locals,
-                            &self.cur_int_locals,
+                            zero_ref,
+                            cur_ref,
                             self.immutable_slices,
                         );
                     }
@@ -4563,9 +4754,10 @@ impl VisitMut for StmtFolder<'_> {
                         for item in items {
                             self.changed |= simplify_typed_array_store_ushr(
                                 item,
+                                self.local_ids,
                                 self.int_typed_arrays,
-                                self.zero_locals,
-                                &self.cur_int_locals,
+                                zero_ref,
+                                cur_ref,
                                 self.immutable_slices,
                             );
                         }
@@ -4582,18 +4774,26 @@ impl VisitMut for StmtFolder<'_> {
 }
 
 fn fold_stmt(stmt: &mut Stmt, local_names: &HashSet<String>) -> bool {
-    let empty = HashSet::new();
-    let empty_ta = HashMap::new();
+    let empty_slices = HashSet::new();
+    let local_ids = LocalIdMap::empty();
+    let empty_bits = SmallBitSet::empty_inline();
     let mut folder = StmtFolder {
         local_names,
-        zero_locals: &empty,
-        base_int_locals: &empty,
-        cur_int_locals: HashSet::new(),
-        non_int_writes: HashSet::new(),
-        flow_unsafe_locals: &empty,
+        local_ids: &local_ids,
+        zero_locals: &empty_bits,
+        base_int_locals: &empty_bits,
+        cur_int_locals: SmallBitSet::empty_inline(),
+        non_int_writes: SmallBitSet::empty_inline(),
+        enclosing_loop_flow_mask: SmallBitSet::empty_inline(),
+        known_unwritten: SmallBitSet::empty_inline(),
+        post_write_interest: SmallBitSet::empty_inline(),
+        post_writes: SmallBitSet::empty_inline(),
+        last_if_branch_writes: None,
+        flow_unsafe_locals: &empty_bits,
         allow_flow_ints: false,
-        immutable_slices: &empty,
-        int_typed_arrays: &empty_ta,
+        immutable_slices: &empty_slices,
+        int_typed_arrays: &[],
+        has_int_typed_arrays: false,
         changed: false,
     };
     folder.visit_stmt_mut(stmt);
@@ -4616,22 +4816,33 @@ pub(super) fn fold_stmt_list_with_slices(
     known_has_int_typed_array_new: Option<bool>,
     immutable_slices: &HashSet<String>,
 ) -> bool {
-    let zero_locals = collect_const_zero_locals(stmts, local_names);
-    let int_locals = collect_proven_int_locals(stmts, local_names, immutable_slices);
-    let (flow_unsafe_locals, has_raw) = collect_flow_int_unsafe_locals(stmts);
-    let int_typed_arrays =
-        collect_modular_int_typed_arrays(stmts, local_names, known_has_int_typed_array_new);
-    let cur_int_locals = int_locals.clone();
+    let local_ids = LocalIdMap::new(local_names);
+    let prescan = fused_fold_prescan(
+        stmts,
+        &local_ids,
+        local_names,
+        known_has_int_typed_array_new,
+        immutable_slices,
+    );
+    let n = local_ids.len();
+    let cur_int_locals = prescan.base_int_locals.clone();
     let mut folder = StmtFolder {
         local_names,
-        zero_locals: &zero_locals,
-        base_int_locals: &int_locals,
+        local_ids: &local_ids,
+        zero_locals: &prescan.zero_locals,
+        base_int_locals: &prescan.base_int_locals,
         cur_int_locals,
-        non_int_writes: HashSet::new(),
-        flow_unsafe_locals: &flow_unsafe_locals,
-        allow_flow_ints: !has_raw,
+        non_int_writes: SmallBitSet::new(n),
+        enclosing_loop_flow_mask: SmallBitSet::new(n),
+        known_unwritten: SmallBitSet::new(n),
+        post_write_interest: SmallBitSet::new(n),
+        post_writes: SmallBitSet::new(n),
+        last_if_branch_writes: None,
+        flow_unsafe_locals: &prescan.flow_unsafe_locals,
+        allow_flow_ints: n > 0 && !prescan.has_raw,
         immutable_slices,
-        int_typed_arrays: &int_typed_arrays,
+        int_typed_arrays: &prescan.int_typed_arrays,
+        has_int_typed_arrays: prescan.has_int_typed_arrays,
         changed: false,
     };
     folder.visit_block_mut(stmts);
@@ -6140,6 +6351,151 @@ for (const bad of [null, undefined]) {
             out.status.success(),
             "node signed-zero check failed:\n{script}\n{}",
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn small_bitset_inline_and_heap_overflow_parity() {
+        // Exercise both `SmallBitSet::Inline` (<= 128 locals) and `SmallBitSet::Heap` (> 128 locals).
+        for count in [16usize, 145usize] {
+            let mut locals = HashSet::new();
+            let mut stmts = Vec::new();
+            for i in 0..count {
+                let name = format!("v{i}");
+                locals.insert(name.clone());
+                stmts.push(Stmt::Let(name, Some(Expr::Num(0.0))));
+            }
+            locals.insert("ta".to_owned());
+            stmts.push(Stmt::Let(
+                "ta".to_owned(),
+                Some(Expr::New(
+                    Box::new(jsast::id("Uint8Array")),
+                    vec![ArgOrElem::Value(Expr::Num(4.0))],
+                )),
+            ));
+            // Flow-sensitive local `f` starts as int `0`, folded inside `arr[0 + f]`, then
+            // overwritten with unknown `p` so trailing `arr[0 + f]` MUST stay `0 + f`.
+            locals.insert("f".to_owned());
+            stmts.push(Stmt::Let("f".to_owned(), None));
+            stmts.push(jsast::assign_stmt(AssignTarget::ident("f"), Expr::Num(0.0)));
+            stmts.push(Stmt::ExprStmt(jsast::assign(
+                AssignTarget::index(
+                    jsast::id("ta"),
+                    jsast::binary(BinOp::Add, Expr::Num(0.0), jsast::id("f")),
+                ),
+                jsast::binary(
+                    BinOp::BitAnd,
+                    jsast::id(format!("v{}", count - 1)),
+                    Expr::Num(255.0),
+                ),
+            )));
+            stmts.push(jsast::assign_stmt(AssignTarget::ident("f"), jsast::id("p")));
+            stmts.push(Stmt::Return(Some(jsast::index(
+                jsast::id("ta"),
+                jsast::binary(BinOp::Add, Expr::Num(0.0), jsast::id("f")),
+            ))));
+
+            assert!(fold_stmt_list_with_hint(&mut stmts, &locals, None));
+            let printed =
+                jsast::stmt_to_string(&jsast::function("f_fn", vec!["p".to_owned()], stmts));
+            assert!(
+                printed.contains("ta[f] = "),
+                "count={count}: flow-sensitive `0 + f` must fold before clobber:\n{printed}"
+            );
+            assert!(
+                !printed.contains("& 255"),
+                "count={count}: Uint8Array `& 255` must simplify via fused prescan:\n{printed}"
+            );
+            assert!(
+                printed.contains("return ta[0 + f];"),
+                "count={count}: post-clobber `0 + f` must remain intact:\n{printed}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_labeled_try_while_flow_int_invalidation_exactness() {
+        let locals: HashSet<String> = ["x".to_owned(), "y".to_owned(), "z".to_owned()]
+            .into_iter()
+            .collect();
+        // `x` is flow-sensitive (starts as `0`, later set to param `p` outside), `y` is written
+        // inside a dead `if (false) { y = p; }` folded away inside `Labeled`, `z` is genuinely
+        // written inside `Labeled` + `TryCatch`.
+        let mut stmts = vec![
+            Stmt::Let("x".to_owned(), None),
+            Stmt::Let("y".to_owned(), None),
+            Stmt::Let("z".to_owned(), None),
+            jsast::assign_stmt(AssignTarget::ident("x"), Expr::Num(0.0)),
+            jsast::assign_stmt(AssignTarget::ident("y"), Expr::Num(1.0)),
+            jsast::assign_stmt(AssignTarget::ident("z"), Expr::Num(2.0)),
+            Stmt::Labeled(
+                "L0".to_owned(),
+                Box::new(Stmt::Block(vec![
+                    Stmt::While(
+                        jsast::id("c"),
+                        vec![Stmt::While(
+                            jsast::id("c2"),
+                            vec![Stmt::ExprStmt(jsast::index(
+                                jsast::id("arr"),
+                                jsast::binary(BinOp::Add, Expr::Num(0.0), jsast::id("x")),
+                            ))],
+                        )],
+                    ),
+                    // Dead branch folded away during visit: `y` MUST stay flow-int after `L0`.
+                    Stmt::If(
+                        Expr::Bool(false),
+                        vec![jsast::assign_stmt(AssignTarget::ident("y"), jsast::id("p"))],
+                        None,
+                    ),
+                    // No-op self-assign removed: `y` MUST stay flow-int.
+                    jsast::assign_stmt(AssignTarget::ident("y"), jsast::id("y")),
+                    // Genuine write inside `TryCatch`: `z` MUST be invalidated after `L0`.
+                    Stmt::TryCatch {
+                        body: vec![jsast::assign_stmt(AssignTarget::ident("z"), jsast::id("p"))],
+                        binding: "e".to_owned(),
+                        handler: vec![],
+                    },
+                ])),
+            ),
+            Stmt::ExprStmt(jsast::index(
+                jsast::id("arr"),
+                jsast::binary(BinOp::Add, Expr::Num(0.0), jsast::id("x")),
+            )),
+            Stmt::ExprStmt(jsast::index(
+                jsast::id("arr"),
+                jsast::binary(BinOp::Add, Expr::Num(0.0), jsast::id("y")),
+            )),
+            Stmt::ExprStmt(jsast::index(
+                jsast::id("arr"),
+                jsast::binary(BinOp::Add, Expr::Num(0.0), jsast::id("z")),
+            )),
+            // Non-int writes at end keep `x`/`y`/`z` out of `base_int_locals` so flow tracking runs.
+            jsast::assign_stmt(AssignTarget::ident("x"), jsast::id("p")),
+            jsast::assign_stmt(AssignTarget::ident("y"), jsast::id("p")),
+        ];
+
+        assert!(fold_stmt_list_with_hint(&mut stmts, &locals, Some(false)));
+        let printed = jsast::stmt_to_string(&jsast::function(
+            "g",
+            vec![
+                "arr".to_owned(),
+                "c".to_owned(),
+                "c2".to_owned(),
+                "p".to_owned(),
+            ],
+            stmts,
+        ));
+        assert!(
+            printed.contains("arr[x];") && !printed.contains("0 + x"),
+            "unwritten `x` across nested while/labeled must fold `0 + x` -> `x`:\n{printed}"
+        );
+        assert!(
+            printed.contains("arr[y];") && !printed.contains("0 + y"),
+            "`y` whose only write in Labeled was dead `if (false)` + `y = y` must stay flow-int:\n{printed}"
+        );
+        assert!(
+            printed.contains("arr[0 + z];"),
+            "`z` written inside TryCatch in Labeled must be invalidated:\n{printed}"
         );
     }
 }

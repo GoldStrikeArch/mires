@@ -2,23 +2,26 @@
 //! preserving flow and a known ASCII source before skipping UTF-8 conversion.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use mires_object::index_vec::{Idx, IndexVec};
+use mires_object::jir::hash::{Hash128, Hasher128};
 
 use crate::analysis::graph::WorklistSolver;
 use crate::analysis::program_index::{FuncIdx, ProgramIndex};
 use crate::analysis::refs::{self, RefScan};
-use crate::analysis::std_index::StdCrateIndex;
+use crate::analysis::std_index::{is_core_std_op, StdCrateIndex};
 use crate::item::{JsName, LinkItem};
 use crate::jir::repr::{Carrier, CellId, Func, Op, OpKind, Proj, RCallee, RTerm, Root, ValueId};
 use crate::jir::semantic::{
-    BinaryOp, Body, CallSemantic, CastKind, ConstTree, GlobalReference, ItemId, StandardOperation,
-    StaticStep, TypeId,
+    BinaryOp, Body, BodySemantic, CallSemantic, CastKind, ConstTree, GlobalReference, ItemId,
+    StandardOperation, StaticStep, TypeId,
 };
 use crate::jir::types::{
     IntWidth, RepresentationCandidate, TypeKind, TypeTable, VariantDescriptor,
 };
 use crate::jir::{Interns, StrId};
+use crate::link::compile::phase_c_cache::PhaseCAnalysesMemCache;
 use crate::plan::abi_flat::AbiPlan;
 use crate::plan::native_types::ReprOutcome;
 
@@ -165,7 +168,7 @@ enum AsciiType {
     /// N-variant enum (`1..=64` variants, e.g. `Option<&str>`, `Option<String>`,
     /// `Result<String, E>`, multi-variant AST/message enums) where at least one variant carries a
     /// `SharedStr` or `OwnedString` field. Never published directly.
-    EnumStr(EnumStrSpec),
+    EnumStr(Box<EnumStrSpec>),
     /// Any other type/carrier (`MaybeNonAscii` always).
     Other,
 }
@@ -173,6 +176,142 @@ enum AsciiType {
 impl AsciiType {
     fn is_published(&self) -> bool {
         matches!(self, Self::SharedStr | Self::HostString)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum LocalAsciiRule {
+    Root,
+    Single(ValueId),
+    All(Vec<ValueId>),
+    BlockParam(Vec<ValueId>),
+    DirectCallReturn {
+        item: ItemId,
+        link_name: Option<JsName>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct RawDirectCall {
+    item: ItemId,
+    link_name: Option<JsName>,
+    args: Vec<ValueId>,
+}
+
+/// Pure per-function local ASCII provenance facts extracted once per `(Func, Interns)` and
+/// cached in [`PhaseCAnalysesMemCache`] across warm daemon links.
+///
+/// Completely independent of `AbiPlan`, `ReprOutcome`, `ProgramIndex`, and `roots`/`defined`/`live`:
+/// direct call targets are stored unresolved and resolved cheaply during whole-program assembly.
+#[derive(Clone, Debug)]
+pub(crate) struct CachedAsciiFuncLocal {
+    /// Empty when every SSA value in the function has `AsciiType::Other` (saves memory on the ~80%
+    /// of functions that never touch string values).
+    val_types: IndexVec<ValueId, AsciiType>,
+    disqualified: BTreeSet<ValueId>,
+    /// Sparse non-`Never` intra-procedural rules.
+    local_rules: Vec<(ValueId, LocalAsciiRule)>,
+    returns: Vec<ValueId>,
+    direct_calls: Vec<RawDirectCall>,
+    open_items: Vec<ItemId>,
+    auth_core_crates: Vec<u64>,
+    str_index_core_crates: Vec<u64>,
+    /// `Some(digest)` iff extraction queried an immutable static in `table`, invalidating this
+    /// entry automatically if any immutable static changes.
+    static_ascii_digest: Option<Hash128>,
+    /// Deterministic content digest over every field of this local summary plus the function's
+    /// item ID, parameter/return shape, and core slice helper shape predicates, enabling O(1)
+    /// Layer-1 [`AsciiSnapshot`] reuse when `1..=64` functions change without altering ASCII facts.
+    local_content_hash: Hash128,
+}
+
+/// Whole-program ASCII provenance snapshot cached in [`PhaseCAnalysesMemCache`] to enable
+/// fail-closed O(|changed_fns|) reuse on 1-line edits with zero `JsName` or [`AsciiFacts`] clones
+/// on hit.
+#[derive(Clone, Debug)]
+pub(crate) struct AsciiSnapshot {
+    pub(crate) fn_digests: Vec<(JsName, Hash128)>,
+    pub(crate) fn_local_hashes: Vec<(JsName, Hash128)>,
+    pub(crate) facts: Arc<AsciiFacts>,
+    pub(crate) facts_digest: Hash128,
+}
+
+/// Deterministic content digest covering every field of [`AsciiFacts`], cached on
+/// [`AsciiSnapshot`] so downstream batch environment hashing runs in O(1).
+pub(crate) fn compute_ascii_facts_digest(facts: &AsciiFacts) -> Hash128 {
+    let mut h = Hasher128::new();
+    h.write(b"mires.ascii.facts_digest.v1\0");
+    h.write(&(facts.funcs.len() as u64).to_le_bytes());
+    for (name, vals) in &facts.funcs {
+        hash_ascii_str_lp(&mut h, name.as_str());
+        h.write(&(vals.len() as u64).to_le_bytes());
+        for &v in vals {
+            h.write(&v.0.to_le_bytes());
+        }
+    }
+    match &facts.slice_error_fail {
+        Some(name) => {
+            h.write(&[1]);
+            hash_ascii_str_lp(&mut h, name.as_str());
+        }
+        None => h.write(&[0]),
+    }
+    for set in [
+        &facts.slice_reverse,
+        &facts.slice_revswap,
+        &facts.slice_starts_with,
+        &facts.slice_ends_with,
+    ] {
+        h.write(&(set.len() as u64).to_le_bytes());
+        for &id in set {
+            hash_ascii_item_id(&mut h, id);
+        }
+    }
+    h.finish()
+}
+
+impl AsciiSnapshot {
+    pub(crate) fn estimate_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>()
+            .saturating_add(self.fn_digests.len().saturating_mul(64))
+            .saturating_add(self.fn_local_hashes.len().saturating_mul(64))
+            .saturating_add(self.facts.slice_reverse.len().saturating_mul(32))
+            .saturating_add(self.facts.slice_revswap.len().saturating_mul(32))
+            .saturating_add(self.facts.slice_starts_with.len().saturating_mul(32))
+            .saturating_add(self.facts.slice_ends_with.len().saturating_mul(32));
+        for vals in self.facts.funcs.values() {
+            total = total.saturating_add(64 + vals.len().saturating_mul(8));
+        }
+        total.max(256)
+    }
+}
+
+impl CachedAsciiFuncLocal {
+    #[inline]
+    fn val_type(&self, v: ValueId) -> &AsciiType {
+        self.val_types.get(v).unwrap_or(&AsciiType::Other)
+    }
+
+    pub(crate) fn estimate_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>()
+            .saturating_add(
+                self.val_types
+                    .len()
+                    .saturating_mul(std::mem::size_of::<AsciiType>()),
+            )
+            .saturating_add(self.disqualified.len().saturating_mul(32))
+            .saturating_add(self.local_rules.len().saturating_mul(48))
+            .saturating_add(self.returns.len().saturating_mul(4))
+            .saturating_add(self.open_items.len().saturating_mul(32))
+            .saturating_add(self.auth_core_crates.len().saturating_mul(8))
+            .saturating_add(self.str_index_core_crates.len().saturating_mul(8));
+        for call in &self.direct_calls {
+            total = total
+                .saturating_add(std::mem::size_of::<RawDirectCall>())
+                .saturating_add(call.args.len().saturating_mul(4))
+                .saturating_add(call.link_name.as_ref().map_or(0, |n| n.as_str().len()));
+        }
+        total.max(64)
     }
 }
 
@@ -192,10 +331,9 @@ enum Rule {
 struct FuncState<'a> {
     name: &'a JsName,
     func: &'a Func,
-    val_types: IndexVec<ValueId, AsciiType>,
-    disqualified: BTreeSet<ValueId>,
+    local: &'a CachedAsciiFuncLocal,
+    /// Empty when `local.val_types.is_empty()` (all values are `AsciiType::Other`).
     rules: IndexVec<ValueId, Rule>,
-    returns: Vec<ValueId>,
     is_open: bool,
 }
 
@@ -229,32 +367,839 @@ pub fn compute(
         defined,
         live,
     };
-    compute_with_interns(&input, |name| {
-        table.get(name).and_then(|item| item.jir.interns())
-    })
+    compute_with_interns_and_cache(
+        &input,
+        |name| table.get(name).and_then(|item| item.jir.interns()),
+        None,
+    )
 }
 
+/// Cached, parallel entry point for Phase C whole-program ASCII analysis.
+#[cfg(test)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Phase C cached ASCII entry point mirroring compute plus post-opt digest resolver and cache"
+)]
+pub(crate) fn compute_cached(
+    funcs: &BTreeMap<JsName, &Func>,
+    table: &BTreeMap<JsName, LinkItem>,
+    repr: &ReprOutcome,
+    abi: &AbiPlan,
+    roots: &BTreeSet<JsName>,
+    defined: &BTreeSet<JsName>,
+    live: &BTreeSet<JsName>,
+    fn_digest: impl Fn(&JsName) -> Option<Hash128> + Sync,
+    cache: &PhaseCAnalysesMemCache,
+) -> AsciiFacts {
+    let sorted: Vec<(&JsName, &Func)> = funcs.iter().map(|(k, &v)| (k, v)).collect();
+    let (facts, _digest) = compute_cached_sorted(
+        &sorted, table, repr, abi, roots, defined, live, fn_digest, cache,
+    );
+    (*facts).clone()
+}
+
+/// Zero-clone cached entry point accepting a `JsName`-sorted slice of live functions, avoiding
+/// `BTreeMap<JsName, &Func>` and [`AsciiFacts`] clones on Layer-1 [`AsciiSnapshot`] hits.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Phase C cached ASCII entry point taking borrowed sorted funcs plus digest resolver and cache"
+)]
+pub(crate) fn compute_cached_sorted<'a>(
+    sorted_funcs: &[(&'a JsName, &'a Func)],
+    table: &'a BTreeMap<JsName, LinkItem>,
+    repr: &'a ReprOutcome,
+    abi: &'a AbiPlan,
+    roots: &'a BTreeSet<JsName>,
+    defined: &'a BTreeSet<JsName>,
+    live: &'a BTreeSet<JsName>,
+    fn_digest: impl Fn(&JsName) -> Option<Hash128> + Sync,
+    cache: &PhaseCAnalysesMemCache,
+) -> (Arc<AsciiFacts>, Hash128) {
+    debug_assert!(sorted_funcs.windows(2).all(|w| w[0].0 < w[1].0));
+    let get_interns = |name: &JsName| table.get(name).and_then(|item| item.jir.interns());
+    let static_ascii_digest = compute_static_ascii_digest_cached(table, Some(cache));
+
+    let mut all_ready = true;
+    let mut cur_digests: Vec<Hash128> = Vec::with_capacity(sorted_funcs.len());
+    for &(name, _) in sorted_funcs {
+        if get_interns(name).is_none() {
+            all_ready = false;
+            break;
+        }
+        let Some(d) = fn_digest(name) else {
+            all_ready = false;
+            break;
+        };
+        cur_digests.push(d);
+    }
+
+    let mut snapshot_env: Option<Hash128> = None;
+    if all_ready {
+        let env_digest = compute_ascii_env_digest_sorted(
+            sorted_funcs,
+            table,
+            repr,
+            abi,
+            roots,
+            defined,
+            live,
+            static_ascii_digest,
+            &get_interns,
+        );
+        if let Some(snapshot) = cache.get_ascii_snapshot(env_digest) {
+            if snapshot.fn_digests.len() == sorted_funcs.len() {
+                let mut keys_match = true;
+                let mut changed: Vec<(usize, &JsName, &Func, Hash128)> = Vec::new();
+                for (idx, (&(cur_name, cur_func), &cur_d)) in
+                    sorted_funcs.iter().zip(cur_digests.iter()).enumerate()
+                {
+                    let (snap_name, snap_d) = &snapshot.fn_digests[idx];
+                    if cur_name != snap_name {
+                        keys_match = false;
+                        break;
+                    }
+                    if cur_d != *snap_d {
+                        changed.push((idx, cur_name, cur_func, cur_d));
+                    }
+                }
+                if keys_match {
+                    if changed.is_empty() {
+                        cache.record_ascii_snapshot_hit();
+                        return (Arc::clone(&snapshot.facts), snapshot.facts_digest);
+                    }
+                    if changed.len() <= 64 {
+                        let changed_keys: Vec<Hash128> = changed
+                            .iter()
+                            .map(|&(_, _, _, d)| ascii_local_cache_key(d))
+                            .collect();
+                        let cached_changed = cache.get_ascii_local_batch(&changed_keys);
+                        let mut to_insert = Vec::new();
+                        let mut all_local_same = true;
+                        for (i, &(idx, name, func, _)) in changed.iter().enumerate() {
+                            let local = match cached_changed[i].as_ref().filter(|l| {
+                                l.static_ascii_digest
+                                    .is_none_or(|d| d == static_ascii_digest)
+                            }) {
+                                Some(hit) => Arc::clone(hit),
+                                None => {
+                                    let interns =
+                                        get_interns(name).expect("checked all interns present");
+                                    let computed = Arc::new(extract_ascii_func_local(
+                                        func,
+                                        interns,
+                                        table,
+                                        static_ascii_digest,
+                                    ));
+                                    to_insert.push((changed_keys[i], Arc::clone(&computed)));
+                                    computed
+                                }
+                            };
+                            let snap_local = snapshot
+                                .fn_local_hashes
+                                .get(idx)
+                                .filter(|(n, _)| n == name)
+                                .map(|(_, h)| *h);
+                            if snap_local != Some(local.local_content_hash) {
+                                all_local_same = false;
+                                break;
+                            }
+                        }
+                        if !to_insert.is_empty() {
+                            cache.insert_ascii_local_batch(to_insert);
+                        }
+                        if all_local_same {
+                            cache.record_ascii_snapshot_hit();
+                            return (Arc::clone(&snapshot.facts), snapshot.facts_digest);
+                        }
+                    }
+                }
+            }
+        }
+        snapshot_env = Some(env_digest);
+    }
+
+    let owned_funcs: BTreeMap<JsName, &Func> = sorted_funcs
+        .iter()
+        .map(|&(name, func)| (name.clone(), func))
+        .collect();
+    let input = AsciiInput {
+        funcs: &owned_funcs,
+        table,
+        repr,
+        abi,
+        roots,
+        defined,
+        live,
+    };
+    let snapshot_inputs = snapshot_env.map(|env_digest| {
+        let pairs: Vec<(JsName, Hash128)> = sorted_funcs
+            .iter()
+            .zip(cur_digests)
+            .map(|(&(name, _), d)| (name.clone(), d))
+            .collect();
+        (env_digest, pairs)
+    });
+    compute_with_interns_and_cache_inner(
+        &input,
+        get_interns,
+        Some((&fn_digest, cache)),
+        static_ascii_digest,
+        snapshot_inputs,
+    )
+}
+
+#[cfg(test)]
 fn compute_with_interns<'a, F>(input: &AsciiInput<'a>, get_interns: F) -> AsciiFacts
+where
+    F: Fn(&JsName) -> Option<&'a Interns> + Sync,
+{
+    compute_with_interns_and_cache(input, get_interns, None)
+}
+
+fn ascii_local_cache_key(fn_digest: Hash128) -> Hash128 {
+    let mut h = Hasher128::new();
+    h.write(b"mires.phase_c.ascii_local.v1\0");
+    h.write(&crate::link::partition::cache::exe_fingerprint().to_bytes());
+    h.write(&fn_digest.to_bytes());
+    h.finish()
+}
+
+fn hash_const_tree_ascii(h: &mut Hasher128, root: &ConstTree, interns: &Interns) {
+    let mut stack: Vec<&ConstTree> = vec![root];
+    while let Some(tree) = stack.pop() {
+        match tree {
+            ConstTree::Unit => h.write(&[0]),
+            ConstTree::Scalar { bits, width } => {
+                h.write(&[1, *width as u8]);
+                h.write(&bits.to_le_bytes());
+            }
+            ConstTree::Str(id) => {
+                h.write(&[2]);
+                if let Some(s) = interns.str(*id) {
+                    h.write(&(s.len() as u64).to_le_bytes());
+                    h.write(s.as_bytes());
+                } else {
+                    h.write(&u64::MAX.to_le_bytes());
+                }
+            }
+            ConstTree::Reference(inner) => {
+                h.write(&[3]);
+                stack.push(inner);
+            }
+            ConstTree::Aggregate(elems) => {
+                h.write(&[4]);
+                h.write(&(elems.len() as u64).to_le_bytes());
+                for e in elems.iter().rev() {
+                    stack.push(e);
+                }
+            }
+            ConstTree::Slice(elems) => {
+                h.write(&[5]);
+                h.write(&(elems.len() as u64).to_le_bytes());
+                for e in elems.iter().rev() {
+                    stack.push(e);
+                }
+            }
+            ConstTree::SliceAddress { length, .. } => {
+                h.write(&[6]);
+                h.write(&length.to_le_bytes());
+            }
+            ConstTree::Variant { variant, fields } => {
+                h.write(&[7]);
+                h.write(&variant.as_u32().to_le_bytes());
+                h.write(&(fields.len() as u64).to_le_bytes());
+                for e in fields.iter().rev() {
+                    stack.push(e);
+                }
+            }
+            ConstTree::ConstSlot { index, elements } => {
+                h.write(&[8]);
+                h.write(&index.to_le_bytes());
+                h.write(&(elements.len() as u64).to_le_bytes());
+                for e in elements.iter().rev() {
+                    stack.push(e);
+                }
+            }
+            _ => h.write(&[9]),
+        }
+    }
+}
+
+fn hash_const_tree_ascii_digest(root: &ConstTree, interns: &Interns) -> Hash128 {
+    let mut h = Hasher128::new();
+    hash_const_tree_ascii(&mut h, root, interns);
+    h.finish()
+}
+
+fn compute_static_ascii_digest_cached(
+    table: &BTreeMap<JsName, LinkItem>,
+    cache: Option<&PhaseCAnalysesMemCache>,
+) -> Hash128 {
+    let mut h = Hasher128::new();
+    h.write(b"mires.ascii.immutable_statics.v2\0");
+    let Some(cache) = cache else {
+        for (name, item) in table {
+            let (Some(Body::Static(sb)), Some(s_interns)) = (item.jir.body(), item.jir.interns())
+            else {
+                continue;
+            };
+            if sb.mutable {
+                continue;
+            }
+            h.write(&(name.as_str().len() as u64).to_le_bytes());
+            h.write(name.as_str().as_bytes());
+            let item_digest = hash_const_tree_ascii_digest(&sb.init, s_interns);
+            h.write(&item_digest.to_bytes());
+        }
+        return h.finish();
+    };
+
+    let mut statics: Vec<(&JsName, &ConstTree, &Interns, Option<Hash128>)> = Vec::new();
+    let mut probe_keys: Vec<Hash128> = Vec::new();
+    for (name, item) in table {
+        let (Some(Body::Static(sb)), Some(s_interns)) = (item.jir.body(), item.jir.interns())
+        else {
+            continue;
+        };
+        if sb.mutable {
+            continue;
+        }
+        let sem_hash = item
+            .jir
+            .summary()
+            .and_then(|s| s.semantic_hash())
+            .filter(|&h| h != Hash128::default());
+        if let Some(sh) = sem_hash {
+            probe_keys.push(sh);
+        }
+        statics.push((name, &sb.init, s_interns, sem_hash));
+    }
+    if statics.is_empty() {
+        return h.finish();
+    }
+
+    let mut hit_iter = cache
+        .get_ascii_static_digests_batch(&probe_keys)
+        .into_iter();
+    let mut digests: Vec<Option<Hash128>> = Vec::with_capacity(statics.len());
+    let mut miss_indices: Vec<usize> = Vec::new();
+    for (idx, &(_, _, _, sem_hash)) in statics.iter().enumerate() {
+        let hit = if sem_hash.is_some() {
+            hit_iter.next().flatten()
+        } else {
+            None
+        };
+        if hit.is_none() {
+            miss_indices.push(idx);
+        }
+        digests.push(hit);
+    }
+
+    if !miss_indices.is_empty() {
+        let compute_one = |&idx: &usize| -> (usize, Hash128) {
+            let (_, init, s_interns, _) = statics[idx];
+            (idx, hash_const_tree_ascii_digest(init, s_interns))
+        };
+        let computed = if miss_indices.len() > 16 && crate::par::num_threads() > 1 {
+            crate::par::map(&miss_indices, compute_one)
+        } else {
+            miss_indices.iter().map(compute_one).collect()
+        };
+        let mut to_insert: Vec<(Hash128, Hash128)> = Vec::new();
+        for (idx, digest) in computed {
+            digests[idx] = Some(digest);
+            if let Some(sh) = statics[idx].3 {
+                to_insert.push((sh, digest));
+            }
+        }
+        if !to_insert.is_empty() {
+            cache.insert_ascii_static_digests_batch(to_insert);
+        }
+    }
+
+    for ((name, _, _, _), digest) in statics.into_iter().zip(digests) {
+        h.write(&(name.as_str().len() as u64).to_le_bytes());
+        h.write(name.as_str().as_bytes());
+        h.write(
+            &digest
+                .expect("invariant: every immutable static has ASCII digest")
+                .to_bytes(),
+        );
+    }
+    h.finish()
+}
+
+fn hash_ascii_str_lp(h: &mut Hasher128, s: &str) {
+    h.write(&(s.len() as u64).to_le_bytes());
+    h.write(s.as_bytes());
+}
+
+fn hash_ascii_item_id(h: &mut Hasher128, id: ItemId) {
+    h.write(&id.definition.crate_id.to_le_bytes());
+    h.write(&id.definition.local_hash.to_le_bytes());
+    h.write(&id.instantiation.to_le_bytes());
+}
+
+fn hash_ascii_type(h: &mut Hasher128, ty: &AsciiType) {
+    match ty {
+        AsciiType::SharedStr => h.write(&[0]),
+        AsciiType::HostString => h.write(&[1]),
+        AsciiType::OwnedString => h.write(&[2]),
+        AsciiType::StrSlice => h.write(&[3]),
+        AsciiType::RcStr => h.write(&[4]),
+        AsciiType::EnumStr(spec) => {
+            h.write(&[5]);
+            h.write(&(spec.variants.len() as u64).to_le_bytes());
+            for fields in &spec.variants {
+                h.write(&(fields.len() as u64).to_le_bytes());
+                for f in fields {
+                    h.write(&f.field.to_le_bytes());
+                    h.write(&[match f.kind {
+                        EnumStrKind::SharedStr => 0u8,
+                        EnumStrKind::OwnedString => 1,
+                    }]);
+                }
+            }
+        }
+        AsciiType::Other => h.write(&[6]),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "computes exhaustive content hash of CachedAsciiFuncLocal plus core slice shape facts"
+)]
+fn compute_ascii_local_content_hash(
+    func: &Func,
+    interns: &Interns,
+    val_types: &IndexVec<ValueId, AsciiType>,
+    disqualified: &BTreeSet<ValueId>,
+    local_rules: &[(ValueId, LocalAsciiRule)],
+    returns: &[ValueId],
+    direct_calls: &[RawDirectCall],
+    open_items: &[ItemId],
+    auth_core_crates: &[u64],
+    str_index_core_crates: &[u64],
+) -> Hash128 {
+    let types = &interns.types;
+    let mut h = Hasher128::new();
+    h.write(b"mires.phase_c.ascii_local_content.v1\0");
+    hash_ascii_item_id(&mut h, func.item);
+    h.write(&[
+        u8::from(func.sig.abi.caller_location),
+        u8::from(func.sig.abi.spread.is_some()),
+        u8::from(types.is_zst(func.sig.result)),
+        u8::from(matches!(
+            types.get(types.peeled(func.sig.result)).map(|d| &d.kind),
+            Some(TypeKind::Bool)
+        )),
+        u8::from(matches!(
+            types.get(types.peeled(func.sig.result)).map(|d| &d.kind),
+            Some(TypeKind::Never)
+        )),
+    ]);
+    h.write(&func.sig.result.0.to_le_bytes());
+    h.write(&(func.params().len() as u64).to_le_bytes());
+    for &pv in func.params() {
+        h.write(&pv.0.to_le_bytes());
+        let pty = func.values.get(pv).map(|v| v.ty);
+        match pty {
+            Some(ty) => {
+                h.write(&[1]);
+                h.write(&ty.0.to_le_bytes());
+                let mut_slice_elem = is_mut_slice_ref(types, ty);
+                let mut_slice_sized = mut_slice_elem
+                    .is_some_and(|e| types.get(e).is_some_and(|d| d.layout.is_sized()));
+                let is_usize = matches!(
+                    types.get(types.peeled(ty)).map(|d| &d.kind),
+                    Some(TypeKind::Integer {
+                        signed: false,
+                        width: IntWidth::W32,
+                    })
+                );
+                h.write(&[
+                    u8::from(mut_slice_elem.is_some()),
+                    u8::from(mut_slice_sized),
+                    u8::from(is_shared_u8_slice_ref(types, ty)),
+                    u8::from(is_shared_str_ref(types, ty)),
+                    u8::from(is_usize),
+                ]);
+                if let Some(elem) = mut_slice_elem {
+                    h.write(&elem.0.to_le_bytes());
+                }
+            }
+            None => h.write(&[0]),
+        }
+    }
+
+    h.write(&(val_types.len() as u64).to_le_bytes());
+    for ty in val_types {
+        hash_ascii_type(&mut h, ty);
+    }
+    h.write(&(disqualified.len() as u64).to_le_bytes());
+    for v in disqualified {
+        h.write(&v.0.to_le_bytes());
+    }
+    h.write(&(local_rules.len() as u64).to_le_bytes());
+    for (v, rule) in local_rules {
+        h.write(&v.0.to_le_bytes());
+        match rule {
+            LocalAsciiRule::Root => h.write(&[0]),
+            LocalAsciiRule::Single(src) => {
+                h.write(&[1]);
+                h.write(&src.0.to_le_bytes());
+            }
+            LocalAsciiRule::All(deps) => {
+                h.write(&[2]);
+                h.write(&(deps.len() as u64).to_le_bytes());
+                for d in deps {
+                    h.write(&d.0.to_le_bytes());
+                }
+            }
+            LocalAsciiRule::BlockParam(inc) => {
+                h.write(&[3]);
+                h.write(&(inc.len() as u64).to_le_bytes());
+                for d in inc {
+                    h.write(&d.0.to_le_bytes());
+                }
+            }
+            LocalAsciiRule::DirectCallReturn { item, link_name } => {
+                h.write(&[4]);
+                hash_ascii_item_id(&mut h, *item);
+                match link_name {
+                    Some(n) => {
+                        h.write(&[1]);
+                        hash_ascii_str_lp(&mut h, n.as_str());
+                    }
+                    None => h.write(&[0]),
+                }
+            }
+        }
+    }
+    h.write(&(returns.len() as u64).to_le_bytes());
+    for r in returns {
+        h.write(&r.0.to_le_bytes());
+    }
+    h.write(&(direct_calls.len() as u64).to_le_bytes());
+    for call in direct_calls {
+        hash_ascii_item_id(&mut h, call.item);
+        match &call.link_name {
+            Some(n) => {
+                h.write(&[1]);
+                hash_ascii_str_lp(&mut h, n.as_str());
+            }
+            None => h.write(&[0]),
+        }
+        h.write(&(call.args.len() as u64).to_le_bytes());
+        for a in &call.args {
+            h.write(&a.0.to_le_bytes());
+        }
+    }
+    h.write(&(open_items.len() as u64).to_le_bytes());
+    for &id in open_items {
+        hash_ascii_item_id(&mut h, id);
+    }
+    h.write(&(auth_core_crates.len() as u64).to_le_bytes());
+    for &c in auth_core_crates {
+        h.write(&c.to_le_bytes());
+    }
+    h.write(&(str_index_core_crates.len() as u64).to_le_bytes());
+    for &c in str_index_core_crates {
+        h.write(&c.to_le_bytes());
+    }
+    h.finish()
+}
+
+#[inline]
+fn advance_sorted_contains<'a>(
+    iter: &mut std::iter::Peekable<impl Iterator<Item = &'a JsName>>,
+    target: &JsName,
+) -> bool {
+    while iter.peek().is_some_and(|&k| k < target) {
+        iter.next();
+    }
+    iter.peek() == Some(&target)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "computes whole-program ASCII snapshot environment digest via O(N) linear merge-join"
+)]
+fn compute_ascii_env_digest_sorted<'a, F>(
+    sorted_funcs: &[(&'a JsName, &'a Func)],
+    table: &'a BTreeMap<JsName, LinkItem>,
+    repr: &'a ReprOutcome,
+    abi: &'a AbiPlan,
+    roots: &'a BTreeSet<JsName>,
+    defined: &'a BTreeSet<JsName>,
+    live: &'a BTreeSet<JsName>,
+    static_ascii_digest: Hash128,
+    get_interns: &F,
+) -> Hash128
 where
     F: Fn(&JsName) -> Option<&'a Interns>,
 {
-    let program = ProgramIndex::from_refs(input.funcs);
+    let mut h = Hasher128::new();
+    h.write(b"mires.phase_c.ascii_env.v1\0");
+    h.write(&crate::link::partition::cache::exe_fingerprint().to_bytes());
+    h.write(&static_ascii_digest.to_bytes());
 
-    // 1. Collect all non-direct references (`RefScan` + unlowered items + roots/exports).
-    let (mut open_names, mut open_items) = collect_open_items(input, &get_interns);
+    h.write(&(abi.clones().len() as u64).to_le_bytes());
+    for (clone_name, source_name) in abi.clones() {
+        hash_ascii_str_lp(&mut h, clone_name.as_str());
+        hash_ascii_str_lp(&mut h, source_name.as_str());
+    }
+    h.write(&(abi.synthetic_items.len() as u64).to_le_bytes());
+    for (clone_name, &synth_id) in &abi.synthetic_items {
+        hash_ascii_str_lp(&mut h, clone_name.as_str());
+        hash_ascii_item_id(&mut h, synth_id);
+    }
 
-    // Locate authentic `core::str::slice_error_fail` if live and keeping its standard 4-arg ABI,
-    // plus authenticated `core::slice::{reverse,revswap,starts_with,ends_with}` items.
-    let std_index = StdCrateIndex::discover_from_funcs(
-        input.funcs.iter().filter_map(|(name, &func)| {
-            (input.defined.contains(name)
-                && input.live.contains(name)
-                && !input.repr.bodies.contains_key(name))
-            .then_some((name, func))
-        }),
-        input.table,
-        &get_interns,
+    h.write(&(sorted_funcs.len() as u64).to_le_bytes());
+    for &(name, func) in sorted_funcs {
+        hash_ascii_str_lp(&mut h, name.as_str());
+        let retargets = abi.call_retargets(name);
+        h.write(&[u8::from(abi.call_signature(func.item).is_some())]);
+        h.write(&(retargets.len() as u64).to_le_bytes());
+        for (&callee_id, target_name) in retargets {
+            hash_ascii_item_id(&mut h, callee_id);
+            hash_ascii_str_lp(&mut h, target_name.as_str());
+        }
+    }
+
+    let mut funcs_iter = sorted_funcs.iter().map(|&(n, _)| n).peekable();
+    let mut defined_iter = defined.iter().peekable();
+    let mut live_iter = live.iter().peekable();
+    let mut roots_iter = roots.iter().peekable();
+    let mut repr_iter = repr.bodies.keys().peekable();
+
+    h.write(&(table.len() as u64).to_le_bytes());
+    for (name, item) in table {
+        let in_funcs = advance_sorted_contains(&mut funcs_iter, name);
+        let in_defined = advance_sorted_contains(&mut defined_iter, name);
+        let in_live = advance_sorted_contains(&mut live_iter, name);
+        let in_roots = advance_sorted_contains(&mut roots_iter, name);
+        let in_repr = advance_sorted_contains(&mut repr_iter, name);
+        hash_ascii_str_lp(&mut h, name.as_str());
+        h.write(&[
+            u8::from(in_funcs),
+            u8::from(item.linkage.is_exported()),
+            u8::from(item.linkage.is_root()),
+            u8::from(in_roots),
+            u8::from(in_defined),
+            u8::from(in_live),
+            u8::from(in_repr),
+        ]);
+        if !in_funcs {
+            h.write(&(item.refs.len() as u64).to_le_bytes());
+            for r in &item.refs {
+                hash_ascii_str_lp(&mut h, r.as_str());
+            }
+        } else if in_defined && in_live && !in_repr {
+            let is_core_std = matches!(
+                item.jir.semantic(),
+                Some(BodySemantic::Standard(op)) if is_core_std_op(op)
+            );
+            let is_core_crate = item.crate_name == "core";
+            h.write(&[u8::from(is_core_std), u8::from(is_core_crate)]);
+            if is_core_crate {
+                hash_ascii_str_lp(&mut h, &item.debug_path);
+                if let Some(interns) = get_interns(name) {
+                    let (origin_crate, origin_path) =
+                        crate::lower::semantic_ops::item_origin_info(item, interns);
+                    hash_ascii_str_lp(&mut h, origin_crate);
+                    hash_ascii_str_lp(&mut h, origin_path);
+                }
+            }
+        }
+    }
+    h.finish()
+}
+
+type AsciiCacheCtx<'a> = (
+    &'a (dyn Fn(&JsName) -> Option<Hash128> + Sync),
+    &'a PhaseCAnalysesMemCache,
+);
+
+fn compute_with_interns_and_cache<'a, F>(
+    input: &AsciiInput<'a>,
+    get_interns: F,
+    cache_ctx: Option<AsciiCacheCtx<'_>>,
+) -> AsciiFacts
+where
+    F: Fn(&JsName) -> Option<&'a Interns> + Sync,
+{
+    let static_ascii_digest =
+        compute_static_ascii_digest_cached(input.table, cache_ctx.map(|(_, c)| c));
+    let (facts, _digest) = compute_with_interns_and_cache_inner(
+        input,
+        get_interns,
+        cache_ctx,
+        static_ascii_digest,
+        None,
     );
+    Arc::try_unwrap(facts).unwrap_or_else(|arc| (*arc).clone())
+}
+
+fn compute_with_interns_and_cache_inner<'a, F>(
+    input: &AsciiInput<'a>,
+    get_interns: F,
+    cache_ctx: Option<AsciiCacheCtx<'_>>,
+    static_ascii_digest: Hash128,
+    snapshot_env_and_digests: Option<(Hash128, Vec<(JsName, Hash128)>)>,
+) -> (Arc<AsciiFacts>, Hash128)
+where
+    F: Fn(&JsName) -> Option<&'a Interns> + Sync,
+{
+    let program = ProgramIndex::from_refs(input.funcs);
+    let interns_by_idx: Vec<Option<&'a Interns>> = program
+        .iter()
+        .map(|(_, name, _)| get_interns(name))
+        .collect();
+    if interns_by_idx.iter().any(Option::is_none) {
+        // Preserve exact fail-closed fallback when any function lacks `Interns`.
+        let std_index = StdCrateIndex::discover_from_funcs(
+            input.funcs.iter().filter_map(|(name, &func)| {
+                (input.defined.contains(name)
+                    && input.live.contains(name)
+                    && !input.repr.bodies.contains_key(name))
+                .then_some((name, func))
+            }),
+            input.table,
+            &get_interns,
+        );
+        let slice_error_fail = find_slice_error_fail(input, &std_index, &get_interns);
+        let core_slice_items = find_core_slice_items(input, &std_index, &get_interns);
+        let facts = AsciiFacts {
+            funcs: BTreeMap::new(),
+            slice_error_fail,
+            slice_reverse: core_slice_items.reverse,
+            slice_revswap: core_slice_items.revswap,
+            slice_starts_with: core_slice_items.starts_with,
+            slice_ends_with: core_slice_items.ends_with,
+        };
+        let digest = compute_ascii_facts_digest(&facts);
+        return (Arc::new(facts), digest);
+    }
+
+    // 1. Load or extract pure per-function local ASCII summaries (cached + parallelized).
+    let locals: Vec<Arc<CachedAsciiFuncLocal>> = if let Some((fn_digest, cache)) = cache_ctx {
+        let keys: Vec<Option<Hash128>> = program
+            .iter()
+            .map(|(_, name, _)| fn_digest(name).map(ascii_local_cache_key))
+            .collect();
+        let present_keys: Vec<Hash128> = keys.iter().copied().flatten().collect();
+        let mut hit_iter = cache.get_ascii_local_batch(&present_keys).into_iter();
+        let mut resolved: Vec<Option<Arc<CachedAsciiFuncLocal>>> =
+            Vec::with_capacity(program.len());
+        let mut miss_indices: Vec<usize> = Vec::new();
+        for (idx, key) in keys.iter().enumerate() {
+            let hit = if key.is_some() {
+                hit_iter.next().flatten().filter(|local| {
+                    local
+                        .static_ascii_digest
+                        .is_none_or(|d| d == static_ascii_digest)
+                })
+            } else {
+                None
+            };
+            if hit.is_none() {
+                miss_indices.push(idx);
+            }
+            resolved.push(hit);
+        }
+        if !miss_indices.is_empty() {
+            let compute_one = |&raw_idx: &usize| -> (usize, Arc<CachedAsciiFuncLocal>) {
+                let f_idx = FuncIdx::new(raw_idx);
+                let func = program.func(f_idx);
+                let interns = interns_by_idx[raw_idx].expect("checked all interns present");
+                (
+                    raw_idx,
+                    Arc::new(extract_ascii_func_local(
+                        func,
+                        interns,
+                        input.table,
+                        static_ascii_digest,
+                    )),
+                )
+            };
+            let computed = if miss_indices.len() > 16 && crate::par::num_threads() > 1 {
+                crate::par::map(&miss_indices, compute_one)
+            } else {
+                miss_indices.iter().map(compute_one).collect()
+            };
+            let mut to_insert = Vec::with_capacity(computed.len());
+            for (raw_idx, local) in computed {
+                if let Some(k) = keys[raw_idx] {
+                    to_insert.push((k, Arc::clone(&local)));
+                }
+                resolved[raw_idx] = Some(local);
+            }
+            if !to_insert.is_empty() {
+                cache.insert_ascii_local_batch(to_insert);
+            }
+        }
+        resolved
+            .into_iter()
+            .map(|slot| slot.expect("invariant: every function produced CachedAsciiFuncLocal"))
+            .collect()
+    } else {
+        let all_indices: Vec<usize> = (0..program.len()).collect();
+        let compute_one = |&raw_idx: &usize| -> Arc<CachedAsciiFuncLocal> {
+            let f_idx = FuncIdx::new(raw_idx);
+            let func = program.func(f_idx);
+            let interns = interns_by_idx[raw_idx].expect("checked all interns present");
+            Arc::new(extract_ascii_func_local(
+                func,
+                interns,
+                input.table,
+                static_ascii_digest,
+            ))
+        };
+        if all_indices.len() > 32 && crate::par::num_threads() > 1 {
+            crate::par::map(&all_indices, compute_one)
+        } else {
+            all_indices.iter().map(compute_one).collect()
+        }
+    };
+
+    // 2. Assemble `open_names`, `open_items`, and `StdCrateIndex` without re-walking `func.blocks`.
+    let mut open_names = collect_table_open_names(input);
+    let mut open_items: BTreeSet<ItemId> = BTreeSet::new();
+    let mut std_index = StdCrateIndex::default();
+    for (f_idx, name, func) in program.iter() {
+        let local = &locals[f_idx.index()];
+        open_items.extend(local.open_items.iter().copied());
+        if input.defined.contains(name)
+            && input.live.contains(name)
+            && !input.repr.bodies.contains_key(name)
+        {
+            let crate_id = func.item.definition.crate_id;
+            if let Some(item) = input.table.get(name) {
+                if matches!(
+                    item.jir.semantic(),
+                    Some(BodySemantic::Standard(op)) if is_core_std_op(op)
+                ) {
+                    std_index.auth_core.insert(crate_id);
+                }
+                if item.crate_name == "core" {
+                    let interns = interns_by_idx[f_idx.index()].expect("checked present");
+                    let (origin_crate, _) =
+                        crate::lower::semantic_ops::item_origin_info(item, interns);
+                    if origin_crate == "core" {
+                        std_index.named_core.insert(crate_id);
+                    }
+                }
+            }
+            std_index
+                .auth_core
+                .extend(local.auth_core_crates.iter().copied());
+            std_index
+                .str_index_core
+                .extend(local.str_index_core_crates.iter().copied());
+        }
+    }
+
     let slice_error_fail = find_slice_error_fail(input, &std_index, &get_interns);
     if let Some(fail_name) = &slice_error_fail {
         // Outlined `StrIndex` jumps directly to `slice_error_fail` without modifying JIR calls.
@@ -262,38 +1207,74 @@ where
     }
     let core_slice_items = find_core_slice_items(input, &std_index, &get_interns);
 
-    // 2. Build per-function value metadata, intra-procedural rules, and direct call edges.
+    // 3. Resolve direct calls and build lightweight `FuncState`s borrowing cached local summaries.
     let mut incoming_calls: IndexVec<FuncIdx, Vec<Vec<(FuncIdx, ValueId)>>> =
         IndexVec::from_fn(program.len(), |idx| {
             vec![Vec::new(); program.func(idx).params().len()]
         });
     let mut force_open_idx: IndexVec<FuncIdx, bool> = IndexVec::from_elem(false, program.len());
 
-    let mut calls = FuncCallCollector {
-        caller_idx: FuncIdx(0),
-        open_names: &open_names,
-        open_items: &mut open_items,
-        incoming_calls: &mut incoming_calls,
-        force_open_idx: &mut force_open_idx,
-    };
     let mut states: IndexVec<FuncIdx, FuncState<'_>> = IndexVec::with_capacity(program.len());
     for (caller_idx, name, func) in program.iter() {
-        let Some(interns) = get_interns(name) else {
-            return AsciiFacts {
-                funcs: BTreeMap::new(),
-                slice_error_fail,
-                slice_reverse: core_slice_items.reverse,
-                slice_revswap: core_slice_items.revswap,
-                slice_starts_with: core_slice_items.starts_with,
-                slice_ends_with: core_slice_items.ends_with,
-            };
+        let local = &locals[caller_idx.index()];
+        let retargets = input.abi.call_retargets(name);
+        for call in &local.direct_calls {
+            let target_name = retargets
+                .get(&call.item)
+                .map(JsName::as_str)
+                .or_else(|| call.link_name.as_ref().map(JsName::as_str));
+            if let Some(target_name) = target_name {
+                if let Some(callee_idx) = program.idx_of(target_name) {
+                    let callee = program.func(callee_idx);
+                    let expected = call.args.len() + usize::from(callee.sig.abi.caller_location);
+                    if callee.params().len() == expected {
+                        for (i, &arg) in call.args.iter().enumerate() {
+                            incoming_calls[callee_idx][i].push((caller_idx, arg));
+                        }
+                    } else {
+                        force_open_idx[callee_idx] = true;
+                    }
+                }
+            } else {
+                open_items.insert(call.item);
+            }
+        }
+
+        let rules = if local.val_types.is_empty() {
+            IndexVec::new()
+        } else {
+            let mut rules: IndexVec<ValueId, Rule> =
+                IndexVec::from_elem(Rule::Never, local.val_types.len());
+            for (val, lrule) in &local.local_rules {
+                rules[*val] = match lrule {
+                    LocalAsciiRule::Root => Rule::Root,
+                    LocalAsciiRule::Single(src) => Rule::Single(*src),
+                    LocalAsciiRule::All(deps) => Rule::All(deps.clone()),
+                    LocalAsciiRule::BlockParam(inc) => Rule::BlockParam(inc.clone()),
+                    LocalAsciiRule::DirectCallReturn { item, link_name } => {
+                        let target = retargets
+                            .get(item)
+                            .map(JsName::as_str)
+                            .or_else(|| link_name.as_ref().map(JsName::as_str));
+                        target
+                            .and_then(|t| program.idx_of(t))
+                            .map_or(Rule::Never, Rule::CallReturn)
+                    }
+                };
+            }
+            rules
         };
-        calls.caller_idx = caller_idx;
-        let state = build_func_state(name, func, interns, input, &program, &mut calls);
-        states.push(state);
+        let is_open = open_names.contains(name) || open_items.contains(&func.item);
+        states.push(FuncState {
+            name,
+            func,
+            local,
+            rules,
+            is_open,
+        });
     }
 
-    // 3. Wire entry parameter rules using already-classified caller `val_types`.
+    // 4. Wire entry parameter rules using already-classified caller `val_types`.
     wire_entry_params(
         &mut states,
         &mut incoming_calls,
@@ -301,42 +1282,44 @@ where
         &open_items,
     );
 
-    // 4. Solve Phase A (GFP) + Phase B (LFP) and publish proven ASCII values.
+    // 5. Solve Phase A (GFP) + Phase B (LFP) and publish proven ASCII values.
     let out = solve_ascii_fixpoints(&states);
 
-    AsciiFacts {
+    let facts = AsciiFacts {
         funcs: out,
         slice_error_fail,
         slice_reverse: core_slice_items.reverse,
         slice_revswap: core_slice_items.revswap,
         slice_starts_with: core_slice_items.starts_with,
         slice_ends_with: core_slice_items.ends_with,
+    };
+
+    let facts_digest = compute_ascii_facts_digest(&facts);
+    let facts_arc = Arc::new(facts);
+
+    if let (Some((_, cache)), Some((env_digest, cur_fn_digests))) =
+        (cache_ctx, snapshot_env_and_digests)
+    {
+        let mut fn_local_hashes = Vec::with_capacity(program.len());
+        for (f_idx, name, _) in program.iter() {
+            fn_local_hashes.push((name.clone(), locals[f_idx.index()].local_content_hash));
+        }
+        cache.insert_ascii_snapshot(
+            env_digest,
+            Arc::new(AsciiSnapshot {
+                fn_digests: cur_fn_digests,
+                fn_local_hashes,
+                facts: Arc::clone(&facts_arc),
+                facts_digest,
+            }),
+        );
     }
+
+    (facts_arc, facts_digest)
 }
 
-fn collect_open_items<'a, F>(
-    input: &AsciiInput<'a>,
-    get_interns: &F,
-) -> (BTreeSet<JsName>, BTreeSet<ItemId>)
-where
-    F: Fn(&JsName) -> Option<&'a Interns>,
-{
-    let mut scan = RefScan::default();
+fn collect_table_open_names(input: &AsciiInput<'_>) -> BTreeSet<JsName> {
     let mut open_names: BTreeSet<JsName> = BTreeSet::new();
-
-    for (name, func) in input.funcs {
-        let types = get_interns(name).map(|i| &i.types);
-        for block in &func.blocks {
-            for op in block.all_ops() {
-                refs::scan_op(func, op, types, &mut scan);
-                if let OpKind::Host { payload, .. } = &op.kind {
-                    for (_, helper) in payload.helpers() {
-                        scan.named.insert(helper.item);
-                    }
-                }
-            }
-        }
-    }
 
     // Items outside `funcs` (statics, vtables, `NativeBody` overrides, declined/baseline items)
     // may call or take pointers to anything in their `refs`.
@@ -357,31 +1340,20 @@ where
         }
     }
 
-    (open_names, scan.ineligible())
+    open_names
 }
 
-struct FuncCallCollector<'a> {
-    caller_idx: FuncIdx,
-    open_names: &'a BTreeSet<JsName>,
-    open_items: &'a mut BTreeSet<ItemId>,
-    incoming_calls: &'a mut IndexVec<FuncIdx, Vec<Vec<(FuncIdx, ValueId)>>>,
-    force_open_idx: &'a mut IndexVec<FuncIdx, bool>,
-}
-
-fn build_func_state<'a>(
-    caller_name: &'a JsName,
-    func: &'a Func,
-    interns: &'a Interns,
-    input: &AsciiInput<'a>,
-    program: &'a ProgramIndex<'a>,
-    calls: &mut FuncCallCollector<'_>,
-) -> FuncState<'a> {
-    AsciiFuncCx::new(caller_name, func, interns, input, program).build_state(calls)
+fn extract_ascii_func_local(
+    func: &Func,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+    cur_static_ascii_digest: Hash128,
+) -> CachedAsciiFuncLocal {
+    AsciiFuncCx::new(func, interns, table).extract_local(cur_static_ascii_digest)
 }
 
 /// Per-function context for building intra-procedural ASCII provenance rules.
 struct AsciiFuncCx<'a> {
-    caller_name: &'a JsName,
     func: &'a Func,
     interns: &'a Interns,
     table: &'a BTreeMap<JsName, LinkItem>,
@@ -389,121 +1361,145 @@ struct AsciiFuncCx<'a> {
     val_types: IndexVec<ValueId, AsciiType>,
     owned_strings: OwnedStringAnalysis,
     disqualified: BTreeSet<ValueId>,
-    repr: &'a ReprOutcome,
-    abi: &'a AbiPlan,
-    program: &'a ProgramIndex<'a>,
+    queried_static: std::cell::Cell<bool>,
 }
 
 impl<'a> AsciiFuncCx<'a> {
-    fn new(
-        caller_name: &'a JsName,
-        func: &'a Func,
-        interns: &'a Interns,
-        input: &AsciiInput<'a>,
-        program: &'a ProgramIndex<'a>,
-    ) -> Self {
+    fn new(func: &'a Func, interns: &'a Interns, table: &'a BTreeMap<JsName, LinkItem>) -> Self {
         let type_table = &interns.types;
         let val_types: IndexVec<ValueId, AsciiType> = func
             .values
             .iter()
             .map(|v| classify_value_type(type_table, interns, v.ty, v.carrier))
             .collect();
-        let mut defs: IndexVec<ValueId, Option<&'a Op>> =
-            IndexVec::from_elem(None, func.values.len());
-        for block in &func.blocks {
-            for op in block.all_ops() {
-                if let Some(res) = op.result {
-                    defs[res] = Some(op);
+        let has_tracked_val = val_types.iter().any(|ty| *ty != AsciiType::Other);
+        let mut defs: IndexVec<ValueId, Option<&'a Op>> = if has_tracked_val {
+            IndexVec::from_elem(None, func.values.len())
+        } else {
+            IndexVec::new()
+        };
+        if has_tracked_val {
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    if let Some(res) = op.result {
+                        defs[res] = Some(op);
+                    }
                 }
             }
         }
-        let owned_strings =
-            analyze_owned_strings(func, defs.as_slice(), val_types.as_slice(), type_table);
-        let disqualified = collect_disqualified(func, &owned_strings.accounted_mut_values);
+        let owned_strings = if has_tracked_val {
+            analyze_owned_strings(func, defs.as_slice(), val_types.as_slice(), type_table)
+        } else {
+            OwnedStringAnalysis::default()
+        };
+        let disqualified = if has_tracked_val {
+            collect_disqualified(func, &owned_strings.accounted_mut_values)
+        } else {
+            BTreeSet::new()
+        };
         Self {
-            caller_name,
             func,
             interns,
-            table: input.table,
+            table,
             defs,
             val_types,
             owned_strings,
             disqualified,
-            repr: input.repr,
-            abi: input.abi,
-            program,
+            queried_static: std::cell::Cell::new(false),
         }
     }
 
-    fn build_state(self, calls: &mut FuncCallCollector<'_>) -> FuncState<'a> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single-pass per-function ASCII provenance extractor plus local content digest"
+    )]
+    fn extract_local(self, cur_static_ascii_digest: Hash128) -> CachedAsciiFuncLocal {
         let func = self.func;
         let type_table = &self.interns.types;
-        let mut rules: IndexVec<ValueId, Rule> =
-            IndexVec::from_elem(Rule::Never, func.values.len());
+        let has_tracked_val = !self.defs.is_empty();
+        let mut local_rules: Vec<(ValueId, LocalAsciiRule)> = Vec::new();
 
-        // Incoming edges for every non-entry block parameter.
-        let mut block_incoming: Vec<Vec<Vec<ValueId>>> = func
-            .blocks
-            .iter()
-            .map(|b| vec![Vec::new(); b.params.len()])
-            .collect();
-        for block in &func.blocks {
-            for (target, edge_args) in block.term.edges() {
-                let target_idx = target.0 as usize;
-                let Some(target_slots) = block_incoming.get_mut(target_idx) else {
-                    continue;
-                };
-                if edge_args.len() != target_slots.len() {
-                    for slots in target_slots.iter_mut() {
-                        slots.clear();
+        // Incoming edges for every non-entry block parameter (only needed if any tracked values exist).
+        if has_tracked_val {
+            let mut block_incoming: Vec<Vec<Vec<ValueId>>> = func
+                .blocks
+                .iter()
+                .map(|b| vec![Vec::new(); b.params.len()])
+                .collect();
+            for block in &func.blocks {
+                for (target, edge_args) in block.term.edges() {
+                    let target_idx = target.0 as usize;
+                    let Some(target_slots) = block_incoming.get_mut(target_idx) else {
+                        continue;
+                    };
+                    if edge_args.len() != target_slots.len() {
+                        for slots in target_slots.iter_mut() {
+                            slots.clear();
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                for (slot, &arg) in target_slots.iter_mut().zip(edge_args.iter()) {
-                    slot.push(arg);
+                    for (slot, &arg) in target_slots.iter_mut().zip(edge_args.iter()) {
+                        slot.push(arg);
+                    }
                 }
             }
-        }
 
-        // Entry block parameters match `func.params` (`FuncParam` rule assigned below).
-        for (block_idx, block) in func.blocks.iter().enumerate() {
-            if block_idx == 0 {
-                continue;
-            }
-            for (param_idx, &val) in block.params.iter().enumerate() {
-                if self.disqualified.contains(&val) || self.val_types[val] == AsciiType::Other {
+            // Entry block parameters match `func.params` (`FuncParam` rule assigned during assembly).
+            for (block_idx, block) in func.blocks.iter().enumerate() {
+                if block_idx == 0 {
                     continue;
                 }
-                let incoming = std::mem::take(&mut block_incoming[block_idx][param_idx]);
-                if incoming.is_empty() {
-                    continue;
-                }
-                let src_ty = &self.val_types[val];
-                if incoming.iter().all(|&src| &self.val_types[src] == src_ty) {
-                    let mut rule = Rule::BlockParam(incoming);
-                    if *src_ty == AsciiType::OwnedString {
-                        if let Some(mut_deps) = self.owned_strings.val_mut_deps.get(&val) {
-                            if !mut_deps.is_empty() {
-                                rule = match rule {
-                                    Rule::BlockParam(mut inc) if inc.len() == 1 => {
-                                        inc.extend_from_slice(mut_deps);
-                                        Rule::All(inc)
-                                    }
-                                    _ => Rule::Never,
-                                };
+                for (param_idx, &val) in block.params.iter().enumerate() {
+                    if self.disqualified.contains(&val) || self.val_types[val] == AsciiType::Other {
+                        continue;
+                    }
+                    let incoming = std::mem::take(&mut block_incoming[block_idx][param_idx]);
+                    if incoming.is_empty() {
+                        continue;
+                    }
+                    let src_ty = &self.val_types[val];
+                    if incoming.iter().all(|&src| &self.val_types[src] == src_ty) {
+                        let mut rule = Some(LocalAsciiRule::BlockParam(incoming));
+                        if *src_ty == AsciiType::OwnedString {
+                            if let Some(mut_deps) = self.owned_strings.val_mut_deps.get(&val) {
+                                if !mut_deps.is_empty() {
+                                    rule = match rule {
+                                        Some(LocalAsciiRule::BlockParam(mut inc))
+                                            if inc.len() == 1 =>
+                                        {
+                                            inc.extend_from_slice(mut_deps);
+                                            Some(LocalAsciiRule::All(inc))
+                                        }
+                                        _ => None,
+                                    };
+                                }
                             }
                         }
+                        if let Some(r) = rule {
+                            local_rules.push((val, r));
+                        }
                     }
-                    rules[val] = rule;
                 }
             }
         }
 
-        // Ops and calls.
+        // Single pass over all ops: RefScan + StdCrateIndex core crate IDs + direct calls + local rules.
+        let mut scan = RefScan::default();
+        let mut direct_calls: Vec<RawDirectCall> = Vec::new();
+        let mut auth_core_crates: BTreeSet<u64> = BTreeSet::new();
+        let mut str_index_core_crates: BTreeSet<u64> = BTreeSet::new();
         let mut returns = Vec::new();
+
         for block in &func.blocks {
             for op in block.all_ops() {
-                // Record direct call edges regardless of whether the result is trackable.
+                refs::scan_op(func, op, Some(type_table), &mut scan);
+                if let OpKind::Host { payload, .. } = &op.kind {
+                    for (_, helper) in payload.helpers() {
+                        scan.named.insert(helper.item);
+                    }
+                }
+
+                // Record direct call edges & standard-op core crate IDs regardless of result type.
                 if let OpKind::Call {
                     callee: RCallee::Direct { item, link_name },
                     args,
@@ -511,34 +1507,30 @@ impl<'a> AsciiFuncCx<'a> {
                     ..
                 } = &op.kind
                 {
-                    if !semantic.is_host() {
-                        if let Some(target_name) = resolve_callee(
-                            self.caller_name,
-                            *item,
-                            *link_name,
-                            self.interns,
-                            self.repr,
-                            self.abi,
-                        ) {
-                            if let Some(callee_idx) = self.program.idx_of(target_name) {
-                                let callee = self.program.func(callee_idx);
-                                let expected =
-                                    args.len() + usize::from(callee.sig.abi.caller_location);
-                                if callee.params().len() == expected {
-                                    for (i, &arg) in args.iter().enumerate() {
-                                        calls.incoming_calls[callee_idx][i]
-                                            .push((calls.caller_idx, arg));
-                                    }
-                                } else {
-                                    calls.force_open_idx[callee_idx] = true;
-                                }
-                            }
-                        } else {
-                            calls.open_items.insert(*item);
+                    if let CallSemantic::Standard(std_op) = semantic {
+                        let cid = item.definition.crate_id;
+                        if is_core_std_op(*std_op) {
+                            auth_core_crates.insert(cid);
                         }
+                        if *std_op == StandardOperation::StrIndex {
+                            str_index_core_crates.insert(cid);
+                        }
+                    }
+                    if !semantic.is_host() {
+                        direct_calls.push(RawDirectCall {
+                            item: *item,
+                            link_name: self
+                                .interns
+                                .str(*link_name)
+                                .map(|s| JsName::new(s.to_owned())),
+                            args: args.clone(),
+                        });
                     }
                 }
 
+                if !has_tracked_val {
+                    continue;
+                }
                 let Some(result) = op.result else { continue };
                 let r_ty = &self.val_types[result];
                 if self.disqualified.contains(&result) || *r_ty == AsciiType::Other {
@@ -546,30 +1538,32 @@ impl<'a> AsciiFuncCx<'a> {
                 }
                 let mut rule = match &op.kind {
                     OpKind::Const(tree) => {
-                        if is_ascii_const(type_table, self.interns, self.table, tree, r_ty) {
-                            Rule::Root
+                        if is_ascii_const(
+                            type_table,
+                            self.interns,
+                            self.table,
+                            tree,
+                            r_ty,
+                            &self.queried_static,
+                        ) {
+                            Some(LocalAsciiRule::Root)
                         } else {
-                            Rule::Never
+                            None
                         }
                     }
                     OpKind::Move(src) | OpKind::Copy(src) => {
-                        if &self.val_types[*src] == r_ty {
-                            Rule::Single(*src)
-                        } else {
-                            Rule::Never
-                        }
+                        (&self.val_types[*src] == r_ty).then_some(LocalAsciiRule::Single(*src))
                     }
                     OpKind::CellLoad(cell) if *r_ty == AsciiType::OwnedString => self
                         .owned_strings
                         .cell_deps
                         .get(cell)
-                        .map(|deps| Rule::All(deps.clone()))
-                        .unwrap_or(Rule::Never),
+                        .map(|deps| LocalAsciiRule::All(deps.clone())),
                     OpKind::Repeat { v, .. }
                         if *r_ty == AsciiType::StrSlice
                             && self.val_types[*v] == AsciiType::SharedStr =>
                     {
-                        Rule::Single(*v)
+                        Some(LocalAsciiRule::Single(*v))
                     }
                     OpKind::Cast {
                         kind: CastKind::PointerCoercion | CastKind::Subtype,
@@ -578,7 +1572,7 @@ impl<'a> AsciiFuncCx<'a> {
                     } if *r_ty == AsciiType::StrSlice
                         && self.val_types[*v] == AsciiType::StrSlice =>
                     {
-                        Rule::Single(*v)
+                        Some(LocalAsciiRule::Single(*v))
                     }
                     OpKind::BorrowView {
                         root: Root::Value(src),
@@ -601,10 +1595,12 @@ impl<'a> AsciiFuncCx<'a> {
                     {
                         match &self.val_types[*base] {
                             AsciiType::EnumStr(spec) => match spec.field_kind(*variant, *field) {
-                                Some(kind) if *r_ty == kind.ascii_type() => Rule::Single(*base),
-                                _ => Rule::Never,
+                                Some(kind) if *r_ty == kind.ascii_type() => {
+                                    Some(LocalAsciiRule::Single(*base))
+                                }
+                                _ => None,
                             },
-                            _ => Rule::Never,
+                            _ => None,
                         }
                     }
                     OpKind::Call {
@@ -615,56 +1611,89 @@ impl<'a> AsciiFuncCx<'a> {
                     } if !semantic.is_host() && !matches!(callee, RCallee::Indirect { .. }) => {
                         self.classify_call_result(r_ty, semantic, callee, args)
                     }
-                    _ => Rule::Never,
+                    _ => None,
                 };
                 if *r_ty == AsciiType::OwnedString {
                     if let Some(mut_deps) = self.owned_strings.val_mut_deps.get(&result) {
                         if !mut_deps.is_empty() {
                             rule = match rule {
-                                Rule::Root => Rule::All(mut_deps.clone()),
-                                Rule::Single(src) => {
+                                Some(LocalAsciiRule::Root) => {
+                                    Some(LocalAsciiRule::All(mut_deps.clone()))
+                                }
+                                Some(LocalAsciiRule::Single(src)) => {
                                     let mut all = Vec::with_capacity(1 + mut_deps.len());
                                     all.push(src);
                                     all.extend_from_slice(mut_deps);
-                                    Rule::All(all)
+                                    Some(LocalAsciiRule::All(all))
                                 }
-                                Rule::All(mut existing) => {
+                                Some(LocalAsciiRule::All(mut existing)) => {
                                     existing.extend_from_slice(mut_deps);
-                                    Rule::All(existing)
+                                    Some(LocalAsciiRule::All(existing))
                                 }
-                                _ => Rule::Never,
+                                _ => None,
                             };
                         }
                     }
                 }
-                rules[result] = rule;
+                if let Some(r) = rule {
+                    local_rules.push((result, r));
+                }
             }
 
-            if let RTerm::Return(Some(val)) = block.term {
-                returns.push(val);
+            if has_tracked_val {
+                if let RTerm::Return(Some(val)) = block.term {
+                    returns.push(val);
+                }
             }
         }
 
-        let is_open =
-            calls.open_names.contains(self.caller_name) || calls.open_items.contains(&func.item);
-        FuncState {
-            name: self.caller_name,
+        let val_types = if has_tracked_val {
+            self.val_types
+        } else {
+            IndexVec::new()
+        };
+        let open_items: Vec<ItemId> = scan.ineligible().into_iter().collect();
+        let auth_core_crates: Vec<u64> = auth_core_crates.into_iter().collect();
+        let str_index_core_crates: Vec<u64> = str_index_core_crates.into_iter().collect();
+        let local_content_hash = compute_ascii_local_content_hash(
             func,
-            val_types: self.val_types,
+            self.interns,
+            &val_types,
+            &self.disqualified,
+            &local_rules,
+            &returns,
+            &direct_calls,
+            &open_items,
+            &auth_core_crates,
+            &str_index_core_crates,
+        );
+
+        CachedAsciiFuncLocal {
+            val_types,
             disqualified: self.disqualified,
-            rules,
+            local_rules,
             returns,
-            is_open,
+            direct_calls,
+            open_items,
+            auth_core_crates,
+            str_index_core_crates,
+            static_ascii_digest: self.queried_static.get().then_some(cur_static_ascii_digest),
+            local_content_hash,
         }
     }
 
-    fn classify_borrow_view(&self, r_ty: &AsciiType, src: ValueId, path: &[Proj]) -> Rule {
+    fn classify_borrow_view(
+        &self,
+        r_ty: &AsciiType,
+        src: ValueId,
+        path: &[Proj],
+    ) -> Option<LocalAsciiRule> {
         if self.disqualified.contains(&src) {
-            return Rule::Never;
+            return None;
         }
         match (r_ty, &self.val_types[src]) {
             (AsciiType::SharedStr, AsciiType::SharedStr) if matches!(path, [Proj::Deref]) => {
-                Rule::Single(src)
+                Some(LocalAsciiRule::Single(src))
             }
             (AsciiType::StrSlice, AsciiType::StrSlice)
                 if matches!(
@@ -674,7 +1703,7 @@ impl<'a> AsciiFuncCx<'a> {
                         | [Proj::Deref, Proj::Subslice { .. }]
                 ) =>
             {
-                Rule::Single(src)
+                Some(LocalAsciiRule::Single(src))
             }
             (AsciiType::SharedStr, AsciiType::StrSlice)
                 if matches!(
@@ -683,17 +1712,15 @@ impl<'a> AsciiFuncCx<'a> {
                         | [Proj::Deref, Proj::Index(_) | Proj::ConstantIndex { .. }]
                 ) =>
             {
-                Rule::Single(src)
+                Some(LocalAsciiRule::Single(src))
             }
-            _ => Rule::Never,
+            _ => None,
         }
     }
 
-    fn classify_deref(&self, r_ty: &AsciiType, ptr: ValueId) -> Rule {
+    fn classify_deref(&self, r_ty: &AsciiType, ptr: ValueId) -> Option<LocalAsciiRule> {
         let ptr_root = chase_copies(self.defs.as_slice(), ptr);
-        let Some(def) = self.defs[ptr_root] else {
-            return Rule::Never;
-        };
+        let def = self.defs[ptr_root]?;
         match (&def.kind, r_ty) {
             (
                 OpKind::BorrowView {
@@ -710,17 +1737,13 @@ impl<'a> AsciiFuncCx<'a> {
                         | [Proj::Deref, Proj::Index(_) | Proj::ConstantIndex { .. }]
                 ) =>
             {
-                Rule::Single(*src)
+                Some(LocalAsciiRule::Single(*src))
             }
             (OpKind::Const(ConstTree::ConstSlot { index, elements }), AsciiType::SharedStr) => {
-                if elements
+                elements
                     .get(*index as usize)
                     .is_some_and(|e| is_ascii_str_const(self.interns, e))
-                {
-                    Rule::Root
-                } else {
-                    Rule::Never
-                }
+                    .then_some(LocalAsciiRule::Root)
             }
             (
                 OpKind::Const(ConstTree::Global {
@@ -728,80 +1751,77 @@ impl<'a> AsciiFuncCx<'a> {
                     offset: 0,
                 }),
                 AsciiType::StrSlice,
-            ) => {
-                if is_immutable_ascii_static_str_slice(self.interns, self.table, sref.link_name) {
-                    Rule::Root
-                } else {
-                    Rule::Never
-                }
-            }
+            ) => is_immutable_ascii_static_str_slice(
+                self.interns,
+                self.table,
+                sref.link_name,
+                &self.queried_static,
+            )
+            .then_some(LocalAsciiRule::Root),
             (OpKind::Const(ConstTree::StaticField { target, path }), AsciiType::SharedStr) => {
-                if is_immutable_ascii_static_str_field(
+                is_immutable_ascii_static_str_field(
                     self.interns,
                     self.table,
                     target.link_name,
                     path.iter(),
-                ) {
-                    Rule::Root
-                } else {
-                    Rule::Never
-                }
+                    &self.queried_static,
+                )
+                .then_some(LocalAsciiRule::Root)
             }
-            _ => Rule::Never,
+            _ => None,
         }
     }
 
-    fn classify_aggregate(&self, r_ty: &AsciiType, variant: u32, fields: &[ValueId]) -> Rule {
+    fn classify_aggregate(
+        &self,
+        r_ty: &AsciiType,
+        variant: u32,
+        fields: &[ValueId],
+    ) -> Option<LocalAsciiRule> {
         match r_ty {
             AsciiType::EnumStr(spec) => {
-                let Some(field_specs) = spec.variant_fields(variant) else {
-                    return Rule::Never;
-                };
+                let field_specs = spec.variant_fields(variant)?;
                 if field_specs.is_empty() {
-                    return Rule::Root;
+                    return Some(LocalAsciiRule::Root);
                 }
                 let mut deps = Vec::with_capacity(field_specs.len());
                 for f in field_specs {
                     let expected_ty = f.kind.ascii_type();
-                    let Some(&fv) = fields.get(f.field as usize) else {
-                        return Rule::Never;
-                    };
+                    let &fv = fields.get(f.field as usize)?;
                     if self.val_types[fv] != expected_ty {
-                        return Rule::Never;
+                        return None;
                     }
                     deps.push(fv);
                 }
                 match deps.as_slice() {
-                    [] => Rule::Root,
-                    [one] => Rule::Single(*one),
-                    _ => Rule::All(deps),
+                    [] => Some(LocalAsciiRule::Root),
+                    [one] => Some(LocalAsciiRule::Single(*one)),
+                    _ => Some(LocalAsciiRule::All(deps)),
                 }
             }
             AsciiType::StrSlice if variant == 0 => {
                 if fields.is_empty() {
-                    return Rule::Root;
+                    return Some(LocalAsciiRule::Root);
                 }
                 if fields
                     .iter()
                     .all(|&fv| self.val_types[fv] == AsciiType::SharedStr)
                 {
                     if fields.len() == 1 {
-                        Rule::Single(fields[0])
+                        Some(LocalAsciiRule::Single(fields[0]))
                     } else {
-                        Rule::All(fields.to_vec())
+                        Some(LocalAsciiRule::All(fields.to_vec()))
                     }
                 } else {
-                    Rule::Never
+                    None
                 }
             }
-            _ => Rule::Never,
+            _ => None,
         }
     }
 
-    fn classify_format_argument_call(&self, args: &[ValueId]) -> Rule {
-        let Some(&arg_ref) = args.first() else {
-            return Rule::Never;
-        };
+    fn classify_format_argument_call(&self, args: &[ValueId]) -> Option<LocalAsciiRule> {
+        let &arg_ref = args.first()?;
         let table = &self.interns.types;
         // Peel `&T` / `*const T` (including `&'a &'b str` or `&String`) to inspect the formatted type.
         let mut cur_ty = table.peeled(self.func.values[arg_ref].ty);
@@ -819,7 +1839,9 @@ impl<'a> AsciiFuncCx<'a> {
             }
         }
         match table.get(cur_ty).map(|d| &d.kind) {
-            Some(TypeKind::Integer { .. } | TypeKind::Bool | TypeKind::Float(_)) => Rule::Root,
+            Some(TypeKind::Integer { .. } | TypeKind::Bool | TypeKind::Float(_)) => {
+                Some(LocalAsciiRule::Root)
+            }
             Some(TypeKind::Char) => {
                 let peeled = chase_copies(self.defs.as_slice(), arg_ref);
                 if let Some(Op {
@@ -836,14 +1858,14 @@ impl<'a> AsciiFuncCx<'a> {
                         && !self.disqualified.contains(ch_val)
                         && is_proven_ascii_char(self.func, self.defs.as_slice(), table, *ch_val)
                     {
-                        return Rule::Root;
+                        return Some(LocalAsciiRule::Root);
                     }
                 }
-                Rule::Never
+                None
             }
             Some(TypeKind::Str) => {
                 if self.val_types[arg_ref] == AsciiType::SharedStr {
-                    return Rule::Single(arg_ref);
+                    return Some(LocalAsciiRule::Single(arg_ref));
                 }
                 let peeled = chase_copies(self.defs.as_slice(), arg_ref);
                 if let Some(Op {
@@ -860,10 +1882,10 @@ impl<'a> AsciiFuncCx<'a> {
                         && !self.disqualified.contains(v)
                         && self.val_types[*v] == AsciiType::SharedStr
                     {
-                        return Rule::Single(*v);
+                        return Some(LocalAsciiRule::Single(*v));
                     }
                 }
-                Rule::Never
+                None
             }
             _ if is_owned_string_ty(table, cur_ty) => {
                 match peel_shared_string_borrow(
@@ -873,53 +1895,55 @@ impl<'a> AsciiFuncCx<'a> {
                     &self.owned_strings.cell_deps,
                     arg_ref,
                 ) {
-                    Some(StringBorrowSource::Value(v)) => Rule::Single(v),
-                    Some(StringBorrowSource::Cell(deps)) => Rule::All(deps.to_vec()),
-                    None => Rule::Never,
+                    Some(StringBorrowSource::Value(v)) => Some(LocalAsciiRule::Single(v)),
+                    Some(StringBorrowSource::Cell(deps)) => {
+                        Some(LocalAsciiRule::All(deps.to_vec()))
+                    }
+                    None => None,
                 }
             }
-            _ => Rule::Never,
+            _ => None,
         }
     }
 
-    fn classify_format_args_new_call(&self, callee: &RCallee, args: &[ValueId]) -> Rule {
-        let Some(&tpl_val) = args.first() else {
-            return Rule::Never;
-        };
+    fn classify_format_args_new_call(
+        &self,
+        callee: &RCallee,
+        args: &[ValueId],
+    ) -> Option<LocalAsciiRule> {
+        let &tpl_val = args.first()?;
         if matches!(callee, RCallee::Nop) {
             // 1. Single-arg `from_str`: `args = [const_arguments]`
             if args.len() == 1 {
-                if self.is_ascii_const_from_str_arguments(tpl_val) {
-                    return Rule::Root;
-                }
-                return Rule::Never;
+                return self
+                    .is_ascii_const_from_str_arguments(tpl_val)
+                    .then_some(LocalAsciiRule::Root);
             }
             // 2. Two-arg `from_str_pair`: `args = [template, odd_len]` (2nd arg is NOT FmtKernel)
             if args.len() == 2 && self.val_types[args[1]] != AsciiType::HostString {
-                if self.is_ascii_from_str_pair(tpl_val, args[1]) {
-                    return Rule::Root;
-                }
-                return Rule::Never;
+                return self
+                    .is_ascii_from_str_pair(tpl_val, args[1])
+                    .then_some(LocalAsciiRule::Root);
             }
             // 3. Committed fmt_kernel call: `args = [template, arg0, arg1, ...]`
             if !self.is_ascii_fmt_template_value(tpl_val) {
-                return Rule::Never;
+                return None;
             }
             let dyn_args = &args[1..];
             if dyn_args.is_empty() {
-                return Rule::Root;
+                return Some(LocalAsciiRule::Root);
             }
             let mut deps = Vec::with_capacity(dyn_args.len());
             for &a in dyn_args {
                 let peeled = chase_copies(self.defs.as_slice(), a);
                 if self.val_types[peeled] != AsciiType::HostString {
-                    return Rule::Never;
+                    return None;
                 }
                 deps.push(peeled);
             }
             return match deps.as_slice() {
-                [one] => Rule::Single(*one),
-                _ => Rule::All(deps),
+                [one] => Some(LocalAsciiRule::Single(*one)),
+                _ => Some(LocalAsciiRule::All(deps)),
             };
         }
 
@@ -927,21 +1951,21 @@ impl<'a> AsciiFuncCx<'a> {
         if args.len() == 2 && self.is_ascii_fmt_template_value(tpl_val) {
             if let Some(elems) = self.collect_fmt_arg_array_elems(args[1]) {
                 if elems.is_empty() {
-                    return Rule::Root;
+                    return Some(LocalAsciiRule::Root);
                 }
                 if elems
                     .iter()
                     .all(|&e| self.val_types[e] == AsciiType::HostString)
                 {
                     return if elems.len() == 1 {
-                        Rule::Single(elems[0])
+                        Some(LocalAsciiRule::Single(elems[0]))
                     } else {
-                        Rule::All(elems)
+                        Some(LocalAsciiRule::All(elems))
                     };
                 }
             }
         }
-        Rule::Never
+        None
     }
 
     fn const_tree_of(&self, mut v: ValueId) -> Option<&'a ConstTree> {
@@ -1061,7 +2085,7 @@ impl<'a> AsciiFuncCx<'a> {
         semantic: &CallSemantic,
         callee: &RCallee,
         args: &[ValueId],
-    ) -> Rule {
+    ) -> Option<LocalAsciiRule> {
         let is_owned_ret = matches!(r_ty, AsciiType::HostString | AsciiType::OwnedString);
         if let CallSemantic::Standard(std_op) = semantic {
             match *std_op {
@@ -1074,7 +2098,7 @@ impl<'a> AsciiFuncCx<'a> {
                 | StandardOperation::StringWithCapacity
                     if is_owned_ret =>
                 {
-                    return Rule::Root;
+                    return Some(LocalAsciiRule::Root);
                 }
                 StandardOperation::CharToString if is_owned_ret => {
                     if let Some(&ch) = args.first() {
@@ -1084,10 +2108,10 @@ impl<'a> AsciiFuncCx<'a> {
                             &self.interns.types,
                             ch,
                         ) {
-                            return Rule::Root;
+                            return Some(LocalAsciiRule::Root);
                         }
                     }
-                    return Rule::Never;
+                    return None;
                 }
                 StandardOperation::StrToLowercase
                 | StandardOperation::StrToUppercase
@@ -1099,20 +2123,20 @@ impl<'a> AsciiFuncCx<'a> {
                 {
                     if let Some(&recv) = args.first() {
                         if self.val_types[recv] == AsciiType::SharedStr {
-                            return Rule::Single(recv);
+                            return Some(LocalAsciiRule::Single(recv));
                         }
                     }
-                    return Rule::Never;
+                    return None;
                 }
                 StandardOperation::StrReplace | StandardOperation::StrReplacen if is_owned_ret => {
                     if let (Some(&recv), Some(&to)) = (args.first(), args.get(2)) {
                         if self.val_types[recv] == AsciiType::SharedStr
                             && self.val_types[to] == AsciiType::SharedStr
                         {
-                            return Rule::All(vec![recv, to]);
+                            return Some(LocalAsciiRule::All(vec![recv, to]));
                         }
                     }
-                    return Rule::Never;
+                    return None;
                 }
                 StandardOperation::StrIndex
                 | StandardOperation::StrTrim
@@ -1126,10 +2150,10 @@ impl<'a> AsciiFuncCx<'a> {
                 {
                     if let Some(&recv) = args.first() {
                         if self.val_types[recv] == AsciiType::SharedStr {
-                            return Rule::Single(recv);
+                            return Some(LocalAsciiRule::Single(recv));
                         }
                     }
-                    return Rule::Never;
+                    return None;
                 }
                 StandardOperation::StrGet
                 | StandardOperation::StrStripPrefix
@@ -1138,19 +2162,19 @@ impl<'a> AsciiFuncCx<'a> {
                 {
                     if let Some(&recv) = args.first() {
                         if self.val_types[recv] == AsciiType::SharedStr {
-                            return Rule::Single(recv);
+                            return Some(LocalAsciiRule::Single(recv));
                         }
                     }
-                    return Rule::Never;
+                    return None;
                 }
                 // `Rc<str>` / `Arc<str>` immutable constructors, clones, and deref.
                 StandardOperation::RcFromStr if *r_ty == AsciiType::RcStr => {
                     if let Some(&src) = args.first() {
                         if self.val_types[src] == AsciiType::SharedStr {
-                            return Rule::Single(src);
+                            return Some(LocalAsciiRule::Single(src));
                         }
                     }
-                    return Rule::Never;
+                    return None;
                 }
                 StandardOperation::RcFromString if *r_ty == AsciiType::RcStr => {
                     if let Some(&src) = args.first() {
@@ -1158,10 +2182,10 @@ impl<'a> AsciiFuncCx<'a> {
                             self.val_types[src],
                             AsciiType::OwnedString | AsciiType::HostString
                         ) {
-                            return Rule::Single(src);
+                            return Some(LocalAsciiRule::Single(src));
                         }
                     }
-                    return Rule::Never;
+                    return None;
                 }
                 StandardOperation::RcClone if *r_ty == AsciiType::RcStr => {
                     if let Some(&recv) = args.first() {
@@ -1171,10 +2195,10 @@ impl<'a> AsciiFuncCx<'a> {
                             &self.disqualified,
                             recv,
                         ) {
-                            return Rule::Single(rc);
+                            return Some(LocalAsciiRule::Single(rc));
                         }
                     }
-                    return Rule::Never;
+                    return None;
                 }
                 StandardOperation::RcDeref if *r_ty == AsciiType::SharedStr => {
                     if let Some(&recv) = args.first() {
@@ -1184,10 +2208,10 @@ impl<'a> AsciiFuncCx<'a> {
                             &self.disqualified,
                             recv,
                         ) {
-                            return Rule::Single(rc);
+                            return Some(LocalAsciiRule::Single(rc));
                         }
                     }
-                    return Rule::Never;
+                    return None;
                 }
                 // Committed `Carrier::FmtKernel` formatting pipeline: propagate ASCII through
                 // `FormatArgumentNew*` -> `FormatArgsNew` -> `FormatArgsToString`.
@@ -1205,10 +2229,10 @@ impl<'a> AsciiFuncCx<'a> {
                     if let Some(&fmt_args) = args.first() {
                         let peeled = chase_copies(self.defs.as_slice(), fmt_args);
                         if self.val_types[peeled] == AsciiType::HostString {
-                            return Rule::Single(peeled);
+                            return Some(LocalAsciiRule::Single(peeled));
                         }
                     }
-                    return Rule::Never;
+                    return None;
                 }
                 // Immutable whole-value borrow of an SSA `HostString` or tracked `OwnedString`
                 // value/cell preserves ASCII across `String::as_str` / `mires_str_as_str`.
@@ -1223,41 +2247,36 @@ impl<'a> AsciiFuncCx<'a> {
                             &self.owned_strings.cell_deps,
                             recv,
                         ) {
-                            Some(StringBorrowSource::Value(v)) => return Rule::Single(v),
+                            Some(StringBorrowSource::Value(v)) => {
+                                return Some(LocalAsciiRule::Single(v));
+                            }
                             Some(StringBorrowSource::Cell(deps)) => {
-                                return Rule::All(deps.to_vec())
+                                return Some(LocalAsciiRule::All(deps.to_vec()));
                             }
                             None => {}
                         }
                     }
-                    return Rule::Never;
+                    return None;
                 }
                 // Explicit safeguard: arbitrary `String::as_str`, `char::to_string`, non-kernel `format!` remain unproven.
                 StandardOperation::StringAsStr
                 | StandardOperation::NativeStrAsStr
                 | StandardOperation::CharToString
-                | StandardOperation::FormatArgsToString => return Rule::Never,
+                | StandardOperation::FormatArgsToString => return None,
                 _ => {}
             }
         }
 
         let RCallee::Direct { item, link_name } = callee else {
-            return Rule::Never;
+            return None;
         };
-        let Some(target) = resolve_callee(
-            self.caller_name,
-            *item,
-            *link_name,
-            self.interns,
-            self.repr,
-            self.abi,
-        ) else {
-            return Rule::Never;
-        };
-        let Some(callee_idx) = self.program.idx_of(target) else {
-            return Rule::Never;
-        };
-        Rule::CallReturn(callee_idx)
+        Some(LocalAsciiRule::DirectCallReturn {
+            item: *item,
+            link_name: self
+                .interns
+                .str(*link_name)
+                .map(|s| JsName::new(s.to_owned())),
+        })
     }
 }
 
@@ -1272,7 +2291,7 @@ fn wire_entry_params(
         if force_open_idx[idx] || open_items.contains(&states[idx].func.item) {
             states[idx].is_open = true;
         }
-        if states[idx].is_open {
+        if states[idx].is_open || states[idx].rules.is_empty() {
             continue;
         }
         let param_count = states[idx].func.params().len();
@@ -1280,10 +2299,10 @@ fn wire_entry_params(
             incoming_calls[idx].iter_mut().enumerate().take(param_count)
         {
             let val = states[idx].func.params()[param_idx];
-            if states[idx].disqualified.contains(&val) {
+            if states[idx].local.disqualified.contains(&val) {
                 continue;
             }
-            let val_ty = &states[idx].val_types[val];
+            let val_ty = states[idx].local.val_type(val);
             if *val_ty == AsciiType::Other {
                 continue;
             }
@@ -1292,7 +2311,7 @@ fn wire_entry_params(
                 continue;
             }
             if callers.iter().all(|&(c_idx, arg)| {
-                let actual = &states[c_idx].val_types[arg];
+                let actual = states[c_idx].local.val_type(arg);
                 *actual != AsciiType::Other && actual == val_ty
             }) {
                 states[idx].rules[val] = Rule::FuncParam(callers);
@@ -1333,7 +2352,11 @@ fn solve_ascii_fixpoints(
         IndexVec::with_capacity(states.len());
     let mut node_kind: IndexVec<AsciiNodeId, AsciiNode> = IndexVec::new();
     for (f_idx, state) in states.iter_enumerated() {
-        let mut f_nodes = IndexVec::from_elem(None, state.rules.len());
+        let mut f_nodes = if state.rules.is_empty() {
+            IndexVec::new()
+        } else {
+            IndexVec::from_elem(None, state.rules.len())
+        };
         for (val, rule) in state.rules.iter_enumerated() {
             if !matches!(rule, Rule::Never) {
                 let id = node_kind.push(AsciiNode::Value(f_idx, val));
@@ -1341,7 +2364,7 @@ fn solve_ascii_fixpoints(
             }
         }
         val_nodes.push(f_nodes);
-        if state.returns.is_empty() {
+        if state.local.returns.is_empty() {
             ret_nodes.push(None);
         } else {
             let id = node_kind.push(AsciiNode::Return(f_idx));
@@ -1358,16 +2381,18 @@ fn solve_ascii_fixpoints(
     let mut gfp_solver: WorklistSolver<AsciiNodeId, bool> =
         WorklistSolver::with_states(IndexVec::from_elem(false, total_nodes));
 
+    let lookup_val_node = |f: FuncIdx, v: ValueId| val_nodes[f].get(v).copied().flatten();
+
     for (f_idx, state) in states.iter_enumerated() {
         for (val, rule) in state.rules.iter_enumerated() {
-            let Some(u) = val_nodes[f_idx][val] else {
+            let Some(u) = lookup_val_node(f_idx, val) else {
                 continue;
             };
             match rule {
                 Rule::Never => {}
                 Rule::Root => {}
                 Rule::Single(src) => {
-                    if let Some(s) = val_nodes[f_idx][*src] {
+                    if let Some(s) = lookup_val_node(f_idx, *src) {
                         rev_deps[s].push(u);
                     } else {
                         gfp_solver.enqueue(u);
@@ -1378,7 +2403,7 @@ fn solve_ascii_fixpoints(
                         gfp_solver.enqueue(u);
                     } else {
                         for &src in deps {
-                            if let Some(s) = val_nodes[f_idx][src] {
+                            if let Some(s) = lookup_val_node(f_idx, src) {
                                 rev_deps[s].push(u);
                             } else {
                                 gfp_solver.enqueue(u);
@@ -1391,7 +2416,7 @@ fn solve_ascii_fixpoints(
                         gfp_solver.enqueue(u);
                     } else {
                         for &(c_idx, arg) in callers {
-                            if let Some(s) = val_nodes[c_idx][arg] {
+                            if let Some(s) = lookup_val_node(c_idx, arg) {
                                 rev_deps[s].push(u);
                             } else {
                                 gfp_solver.enqueue(u);
@@ -1410,8 +2435,8 @@ fn solve_ascii_fixpoints(
         }
 
         if let Some(r) = ret_nodes[f_idx] {
-            for &v in &state.returns {
-                if let Some(s) = val_nodes[f_idx][v] {
+            for &v in &state.local.returns {
+                if let Some(s) = lookup_val_node(f_idx, v) {
                     rev_deps[s].push(r);
                 } else {
                     gfp_solver.enqueue(r);
@@ -1439,7 +2464,7 @@ fn solve_ascii_fixpoints(
     for (f_idx, state) in states.iter_enumerated() {
         for (val, rule) in state.rules.iter_enumerated() {
             if matches!(rule, Rule::Root) {
-                if let Some(u) = val_nodes[f_idx][val] {
+                if let Some(u) = lookup_val_node(f_idx, val) {
                     if !non_ascii[u] {
                         lfp_solver.enqueue(u);
                     }
@@ -1448,7 +2473,7 @@ fn solve_ascii_fixpoints(
         }
     }
     let val_grounded = |f: FuncIdx, v: ValueId, grounded: &IndexVec<AsciiNodeId, bool>| {
-        val_nodes[f][v].is_some_and(|id| grounded[id])
+        lookup_val_node(f, v).is_some_and(|id| grounded[id])
     };
     lfp_solver.solve(
         |node, grounded| {
@@ -1475,6 +2500,7 @@ fn solve_ascii_fixpoints(
                     }
                 },
                 AsciiNode::Return(f_idx) => states[f_idx]
+                    .local
                     .returns
                     .iter()
                     .any(|&v| val_grounded(f_idx, v, grounded)),
@@ -1494,9 +2520,9 @@ fn solve_ascii_fixpoints(
     let mut out = BTreeMap::new();
     for (f_idx, state) in states.iter_enumerated() {
         let mut known = BTreeSet::new();
-        for (val, ty) in state.val_types.iter_enumerated() {
+        for (val, ty) in state.local.val_types.iter_enumerated() {
             if ty.is_published()
-                && val_nodes[f_idx][val].is_some_and(|u| !non_ascii[u] && grounded[u])
+                && lookup_val_node(f_idx, val).is_some_and(|u| !non_ascii[u] && grounded[u])
             {
                 known.insert(val);
             }
@@ -2040,20 +3066,6 @@ fn unsigned_upper_bound(
         },
         _ => None,
     }
-}
-
-fn resolve_callee<'a>(
-    caller_name: &JsName,
-    item: ItemId,
-    link_name: StrId,
-    interns: &'a Interns,
-    _repr: &ReprOutcome,
-    abi: &'a AbiPlan,
-) -> Option<&'a str> {
-    if let Some(target) = abi.call_retargets(caller_name).get(&item) {
-        return Some(target.as_str());
-    }
-    interns.str(link_name)
 }
 
 fn collect_disqualified(
@@ -2749,7 +3761,7 @@ fn classify_value_type(
     let peeled = table.peeled(ty);
     let variants = table.variants(peeled);
     if let Some(spec) = classify_enum_str_spec(table, variants) {
-        return AsciiType::EnumStr(spec);
+        return AsciiType::EnumStr(Box::new(spec));
     }
     AsciiType::Other
 }
@@ -2769,7 +3781,9 @@ fn lookup_immutable_static<'a>(
     interns: &Interns,
     table: &'a BTreeMap<JsName, LinkItem>,
     link_name: StrId,
+    queried_static: &std::cell::Cell<bool>,
 ) -> Option<(&'a ConstTree, &'a Interns)> {
+    queried_static.set(true);
     let name = interns.str(link_name)?;
     let item = table.get(name)?;
     let (Some(Body::Static(sb)), Some(s_interns)) = (item.jir.body(), item.jir.interns()) else {
@@ -2796,8 +3810,11 @@ fn is_immutable_ascii_static_str_slice(
     interns: &Interns,
     table: &BTreeMap<JsName, LinkItem>,
     link_name: StrId,
+    queried_static: &std::cell::Cell<bool>,
 ) -> bool {
-    let Some((init, s_interns)) = lookup_immutable_static(interns, table, link_name) else {
+    let Some((init, s_interns)) =
+        lookup_immutable_static(interns, table, link_name, queried_static)
+    else {
         return false;
     };
     is_ascii_str_slice_tree(s_interns, init)
@@ -2808,8 +3825,11 @@ fn is_immutable_ascii_static_str_field<'a>(
     table: &BTreeMap<JsName, LinkItem>,
     link_name: StrId,
     path: impl IntoIterator<Item = &'a StaticStep>,
+    queried_static: &std::cell::Cell<bool>,
 ) -> bool {
-    let Some((mut cur, s_interns)) = lookup_immutable_static(interns, table, link_name) else {
+    let Some((mut cur, s_interns)) =
+        lookup_immutable_static(interns, table, link_name, queried_static)
+    else {
         return false;
     };
     for step in path {
@@ -2845,23 +3865,27 @@ fn is_ascii_str_slice_const(
     interns: &Interns,
     table: &BTreeMap<JsName, LinkItem>,
     tree: &ConstTree,
+    queried_static: &std::cell::Cell<bool>,
 ) -> bool {
     match tree {
         ConstTree::Slice(_)
         | ConstTree::Aggregate(_)
         | ConstTree::SliceAddress { length: 0, .. } => is_ascii_str_slice_tree(interns, tree),
-        ConstTree::Reference(inner) => is_ascii_str_slice_const(interns, table, inner),
+        ConstTree::Reference(inner) => {
+            is_ascii_str_slice_const(interns, table, inner, queried_static)
+        }
         ConstTree::Global {
             target: GlobalReference::Static(sref),
             offset: 0,
-        } => is_immutable_ascii_static_str_slice(interns, table, sref.link_name),
+        } => is_immutable_ascii_static_str_slice(interns, table, sref.link_name, queried_static),
         ConstTree::StaticSlice {
             target,
             path,
             start,
             length,
         } if path.is_empty() => {
-            let Some((init, s_interns)) = lookup_immutable_static(interns, table, target.link_name)
+            let Some((init, s_interns)) =
+                lookup_immutable_static(interns, table, target.link_name, queried_static)
             else {
                 return false;
             };
@@ -2894,10 +3918,11 @@ fn is_ascii_const(
     item_table: &BTreeMap<JsName, LinkItem>,
     tree: &ConstTree,
     expected: &AsciiType,
+    queried_static: &std::cell::Cell<bool>,
 ) -> bool {
     match expected {
         AsciiType::SharedStr => is_ascii_str_const(interns, tree),
-        AsciiType::StrSlice => is_ascii_str_slice_const(interns, item_table, tree),
+        AsciiType::StrSlice => is_ascii_str_slice_const(interns, item_table, tree, queried_static),
         AsciiType::EnumStr(spec) => match tree {
             ConstTree::Variant { variant, fields } => {
                 let Some(field_specs) = spec.variant_fields(variant.as_u32()) else {
@@ -5074,5 +6099,150 @@ mod tests {
         assert!(ff.is_known_ascii(arr_ok_elem));
         assert!(!ff.is_known_ascii(arr_bad_elem));
         assert!(ff.is_known_ascii(rc_ok_str));
+    }
+
+    #[test]
+    fn compute_cached_sorted_reuses_arc_and_invalidates_on_static_edit() {
+        use crate::link::compile::phase_c_cache::PhaseCAnalysesMemCache;
+        use mires_object::jir::semantic::{Body, GlobalReference, StaticBody, StaticRef};
+
+        let mut fx = fmt_and_container_test_fixture();
+        let o = OriginId(0);
+        let static_sym = JsName::new("ASCII_STATIC".to_owned());
+        let static_link = fx.interns.intern_str(static_sym.as_str());
+
+        let mut b = FuncBuilder::new(item_id(990), sig(vec![fx.u32_ty], STR_REF, false));
+        let p_num = b.param(fx.u32_ty, o);
+        let e = FuncBuilder::ENTRY;
+        let static_arr = b.op(
+            e,
+            OpKind::Const(ConstTree::Global {
+                target: GlobalReference::Static(StaticRef {
+                    definition: item_id(991).definition,
+                    link_name: static_link,
+                }),
+                offset: 0,
+            }),
+            fx.str_arr_ty,
+            o,
+        );
+        let elem = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(static_arr),
+                path: vec![Proj::Index(p_num)],
+                mutable: false,
+            },
+            STR_REF,
+            o,
+        );
+        b.terminate(e, RTerm::Return(Some(elem)));
+        let func = b.finish();
+
+        let fn_name = JsName::new("read_static_fn".to_owned());
+        let interns_arc = Arc::new(fx.interns.clone());
+        let make_table = |str_id: StrId, sem_hash: Hash128| -> BTreeMap<JsName, LinkItem> {
+            let mut tbl = BTreeMap::new();
+            let mut fn_item = link_item(fn_name.as_str(), Linkage::exported(fn_name.clone()), "");
+            fn_item.jir = LinkJir::from_summary_with_interns(
+                mires_object::jir::summary::ItemSummary::synthetic_available(
+                    fn_name.clone(),
+                    Some(item_id(990)),
+                ),
+                Arc::clone(&interns_arc),
+            );
+            tbl.insert(fn_name.clone(), fn_item);
+
+            let mut st_item = link_item(static_sym.as_str(), Linkage::internal(), "");
+            let static_body = Body::Static(StaticBody {
+                item: item_id(991),
+                ty: fx.str_arr_ty,
+                mutable: false,
+                init: ConstTree::Aggregate(vec![ConstTree::Str(str_id), ConstTree::Str(str_id)]),
+            });
+            let mut summary = mires_object::jir::summary::ItemSummary::synthetic_available(
+                static_sym.clone(),
+                Some(item_id(991)),
+            );
+            if let mires_object::jir::summary::SummaryPayload::Available { semantic_hash, .. } =
+                &mut summary.payload
+            {
+                *semantic_hash = sem_hash;
+            }
+            st_item.jir = LinkJir::from_decoded(
+                summary,
+                static_body,
+                mires_object::jir::origin::OriginTable::empty(fx.helper_link),
+                Arc::clone(&interns_arc),
+            );
+            tbl.insert(static_sym.clone(), st_item);
+            tbl
+        };
+
+        let repr = ReprOutcome::default();
+        let abi = AbiPlan::default();
+        let roots = BTreeSet::from([fn_name.clone()]);
+        let defined = BTreeSet::from([fn_name.clone(), static_sym.clone()]);
+        let live = defined.clone();
+        let sorted_funcs = vec![(&fn_name, &func)];
+        let cache = PhaseCAnalysesMemCache::new();
+        let fn_digest_val = Hash128::of(b"read_static_fn_v1");
+
+        // 1. Cold run with ASCII static array populates AsciiSnapshot + ascii_static_digests.
+        let tbl_ascii = make_table(fx.ascii_id, Hash128::of(b"static_ascii_v1"));
+        let (facts_cold, digest_cold) = compute_cached_sorted(
+            &sorted_funcs,
+            &tbl_ascii,
+            &repr,
+            &abi,
+            &roots,
+            &defined,
+            &live,
+            |_| Some(fn_digest_val),
+            &cache,
+        );
+        assert!(facts_cold.for_item(&fn_name).is_known_ascii(elem));
+        assert_eq!(digest_cold, compute_ascii_facts_digest(&facts_cold));
+        assert_eq!(cache.ascii_snapshot_stats().hits, 0);
+
+        // 2. Warm repeat run MUST hit AsciiSnapshot and reuse the exact same `Arc<AsciiFacts>`!
+        let (facts_hit, digest_hit) = compute_cached_sorted(
+            &sorted_funcs,
+            &tbl_ascii,
+            &repr,
+            &abi,
+            &roots,
+            &defined,
+            &live,
+            |_| Some(fn_digest_val),
+            &cache,
+        );
+        assert!(
+            Arc::ptr_eq(&facts_cold, &facts_hit),
+            "AsciiSnapshot hit must return Arc::clone without cloning AsciiFacts"
+        );
+        assert_eq!(digest_hit, digest_cold);
+        assert_eq!(cache.ascii_snapshot_stats().hits, 1);
+
+        // 3. Editing the immutable static from ASCII -> non-ASCII MUST invalidate the snapshot!
+        let tbl_non_ascii = make_table(fx.non_ascii_id, Hash128::of(b"static_non_ascii_v2"));
+        let (facts_v2, digest_v2) = compute_cached_sorted(
+            &sorted_funcs,
+            &tbl_non_ascii,
+            &repr,
+            &abi,
+            &roots,
+            &defined,
+            &live,
+            |_| Some(fn_digest_val),
+            &cache,
+        );
+        assert!(
+            !facts_v2.for_item(&fn_name).is_known_ascii(elem),
+            "non-ASCII static edit must invalidate cached ASCII provenance"
+        );
+        assert_eq!(digest_v2, compute_ascii_facts_digest(&facts_v2));
+        assert_ne!(digest_v2, digest_cold);
+        assert_eq!(cache.ascii_snapshot_stats().hits, 1);
     }
 }

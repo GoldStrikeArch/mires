@@ -50,7 +50,7 @@ use crate::plan::native_types::NativeBody;
 use crate::ptr_key::InternsKey;
 
 const MAX_TAIL_HOPS: usize = 16;
-const MAX_DROP_WRAPPER_HOPS: usize = 4;
+pub(crate) const MAX_DROP_WRAPPER_HOPS: usize = 4;
 const MAX_WRAPPER_BLOCKS: usize = 64;
 const MAX_WRAPPER_OPS: usize = 256;
 const MAX_FREE_BLOCKS: usize = 16;
@@ -210,7 +210,7 @@ pub fn collect_box_drop_wrapper_callees(
     }
 
     while let Some((cur, depth, seed_interns_key)) = frontier.pop_front() {
-        if depth > MAX_DROP_WRAPPER_HOPS {
+        if depth >= MAX_DROP_WRAPPER_HOPS {
             continue;
         }
         let Some(item) = table.get(&cur) else {
@@ -273,6 +273,14 @@ pub fn collect_box_drop_wrapper_callees(
                 if !matches!(sem, BodySemantic::DropGlue { .. }) {
                     continue;
                 }
+            } else if let Some(thin) = target_item
+                .jir
+                .summary()
+                .and_then(mires_object::jir::summary::ItemSummary::thin)
+            {
+                if thin.drop_glue_ty().is_none() {
+                    continue;
+                }
             } else if !target_item
                 .jir
                 .summary()
@@ -283,7 +291,7 @@ pub fn collect_box_drop_wrapper_callees(
             if !seed_set.contains(&target) {
                 helpers.push(target.clone());
             }
-            if depth < MAX_DROP_WRAPPER_HOPS {
+            if depth + 1 < MAX_DROP_WRAPPER_HOPS {
                 frontier.push_back((target, depth + 1, seed_interns_key));
             }
         }
@@ -3700,7 +3708,7 @@ mod tests {
             optimization: Default::default(),
             allocator_provider,
             jir: LinkJir::Decoded {
-                summary: Box::new(summary),
+                summary: std::sync::Arc::new(summary),
                 body: Box::new(body),
                 origins: None,
                 object: None,

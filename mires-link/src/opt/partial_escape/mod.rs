@@ -869,6 +869,7 @@ pub(crate) fn forward_slice_views_post_range_tracked(
         return false;
     }
     let cfg = Cfg::of(func);
+    let mut du_cache = slice_sink::DefUseCache::new();
     slice_sink::forward_slice_views_with_presence(
         func,
         table,
@@ -877,6 +878,7 @@ pub(crate) fn forward_slice_views_post_range_tracked(
         slice_sink::SliceForwardPhase::PrePea,
         presence,
         false,
+        &mut du_cache,
     )
 }
 
@@ -928,9 +930,10 @@ pub(crate) fn run_with_options_tracked(
     let mut ref_cache = RefTypeCache::default();
     let cfg = Cfg::of(func);
     let mut reach_cache: Option<CfgReach<'_>> = None;
+    let mut du_cache = slice_sink::DefUseCache::new();
     let mut copy_cache = copy_elide::CopyElideCache::new();
     let pre_slice_changed = if presence.needs_pre_slice_views() {
-        slice_sink::forward_slice_views_with_presence(
+        let changed = slice_sink::forward_slice_views_with_presence(
             func,
             table,
             interns,
@@ -938,20 +941,30 @@ pub(crate) fn run_with_options_tracked(
             slice_sink::SliceForwardPhase::PrePea,
             presence,
             false,
-        )
+            &mut du_cache,
+        );
+        if changed {
+            du_cache.invalidate();
+        }
+        changed
     } else {
         false
     };
     let pre_copy_outcome = if pre_slice_changed || presence.needs_copy_elide() {
-        copy_elide::elide_non_scalarizable_copies(
+        let outcome = copy_elide::elide_non_scalarizable_copies(
             func,
             table,
             &cfg,
             &mut reach_cache,
             &mut ref_cache,
             &mut copy_cache,
+            &mut du_cache,
             (!pre_slice_changed).then_some(presence),
-        )
+        );
+        if outcome.changed {
+            du_cache.invalidate();
+        }
+        outcome
     } else {
         copy_elide::CopyElideOutcome::default()
     };
@@ -978,6 +991,7 @@ pub(crate) fn run_with_options_tracked(
                         }
                         unbox_cells_tracked(func, table);
                     }
+                    du_cache.invalidate();
                     reach_cache = None;
                     rebuilt_cfg = Some(Cfg::of(func));
                 }
@@ -1004,11 +1018,15 @@ pub(crate) fn run_with_options_tracked(
                 &mut new_reach,
                 &mut ref_cache,
                 &mut new_copy_cache,
+                &mut du_cache,
                 copy_elide::CopyElideOpts {
                     presence: None,
                     post_clean_only_dead_copies: false,
                 },
             );
+            if changed {
+                du_cache.invalidate();
+            }
             (new_cfg, changed)
         }
         None => {
@@ -1023,6 +1041,7 @@ pub(crate) fn run_with_options_tracked(
                     &mut reach_cache,
                     &mut ref_cache,
                     &mut copy_cache,
+                    &mut du_cache,
                     copy_elide::CopyElideOpts {
                         presence: None,
                         post_clean_only_dead_copies: false,
@@ -1039,6 +1058,7 @@ pub(crate) fn run_with_options_tracked(
                     &mut reach_cache,
                     &mut ref_cache,
                     &mut copy_cache,
+                    &mut du_cache,
                     copy_elide::CopyElideOpts {
                         presence: post_presence,
                         post_clean_only_dead_copies: true,
@@ -1047,6 +1067,9 @@ pub(crate) fn run_with_options_tracked(
             } else {
                 false
             };
+            if changed {
+                du_cache.invalidate();
+            }
             (&cfg, changed)
         }
     };
@@ -1056,6 +1079,9 @@ pub(crate) fn run_with_options_tracked(
     } else {
         false
     };
+    if forwarded_cells {
+        du_cache.invalidate();
+    }
     aux_changed |= forwarded_cells;
     let pre_slice_clean = rebuilt_cfg.is_none()
         && !pre_slice_changed
@@ -1074,7 +1100,7 @@ pub(crate) fn run_with_options_tracked(
             presence
         };
         if post_presence.needs_post_slice_views() {
-            aux_changed |= slice_sink::forward_slice_views_with_presence(
+            let post_slice_changed = slice_sink::forward_slice_views_with_presence(
                 func,
                 table,
                 interns,
@@ -1082,7 +1108,12 @@ pub(crate) fn run_with_options_tracked(
                 slice_sink::SliceForwardPhase::PostPea,
                 post_presence,
                 pre_slice_clean,
+                &mut du_cache,
             );
+            if post_slice_changed {
+                du_cache.invalidate();
+            }
+            aux_changed |= post_slice_changed;
         }
     }
     if sink_pure == SinkPureMode::Enabled {

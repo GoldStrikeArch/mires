@@ -1,12 +1,13 @@
 //! `rustc` invocation classification, flag filtering, cfg injection, and output path prediction.
 
+use std::env;
 use std::path::{Path, PathBuf};
 
 use crate::cli::CfgSpec;
 
 use super::{
     CodegenConfig, InvocationKind, LinkMode, ProgramOutputPaths, RewrittenAction, WrapperConfig,
-    WrapperMode,
+    WrapperMode, ENV_RUSTC_THREADS,
 };
 
 /// Placeholder `js-root` resolved natively by `mires-link --manifest <path> --test-main <crate>`
@@ -46,6 +47,17 @@ pub fn classify_invocation(args: &[String], cfg: &WrapperConfig) -> InvocationKi
 
 /// Rewrite Cargo's `rustc` argument list according to the wrapper rules.
 pub fn rewrite_args(args: &[String], cfg: &WrapperConfig) -> RewrittenAction {
+    let threads_env = env::var(ENV_RUSTC_THREADS).ok();
+    let available_cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    rewrite_args_with_threads(args, cfg, threads_env.as_deref(), available_cpus)
+}
+
+pub(super) fn rewrite_args_with_threads(
+    args: &[String],
+    cfg: &WrapperConfig,
+    threads_env: Option<&str>,
+    available_cpus: usize,
+) -> RewrittenAction {
     let kind = classify_invocation(args, cfg);
     match kind {
         InvocationKind::Host => RewrittenAction::Passthrough {
@@ -77,15 +89,18 @@ pub fn rewrite_args(args: &[String], cfg: &WrapperConfig) -> RewrittenAction {
             }
             RewrittenAction::Passthrough { kind, args: out }
         }
-        InvocationKind::Target { is_program } => match &cfg.mode {
-            WrapperMode::Check => rewrite_check_target(args, cfg, kind),
-            WrapperMode::Build { codegen, .. } => {
-                rewrite_build_target(args, cfg, codegen, kind, is_program, false)
+        InvocationKind::Target { is_program } => {
+            let z_threads = resolve_rustc_threads(args, threads_env, available_cpus);
+            match &cfg.mode {
+                WrapperMode::Check => rewrite_check_target(args, cfg, kind, z_threads),
+                WrapperMode::Build { codegen, .. } => {
+                    rewrite_build_target(args, cfg, codegen, kind, is_program, false, z_threads)
+                }
+                WrapperMode::Test { codegen } => {
+                    rewrite_build_target(args, cfg, codegen, kind, is_program, true, z_threads)
+                }
             }
-            WrapperMode::Test { codegen } => {
-                rewrite_build_target(args, cfg, codegen, kind, is_program, true)
-            }
-        },
+        }
     }
 }
 
@@ -93,10 +108,14 @@ fn rewrite_check_target(
     args: &[String],
     cfg: &WrapperConfig,
     kind: InvocationKind,
+    z_threads: Option<usize>,
 ) -> RewrittenAction {
     let mut out = filter_args(args, &["panic"]);
     if cfg.target.is_json() && !has_unstable_options(&out) {
         out.push("-Zunstable-options".to_owned());
+    }
+    if let Some(threads) = z_threads {
+        out.push(format!("-Zthreads={threads}"));
     }
     out.push(format!("--sysroot={}", cfg.sysroot.display()));
     out.push(format!("-Cpanic={}", cfg.panic.as_str()));
@@ -112,6 +131,7 @@ fn rewrite_build_target(
     kind: InvocationKind,
     is_program: bool,
     is_test_mode: bool,
+    z_threads: Option<usize>,
 ) -> RewrittenAction {
     let program_output = if is_program {
         predict_program_output(args)
@@ -122,6 +142,9 @@ fn rewrite_build_target(
     let mut out = filter_args(args, &CONFLICTING_CODEGEN_KEYS);
     if cfg.target.is_json() && !has_unstable_options(&out) {
         out.push("-Zunstable-options".to_owned());
+    }
+    if let Some(threads) = z_threads {
+        out.push(format!("-Zthreads={threads}"));
     }
     out.push(format!("-Zcodegen-backend={}", codegen.backend.display()));
     out.push(format!("--sysroot={}", cfg.sysroot.display()));
@@ -326,6 +349,75 @@ fn has_unstable_options(args: &[String]) -> bool {
     false
 }
 
+fn has_z_threads(args: &[String]) -> bool {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "-Zthreads" || arg.starts_with("-Zthreads=") {
+            return true;
+        }
+        if arg == "-Z" {
+            if let Some(next) = args.get(index + 1) {
+                if next == "threads" || next.starts_with("threads=") {
+                    return true;
+                }
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
+fn is_dependency_crate(args: &[String]) -> bool {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--cap-lints=allow" {
+            return true;
+        }
+        if arg == "--cap-lints" && args.get(index + 1).map(String::as_str) == Some("allow") {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Resolve the adaptive `-Zthreads=N` count for a target or check `rustc` invocation.
+///
+/// Returns `None` when the invocation already specifies `-Zthreads`, when disabled via
+/// `MIRES_RUSTC_THREADS` (`0`, `1`, or falsy), or on single-core hosts.
+pub(super) fn resolve_rustc_threads(
+    args: &[String],
+    env_override: Option<&str>,
+    available_cpus: usize,
+) -> Option<usize> {
+    if has_z_threads(args) {
+        return None;
+    }
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if let Ok(parsed) = trimmed.parse::<usize>() {
+                return (parsed >= 2).then_some(parsed);
+            }
+            match mires_config::parse_env_bool(trimmed) {
+                Some(false) => return None,
+                Some(true) => {}
+                None => return None,
+            }
+        }
+    }
+    if available_cpus <= 1 {
+        return None;
+    }
+    if is_dependency_crate(args) {
+        Some((available_cpus / 2).clamp(2, 4))
+    } else {
+        Some(available_cpus.min(8))
+    }
+}
+
 fn inject_cfgs(out: &mut Vec<String>, cfgs: &[CfgSpec]) {
     if !has_cfg(out, "mires") {
         out.push("--cfg".to_owned());
@@ -472,4 +564,47 @@ fn predict_program_output(args: &[String]) -> Option<ProgramOutputPaths> {
         raw_output: dir.join(format!("{name}{extra_filename}")),
         cargo_expected: dir.join(format!("{name}{extra_filename}.wasm")),
     })
+}
+
+/// Predict the `.d` dep-info file written by `rustc` for a program invocation, returning `None`
+/// if `--emit` did not request `dep-info`.
+pub(crate) fn predict_dep_info_path(
+    args: &[String],
+    program_output: &ProgramOutputPaths,
+) -> Option<PathBuf> {
+    let mut has_dep_info = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        let emit_spec = if let Some(val) = arg.strip_prefix("--emit=") {
+            Some(val)
+        } else if arg == "--emit" {
+            index += 1;
+            args.get(index).map(String::as_str)
+        } else {
+            None
+        };
+        if let Some(spec) = emit_spec {
+            for item in spec.split(',') {
+                if let Some(explicit) = item.strip_prefix("dep-info=") {
+                    if !explicit.is_empty() {
+                        return Some(PathBuf::from(explicit));
+                    }
+                } else if item == "dep-info" {
+                    has_dep_info = true;
+                }
+            }
+        }
+        index += 1;
+    }
+
+    if !has_dep_info {
+        return None;
+    }
+
+    if program_output.raw_output == program_output.cargo_expected {
+        Some(program_output.raw_output.with_extension("d"))
+    } else {
+        Some(crate::util::append_ext(&program_output.raw_output, ".d"))
+    }
 }

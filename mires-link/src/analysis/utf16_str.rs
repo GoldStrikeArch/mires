@@ -2001,6 +2001,7 @@ struct Utf16StrPlanner<'a, F> {
     drop_glue_by_ty: BTreeMap<TypeId, JsName>,
     visited: BTreeSet<JsName>,
     queue: VecDeque<JsName>,
+    enqueued_assert_lang_fns: BTreeSet<&'static str>,
     has_utf16_str_win: bool,
     rejected_any: bool,
     noop_u16_drops: BTreeSet<JsName>,
@@ -2027,18 +2028,46 @@ impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
         {
             return Err("preconditions (env/opt/fat_str/native_vec/u16_world)");
         }
-        if self.heap.has_disqualified_vecs() {
-            for name in self.live {
-                if let Some(interns) = self.table.get(name).and_then(|i| i.jir.interns()) {
+        let mut seen_tables: BTreeSet<TypeTableKey<'_>> = BTreeSet::new();
+        let mut any_u16_container_or_bridge = false;
+        for name in self.live {
+            let Some(item) = self.table.get(name) else {
+                continue;
+            };
+            if matches!(
+                item.jir.semantic(),
+                Some(BodySemantic::Standard(
+                    StandardOperation::StrFromUtf16
+                        | StandardOperation::StrFromUtf16Lossy
+                        | StandardOperation::VecFromEncodeUtf16
+                        | StandardOperation::VecExtendEncodeUtf16
+                ))
+            ) {
+                any_u16_container_or_bridge = true;
+            }
+            if let Some(interns) = item.jir.interns() {
+                if seen_tables.insert(TypeTableKey::of(&interns.types)) {
                     for desc in interns.types.iter() {
-                        if is_u16_vec_ty(&interns.types, desc.id)
+                        if self.heap.has_disqualified_vecs()
+                            && is_u16_vec_ty(&interns.types, desc.id)
                             && !self.heap.is_native_vec_ty(&interns.types, desc.id)
                         {
                             return Err("Vec<u16> disqualified from native_vec");
                         }
+                        if !any_u16_container_or_bridge
+                            && (is_u16_slice_ty(&interns.types, desc.id)
+                                || is_u16_vec_ty(&interns.types, desc.id)
+                                || is_u16_box_slice_ty(&interns.types, desc.id)
+                                || is_u16_rc_slice_ty(&interns.types, desc.id))
+                        {
+                            any_u16_container_or_bridge = true;
+                        }
                     }
                 }
             }
+        }
+        if !any_u16_container_or_bridge {
+            return Err("no [u16] or Vec<u16> containers in live types");
         }
 
         // 1. Reject if any export/root signature exposes a `[u16]` container directly.
@@ -2293,7 +2322,10 @@ impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
                         }
                     }
                     OpKind::Assert { msg, .. } => {
-                        assert_lang_fns.insert(crate::lower::js::emit::panic_function(msg));
+                        let lang_fn = crate::lower::js::emit::panic_function(msg);
+                        if !self.enqueued_assert_lang_fns.contains(lang_fn) {
+                            assert_lang_fns.insert(lang_fn);
+                        }
                     }
                     OpKind::Intrinsic {
                         name: intr_id,
@@ -2411,6 +2443,8 @@ impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
             }
         }
         if !assert_lang_fns.is_empty() {
+            self.enqueued_assert_lang_fns
+                .extend(assert_lang_fns.iter().copied());
             for ln in self.live {
                 if assert_lang_fns
                     .iter()
@@ -2611,6 +2645,7 @@ pub fn compute_utf16_str_plan<F: Borrow<Func>>(
         drop_glue_by_ty: BTreeMap::new(),
         visited: BTreeSet::new(),
         queue: VecDeque::new(),
+        enqueued_assert_lang_fns: BTreeSet::new(),
         has_utf16_str_win: false,
         rejected_any: false,
         noop_u16_drops: BTreeSet::new(),

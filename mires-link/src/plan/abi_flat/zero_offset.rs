@@ -25,8 +25,8 @@ use super::shapes::{FlatParam, FlatParamKind, FlatSig, LaneComponent, ProductNod
 /// Chunking and single-chunk specialization options for [`ZeroOffsetContext`].
 ///
 /// Makes `chunked` mutually exclusive with single-chunk constant pooling and mixed-caller cloning.
-#[derive(Clone, Copy)]
-pub(super) enum ZeroOffsetLayoutMode {
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ZeroOffsetLayoutMode {
     /// Multi-chunk bundle: constant slice pooling and mixed-caller cloning are both disabled.
     Chunked,
     /// Single-chunk bundle with independent pooling and mixed-clone switches.
@@ -85,11 +85,132 @@ pub(super) struct ZeroOffsetContext<'a, F> {
 /// Identifies one slice position eligible for whole-program zero-offset (`off === 0`)
 /// specialization (`[Buffer, Offset, Length]` -> `[Buffer, Length]`).
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum SliceSlot {
+pub(crate) enum SliceSlot {
     /// A top-level `FlatParamKind::Slice` parameter.
     Top(usize),
     /// A direct slice leaf field `field_idx` inside a `FlatParamKind::Recursive` product.
     RecursiveField(usize, usize),
+}
+
+/// Compact snapshot of `specialize_zero_offset_slices` GFP and mixed-clone state enabling O(|W|)
+/// caller-only incremental verification in [`crate::daemon::PartitionAbiMemCache`].
+#[derive(Clone, Debug)]
+pub(crate) struct ZeroOffsetSnapshotState {
+    pub(crate) final_param_zero: BTreeMap<ItemId, Vec<SliceSlot>>,
+    pub(crate) final_ret_zero: BTreeSet<ItemId>,
+    /// Bodies that caused any removal at any iteration of `solve_zero_offset_fixpoint`.
+    pub(crate) killing_callers: BTreeSet<JsName>,
+    /// Bodies that contributed at least one zero-offset site to `clone_mixed_zero_offset_slices`.
+    pub(crate) mixed_zero_callers: BTreeSet<JsName>,
+    /// Candidate callees and their non-zero slice slots inspected by `clone_mixed_zero_offset_slices`.
+    pub(crate) mixed_cand_slots: BTreeMap<ItemId, Vec<SliceSlot>>,
+    /// `(total_program_ops, max_cloned_ops)` iff any mixed-clone candidate was skipped due to the
+    /// `max_cloned_ops` budget cap.
+    pub(crate) mixed_budget_ops: Option<(usize, usize)>,
+    pub(crate) recursive_callees: BTreeSet<ItemId>,
+    pub(crate) native_vec_enabled: bool,
+    pub(crate) layout: ZeroOffsetLayoutMode,
+}
+
+#[derive(Default)]
+struct MixedZeroCapture {
+    mixed_zero_callers: BTreeSet<JsName>,
+    mixed_cand_slots: BTreeMap<ItemId, Vec<SliceSlot>>,
+    mixed_budget_ops: Option<(usize, usize)>,
+}
+
+/// Exact op count matching `clone_mixed_zero_offset_slices`'s `total_program_ops` calculation.
+#[inline]
+pub(crate) fn func_zero_offset_op_count(func: &Func) -> usize {
+    func_op_count(func)
+}
+
+/// Verifies in O(|W|) time that editing caller-only function `name` (not itself a flat target,
+/// clone, candidate, or site-retargeted caller) leaves `specialize_zero_offset_slices` (both GFP
+/// and mixed-caller cloning) 100% bit-exact.
+pub(crate) fn verify_caller_zero_offset_unchanged(
+    state: &ZeroOffsetSnapshotState,
+    name: &JsName,
+    func: &Func,
+    types: &TypeTable,
+    prev_ops: usize,
+    cur_ops: usize,
+) -> bool {
+    if let Some((prev_total_ops, prev_max_cloned)) = state.mixed_budget_ops {
+        let new_total = prev_total_ops
+            .saturating_sub(prev_ops)
+            .saturating_add(cur_ops);
+        let new_max =
+            (new_total / 16).clamp(MIXED_ZERO_CLONE_MAX_OPS, MIXED_ZERO_CLONE_TOTAL_OP_CAP);
+        if new_max != prev_max_cloned {
+            return false;
+        }
+    }
+    if state.killing_callers.contains(name) || state.mixed_zero_callers.contains(name) {
+        return false;
+    }
+    let recursive_callees: LookupSet<ItemId> = state.recursive_callees.iter().copied().collect();
+    let body = build_off_zero_body_with_sites(
+        OffZeroBodySpec {
+            name,
+            item: func.item,
+            trust_own_params: false,
+            native_vec_enabled: state.native_vec_enabled,
+            layout: state.layout,
+            ret_mode: RetZeroMode::Disallowed,
+            func,
+            types,
+        },
+        &recursive_callees,
+        None,
+    );
+    let mut param_zero: LookupMap<ItemId, Vec<SliceSlot>> =
+        LookupMap::with_capacity(state.final_param_zero.len());
+    for (&item, slots) in &state.final_param_zero {
+        param_zero.insert(item, slots.clone());
+    }
+    let ret_zero: LookupSet<ItemId> = state.final_ret_zero.iter().copied().collect();
+    let removals = evaluate_dirty_body(&body, &param_zero, &ret_zero);
+    if removals.remove_ret.is_some() || !removals.remove_params.is_empty() {
+        return false;
+    }
+    if state.layout.allow_mixed_clones() && !state.mixed_cand_slots.is_empty() {
+        let calls_mixed = body
+            .calls
+            .iter()
+            .any(|call| state.mixed_cand_slots.contains_key(&call.callee));
+        if calls_mixed {
+            let sbits = compute_body_slice_bits(&body, &param_zero, &ret_zero);
+            for call in &body.calls {
+                let Some(rem_slots) = state.mixed_cand_slots.get(&call.callee) else {
+                    continue;
+                };
+                for &slot in rem_slots {
+                    let is_zero = match slot {
+                        SliceSlot::Top(pos) => call
+                            .args
+                            .get(pos)
+                            .is_some_and(|&arg| bitset_contains(&sbits, arg)),
+                        SliceSlot::RecursiveField(pos, field_idx) => {
+                            call.args.get(pos).is_some_and(|&arg| {
+                                arg_recursive_field_is_zero(
+                                    &body,
+                                    arg,
+                                    field_idx,
+                                    &sbits,
+                                    &param_zero,
+                                )
+                            })
+                        }
+                    };
+                    if is_zero {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -241,25 +362,45 @@ pub(super) fn specialize_zero_offset_slices<F: std::borrow::Borrow<Func>>(
     ctx: ZeroOffsetContext<'_, F>,
     pool: &mut NamePool,
     plan: &mut PlannedAbi,
-) {
+    capture_state: bool,
+) -> Option<ZeroOffsetSnapshotState> {
     if plan.is_empty() {
-        return;
+        return None;
     }
     let (has_candidates, recursive_callees) = collect_recursive_slice_callees(plan);
     if !has_candidates {
-        return;
+        return None;
     }
 
     let reachable = compute_reachable_items(&ctx, plan);
     let mut collected = collect_bodies(&ctx, plan, reachable.as_ref(), &recursive_callees);
     let (mut param_zero, mut ret_zero) = seed_fixpoint_sets(&collected, plan);
     if param_zero.is_empty() && !(plan.has_slice_result() && !ret_zero.is_empty()) {
-        return;
+        return None;
     }
 
-    solve_zero_offset_fixpoint(&collected.bodies, &mut param_zero, &mut ret_zero);
+    let mut killing_callers = capture_state.then(BTreeSet::new);
+    solve_zero_offset_fixpoint(
+        &collected.bodies,
+        &mut param_zero,
+        &mut ret_zero,
+        killing_callers.as_mut(),
+    );
     apply_zero_offset_results(&collected, &param_zero, &ret_zero, ctx.funcs, plan);
 
+    let pre_mixed_param_zero = capture_state.then(|| {
+        let mut map = BTreeMap::new();
+        for (&item, slots) in param_zero.sorted_entries() {
+            let mut s = slots.clone();
+            s.sort_unstable();
+            map.insert(item, s);
+        }
+        map
+    });
+    let pre_mixed_ret_zero = capture_state.then(|| ret_zero.sorted_vec().into_iter().collect());
+
+    let mut mixed_capture =
+        (capture_state && ctx.layout.allow_mixed_clones()).then(MixedZeroCapture::default);
     if ctx.layout.allow_mixed_clones() {
         clone_mixed_zero_offset_slices(
             &ctx,
@@ -269,8 +410,24 @@ pub(super) fn specialize_zero_offset_slices<F: std::borrow::Borrow<Func>>(
             &recursive_callees,
             pool,
             plan,
+            mixed_capture.as_mut(),
         );
     }
+
+    capture_state.then(|| {
+        let mixed = mixed_capture.unwrap_or_default();
+        ZeroOffsetSnapshotState {
+            final_param_zero: pre_mixed_param_zero.unwrap_or_default(),
+            final_ret_zero: pre_mixed_ret_zero.unwrap_or_default(),
+            killing_callers: killing_callers.unwrap_or_default(),
+            mixed_zero_callers: mixed.mixed_zero_callers,
+            mixed_cand_slots: mixed.mixed_cand_slots,
+            mixed_budget_ops: mixed.mixed_budget_ops,
+            recursive_callees: recursive_callees.sorted_vec().into_iter().collect(),
+            native_vec_enabled: ctx.native_vec_enabled,
+            layout: ctx.layout,
+        }
+    })
 }
 
 fn compute_reachable_items<F: std::borrow::Borrow<Func>>(
@@ -915,6 +1072,7 @@ fn solve_zero_offset_fixpoint(
     bodies: &[OffZeroBody<'_>],
     param_zero: &mut LookupMap<ItemId, Vec<SliceSlot>>,
     ret_zero: &mut LookupSet<ItemId>,
+    mut killing_callers: Option<&mut BTreeSet<JsName>>,
 ) {
     let mut item_dependents: LookupMap<ItemId, Vec<usize>> = LookupMap::new();
     let mut dirty: Vec<bool> = vec![false; bodies.len()];
@@ -960,7 +1118,12 @@ fn solve_zero_offset_fixpoint(
 
         let mut next_dirty = vec![false; bodies.len()];
         let mut any_changed = false;
-        for removals in wave_results {
+        for (&bi, removals) in dirty_indices.iter().zip(wave_results) {
+            if let Some(kc) = killing_callers.as_deref_mut() {
+                if removals.remove_ret.is_some() || !removals.remove_params.is_empty() {
+                    kc.insert(bodies[bi].name.clone());
+                }
+            }
             if let Some(item) = removals.remove_ret {
                 if ret_zero.remove(&item) {
                     any_changed = true;
@@ -1156,8 +1319,9 @@ struct RankedZeroClone {
 /// per eligible callee for the highest-leverage `off === 0` slot subset and retargets matching
 /// call sites (including chained calls inside newly created clones on pass 2).
 #[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "2-pass mixed-caller zero-offset clone discovery, ranking, synthesis, and retargeting"
+    reason = "2-pass mixed-caller zero-offset clone discovery, ranking, synthesis, retargeting, and snapshot capture"
 )]
 fn clone_mixed_zero_offset_slices<'a, F: std::borrow::Borrow<Func>>(
     ctx: &ZeroOffsetContext<'a, F>,
@@ -1167,6 +1331,7 @@ fn clone_mixed_zero_offset_slices<'a, F: std::borrow::Borrow<Func>>(
     recursive_callees: &LookupSet<ItemId>,
     pool: &mut NamePool,
     plan: &mut PlannedAbi,
+    mut capture: Option<&mut MixedZeroCapture>,
 ) {
     let total_program_ops: usize = collected.bodies.iter().map(|b| func_op_count(b.func)).sum();
     let max_cloned_ops =
@@ -1298,6 +1463,13 @@ fn clone_mixed_zero_offset_slices<'a, F: std::borrow::Borrow<Func>>(
         if cand_slots.is_empty() {
             break;
         }
+        if let Some(cap) = capture.as_deref_mut() {
+            for (&callee, cand) in &cand_slots {
+                cap.mixed_cand_slots
+                    .entry(callee)
+                    .or_insert_with(|| cand.remaining.clone());
+            }
+        }
 
         // Record each call site's proven zero-offset subset for each candidate callee.
         let mut sites_by_callee: BTreeMap<ItemId, Vec<(usize, usize, Vec<SliceSlot>)>> =
@@ -1326,6 +1498,9 @@ fn clone_mixed_zero_offset_slices<'a, F: std::borrow::Borrow<Func>>(
                     }
                 }
                 if !zero_here.is_empty() {
+                    if let Some(cap) = capture.as_deref_mut() {
+                        cap.mixed_zero_callers.insert(body.name.clone());
+                    }
                     sites_by_callee
                         .entry(call.callee)
                         .or_default()
@@ -1400,6 +1575,11 @@ fn clone_mixed_zero_offset_slices<'a, F: std::borrow::Borrow<Func>>(
             if clones_created >= MIXED_ZERO_CLONE_MAX_COUNT
                 || cloned_ops.saturating_add(ops) > max_cloned_ops
             {
+                if cloned_ops.saturating_add(ops) > max_cloned_ops {
+                    if let Some(cap) = capture.as_deref_mut() {
+                        cap.mixed_budget_ops = Some((total_program_ops, max_cloned_ops));
+                    }
+                }
                 continue;
             }
             let Some(cand) = cand_slots.get(&callee) else {
@@ -1689,6 +1869,15 @@ fn build_off_zero_body<'a>(
     recursive_callees: &LookupSet<ItemId>,
     plan: &PlannedAbi,
 ) -> OffZeroBody<'a> {
+    let caller_sites = plan.caller_site_retargets(spec.name);
+    build_off_zero_body_with_sites(spec, recursive_callees, caller_sites)
+}
+
+fn build_off_zero_body_with_sites<'a>(
+    spec: OffZeroBodySpec<'a, '_>,
+    recursive_callees: &LookupSet<ItemId>,
+    caller_sites: Option<&BTreeMap<(RBlockId, usize), ItemId>>,
+) -> OffZeroBody<'a> {
     let OffZeroBodySpec {
         name,
         item,
@@ -1729,7 +1918,6 @@ fn build_off_zero_body<'a>(
         tracked_ptrs.clear();
     }
 
-    let caller_sites = plan.caller_site_retargets(name);
     let mut calls: Vec<OffZeroCall<'a>> = Vec::new();
     let mut calls_recursive_callee = false;
     let mut returns = Vec::new();

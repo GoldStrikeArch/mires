@@ -19,4 +19,6 @@ pub(super) use private_cache::{
     analyze_private_cache_slot, discover_indirect_private_caches, PrivateCacheIndex,
     PrivateCacheOwnerCtx,
 };
-pub(super) use stabilize::{is_pure_box_new_wrapper, stabilize_event_only_callbacks_with_counts};
+pub(super) use stabilize::{
+    is_pure_box_new_wrapper, stabilize_event_only_callbacks_with_counts_cached, CallbackCacheCtx,
+};

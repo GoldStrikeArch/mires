@@ -1,6 +1,6 @@
 //! Field-slot, raw-view container, and inter-procedural safe-field-ref-parameter analyses.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use mires_jir_ssa::repr::{
     CellId, Func, Op, OpKind, Proj, RBlock, RBlockId, RCallee, RTerm, Root, ValueId,
@@ -2322,37 +2322,67 @@ pub(in crate::analysis::heap) fn compute_safe_field_ref_params(
         return SafeFieldRefParams::default();
     }
 
-    let built: Vec<(
-        &JsName,
-        &Func,
-        &Interns,
+    let cand_idx: HashMap<&str, usize> = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, &(name, ..))| (name.as_str(), i))
+        .collect();
+    let cand_idx_ref = &cand_idx;
+    type BuiltFieldRefFn<'a> = (
+        &'a JsName,
+        &'a Func,
+        &'a Interns,
         ParamMask<PreAbiParam>,
-        FnRefUses<'_>,
-    )> = crate::par::map(&candidates, |&(name, func, interns, init_mask)| {
-        (name, func, interns, init_mask, FnRefUses::build(func))
-    });
+        FnRefUses<'a>,
+        Vec<usize>,
+    );
+    let built: Vec<BuiltFieldRefFn<'_>> =
+        crate::par::map(&candidates, |&(name, func, interns, init_mask)| {
+            let uses = FnRefUses::build(func);
+            let mut callees = Vec::new();
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    if let OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        semantic: CallSemantic::Ordinary,
+                        ..
+                    } = &op.kind
+                    {
+                        if let Some(&callee_i) =
+                            interns.str(*link_name).and_then(|s| cand_idx_ref.get(s))
+                        {
+                            callees.push(callee_i);
+                        }
+                    }
+                }
+            }
+            callees.sort_unstable();
+            callees.dedup();
+            (name, func, interns, init_mask, uses, callees)
+        });
 
     let mut summary = SafeFieldRefParams::default();
     let mut fns: Vec<(&JsName, &Func, &Interns, FnRefUses<'_>)> = Vec::with_capacity(built.len());
-    for (name, func, interns, init_mask, uses) in built {
+    let mut callers_of: Vec<Vec<usize>> = vec![Vec::new(); built.len()];
+    for (caller_idx, (name, func, interns, init_mask, uses, callees)) in
+        built.into_iter().enumerate()
+    {
         summary.no_raw_no_ret.insert(name.clone(), init_mask);
         summary.no_raw_may_ret.insert(name.clone(), init_mask);
         fns.push((name, func, interns, uses));
+        for callee_idx in callees {
+            callers_of[callee_idx].push(caller_idx);
+        }
     }
 
-    loop {
+    let mut dirty: Vec<usize> = (0..fns.len()).collect();
+    let mut next_dirty_mark: Vec<bool> = vec![false; fns.len()];
+    while !dirty.is_empty() {
         let updates: Vec<(usize, ParamMask<PreAbiParam>, ParamMask<PreAbiParam>)> = {
             let summary_ref = &summary;
-            let n_chunks = (crate::par::num_threads() * 4).clamp(1, fns.len().max(1));
-            let chunk_size = fns.len().div_ceil(n_chunks);
-            let chunks: Vec<std::ops::Range<usize>> = (0..fns.len())
-                .step_by(chunk_size)
-                .map(|start| start..(start + chunk_size).min(fns.len()))
-                .collect();
             let fns_ref = &fns;
-            crate::par::map(&chunks, |range| {
-                let mut local = Vec::new();
-                for idx in range.clone() {
+            let eval_one =
+                |idx: usize| -> Option<(usize, ParamMask<PreAbiParam>, ParamMask<PreAbiParam>)> {
                     let (name, func, interns, uses) = &fns_ref[idx];
                     let cur_no_ret = summary_ref
                         .no_raw_no_ret
@@ -2365,7 +2395,7 @@ pub(in crate::analysis::heap) fn compute_safe_field_ref_params(
                         .copied()
                         .unwrap_or_default();
                     if cur_no_ret.is_empty() && cur_may_ret.is_empty() {
-                        continue;
+                        return None;
                     }
                     let mut next_no_ret = cur_no_ret;
                     let mut next_may_ret = cur_may_ret;
@@ -2396,24 +2426,49 @@ pub(in crate::analysis::heap) fn compute_safe_field_ref_params(
                         }
                     }
                     next_no_ret = next_no_ret.intersect(next_may_ret);
-                    if next_no_ret != cur_no_ret || next_may_ret != cur_may_ret {
-                        local.push((idx, next_no_ret, next_may_ret));
-                    }
-                }
-                local
-            })
-            .into_iter()
-            .flatten()
-            .collect()
+                    (next_no_ret != cur_no_ret || next_may_ret != cur_may_ret).then_some((
+                        idx,
+                        next_no_ret,
+                        next_may_ret,
+                    ))
+                };
+            if dirty.len() >= 16 && crate::par::num_threads() > 1 {
+                let n_chunks = (crate::par::num_threads() * 4).clamp(1, dirty.len());
+                let chunk_size = dirty.len().div_ceil(n_chunks);
+                let chunks: Vec<&[usize]> = dirty.chunks(chunk_size).collect();
+                crate::par::map(&chunks, |chunk| {
+                    chunk
+                        .iter()
+                        .filter_map(|&idx| eval_one(idx))
+                        .collect::<Vec<_>>()
+                })
+                .into_iter()
+                .flatten()
+                .collect()
+            } else {
+                dirty.iter().filter_map(|&idx| eval_one(idx)).collect()
+            }
         };
         if updates.is_empty() {
             break;
         }
+        let mut next_dirty = Vec::new();
         for (idx, next_no_ret, next_may_ret) in updates {
             let name = fns[idx].0;
             summary.no_raw_no_ret.insert(name.clone(), next_no_ret);
             summary.no_raw_may_ret.insert(name.clone(), next_may_ret);
+            for &caller_idx in &callers_of[idx] {
+                if !next_dirty_mark[caller_idx] {
+                    next_dirty_mark[caller_idx] = true;
+                    next_dirty.push(caller_idx);
+                }
+            }
         }
+        next_dirty.sort_unstable();
+        for &idx in &next_dirty {
+            next_dirty_mark[idx] = false;
+        }
+        dirty = next_dirty;
     }
 
     summary.no_raw_no_ret.retain(|_, mask| !mask.is_empty());

@@ -19,7 +19,7 @@ use super::preconditions::PreconditionChecker;
 use super::{
     adt_def_of, holder_vec_fields, is_unsigned_index_ty, is_unsigned_vec_ty, slice_elem_def,
     vec_elem_def, vec_ref_elem_def, width_max, ArenaFieldKind, ArenaHandle, ArenaInvariant,
-    LiveProgram, ProgramBoundsFacts, ReachIndexCache, ReturnArenaIndex,
+    BoundsRunMeta, LiveProgram, ProgramBoundsFacts, ReachIndexCache, ReturnArenaIndex,
 };
 
 #[derive(Clone, Debug)]
@@ -104,7 +104,11 @@ pub(super) enum ValueArenaClass {
     Unknown,
 }
 
-pub(super) fn analyze_arenas(program: &LiveProgram<'_>, facts: &mut ProgramBoundsFacts) {
+pub(super) fn analyze_arenas(
+    program: &LiveProgram<'_>,
+    facts: &mut ProgramBoundsFacts,
+    mut run_meta: Option<&mut BoundsRunMeta>,
+) {
     // Step 1: Discover candidate `elem_def`s from any `Vec<Elem, Global>` in user functions.
     let TrackedSet::Exact(mut disqualified) = program.poisoned_defs.clone() else {
         return;
@@ -117,9 +121,20 @@ pub(super) fn analyze_arenas(program: &LiveProgram<'_>, facts: &mut ProgramBound
     // Step 2: Summarize pure constructor helpers `fn(...) -> Elem` (e.g. `Node::new`, `Tidy::new`).
     let ctor_summaries = summarize_ctors(program, &candidate_fields);
 
-    // Precompute reverse-reachability indices per distinct `TypeTable` for Steps 3 and 4.
+    // Precompute reverse-reachability indices in parallel per distinct `TypeTable` for Steps 3 and 4.
     let candidate_defs: Vec<DefinitionId> = candidate_fields.keys().copied().collect();
+    if let Some(meta) = run_meta.as_deref_mut() {
+        meta.stage1_candidate_defs
+            .extend(candidate_defs.iter().copied());
+    }
     let mut reach_cache = ReachIndexCache::new(&candidate_defs);
+    let user_tables: Vec<&TypeTable> = program
+        .live_items
+        .iter()
+        .filter(|&&(_, _, func, _)| program.is_user_item(func.item))
+        .map(|&(_, _, _, interns)| &interns.types)
+        .collect();
+    reach_cache.prebuild_parallel(&user_tables);
 
     // Step 3: Enforce whole-program closed-world, monotone-Vec, no-subslice, no-overwrite,
     // and no-escape preconditions for every candidate `elem_def`.
@@ -127,8 +142,9 @@ pub(super) fn analyze_arenas(program: &LiveProgram<'_>, facts: &mut ProgramBound
         program,
         &candidate_defs,
         &ctor_summaries,
-        &mut reach_cache,
+        &reach_cache,
         &mut disqualified,
+        run_meta,
     );
     candidate_fields.retain(|def, _| !disqualified.contains(def));
     if candidate_fields.is_empty() {
@@ -141,7 +157,7 @@ pub(super) fn analyze_arenas(program: &LiveProgram<'_>, facts: &mut ProgramBound
         &candidate_defs,
         &candidate_fields,
         &ctor_summaries,
-        &mut reach_cache,
+        &reach_cache,
         &mut disqualified,
     );
     candidate_fields.retain(|def, _| !disqualified.contains(def));
@@ -161,72 +177,130 @@ pub(super) fn analyze_arenas(program: &LiveProgram<'_>, facts: &mut ProgramBound
     );
 }
 
+pub(super) type FuncArenaCandidates = (
+    Vec<(DefinitionId, BTreeMap<u32, CandidateFieldKind>)>,
+    Vec<DefinitionId>,
+);
+
+pub(super) fn scan_func_arena_candidates(func: &Func, types: &TypeTable) -> FuncArenaCandidates {
+    let mut local_cands: CandidateFieldsMap = BTreeMap::new();
+    let mut conflicts: BTreeSet<DefinitionId> = BTreeSet::new();
+    let mut check_ty = |ty: TypeId| {
+        let Some(elem_ty) = global_vec_elem_ty(types, ty) else {
+            return;
+        };
+        let peeled = types.peeled(elem_ty);
+        let Some(desc) = types.get(peeled) else {
+            return;
+        };
+        if desc.layout.is_zst() || types.unsized_tail(peeled).is_some() {
+            return;
+        }
+        let TypeKind::Adt {
+            def,
+            kind:
+                AdtKind::Struct {
+                    fields: struct_fields,
+                    ..
+                },
+            ..
+        } = &desc.kind
+        else {
+            return;
+        };
+        if conflicts.contains(def) {
+            return;
+        }
+        let mut fields = BTreeMap::new();
+        for (fi, field) in struct_fields.iter().enumerate() {
+            if let Some(bits) = is_unsigned_index_ty(types, field.ty) {
+                fields.insert(fi as u32, CandidateFieldKind::Scalar { bits });
+            } else if let Some(bits) = is_unsigned_vec_ty(types, field.ty) {
+                fields.insert(fi as u32, CandidateFieldKind::VecIdx { bits });
+            }
+        }
+        if fields.is_empty() {
+            return;
+        }
+        match local_cands.get(def) {
+            None => {
+                local_cands.insert(*def, fields);
+            }
+            Some(prev) if prev != &fields => {
+                conflicts.insert(*def);
+            }
+            Some(_) => {}
+        }
+    };
+    for v in &func.values {
+        check_ty(v.ty);
+        if let Some(pt) = value::pointee_of(types, v.ty) {
+            check_ty(pt);
+        }
+    }
+    for c in &func.cells {
+        check_ty(c.ty);
+    }
+    local_cands.retain(|def, _| !conflicts.contains(def));
+    (
+        local_cands.into_iter().collect(),
+        conflicts.into_iter().collect(),
+    )
+}
+
 fn discover_candidates(
     program: &LiveProgram<'_>,
     disqualified: &mut BTreeSet<DefinitionId>,
 ) -> CandidateFieldsMap {
     let mut candidate_fields: CandidateFieldsMap = BTreeMap::new();
-    for &(_, _, func, interns) in &program.live_items {
-        if !program.is_user_item(func.item) {
-            continue;
+    let mut absorb = |cands: &[(DefinitionId, BTreeMap<u32, CandidateFieldKind>)],
+                      conflicts: &[DefinitionId]| {
+        for &c in conflicts {
+            disqualified.insert(c);
         }
-        let types = &interns.types;
-        let mut check_ty = |ty: TypeId| {
-            let Some(elem_ty) = global_vec_elem_ty(types, ty) else {
-                return;
-            };
-            let peeled = types.peeled(elem_ty);
-            let Some(desc) = types.get(peeled) else {
-                return;
-            };
-            if desc.layout.is_zst() || types.unsized_tail(peeled).is_some() {
-                return;
-            }
-            let TypeKind::Adt {
-                def,
-                kind:
-                    AdtKind::Struct {
-                        fields: struct_fields,
-                        ..
-                    },
-                ..
-            } = &desc.kind
-            else {
-                return;
-            };
+        for (def, fields) in cands {
             if disqualified.contains(def) {
-                return;
-            }
-            let mut fields = BTreeMap::new();
-            for (fi, field) in struct_fields.iter().enumerate() {
-                if let Some(bits) = is_unsigned_index_ty(types, field.ty) {
-                    fields.insert(fi as u32, CandidateFieldKind::Scalar { bits });
-                } else if let Some(bits) = is_unsigned_vec_ty(types, field.ty) {
-                    fields.insert(fi as u32, CandidateFieldKind::VecIdx { bits });
-                }
-            }
-            if fields.is_empty() {
-                return;
+                continue;
             }
             match candidate_fields.get(def) {
                 None => {
-                    candidate_fields.insert(*def, fields);
+                    candidate_fields.insert(*def, fields.clone());
                 }
-                Some(prev) if prev != &fields => {
-                    // Different generic instantiations disagree on candidate field shapes.
+                Some(prev) if prev != fields => {
                     disqualified.insert(*def);
                 }
                 Some(_) => {}
             }
-        };
-        for v in &func.values {
-            check_ty(v.ty);
-            if let Some(pt) = value::pointee_of(types, v.ty) {
-                check_ty(pt);
-            }
         }
-        for c in &func.cells {
-            check_ty(c.ty);
+    };
+
+    if let Some(locals) = &program.local_facts {
+        for (idx, &(_, _, func, _)) in program.live_items.iter().enumerate() {
+            if !program.is_user_item(func.item) {
+                continue;
+            }
+            let local = &locals[idx];
+            absorb(&local.arena_candidates, &local.arena_candidate_conflicts);
+        }
+    } else {
+        let user_items: Vec<(&Func, &TypeTable)> = program
+            .live_items
+            .iter()
+            .filter(|&&(_, _, func, _)| program.is_user_item(func.item))
+            .map(|&(_, _, func, interns)| (func, &interns.types))
+            .collect();
+        let partials = if user_items.len() > 64 && crate::par::num_threads() > 1 {
+            crate::par::map(&user_items, |&(func, types)| {
+                scan_func_arena_candidates(func, types)
+            })
+        } else {
+            user_items
+                .iter()
+                .map(|&(func, types)| scan_func_arena_candidates(func, types))
+                .collect()
+        };
+        for (cands, conflicts) in partials {
+            absorb(&cands, &conflicts);
         }
     }
     candidate_fields.retain(|def, _| !disqualified.contains(def));
@@ -238,18 +312,48 @@ fn summarize_ctors(
     candidate_fields: &CandidateFieldsMap,
 ) -> BTreeMap<ItemId, ElemCtorSummary> {
     let mut ctor_summaries: BTreeMap<ItemId, ElemCtorSummary> = BTreeMap::new();
-    for &(_, _, func, interns) in &program.live_items {
-        if !program.is_user_item(func.item) {
-            continue;
-        }
-        let types = &interns.types;
-        if let Some(elem_def) = adt_def_of(types, func.sig.result) {
-            if candidate_fields.contains_key(&elem_def) {
-                if let Some(summary) = try_summarize_elem_ctor(func, types, elem_def) {
-                    ctor_summaries.insert(func.item, summary);
+    if let Some(locals) = &program.local_facts {
+        for (idx, &(_, _, func, _)) in program.live_items.iter().enumerate() {
+            if !program.is_user_item(func.item) {
+                continue;
+            }
+            if let Some(summary) = &locals[idx].ctor_summary {
+                if candidate_fields.contains_key(&summary.elem_def) {
+                    ctor_summaries.insert(func.item, summary.clone());
                 }
             }
         }
+        return ctor_summaries;
+    }
+    let eligible: Vec<(&Func, &TypeTable, DefinitionId)> = program
+        .live_items
+        .iter()
+        .filter_map(|&(_, _, func, interns)| {
+            if !program.is_user_item(func.item) {
+                return None;
+            }
+            let types = &interns.types;
+            let elem_def = adt_def_of(types, func.sig.result)?;
+            candidate_fields
+                .contains_key(&elem_def)
+                .then_some((func, types, elem_def))
+        })
+        .collect();
+    let partials: Vec<Option<(ItemId, ElemCtorSummary)>> =
+        if eligible.len() > 16 && crate::par::num_threads() > 1 {
+            crate::par::map(&eligible, |&(func, types, elem_def)| {
+                try_summarize_elem_ctor(func, types, elem_def).map(|s| (func.item, s))
+            })
+        } else {
+            eligible
+                .iter()
+                .map(|&(func, types, elem_def)| {
+                    try_summarize_elem_ctor(func, types, elem_def).map(|s| (func.item, s))
+                })
+                .collect()
+        };
+    for entry in partials.into_iter().flatten() {
+        ctor_summaries.insert(entry.0, entry.1);
     }
     ctor_summaries
 }
@@ -258,21 +362,27 @@ fn enforce_preconditions<'t>(
     program: &LiveProgram<'t>,
     candidate_defs: &[DefinitionId],
     ctor_summaries: &BTreeMap<ItemId, ElemCtorSummary>,
-    reach_cache: &mut ReachIndexCache<'_, 't>,
+    reach_cache: &ReachIndexCache<'_, 't>,
     disqualified: &mut BTreeSet<DefinitionId>,
+    mut run_meta: Option<&mut BoundsRunMeta>,
 ) -> HolderFieldsMap {
-    let mut holder_fields: HolderFieldsMap = BTreeMap::new();
+    let user_indices: Vec<usize> = program
+        .live_items
+        .iter()
+        .enumerate()
+        .filter(|&(_, &(_, _, func, _))| program.is_user_item(func.item))
+        .map(|(i, _)| i)
+        .collect();
+    let base_disq: &BTreeSet<DefinitionId> = disqualified;
+    let record_touching = run_meta.is_some();
 
-    for &(_, _, func, interns) in &program.live_items {
+    let run_one = |&idx: &usize| -> (HolderFieldsMap, BTreeSet<DefinitionId>, bool) {
+        let (_, _, func, interns) = program.live_items[idx];
         let types = &interns.types;
-        // Drop glues: only verify they do not mention custom user ops; their direct callees
-        // (custom `Drop::drop` impls) are scanned separately as `BodySemantic::Ordinary`.
-        if !program.is_user_item(func.item) {
-            continue;
-        }
-        let reach_idx = reach_cache.get(types);
+        let reach_idx = reach_cache.get_prebuilt(types);
+        let mut local_disq = base_disq.clone();
+        let mut local_holders: HolderFieldsMap = BTreeMap::new();
 
-        // Root / exported functions must NOT expose `Elem` in parameters or return type.
         if program.root_or_exported.contains(&func.item) {
             for &ty in func
                 .sig
@@ -281,22 +391,25 @@ fn enforce_preconditions<'t>(
                 .chain(std::iter::once(&func.sig.result))
             {
                 for &ci in reach_idx.defs_reached_by(ty) {
-                    disqualified.insert(candidate_defs[ci as usize]);
+                    local_disq.insert(candidate_defs[ci as usize]);
                 }
             }
         }
 
-        // Record holder struct fields (e.g. `EarcutState.nodes`).
+        let mut touched = false;
         for ty in func
             .values
             .iter()
             .map(|v| v.ty)
             .chain(func.cells.iter().map(|c| c.ty))
         {
+            if record_touching && !touched && !reach_idx.defs_reached_by(ty).is_empty() {
+                touched = true;
+            }
             for &(ci, holder_def, fi) in reach_idx.holder_vec_entries(ty) {
                 let def = candidate_defs[ci as usize];
-                if !disqualified.contains(&def) {
-                    holder_fields
+                if !local_disq.contains(&def) {
+                    local_holders
                         .entry(def)
                         .or_default()
                         .insert((holder_def, fi));
@@ -304,7 +417,6 @@ fn enforce_preconditions<'t>(
             }
         }
 
-        // Check every op in `func` against all candidate defs.
         PreconditionChecker::check_func(
             func,
             interns,
@@ -312,9 +424,33 @@ fn enforce_preconditions<'t>(
             ctor_summaries,
             candidate_defs,
             reach_idx,
-            disqualified,
+            &mut local_disq,
         );
+        let newly_disq: BTreeSet<DefinitionId> =
+            local_disq.difference(base_disq).copied().collect();
+        (local_holders, newly_disq, touched)
+    };
+
+    let partials = if user_indices.len() > 64 && crate::par::num_threads() > 1 {
+        crate::par::map(&user_indices, run_one)
+    } else {
+        user_indices.iter().map(run_one).collect()
+    };
+
+    let mut holder_fields: HolderFieldsMap = BTreeMap::new();
+    for (&idx, (local_holders, newly_disq, touched)) in user_indices.iter().zip(partials) {
+        disqualified.extend(newly_disq);
+        for (def, set) in local_holders {
+            holder_fields.entry(def).or_default().extend(set);
+        }
+        if touched {
+            if let Some(meta) = run_meta.as_deref_mut() {
+                meta.stage1_touching_fns
+                    .insert(program.live_items[idx].0.clone());
+            }
+        }
     }
+    holder_fields.retain(|def, _| !disqualified.contains(def));
     holder_fields
 }
 
@@ -323,43 +459,66 @@ fn collect_arena_contexts_and_writes<'t>(
     candidate_defs: &[DefinitionId],
     candidate_fields: &CandidateFieldsMap,
     ctor_summaries: &BTreeMap<ItemId, ElemCtorSummary>,
-    reach_cache: &mut ReachIndexCache<'_, 't>,
+    reach_cache: &ReachIndexCache<'_, 't>,
     disqualified: &mut BTreeSet<DefinitionId>,
 ) -> (Vec<Option<FuncArenaContext>>, Vec<FieldWriteSite>) {
-    let mut write_sites: Vec<FieldWriteSite> = Vec::new();
     let mut per_func_info: Vec<Option<FuncArenaContext>> =
         (0..program.live_items.len()).map(|_| None).collect();
 
-    for (func_idx, &(_, _, func, interns)) in program.live_items.iter().enumerate() {
-        if !program.is_user_item(func.item) || ctor_summaries.contains_key(&func.item) {
-            continue;
-        }
-        let reach_idx = reach_cache.get(&interns.types);
-        let mentioned = reach_idx.func_mentioned_mask(func, candidate_defs.len());
-        let active_defs: Vec<DefinitionId> = candidate_defs
-            .iter()
-            .enumerate()
-            .filter(|&(ci, def)| {
-                mentioned[ci] && candidate_fields.contains_key(def) && !disqualified.contains(def)
-            })
-            .map(|(_, &def)| def)
-            .collect();
-        if active_defs.is_empty() {
-            continue;
-        }
+    let work: Vec<(usize, Vec<DefinitionId>)> = program
+        .live_items
+        .iter()
+        .enumerate()
+        .filter_map(|(func_idx, &(_, _, func, interns))| {
+            if !program.is_user_item(func.item) || ctor_summaries.contains_key(&func.item) {
+                return None;
+            }
+            let reach_idx = reach_cache.get_prebuilt(&interns.types);
+            let mentioned = reach_idx.func_mentioned_mask(func, candidate_defs.len());
+            let active_defs: Vec<DefinitionId> = candidate_defs
+                .iter()
+                .enumerate()
+                .filter(|&(ci, def)| {
+                    mentioned[ci]
+                        && candidate_fields.contains_key(def)
+                        && !disqualified.contains(def)
+                })
+                .map(|(_, &def)| def)
+                .collect();
+            (!active_defs.is_empty()).then_some((func_idx, active_defs))
+        })
+        .collect();
+
+    let run_one = |(func_idx, active_defs): (usize, Vec<DefinitionId>)| {
+        let (_, _, func, interns) = program.live_items[func_idx];
         let tables = ArenaScanTables {
             active_defs: &active_defs,
             candidate_fields,
             ctor_summaries,
         };
+        let mut local_disq = BTreeSet::new();
+        let mut local_writes = Vec::new();
         let ctx = ArenaContextBuilder::build(
             func_idx,
             func,
             interns,
             &tables,
-            disqualified,
-            &mut write_sites,
+            &mut local_disq,
+            &mut local_writes,
         );
+        (func_idx, ctx, local_disq, local_writes)
+    };
+
+    let built = if work.len() > 8 && crate::par::num_threads() > 1 {
+        crate::par::map_owned(work, run_one)
+    } else {
+        work.into_iter().map(run_one).collect()
+    };
+
+    let mut write_sites: Vec<FieldWriteSite> = Vec::new();
+    for (func_idx, ctx, local_disq, local_writes) in built {
+        disqualified.extend(local_disq);
+        write_sites.extend(local_writes);
         per_func_info[func_idx] = Some(ctx);
     }
 
@@ -712,7 +871,7 @@ pub(super) fn join_value_class(a: ValueArenaClass, b: ValueArenaClass) -> ValueA
     }
 }
 
-fn try_summarize_elem_ctor(
+pub(super) fn try_summarize_elem_ctor(
     func: &Func,
     types: &TypeTable,
     elem_def: DefinitionId,

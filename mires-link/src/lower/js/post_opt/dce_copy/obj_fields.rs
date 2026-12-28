@@ -40,14 +40,26 @@ struct ObjLitProps {
     num_init_props: BTreeSet<String>,
 }
 
-fn collect_non_escaping_obj_lit_candidates(
+struct ObjWriteScan {
+    total_decls: HashMap<String, usize>,
+    safe_no_tdz: HashSet<String>,
+    raw_single_cands: HashSet<String>,
+    single_write_obj_props: HashMap<String, BTreeSet<String>>,
+    multi_disqualified: HashSet<String>,
+}
+
+fn scan_obj_write_candidates(
     body: &[Stmt],
     local_names: &HashSet<String>,
     rw: &LocalRwSummary,
-) -> (BTreeMap<String, ObjLitProps>, HashSet<String>) {
+    collect_multi_meta: bool,
+) -> ObjWriteScan {
     let mut total_decls: HashMap<String, usize> = HashMap::new();
     let mut init_decl_names: HashSet<String> = HashSet::new();
-    let mut raw_cands: HashSet<String> = HashSet::new();
+    let mut raw_single_cands: HashSet<String> = HashSet::new();
+    let mut single_write_obj_props: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut multi_disqualified: HashSet<String> = HashSet::new();
+
     visit_local_writes_stmts(body, |name, kind, ctx| {
         if !ctx.scope.is_direct() {
             return;
@@ -55,12 +67,19 @@ fn collect_non_escaping_obj_lit_candidates(
         match kind {
             LocalWrite::LetUninit => {
                 *total_decls.entry(name.to_owned()).or_default() += 1;
+                return;
             }
             LocalWrite::LetInit(_) | LocalWrite::ConstInit(_) => {
                 *total_decls.entry(name.to_owned()).or_default() += 1;
                 init_decl_names.insert(name.to_owned());
             }
-            _ => {}
+            LocalWrite::Assign(_) => {}
+            LocalWrite::CompoundAssign | LocalWrite::CatchBinding | LocalWrite::FunctionDecl => {
+                if collect_multi_meta {
+                    multi_disqualified.insert(name.to_owned());
+                }
+                return;
+            }
         }
         if !local_names.contains(name) {
             return;
@@ -68,7 +87,7 @@ fn collect_non_escaping_obj_lit_candidates(
         let Some(u) = rw.usage.get(name) else {
             return;
         };
-        if u.writes != 1 || u.reads == 0 || u.in_closure || u.shadowed {
+        if u.writes != 1 || u.in_closure || u.shadowed {
             return;
         }
         let rhs = match kind {
@@ -77,12 +96,23 @@ fn collect_non_escaping_obj_lit_candidates(
         };
         if let Expr::Object(entries) = rhs {
             if is_valid_plain_obj_lit(entries) {
-                raw_cands.insert(name.to_owned());
+                if u.reads > 0 {
+                    raw_single_cands.insert(name.to_owned());
+                }
+                if collect_multi_meta {
+                    let props: BTreeSet<String> =
+                        entries.iter().map(|(k, _)| k.as_str().to_owned()).collect();
+                    single_write_obj_props.insert(name.to_owned(), props);
+                }
             }
         }
     });
+
     // Require explicit local declaration (`total_decls == 1`) so function parameters are excluded.
-    raw_cands.retain(|n| total_decls.get(n).copied() == Some(1));
+    raw_single_cands.retain(|n| total_decls.get(n).copied() == Some(1));
+    if collect_multi_meta {
+        single_write_obj_props.retain(|n, _| total_decls.get(n).copied() == Some(1));
+    }
 
     let safe_no_tdz: HashSet<String> = local_names
         .iter()
@@ -96,14 +126,56 @@ fn collect_non_escaping_obj_lit_candidates(
         .cloned()
         .collect();
 
+    ObjWriteScan {
+        total_decls,
+        safe_no_tdz,
+        raw_single_cands,
+        single_write_obj_props,
+        multi_disqualified,
+    }
+}
+
+fn collect_non_escaping_obj_lit_candidates_from_scan(
+    body: &[Stmt],
+    raw_cands: &HashSet<String>,
+    rw: &LocalRwSummary,
+) -> BTreeMap<String, ObjLitProps> {
     if raw_cands.is_empty() {
-        return (BTreeMap::new(), safe_no_tdz);
+        return BTreeMap::new();
+    }
+
+    type PropEntries<'a> = &'a [(jsast::PropKey, Expr)];
+    type SeqArmDef<'a> = (usize, usize, PropEntries<'a>);
+    type WholeObjDef<'a> = (usize, PropEntries<'a>);
+
+    enum ObjDefSite<'a> {
+        Seq {
+            stmt_idx: usize,
+            arms: Vec<SeqArmDef<'a>>,
+        },
+        Whole {
+            stmt_idx: usize,
+            defs: Vec<WholeObjDef<'a>>,
+        },
+    }
+    impl ObjDefSite<'_> {
+        fn stmt_idx(&self) -> usize {
+            match self {
+                Self::Seq { stmt_idx, .. } | Self::Whole { stmt_idx, .. } => *stmt_idx,
+            }
+        }
     }
 
     let mut dominated: BTreeMap<String, ObjLitProps> = BTreeMap::new();
     visit_local_blocks(body, |stmts| {
+        let mut cand_id: HashMap<&str, usize> = HashMap::new();
+        let mut cand_names: Vec<&str> = Vec::new();
+        let mut cand_totals: Vec<usize> = Vec::new();
+        let mut def_sites: Vec<ObjDefSite<'_>> = Vec::new();
+
         for (i, stmt) in stmts.iter().enumerate() {
             if let Stmt::ExprStmt(Expr::Seq(arms)) = stmt {
+                let mut seq_defs: Vec<SeqArmDef<'_>> = Vec::new();
                 for (arm_idx, arm) in arms.iter().enumerate() {
                     let Expr::Assign(AssignTarget::Ident(name), rhs) = arm else {
                         continue;
@@ -117,93 +189,133 @@ fn collect_non_escaping_obj_lit_candidates(
                     if !is_valid_plain_obj_lit(entries) {
                         continue;
                     }
-                    let mut reads_before_or_in_def = 0usize;
-                    for prefix in &arms[..=arm_idx] {
-                        visit_ident_reads_expr(prefix, |id| {
-                            if id == name {
-                                reads_before_or_in_def += 1;
-                            }
-                        });
-                    }
-                    if reads_before_or_in_def != 0 {
-                        continue;
-                    }
-                    let mut reads_after = 0usize;
-                    for trailing_arm in &arms[arm_idx + 1..] {
-                        visit_ident_reads_expr(trailing_arm, |id| {
-                            if id == name {
-                                reads_after += 1;
-                            }
-                        });
-                    }
-                    for trailing in &stmts[i + 1..] {
-                        visit_ident_reads_stmt(trailing, |id| {
-                            if id == name {
-                                reads_after += 1;
-                            }
-                        });
-                    }
-                    let total_reads = rw.usage.get(name.as_str()).map_or(0, |u| u.reads);
-                    if reads_after == total_reads {
-                        let mut own_props = BTreeSet::new();
-                        let mut num_init_props = BTreeSet::new();
-                        for (k, v) in entries {
-                            own_props.insert(k.as_str().to_owned());
-                            if is_finite_num_lit(v) {
-                                num_init_props.insert(k.as_str().to_owned());
-                            }
-                        }
-                        dominated.insert(
-                            name.clone(),
-                            ObjLitProps {
-                                own_props,
-                                num_init_props,
-                            },
-                        );
-                    }
+                    let id = *cand_id.entry(name.as_str()).or_insert_with(|| {
+                        let next = cand_names.len();
+                        cand_names.push(name.as_str());
+                        cand_totals.push(rw.usage.get(name.as_str()).map_or(0, |u| u.reads));
+                        next
+                    });
+                    seq_defs.push((arm_idx, id, entries.as_slice()));
+                }
+                if !seq_defs.is_empty() {
+                    def_sites.push(ObjDefSite::Seq {
+                        stmt_idx: i,
+                        arms: seq_defs,
+                    });
                 }
                 continue;
             }
-            for (name, entries) in extract_obj_lit_defs(stmt, |n| raw_cands.contains(n)) {
-                let mut reads_in_def = 0usize;
-                visit_ident_reads_stmt(stmt, |id| {
-                    if id == name {
-                        reads_in_def += 1;
+            let extracted = extract_obj_lit_defs(stmt, |n| raw_cands.contains(n));
+            if !extracted.is_empty() {
+                let mut whole_defs: Vec<(usize, &[(jsast::PropKey, Expr)])> =
+                    Vec::with_capacity(extracted.len());
+                for (name, entries) in extracted {
+                    let id = *cand_id.entry(name).or_insert_with(|| {
+                        let next = cand_names.len();
+                        cand_names.push(name);
+                        cand_totals.push(rw.usage.get(name).map_or(0, |u| u.reads));
+                        next
+                    });
+                    whole_defs.push((id, entries));
+                }
+                def_sites.push(ObjDefSite::Whole {
+                    stmt_idx: i,
+                    defs: whole_defs,
+                });
+            }
+        }
+        if def_sites.is_empty() {
+            return;
+        }
+
+        // Single linear backward suffix scan over `stmts`: at statement `j`, `suffix_reads[id]`
+        // holds the exact read count of candidate `id` in `stmts[j + 1..]`.
+        let mut suffix_reads = vec![0usize; cand_names.len()];
+        let mut def_cursor = def_sites.len();
+        let insert_dom = |dominated: &mut BTreeMap<String, ObjLitProps>,
+                          name: &str,
+                          entries: &[(jsast::PropKey, Expr)]| {
+            let mut own_props = BTreeSet::new();
+            let mut num_init_props = BTreeSet::new();
+            for (k, v) in entries {
+                own_props.insert(k.as_str().to_owned());
+                if is_finite_num_lit(v) {
+                    num_init_props.insert(k.as_str().to_owned());
+                }
+            }
+            dominated.insert(
+                name.to_owned(),
+                ObjLitProps {
+                    own_props,
+                    num_init_props,
+                },
+            );
+        };
+
+        for j in (0..stmts.len()).rev() {
+            if def_cursor > 0 && def_sites[def_cursor - 1].stmt_idx() == j {
+                def_cursor -= 1;
+                match &def_sites[def_cursor] {
+                    ObjDefSite::Whole { defs, .. } => {
+                        let after_reads: Vec<usize> =
+                            defs.iter().map(|&(id, _)| suffix_reads[id]).collect();
+                        visit_ident_reads_stmt(&stmts[j], |id_name| {
+                            if let Some(&id) = cand_id.get(id_name) {
+                                suffix_reads[id] += 1;
+                            }
+                        });
+                        for (&(id, entries), after) in defs.iter().zip(after_reads) {
+                            let reads_in_def = suffix_reads[id] - after;
+                            if reads_in_def == 0 && after == cand_totals[id] {
+                                insert_dom(&mut dominated, cand_names[id], entries);
+                            }
+                        }
+                    }
+                    ObjDefSite::Seq { arms: arm_defs, .. } => {
+                        let Stmt::ExprStmt(Expr::Seq(arms)) = &stmts[j] else {
+                            unreachable!("ObjDefSite::Seq only recorded for Expr::Seq")
+                        };
+                        let after_stmt: Vec<usize> = arm_defs
+                            .iter()
+                            .map(|&(_, id, _)| suffix_reads[id])
+                            .collect();
+                        let mut reads_before_or_in = vec![0usize; arm_defs.len()];
+                        let mut def_pos = 0usize;
+                        for (arm_idx, arm) in arms.iter().enumerate() {
+                            visit_ident_reads_expr(arm, |id_name| {
+                                if let Some(&id) = cand_id.get(id_name) {
+                                    suffix_reads[id] += 1;
+                                }
+                            });
+                            while def_pos < arm_defs.len() && arm_defs[def_pos].0 == arm_idx {
+                                let id = arm_defs[def_pos].1;
+                                reads_before_or_in[def_pos] =
+                                    suffix_reads[id] - after_stmt[def_pos];
+                                def_pos += 1;
+                            }
+                        }
+                        for (&(_, id, entries), before_or_in) in
+                            arm_defs.iter().zip(reads_before_or_in)
+                        {
+                            // When `before_or_in == 0`, every read of `id` in `stmts[j..]` occurs
+                            // strictly after `arm_idx` in `arms` or in `stmts[j + 1..]`, so
+                            // `reads_after == suffix_reads[id]`.
+                            if before_or_in == 0 && suffix_reads[id] == cand_totals[id] {
+                                insert_dom(&mut dominated, cand_names[id], entries);
+                            }
+                        }
+                    }
+                }
+            } else {
+                visit_ident_reads_stmt(&stmts[j], |id_name| {
+                    if let Some(&id) = cand_id.get(id_name) {
+                        suffix_reads[id] += 1;
                     }
                 });
-                if reads_in_def != 0 {
-                    continue;
-                }
-                let mut reads_after = 0usize;
-                for trailing in &stmts[i + 1..] {
-                    visit_ident_reads_stmt(trailing, |id| {
-                        if id == name {
-                            reads_after += 1;
-                        }
-                    });
-                }
-                let total_reads = rw.usage.get(name).map_or(0, |u| u.reads);
-                if reads_after == total_reads {
-                    let mut own_props = BTreeSet::new();
-                    let mut num_init_props = BTreeSet::new();
-                    for (k, v) in entries {
-                        own_props.insert(k.as_str().to_owned());
-                        if is_finite_num_lit(v) {
-                            num_init_props.insert(k.as_str().to_owned());
-                        }
-                    }
-                    dominated.insert(
-                        name.to_owned(),
-                        ObjLitProps {
-                            own_props,
-                            num_init_props,
-                        },
-                    );
-                }
             }
         }
     });
-    (dominated, safe_no_tdz)
+    dominated
 }
 
 fn is_pure_non_throwing_overwrite_rhs(
@@ -516,15 +628,20 @@ pub(super) fn remove_dead_write_only_obj_fields(
     body: &mut Vec<Stmt>,
     local_names: &HashSet<String>,
 ) -> bool {
-    let rw = scan_local_rw_usage(body, None);
+    if local_names.is_empty() {
+        return false;
+    }
+    let rw = scan_local_rw_usage(body, Some(local_names));
     if rw.has_raw {
         return false;
     }
-    let (mut cands, safe_no_tdz) = collect_non_escaping_obj_lit_candidates(body, local_names, &rw);
+    let write_scan = scan_obj_write_candidates(body, local_names, &rw, false);
+    let mut cands =
+        collect_non_escaping_obj_lit_candidates_from_scan(body, &write_scan.raw_single_cands, &rw);
     if cands.is_empty() {
         return false;
     }
-    let audit = audit_obj_fields(body, &mut cands, &safe_no_tdz);
+    let audit = audit_obj_fields(body, &mut cands, &write_scan.safe_no_tdz);
     if audit.dead_writes.is_empty() {
         return false;
     }
@@ -541,25 +658,40 @@ pub(super) fn unwrap_single_field_read_obj_lits(
     body: &mut [Stmt],
     local_names: &HashSet<String>,
 ) -> bool {
-    let rw = scan_local_rw_usage(body, None);
+    if local_names.is_empty() {
+        return false;
+    }
+    let rw = scan_local_rw_usage(body, Some(local_names));
     if rw.has_raw {
         return false;
     }
-    let mut changed = unwrap_single_write_obj_lits_with_rw(body, local_names, &rw);
-    changed |= unwrap_multi_write_single_field_obj_lits(body, local_names);
+    let write_scan = scan_obj_write_candidates(body, local_names, &rw, true);
+    let mut changed = unwrap_single_write_obj_lits_with_scan(body, &rw, &write_scan);
+    if changed {
+        changed |= unwrap_multi_write_single_field_obj_lits(body, local_names, None, None);
+    } else {
+        changed |= unwrap_multi_write_single_field_obj_lits(
+            body,
+            local_names,
+            Some(&rw),
+            Some(write_scan),
+        );
+    }
     changed
 }
 
-fn unwrap_single_write_obj_lits_with_rw(
+fn unwrap_single_write_obj_lits_with_scan(
     body: &mut [Stmt],
-    local_names: &HashSet<String>,
     rw: &LocalRwSummary,
+    write_scan: &ObjWriteScan,
 ) -> bool {
-    let (mut cands, safe_no_tdz) = collect_non_escaping_obj_lit_candidates(body, local_names, rw);
+    let mut cands =
+        collect_non_escaping_obj_lit_candidates_from_scan(body, &write_scan.raw_single_cands, rw);
     if cands.is_empty() {
         return false;
     }
-    let audit = audit_obj_fields(body, &mut cands, &safe_no_tdz);
+    let safe_no_tdz = &write_scan.safe_no_tdz;
+    let audit = audit_obj_fields(body, &mut cands, safe_no_tdz);
     if audit.single_read_fields.is_empty() {
         return false;
     }
@@ -577,7 +709,7 @@ fn unwrap_single_write_obj_lits_with_rw(
                 for (k, v) in entries {
                     if k.as_str() == sole.as_str() {
                         found_sole = true;
-                    } else if !is_pure_non_throwing_overwrite_rhs(v, name, &safe_no_tdz, &cands) {
+                    } else if !is_pure_non_throwing_overwrite_rhs(v, name, safe_no_tdz, &cands) {
                         others_pure = false;
                         break;
                     }
@@ -1220,77 +1352,26 @@ impl VisitMut for MultiObjUnwrapper<'_> {
 fn unwrap_multi_write_single_field_obj_lits(
     body: &mut [Stmt],
     local_names: &HashSet<String>,
+    shared_rw: Option<&LocalRwSummary>,
+    shared_scan: Option<ObjWriteScan>,
 ) -> bool {
-    let rw = scan_local_rw_usage(body, None);
-    if rw.has_raw {
-        return false;
-    }
-
-    let mut total_decls: HashMap<String, usize> = HashMap::new();
-    let mut init_decl_names: HashSet<String> = HashSet::new();
-    let mut single_write_obj_props: HashMap<String, BTreeSet<String>> = HashMap::new();
-    let mut disqualified: HashSet<String> = HashSet::new();
-
-    visit_local_writes_stmts(body, |name, kind, ctx| {
-        if !ctx.scope.is_direct() {
-            return;
+    let owned_rw;
+    let rw = match shared_rw {
+        Some(rw) => rw,
+        None => {
+            owned_rw = scan_local_rw_usage(body, Some(local_names));
+            if owned_rw.has_raw {
+                return false;
+            }
+            &owned_rw
         }
-        match kind {
-            LocalWrite::LetUninit => {
-                *total_decls.entry(name.to_owned()).or_default() += 1;
-            }
-            LocalWrite::LetInit(rhs) | LocalWrite::ConstInit(rhs) => {
-                *total_decls.entry(name.to_owned()).or_default() += 1;
-                init_decl_names.insert(name.to_owned());
-                if local_names.contains(name)
-                    && rw
-                        .usage
-                        .get(name)
-                        .is_some_and(|u| u.writes == 1 && !u.in_closure && !u.shadowed)
-                {
-                    if let Expr::Object(entries) = rhs {
-                        if is_valid_plain_obj_lit(entries) {
-                            let props: BTreeSet<String> =
-                                entries.iter().map(|(k, _)| k.as_str().to_owned()).collect();
-                            single_write_obj_props.insert(name.to_owned(), props);
-                        }
-                    }
-                }
-            }
-            LocalWrite::Assign(rhs) => {
-                if local_names.contains(name)
-                    && rw
-                        .usage
-                        .get(name)
-                        .is_some_and(|u| u.writes == 1 && !u.in_closure && !u.shadowed)
-                {
-                    if let Expr::Object(entries) = rhs {
-                        if is_valid_plain_obj_lit(entries) {
-                            let props: BTreeSet<String> =
-                                entries.iter().map(|(k, _)| k.as_str().to_owned()).collect();
-                            single_write_obj_props.insert(name.to_owned(), props);
-                        }
-                    }
-                }
-            }
-            LocalWrite::CompoundAssign | LocalWrite::CatchBinding | LocalWrite::FunctionDecl => {
-                disqualified.insert(name.to_owned());
-            }
-        }
-    });
-    single_write_obj_props.retain(|n, _| total_decls.get(n).copied() == Some(1));
-
-    let safe_no_tdz: HashSet<String> = local_names
-        .iter()
-        .filter(|n| {
-            !init_decl_names.contains(*n)
-                && rw
-                    .usage
-                    .get(*n)
-                    .is_none_or(|u| !u.shadowed && !u.in_closure)
-        })
-        .cloned()
-        .collect();
+    };
+    let write_scan =
+        shared_scan.unwrap_or_else(|| scan_obj_write_candidates(body, local_names, rw, true));
+    let total_decls = write_scan.total_decls;
+    let safe_no_tdz = write_scan.safe_no_tdz;
+    let single_write_obj_props = write_scan.single_write_obj_props;
+    let mut disqualified = write_scan.multi_disqualified;
 
     let mut common_props: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut has_lit_write: HashSet<String> = HashSet::new();
@@ -1482,88 +1563,112 @@ fn collect_cell_array_candidates(
     raw_cands
 }
 
-/// Filters `raw_cands` to those whose sole `H = [...]` definition dominates every read of `H`.
-fn filter_dominating_cell_arrays(
+/// Filters `raw_cands` to those whose sole `H = [...]` definition dominates every read of `H`,
+/// using a single `O(S)` backward suffix read count pass per block.
+fn filter_dominating_array_defs(
     body: &[Stmt],
     raw_cands: &HashSet<String>,
     rw: &LocalRwSummary,
+    allow_const_and_seq: bool,
+    require_pure: bool,
 ) -> BTreeSet<String> {
+    enum ArrDefSite {
+        Whole {
+            stmt_idx: usize,
+            cand_id: usize,
+        },
+        Lets {
+            stmt_idx: usize,
+            decls: Vec<(usize, usize)>,
+        },
+        Seq {
+            stmt_idx: usize,
+            arms: Vec<(usize, usize)>,
+        },
+    }
+    impl ArrDefSite {
+        fn stmt_idx(&self) -> usize {
+            match self {
+                Self::Whole { stmt_idx, .. }
+                | Self::Lets { stmt_idx, .. }
+                | Self::Seq { stmt_idx, .. } => *stmt_idx,
+            }
+        }
+    }
+
     let mut cands: BTreeSet<String> = BTreeSet::new();
     visit_local_blocks(body, |stmts| {
+        let mut cand_id: HashMap<&str, usize> = HashMap::new();
+        let mut cand_names: Vec<&str> = Vec::new();
+        let mut cand_totals: Vec<usize> = Vec::new();
+        let mut def_sites: Vec<ArrDefSite> = Vec::new();
+
+        let mut intern = |name: &str| -> usize {
+            let key = raw_cands
+                .get(name)
+                .map(String::as_str)
+                .expect("name verified in raw_cands");
+            *cand_id.entry(key).or_insert_with(|| {
+                let next = cand_names.len();
+                cand_names.push(key);
+                cand_totals.push(rw.usage.get(key).map_or(0, |u| u.reads));
+                next
+            })
+        };
+        let items_ok = |items: &[ArgOrElem]| !require_pure || is_pure_array_lit(items);
+
         for (i, stmt) in stmts.iter().enumerate() {
-            let check_def = |name: &str, items: &[ArgOrElem], reads_after_in_stmt: usize| -> bool {
-                if !raw_cands.contains(name) || !is_pure_array_lit(items) {
-                    return false;
-                }
-                let mut reads_in_def = 0usize;
-                for it in items {
-                    visit_ident_reads_expr(it.expr(), |id| {
-                        if id == name {
-                            reads_in_def += 1;
-                        }
-                    });
-                }
-                if reads_in_def != 0 {
-                    return false;
-                }
-                let mut reads_after = reads_after_in_stmt;
-                for trailing in &stmts[i + 1..] {
-                    visit_ident_reads_stmt(trailing, |id| {
-                        if id == name {
-                            reads_after += 1;
-                        }
-                    });
-                }
-                let total_reads = rw.usage.get(name).map_or(0, |u| u.reads);
-                reads_after == total_reads
-            };
             match stmt {
                 Stmt::Let(name, Some(Expr::Array(items)))
-                | Stmt::Const(name, Expr::Array(items)) => {
-                    if check_def(name, items, 0) {
-                        cands.insert(name.clone());
-                    }
+                    if raw_cands.contains(name.as_str()) && items_ok(items) =>
+                {
+                    let id = intern(name.as_str());
+                    def_sites.push(ArrDefSite::Whole {
+                        stmt_idx: i,
+                        cand_id: id,
+                    });
+                }
+                Stmt::Const(name, Expr::Array(items))
+                    if allow_const_and_seq
+                        && raw_cands.contains(name.as_str())
+                        && items_ok(items) =>
+                {
+                    let id = intern(name.as_str());
+                    def_sites.push(ArrDefSite::Whole {
+                        stmt_idx: i,
+                        cand_id: id,
+                    });
                 }
                 Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs)) => {
                     if let Expr::Array(items) = rhs.as_ref() {
-                        if check_def(name, items, 0) {
-                            cands.insert(name.clone());
+                        if raw_cands.contains(name.as_str()) && items_ok(items) {
+                            let id = intern(name.as_str());
+                            def_sites.push(ArrDefSite::Whole {
+                                stmt_idx: i,
+                                cand_id: id,
+                            });
                         }
                     }
                 }
                 Stmt::Lets(decls) => {
+                    let mut matched: Vec<(usize, usize)> = Vec::new();
                     for (idx, (name, init)) in decls.iter().enumerate() {
                         if let Some(Expr::Array(items)) = init {
-                            let mut reads_before = 0usize;
-                            for (_, prev_init) in &decls[..idx] {
-                                if let Some(e) = prev_init {
-                                    visit_ident_reads_expr(e, |id| {
-                                        if id == name {
-                                            reads_before += 1;
-                                        }
-                                    });
-                                }
-                            }
-                            if reads_before != 0 {
-                                continue;
-                            }
-                            let mut reads_after_decl = 0usize;
-                            for (_, next_init) in &decls[idx + 1..] {
-                                if let Some(e) = next_init {
-                                    visit_ident_reads_expr(e, |id| {
-                                        if id == name {
-                                            reads_after_decl += 1;
-                                        }
-                                    });
-                                }
-                            }
-                            if check_def(name, items, reads_after_decl) {
-                                cands.insert(name.clone());
+                            if raw_cands.contains(name.as_str()) && items_ok(items) {
+                                let id = intern(name.as_str());
+                                matched.push((idx, id));
                             }
                         }
                     }
+                    if !matched.is_empty() {
+                        def_sites.push(ArrDefSite::Lets {
+                            stmt_idx: i,
+                            decls: matched,
+                        });
+                    }
                 }
-                Stmt::ExprStmt(Expr::Seq(arms)) => {
+                Stmt::ExprStmt(Expr::Seq(arms)) if allow_const_and_seq => {
+                    let mut matched: Vec<(usize, usize)> = Vec::new();
                     for (arm_idx, arm) in arms.iter().enumerate() {
                         let Expr::Assign(AssignTarget::Ident(name), rhs) = arm else {
                             continue;
@@ -1571,35 +1676,119 @@ fn filter_dominating_cell_arrays(
                         let Expr::Array(items) = rhs.as_ref() else {
                             continue;
                         };
-                        let mut reads_before = 0usize;
-                        for prefix in &arms[..=arm_idx] {
-                            visit_ident_reads_expr(prefix, |id| {
-                                if id == name {
-                                    reads_before += 1;
-                                }
-                            });
+                        if raw_cands.contains(name.as_str()) && items_ok(items) {
+                            let id = intern(name.as_str());
+                            matched.push((arm_idx, id));
                         }
-                        if reads_before != 0 {
-                            continue;
-                        }
-                        let mut reads_after_arm = 0usize;
-                        for trailing_arm in &arms[arm_idx + 1..] {
-                            visit_ident_reads_expr(trailing_arm, |id| {
-                                if id == name {
-                                    reads_after_arm += 1;
-                                }
-                            });
-                        }
-                        if check_def(name, items, reads_after_arm) {
-                            cands.insert(name.clone());
-                        }
+                    }
+                    if !matched.is_empty() {
+                        def_sites.push(ArrDefSite::Seq {
+                            stmt_idx: i,
+                            arms: matched,
+                        });
                     }
                 }
                 _ => {}
             }
         }
+        if def_sites.is_empty() {
+            return;
+        }
+
+        let mut suffix_reads = vec![0usize; cand_names.len()];
+        let mut def_cursor = def_sites.len();
+        for j in (0..stmts.len()).rev() {
+            if def_cursor > 0 && def_sites[def_cursor - 1].stmt_idx() == j {
+                def_cursor -= 1;
+                match &def_sites[def_cursor] {
+                    ArrDefSite::Whole { cand_id: id, .. } => {
+                        let id = *id;
+                        let after = suffix_reads[id];
+                        visit_ident_reads_stmt(&stmts[j], |id_name| {
+                            if let Some(&cid) = cand_id.get(id_name) {
+                                suffix_reads[cid] += 1;
+                            }
+                        });
+                        if suffix_reads[id] == after && after == cand_totals[id] {
+                            cands.insert(cand_names[id].to_owned());
+                        }
+                    }
+                    ArrDefSite::Lets {
+                        decls: decl_defs, ..
+                    } => {
+                        let Stmt::Lets(decls) = &stmts[j] else {
+                            unreachable!("ArrDefSite::Lets only recorded for Stmt::Lets")
+                        };
+                        let after_stmt: Vec<usize> =
+                            decl_defs.iter().map(|&(_, id)| suffix_reads[id]).collect();
+                        let mut reads_up_to = vec![0usize; decl_defs.len()];
+                        let mut def_pos = 0usize;
+                        for (idx, (_, init)) in decls.iter().enumerate() {
+                            if let Some(e) = init {
+                                visit_ident_reads_expr(e, |id_name| {
+                                    if let Some(&cid) = cand_id.get(id_name) {
+                                        suffix_reads[cid] += 1;
+                                    }
+                                });
+                            }
+                            while def_pos < decl_defs.len() && decl_defs[def_pos].0 == idx {
+                                let id = decl_defs[def_pos].1;
+                                reads_up_to[def_pos] = suffix_reads[id] - after_stmt[def_pos];
+                                def_pos += 1;
+                            }
+                        }
+                        for (&(_, id), up_to) in decl_defs.iter().zip(reads_up_to) {
+                            if up_to == 0 && suffix_reads[id] == cand_totals[id] {
+                                cands.insert(cand_names[id].to_owned());
+                            }
+                        }
+                    }
+                    ArrDefSite::Seq { arms: arm_defs, .. } => {
+                        let Stmt::ExprStmt(Expr::Seq(arms)) = &stmts[j] else {
+                            unreachable!("ArrDefSite::Seq only recorded for Expr::Seq")
+                        };
+                        let after_stmt: Vec<usize> =
+                            arm_defs.iter().map(|&(_, id)| suffix_reads[id]).collect();
+                        let mut reads_up_to = vec![0usize; arm_defs.len()];
+                        let mut def_pos = 0usize;
+                        for (arm_idx, arm) in arms.iter().enumerate() {
+                            visit_ident_reads_expr(arm, |id_name| {
+                                if let Some(&cid) = cand_id.get(id_name) {
+                                    suffix_reads[cid] += 1;
+                                }
+                            });
+                            while def_pos < arm_defs.len() && arm_defs[def_pos].0 == arm_idx {
+                                let id = arm_defs[def_pos].1;
+                                reads_up_to[def_pos] = suffix_reads[id] - after_stmt[def_pos];
+                                def_pos += 1;
+                            }
+                        }
+                        for (&(_, id), up_to) in arm_defs.iter().zip(reads_up_to) {
+                            if up_to == 0 && suffix_reads[id] == cand_totals[id] {
+                                cands.insert(cand_names[id].to_owned());
+                            }
+                        }
+                    }
+                }
+            } else {
+                visit_ident_reads_stmt(&stmts[j], |id_name| {
+                    if let Some(&cid) = cand_id.get(id_name) {
+                        suffix_reads[cid] += 1;
+                    }
+                });
+            }
+        }
     });
     cands
+}
+
+/// Filters `raw_cands` to those whose sole `H = [...]` definition dominates every read of `H`.
+fn filter_dominating_cell_arrays(
+    body: &[Stmt],
+    raw_cands: &HashSet<String>,
+    rw: &LocalRwSummary,
+) -> BTreeSet<String> {
+    filter_dominating_array_defs(body, raw_cands, rw, true, true)
 }
 
 /// Audits every reference to `cands`, disqualifying any local used outside standalone
@@ -1764,7 +1953,10 @@ pub(super) fn remove_dead_write_only_cell_arrays(
     body: &mut Vec<Stmt>,
     local_names: &HashSet<String>,
 ) -> bool {
-    let rw = scan_local_rw_usage(body, None);
+    if local_names.is_empty() {
+        return false;
+    }
+    let rw = scan_local_rw_usage(body, Some(local_names));
     if rw.has_raw {
         return false;
     }
@@ -1985,7 +2177,10 @@ pub(super) fn unbox_single_slot_cell_arrays(
     body: &mut [Stmt],
     local_names: &HashSet<String>,
 ) -> bool {
-    let rw = scan_local_rw_usage(body, None);
+    if local_names.is_empty() {
+        return false;
+    }
+    let rw = scan_local_rw_usage(body, Some(local_names));
     if rw.has_raw {
         return false;
     }
@@ -2029,83 +2224,7 @@ pub(super) fn unbox_single_slot_cell_arrays(
     }
 
     // Require the sole `k = []` / `k = [v0]` statement to dominate all reads of `k`.
-    let mut cands: BTreeSet<String> = BTreeSet::new();
-    visit_local_blocks(body, |stmts| {
-        for (i, stmt) in stmts.iter().enumerate() {
-            let check_def = |name: &str, items: &[ArgOrElem], reads_after_in_stmt: usize| -> bool {
-                if !raw_cands.contains(name) {
-                    return false;
-                }
-                let mut reads_in_def = 0usize;
-                for it in items {
-                    visit_ident_reads_expr(it.expr(), |id| {
-                        if id == name {
-                            reads_in_def += 1;
-                        }
-                    });
-                }
-                if reads_in_def != 0 {
-                    return false;
-                }
-                let mut reads_after = reads_after_in_stmt;
-                for trailing in &stmts[i + 1..] {
-                    visit_ident_reads_stmt(trailing, |id| {
-                        if id == name {
-                            reads_after += 1;
-                        }
-                    });
-                }
-                reads_after == rw.usage.get(name).map_or(0, |u| u.reads)
-            };
-            match stmt {
-                Stmt::Let(name, Some(Expr::Array(items))) => {
-                    if check_def(name, items, 0) {
-                        cands.insert(name.clone());
-                    }
-                }
-                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs)) => {
-                    if let Expr::Array(items) = rhs.as_ref() {
-                        if check_def(name, items, 0) {
-                            cands.insert(name.clone());
-                        }
-                    }
-                }
-                Stmt::Lets(decls) => {
-                    for (idx, (name, init)) in decls.iter().enumerate() {
-                        if let Some(Expr::Array(items)) = init {
-                            let mut reads_before = 0usize;
-                            for (_, prev_init) in &decls[..idx] {
-                                if let Some(e) = prev_init {
-                                    visit_ident_reads_expr(e, |id| {
-                                        if id == name {
-                                            reads_before += 1;
-                                        }
-                                    });
-                                }
-                            }
-                            if reads_before != 0 {
-                                continue;
-                            }
-                            let mut reads_after_decl = 0usize;
-                            for (_, next_init) in &decls[idx + 1..] {
-                                if let Some(e) = next_init {
-                                    visit_ident_reads_expr(e, |id| {
-                                        if id == name {
-                                            reads_after_decl += 1;
-                                        }
-                                    });
-                                }
-                            }
-                            if check_def(name, items, reads_after_decl) {
-                                cands.insert(name.clone());
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    });
+    let mut cands = filter_dominating_array_defs(body, &raw_cands, &rw, false, false);
     if cands.is_empty() {
         return false;
     }
@@ -2187,180 +2306,240 @@ fn extract_native_vec_def_name(stmt: &Stmt) -> Option<&str> {
     }
 }
 
-/// Returns `true` iff `stmt` uses `target` in any way that could alias/escape the `{ buf, len }`
-/// wrapper object itself (i.e. anything other than reading/writing `.buf` or `.len` properties).
-fn stmt_escapes_native_vec_ident(stmt: &Stmt, target: &str) -> bool {
-    struct EscapeScan<'a> {
-        target: &'a str,
-        escaped: bool,
-    }
-    impl Visit for EscapeScan<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            if self.escaped || matches!(stmt, Stmt::FunctionDecl { .. }) {
-                return;
-            }
-            jsast::walk_stmt(self, stmt);
-        }
-        fn visit_expr(&mut self, expr: &Expr) {
-            if self.escaped || matches!(expr, Expr::Arrow(..)) {
-                return;
-            }
-            match expr {
-                Expr::Call(callee, args) | Expr::New(callee, args) => {
-                    if let Expr::Member(obj, _) = callee.as_ref() {
-                        if matches!(obj.as_ref(), Expr::Ident(id) if id == self.target) {
-                            self.escaped = true;
-                            return;
-                        }
-                    }
-                    self.visit_expr(callee);
-                    for a in args {
-                        self.visit_expr(a.expr());
-                    }
-                }
-                Expr::Member(obj, prop) if matches!(obj.as_ref(), Expr::Ident(id) if id == self.target) => {
-                    if prop != "buf" && prop != "len" {
-                        self.escaped = true;
-                    }
-                }
-                Expr::Assign(lhs, rhs) => {
-                    match lhs {
-                        AssignTarget::Ident(_) => {}
-                        AssignTarget::Member { object: obj, prop } if matches!(obj.as_ref(), Expr::Ident(id) if id == self.target) => {
-                            if prop != "buf" && prop != "len" {
-                                self.escaped = true;
-                                return;
-                            }
-                        }
-                        _ => self.visit_assign_target(lhs),
-                    }
-                    self.visit_expr(rhs);
-                }
-                Expr::CompoundAssign(_, lhs, rhs) => {
-                    match lhs {
-                        AssignTarget::Ident(id) if id == self.target => {
-                            self.escaped = true;
-                            return;
-                        }
-                        AssignTarget::Ident(_) => {}
-                        AssignTarget::Member { object: obj, prop } if matches!(obj.as_ref(), Expr::Ident(id) if id == self.target) => {
-                            if prop != "buf" && prop != "len" {
-                                self.escaped = true;
-                                return;
-                            }
-                        }
-                        _ => self.visit_assign_target(lhs),
-                    }
-                    self.visit_expr(rhs);
-                }
-                Expr::Ident(id) if id == self.target => {
-                    self.escaped = true;
-                }
-                _ => jsast::walk_expr(self, expr),
-            }
-        }
-    }
-    let mut scan = EscapeScan {
-        target,
-        escaped: false,
-    };
-    scan.visit_stmt(stmt);
-    scan.escaped
+#[derive(Clone, Copy, Default)]
+struct NativeVecStmtState {
+    touched: bool,
+    escaped: bool,
+    invalid_rewrap: bool,
+    rewraps: usize,
+    total_reads: usize,
 }
 
-/// Counts `{ buf: target.buf, len: target.len }` literals in `stmt` outside loops/closures,
-/// reporting `None` if any occurrence appears inside a loop or closure (where replacing with
-/// `target` could alias across iterations/invocations) or if `stmt` writes to `target` or its
-/// properties.
-fn count_non_loop_rewraps_in_stmt(stmt: &Stmt, target: &str) -> Option<(usize, usize)> {
-    struct Scan<'a> {
-        target: &'a str,
-        in_loop_or_closure: bool,
-        rewraps: usize,
-        total_reads: usize,
-        invalid: bool,
+/// Single-pass per-statement scan computing both escape status (outside nested closures) and
+/// non-loop `{ buf: v.buf, len: v.len }` rewrap counts for all currently active NativeVec
+/// candidates simultaneously.
+struct NativeVecStmtScan<'a> {
+    cand_map: &'a HashMap<&'a str, usize>,
+    active: &'a [bool],
+    states: &'a mut [NativeVecStmtState],
+    touched_ids: &'a mut Vec<usize>,
+    in_closure: bool,
+    in_loop: bool,
+}
+
+impl NativeVecStmtScan<'_> {
+    #[inline]
+    fn active_id(&self, name: &str) -> Option<usize> {
+        self.cand_map
+            .get(name)
+            .copied()
+            .filter(|&id| self.active[id])
     }
-    impl Visit for Scan<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            if self.invalid {
-                return;
-            }
-            match stmt {
-                Stmt::FunctionDecl { .. } => {
-                    self.in_loop_or_closure = true;
-                    jsast::walk_stmt(self, stmt);
-                    self.in_loop_or_closure = false;
-                }
-                Stmt::While(..) | Stmt::LoopForever(..) => {
-                    let prev = self.in_loop_or_closure;
-                    self.in_loop_or_closure = true;
-                    jsast::walk_stmt(self, stmt);
-                    self.in_loop_or_closure = prev;
-                }
-                _ => jsast::walk_stmt(self, stmt),
-            }
+
+    #[inline]
+    fn state_mut(&mut self, id: usize) -> &mut NativeVecStmtState {
+        let st = &mut self.states[id];
+        if !st.touched {
+            st.touched = true;
+            self.touched_ids.push(id);
         }
-        fn visit_expr(&mut self, expr: &Expr) {
-            if self.invalid {
-                return;
+        st
+    }
+}
+
+impl Visit for NativeVecStmtScan<'_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::FunctionDecl { .. } => {
+                let prev = self.in_closure;
+                self.in_closure = true;
+                jsast::walk_stmt(self, stmt);
+                self.in_closure = prev;
             }
-            match expr {
-                Expr::Arrow(..) => {
-                    let prev = self.in_loop_or_closure;
-                    self.in_loop_or_closure = true;
-                    jsast::walk_expr(self, expr);
-                    self.in_loop_or_closure = prev;
-                }
-                Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
-                    match lhs {
-                        AssignTarget::Ident(id) if id == self.target => {
-                            self.invalid = true;
+            Stmt::While(..) | Stmt::LoopForever(..) => {
+                let prev = self.in_loop;
+                self.in_loop = true;
+                jsast::walk_stmt(self, stmt);
+                self.in_loop = prev;
+            }
+            _ => jsast::walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Arrow(..) => {
+                let prev = self.in_closure;
+                self.in_closure = true;
+                jsast::walk_expr(self, expr);
+                self.in_closure = prev;
+            }
+            Expr::Call(callee, args) | Expr::New(callee, args) => {
+                if let Expr::Member(obj, _) = callee.as_ref() {
+                    if let Expr::Ident(id_name) = obj.as_ref() {
+                        if let Some(id) = self.active_id(id_name) {
+                            let in_cl = self.in_closure;
+                            let st = self.state_mut(id);
+                            st.total_reads += 1;
+                            if !in_cl {
+                                st.escaped = true;
+                            }
+                            for a in args {
+                                self.visit_expr(a.expr());
+                            }
                             return;
                         }
-                        AssignTarget::Member { object: obj, .. } if matches!(obj.as_ref(), Expr::Ident(id) if id == self.target) =>
-                        {
-                            self.invalid = true;
-                            return;
-                        }
-                        AssignTarget::Index(obj, _) if matches!(obj.as_ref(), Expr::Ident(id) if id == self.target) =>
-                        {
-                            self.invalid = true;
-                            return;
-                        }
-                        _ => self.visit_assign_target(lhs),
                     }
-                    self.visit_expr(rhs);
                 }
-                Expr::Object(_) if match_native_vec_rewrap(expr) == Some(self.target) => {
-                    if self.in_loop_or_closure {
-                        self.invalid = true;
+                self.visit_expr(callee);
+                for a in args {
+                    self.visit_expr(a.expr());
+                }
+            }
+            Expr::Member(obj, prop) => {
+                if let Expr::Ident(id_name) = obj.as_ref() {
+                    if let Some(id) = self.active_id(id_name) {
+                        let in_cl = self.in_closure;
+                        let st = self.state_mut(id);
+                        st.total_reads += 1;
+                        if !in_cl && prop != "buf" && prop != "len" {
+                            st.escaped = true;
+                        }
                         return;
                     }
-                    self.rewraps += 1;
-                    self.total_reads += 2;
                 }
-                Expr::Ident(id) if id == self.target => {
-                    self.total_reads += 1;
-                }
-                _ => jsast::walk_expr(self, expr),
+                self.visit_expr(obj);
             }
+            Expr::Assign(lhs, rhs) => {
+                match lhs {
+                    AssignTarget::Ident(id_name) => {
+                        if let Some(id) = self.active_id(id_name) {
+                            self.state_mut(id).invalid_rewrap = true;
+                        }
+                    }
+                    AssignTarget::Member { object: obj, prop } => {
+                        if let Expr::Ident(id_name) = obj.as_ref() {
+                            if let Some(id) = self.active_id(id_name) {
+                                let in_cl = self.in_closure;
+                                let st = self.state_mut(id);
+                                st.invalid_rewrap = true;
+                                if !in_cl && prop != "buf" && prop != "len" {
+                                    st.escaped = true;
+                                }
+                            } else {
+                                self.visit_assign_target(lhs);
+                            }
+                        } else {
+                            self.visit_assign_target(lhs);
+                        }
+                    }
+                    AssignTarget::Index(obj, idx) => {
+                        if let Expr::Ident(id_name) = obj.as_ref() {
+                            if let Some(id) = self.active_id(id_name) {
+                                let in_cl = self.in_closure;
+                                let st = self.state_mut(id);
+                                st.invalid_rewrap = true;
+                                if !in_cl {
+                                    st.escaped = true;
+                                }
+                                self.visit_expr(idx);
+                            } else {
+                                self.visit_assign_target(lhs);
+                            }
+                        } else {
+                            self.visit_assign_target(lhs);
+                        }
+                    }
+                }
+                self.visit_expr(rhs);
+            }
+            Expr::CompoundAssign(_, lhs, rhs) => {
+                match lhs {
+                    AssignTarget::Ident(id_name) => {
+                        if let Some(id) = self.active_id(id_name) {
+                            let in_cl = self.in_closure;
+                            let st = self.state_mut(id);
+                            st.invalid_rewrap = true;
+                            if !in_cl {
+                                st.escaped = true;
+                            }
+                        }
+                    }
+                    AssignTarget::Member { object: obj, prop } => {
+                        if let Expr::Ident(id_name) = obj.as_ref() {
+                            if let Some(id) = self.active_id(id_name) {
+                                let in_cl = self.in_closure;
+                                let st = self.state_mut(id);
+                                st.invalid_rewrap = true;
+                                if !in_cl && prop != "buf" && prop != "len" {
+                                    st.escaped = true;
+                                }
+                            } else {
+                                self.visit_assign_target(lhs);
+                            }
+                        } else {
+                            self.visit_assign_target(lhs);
+                        }
+                    }
+                    AssignTarget::Index(obj, idx) => {
+                        if let Expr::Ident(id_name) = obj.as_ref() {
+                            if let Some(id) = self.active_id(id_name) {
+                                let in_cl = self.in_closure;
+                                let st = self.state_mut(id);
+                                st.invalid_rewrap = true;
+                                if !in_cl {
+                                    st.escaped = true;
+                                }
+                                self.visit_expr(idx);
+                            } else {
+                                self.visit_assign_target(lhs);
+                            }
+                        } else {
+                            self.visit_assign_target(lhs);
+                        }
+                    }
+                }
+                self.visit_expr(rhs);
+            }
+            Expr::Object(_) => {
+                if let Some(id_name) = match_native_vec_rewrap(expr) {
+                    if let Some(id) = self.active_id(id_name) {
+                        let blocked = self.in_loop || self.in_closure;
+                        let st = self.state_mut(id);
+                        if blocked {
+                            st.invalid_rewrap = true;
+                        } else {
+                            st.rewraps += 1;
+                            st.total_reads += 2;
+                        }
+                        return;
+                    }
+                }
+                jsast::walk_expr(self, expr);
+            }
+            Expr::Ident(id_name) => {
+                if let Some(id) = self.active_id(id_name) {
+                    let in_cl = self.in_closure;
+                    let st = self.state_mut(id);
+                    st.total_reads += 1;
+                    if !in_cl {
+                        st.escaped = true;
+                    }
+                }
+            }
+            _ => jsast::walk_expr(self, expr),
         }
     }
-    let mut scan = Scan {
-        target,
-        in_loop_or_closure: false,
-        rewraps: 0,
-        total_reads: 0,
-        invalid: false,
-    };
-    scan.visit_stmt(stmt);
-    (!scan.invalid).then_some((scan.rewraps, scan.total_reads))
 }
 
-fn replace_native_vec_rewrap_in_stmt(stmt: &mut Stmt, target: &str) -> bool {
+fn replace_native_vec_rewraps_in_stmt(
+    stmt: &mut Stmt,
+    targets: &HashMap<&str, usize>,
+    replaced: &mut Vec<usize>,
+) {
     struct Replacer<'a> {
-        target: &'a str,
-        replaced: bool,
+        targets: &'a HashMap<&'a str, usize>,
+        replaced: &'a mut Vec<usize>,
     }
     impl VisitMut for Replacer<'_> {
         fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
@@ -2376,20 +2555,17 @@ fn replace_native_vec_rewrap_in_stmt(stmt: &mut Stmt, target: &str) -> bool {
             if matches!(expr, Expr::Arrow(..)) {
                 return;
             }
-            if match_native_vec_rewrap(expr) == Some(self.target) {
-                *expr = Expr::Ident(self.target.to_owned());
-                self.replaced = true;
-                return;
+            if let Some(name) = match_native_vec_rewrap(expr) {
+                if let Some(&id) = self.targets.get(name) {
+                    *expr = Expr::Ident(name.to_owned());
+                    self.replaced.push(id);
+                    return;
+                }
             }
             jsast::walk_expr_mut(self, expr);
         }
     }
-    let mut repl = Replacer {
-        target,
-        replaced: false,
-    };
-    repl.visit_stmt_mut(stmt);
-    repl.replaced
+    Replacer { targets, replaced }.visit_stmt_mut(stmt);
 }
 
 /// Eliminates redundant `{ buf: v.buf, len: v.len }` NativeVec wrapper allocations when `v` is a
@@ -2402,7 +2578,10 @@ pub(super) fn elide_redundant_native_vec_rewraps(
     body: &mut Vec<Stmt>,
     local_names: &HashSet<String>,
 ) -> bool {
-    let rw = scan_local_rw_usage(body, None);
+    if local_names.is_empty() {
+        return false;
+    }
+    let rw = scan_local_rw_usage(body, Some(local_names));
     if rw.has_raw {
         return false;
     }
@@ -2501,92 +2680,157 @@ pub(super) fn elide_redundant_native_vec_rewraps(
 
     let mut changed = false;
     visit_local_blocks_mut(body, false, |stmts| {
-        let mut drop_indices: BTreeSet<usize> = BTreeSet::new();
-        for def_idx in 0..stmts.len() {
-            if drop_indices.contains(&def_idx) {
-                continue;
-            }
-            let Some(cand_name) = extract_native_vec_def_name(&stmts[def_idx]).map(str::to_owned)
-            else {
+        let mut cand_id: HashMap<String, usize> = HashMap::new();
+        let mut cand_names: Vec<String> = Vec::new();
+        let mut def_at_stmt: Vec<(usize, usize)> = Vec::new();
+        for (def_idx, stmt) in stmts.iter().enumerate() {
+            let Some(cand_name) = extract_native_vec_def_name(stmt) else {
                 continue;
             };
-            if !cands.contains(&cand_name) {
+            if !cands.contains(cand_name) || cand_id.contains_key(cand_name) {
                 continue;
             }
-            let Some(u) = rw.usage.get(&cand_name) else {
-                continue;
-            };
-            // Verify every read and every remaining write of `cand_name` lies strictly inside
-            // `stmts[def_idx + 1..]` (proving dominance and zero uses outside this block tail).
-            let mut reads_after = 0usize;
-            for trailing in &stmts[def_idx + 1..] {
-                visit_ident_reads_stmt(trailing, |id| {
-                    if id == cand_name {
-                        reads_after += 1;
+            let id = cand_names.len();
+            cand_names.push(cand_name.to_owned());
+            cand_id.insert(cand_name.to_owned(), id);
+            def_at_stmt.push((def_idx, id));
+        }
+        if def_at_stmt.is_empty() {
+            return;
+        }
+
+        // Pass 1 (O(S) backward suffix scan): compute exact trailing read/write counts after
+        // each definition and each candidate's final use/write statement index.
+        let m = cand_names.len();
+        let mut suffix_reads = vec![0usize; m];
+        let mut suffix_writes = vec![0usize; m];
+        let mut last_use_or_write = vec![usize::MAX; m];
+        let mut reads_after_def = vec![0usize; m];
+        let mut writes_after_def = vec![0usize; m];
+        let mut def_cursor = def_at_stmt.len();
+        for j in (0..stmts.len()).rev() {
+            if def_cursor > 0 && def_at_stmt[def_cursor - 1].0 == j {
+                def_cursor -= 1;
+                let id = def_at_stmt[def_cursor].1;
+                reads_after_def[id] = suffix_reads[id];
+                writes_after_def[id] = suffix_writes[id];
+            }
+            visit_ident_reads_stmt(&stmts[j], |id_name| {
+                if let Some(&id) = cand_id.get(id_name) {
+                    suffix_reads[id] += 1;
+                    if last_use_or_write[id] == usize::MAX {
+                        last_use_or_write[id] = j;
                     }
-                });
-            }
-            if reads_after != u.reads {
-                continue;
-            }
-            let mut writes_after = 0usize;
-            visit_local_writes_stmts(&stmts[def_idx + 1..], |w_name, kind, ctx| {
-                if ctx.scope.is_direct()
-                    && w_name == cand_name
-                    && !matches!(kind, LocalWrite::LetUninit)
-                {
-                    writes_after += 1;
                 }
             });
-            if writes_after + 1 != u.writes {
-                continue;
-            }
-
-            let mut escaped = false;
-            for k in (def_idx + 1)..stmts.len() {
-                if drop_indices.contains(&k) {
-                    continue;
-                }
-                if !escaped {
-                    if match_self_rewrap_stmt(&stmts[k]) == Some(cand_name.as_str()) {
-                        drop_indices.insert(k);
-                        changed = true;
-                        continue;
-                    }
-                    if let Some((1, 2)) = count_non_loop_rewraps_in_stmt(&stmts[k], &cand_name) {
-                        let mut uses_after_k = 0usize;
-                        for after in &stmts[k + 1..] {
-                            visit_ident_reads_stmt(after, |id| {
-                                if id == cand_name {
-                                    uses_after_k += 1;
-                                }
-                            });
+            visit_local_writes_stmts(std::slice::from_ref(&stmts[j]), |w_name, kind, ctx| {
+                if ctx.scope.is_direct() && !matches!(kind, LocalWrite::LetUninit) {
+                    if let Some(&id) = cand_id.get(w_name) {
+                        suffix_writes[id] += 1;
+                        if last_use_or_write[id] == usize::MAX {
+                            last_use_or_write[id] = j;
                         }
-                        if uses_after_k == 0 {
-                            let mut writes_after_k = 0usize;
-                            visit_local_writes_stmts(&stmts[k + 1..], |w_name, kind, ctx| {
-                                if ctx.scope.is_direct()
-                                    && w_name == cand_name
-                                    && !matches!(kind, LocalWrite::LetUninit)
-                                {
-                                    writes_after_k += 1;
-                                }
-                            });
-                            if writes_after_k == 0
-                                && replace_native_vec_rewrap_in_stmt(&mut stmts[k], &cand_name)
-                            {
-                                escaped = true;
+                    }
+                }
+            });
+        }
+
+        let mut eligible = vec![false; m];
+        let mut eligible_map: HashMap<&str, usize> = HashMap::new();
+        for id in 0..m {
+            if rw.usage.get(&cand_names[id]).is_some_and(|u| {
+                reads_after_def[id] == u.reads && writes_after_def[id] + 1 == u.writes
+            }) {
+                eligible[id] = true;
+                eligible_map.insert(cand_names[id].as_str(), id);
+            }
+        }
+        if eligible_map.is_empty() {
+            return;
+        }
+
+        // Pass 2 (O(S) single forward scan over all active candidates): drop pre-escape self-
+        // rewraps and replace terminal non-loop move-rewraps with zero trailing uses/writes.
+        let mut active = vec![false; m];
+        let mut active_count = 0usize;
+        let mut states = vec![NativeVecStmtState::default(); m];
+        let mut touched_ids: Vec<usize> = Vec::new();
+        let mut drop_indices: BTreeSet<usize> = BTreeSet::new();
+        let mut fwd_def_cursor = 0usize;
+
+        for (k, stmt) in stmts.iter_mut().enumerate() {
+            if active_count > 0 {
+                if let Some(self_name) = match_self_rewrap_stmt(stmt) {
+                    if let Some(&id) = eligible_map.get(self_name) {
+                        if active[id] {
+                            drop_indices.insert(k);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+
+                touched_ids.clear();
+                {
+                    let mut scan = NativeVecStmtScan {
+                        cand_map: &eligible_map,
+                        active: &active,
+                        states: &mut states,
+                        touched_ids: &mut touched_ids,
+                        in_closure: false,
+                        in_loop: false,
+                    };
+                    scan.visit_stmt(stmt);
+                }
+
+                if !touched_ids.is_empty() {
+                    let mut replace_targets: HashMap<&str, usize> = HashMap::new();
+                    for &id in &touched_ids {
+                        let st = states[id];
+                        if last_use_or_write[id] == k
+                            && !st.invalid_rewrap
+                            && st.rewraps == 1
+                            && st.total_reads == 2
+                        {
+                            replace_targets.insert(cand_names[id].as_str(), id);
+                        }
+                    }
+                    if !replace_targets.is_empty() {
+                        let mut replaced_ids: Vec<usize> =
+                            Vec::with_capacity(replace_targets.len());
+                        replace_native_vec_rewraps_in_stmt(
+                            stmt,
+                            &replace_targets,
+                            &mut replaced_ids,
+                        );
+                        for id in replaced_ids {
+                            if active[id] {
+                                active[id] = false;
+                                active_count -= 1;
                                 changed = true;
-                                continue;
                             }
                         }
                     }
+                    for &id in &touched_ids {
+                        if active[id] && (states[id].escaped || last_use_or_write[id] <= k) {
+                            active[id] = false;
+                            active_count -= 1;
+                        }
+                        states[id] = NativeVecStmtState::default();
+                    }
                 }
-                if stmt_escapes_native_vec_ident(&stmts[k], &cand_name) {
-                    escaped = true;
+            }
+
+            if fwd_def_cursor < def_at_stmt.len() && def_at_stmt[fwd_def_cursor].0 == k {
+                let id = def_at_stmt[fwd_def_cursor].1;
+                fwd_def_cursor += 1;
+                if eligible[id] {
+                    active[id] = true;
+                    active_count += 1;
                 }
             }
         }
+
         if !drop_indices.is_empty() {
             let mut idx = 0usize;
             stmts.retain(|_| {
@@ -2597,4 +2841,257 @@ pub(super) fn elide_redundant_native_vec_rewraps(
         }
     });
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn locals_of(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn obj_lit_seq_and_large_block_backward_suffix_exactness() {
+        // 1. `Seq` ordering: `a = { x: 1, y: 2 }, b = { z: a.x, w: 0 }; a.y = 3; b.w = 4; return b.z;`
+        //    Both `a` (read in trailing arm `b = ...`) and `b` (read in trailing stmt) dominate all reads.
+        let mut stmts = vec![
+            jsast::lets(vec![("a".to_owned(), None), ("b".to_owned(), None)]),
+            Stmt::ExprStmt(Expr::Seq(vec![
+                jsast::assign(
+                    AssignTarget::ident("a"),
+                    jsast::object_of(vec![("x", jsast::num(1)), ("y", jsast::num(2))]),
+                ),
+                jsast::assign(
+                    AssignTarget::ident("b"),
+                    jsast::object_of(vec![
+                        ("z", jsast::member(jsast::id("a"), "x")),
+                        ("w", jsast::num(0)),
+                    ]),
+                ),
+            ])),
+            jsast::assign_stmt(AssignTarget::member(jsast::id("a"), "y"), jsast::num(3)),
+            jsast::assign_stmt(AssignTarget::member(jsast::id("b"), "w"), jsast::num(4)),
+            Stmt::Return(Some(jsast::member(jsast::id("b"), "z"))),
+        ];
+        let locals = locals_of(&["a", "b"]);
+        assert!(remove_dead_write_only_obj_fields(&mut stmts, &locals));
+        let printed = jsast::stmt_to_string(&jsast::function("f", vec![], stmts));
+        assert!(
+            !printed.contains("a.y = 3") && !printed.contains("b.w = 4"),
+            "both dead writes must be removed:\n{printed}"
+        );
+
+        // 2. Negative `Seq` ordering: `a = { x: b.z }, b = { z: 1, w: 2 }; b.w = 3; return a.x;`
+        //    `b` is read BEFORE its def in the same `Seq`, so `b.w = 3` MUST NOT be removed.
+        let mut neg = vec![
+            jsast::lets(vec![("a".to_owned(), None), ("b".to_owned(), None)]),
+            Stmt::ExprStmt(Expr::Seq(vec![
+                jsast::assign(
+                    AssignTarget::ident("a"),
+                    jsast::object_of(vec![("x", jsast::member(jsast::id("b"), "z"))]),
+                ),
+                jsast::assign(
+                    AssignTarget::ident("b"),
+                    jsast::object_of(vec![("z", jsast::num(1)), ("w", jsast::num(2))]),
+                ),
+            ])),
+            jsast::assign_stmt(AssignTarget::member(jsast::id("b"), "w"), jsast::num(3)),
+            Stmt::Return(Some(jsast::member(jsast::id("a"), "x"))),
+        ];
+        assert!(
+            !remove_dead_write_only_obj_fields(&mut neg, &locals),
+            "read of `b` before its Seq arm def must fail closed"
+        );
+
+        // 3. Large 200-object block exercises linear O(S) backward suffix scan.
+        let mut big = Vec::new();
+        let mut big_locals = HashSet::new();
+        for i in 0..200 {
+            let name = format!("o{i}");
+            big_locals.insert(name.clone());
+            big.push(Stmt::Let(
+                name.clone(),
+                Some(jsast::object_of(vec![
+                    ("keep", jsast::num(i as f64)),
+                    ("dead", jsast::num(0)),
+                ])),
+            ));
+            big.push(jsast::assign_stmt(
+                AssignTarget::member(jsast::id(&name), "dead"),
+                jsast::num(1),
+            ));
+        }
+        big.push(Stmt::Return(Some(jsast::member(jsast::id("o0"), "keep"))));
+        assert!(remove_dead_write_only_obj_fields(&mut big, &big_locals));
+        assert!(unwrap_single_field_read_obj_lits(&mut big, &big_locals));
+        let printed_big = jsast::stmt_to_string(&jsast::function("big", vec![], big));
+        assert!(!printed_big.contains(".dead = 1") && !printed_big.contains("o0.keep"));
+    }
+
+    #[test]
+    fn cell_arrays_and_single_slot_unbox_lets_ordering_and_const_distinction() {
+        // 1. `let a = [], b = a[0];` -> `a` dominates all reads, so single-slot unbox succeeds.
+        let mut ok_lets = vec![
+            Stmt::Lets(vec![
+                ("a".to_owned(), Some(Expr::Array(vec![]))),
+                (
+                    "b".to_owned(),
+                    Some(jsast::index(jsast::id("a"), jsast::num(0))),
+                ),
+            ]),
+            Stmt::Return(Some(jsast::id("b"))),
+        ];
+        let locals = locals_of(&["a", "b"]);
+        assert!(unbox_single_slot_cell_arrays(&mut ok_lets, &locals));
+        let printed_ok = jsast::stmt_to_string(&jsast::function("f", vec![], ok_lets));
+        assert!(
+            !printed_ok.contains("a[0]") && printed_ok.contains("b = a"),
+            "dominating Lets cell array must unbox:\n{printed_ok}"
+        );
+
+        // 2. Negative `let b = a[0], a = [];` -> read BEFORE def in `Lets` must fail closed.
+        let mut bad_lets = vec![
+            Stmt::Lets(vec![
+                (
+                    "b".to_owned(),
+                    Some(jsast::index(jsast::id("a"), jsast::num(0))),
+                ),
+                ("a".to_owned(), Some(Expr::Array(vec![]))),
+            ]),
+            Stmt::Return(Some(jsast::id("b"))),
+        ];
+        assert!(!unbox_single_slot_cell_arrays(&mut bad_lets, &locals));
+
+        // 3. `const c = []; c[0] = 1;`: dead write-only cell array removes it, while single-slot
+        //    unbox rejects `const` bindings.
+        let mut const_cell = vec![
+            Stmt::Const("c".to_owned(), Expr::Array(vec![])),
+            jsast::assign_stmt(
+                AssignTarget::index(jsast::id("c"), jsast::num(0)),
+                jsast::num(1),
+            ),
+            Stmt::Return(Some(jsast::index(jsast::id("c"), jsast::num(0)))),
+        ];
+        let locals_c = locals_of(&["c"]);
+        assert!(
+            !unbox_single_slot_cell_arrays(&mut const_cell, &locals_c),
+            "const single-slot cell array must not unbox to reassigned const"
+        );
+
+        let mut const_write_only = vec![
+            Stmt::Const("c".to_owned(), Expr::Array(vec![])),
+            jsast::assign_stmt(
+                AssignTarget::index(jsast::id("c"), jsast::num(0)),
+                jsast::num(42),
+            ),
+        ];
+        assert!(remove_dead_write_only_cell_arrays(
+            &mut const_write_only,
+            &locals_c
+        ));
+        assert!(const_write_only.is_empty());
+    }
+
+    #[test]
+    fn native_vec_rewraps_multi_candidate_self_terminal_and_escape_edge_cases() {
+        let rewrap = |v: &str| {
+            jsast::object_of(vec![
+                ("buf", jsast::member(jsast::id(v), "buf")),
+                ("len", jsast::member(jsast::id(v), "len")),
+            ])
+        };
+
+        // Interleaved `a`, `b`, `c`:
+        // - `a`: self-rewrap dropped + terminal move-rewrap replaced with `a`.
+        // - `b`: escapes to `sink(b)` before self-rewrap -> self-rewrap MUST remain.
+        // - `c`: rewrap inside `while` loop -> MUST NOT replace.
+        let mut stmts = vec![
+            jsast::lets(vec![
+                ("a".to_owned(), None),
+                ("b".to_owned(), None),
+                ("c".to_owned(), None),
+            ]),
+            jsast::assign_stmt(
+                AssignTarget::ident("a"),
+                jsast::object_of(vec![("buf", jsast::id("p1")), ("len", jsast::num(1))]),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("b"),
+                jsast::object_of(vec![("buf", jsast::id("p2")), ("len", jsast::num(2))]),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("c"),
+                jsast::object_of(vec![("buf", jsast::id("p3")), ("len", jsast::num(3))]),
+            ),
+            jsast::assign_stmt(AssignTarget::ident("a"), rewrap("a")),
+            Stmt::ExprStmt(jsast::call(jsast::id("sink"), vec![jsast::id("b")])),
+            jsast::assign_stmt(AssignTarget::ident("b"), rewrap("b")),
+            Stmt::While(
+                jsast::id("cond"),
+                vec![Stmt::ExprStmt(jsast::call(
+                    jsast::id("sink"),
+                    vec![rewrap("c")],
+                ))],
+            ),
+            Stmt::Return(Some(jsast::object_of(vec![
+                ("a_out", rewrap("a")),
+                ("b_out", jsast::id("b")),
+            ]))),
+        ];
+        let locals = locals_of(&["a", "b", "c"]);
+        assert!(elide_redundant_native_vec_rewraps(&mut stmts, &locals));
+        let printed = jsast::stmt_to_string(&jsast::function(
+            "f",
+            vec![
+                "p1".to_owned(),
+                "p2".to_owned(),
+                "p3".to_owned(),
+                "cond".to_owned(),
+            ],
+            stmts,
+        ));
+        assert!(
+            !printed.contains("a = { buf: a.buf"),
+            "pre-escape self-rewrap of `a` must be dropped:\n{printed}"
+        );
+        assert!(
+            printed.contains("a_out: a"),
+            "terminal move-rewrap of `a` must replace with `a`:\n{printed}"
+        );
+        assert!(
+            printed.contains("b = { buf: b.buf, len: b.len }"),
+            "post-escape self-rewrap of `b` must be preserved:\n{printed}"
+        );
+        assert!(
+            printed.contains("{ buf: c.buf, len: c.len }"),
+            "loop-nested rewrap of `c` must be preserved:\n{printed}"
+        );
+    }
+
+    #[test]
+    fn unwrap_single_field_read_shares_rw_into_multi_write_fallthrough() {
+        let mut stmts = vec![
+            Stmt::Let("s".to_owned(), None),
+            jsast::if_else(
+                jsast::id("cond"),
+                vec![jsast::assign_stmt(
+                    AssignTarget::ident("s"),
+                    jsast::object_of(vec![("s", jsast::string("a")), ("cap", jsast::num(1))]),
+                )],
+                vec![jsast::assign_stmt(
+                    AssignTarget::ident("s"),
+                    jsast::object_of(vec![("s", jsast::string("b")), ("cap", jsast::num(1))]),
+                )],
+            ),
+            Stmt::Return(Some(jsast::member(jsast::id("s"), "s"))),
+        ];
+        let locals = locals_of(&["s"]);
+        assert!(unwrap_single_field_read_obj_lits(&mut stmts, &locals));
+        let printed = jsast::stmt_to_string(&jsast::function("f", vec!["cond".to_owned()], stmts));
+        assert!(
+            printed.contains("s = \"a\"") && printed.contains("return s;"),
+            "multi-write unwrap must succeed via shared rw/scan:\n{printed}"
+        );
+    }
 }

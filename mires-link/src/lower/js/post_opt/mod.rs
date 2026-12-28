@@ -40,7 +40,8 @@ pub(super) enum PostOptMode {
     /// `Profile::ReleaseSize`: run size-shrinking and size-neutral cleanups, skipping
     /// code- or table-expanding speed passes (dense ASCII LUTs and speculative LICM hoisting).
     SizeFirst,
-    /// `Profile::ReleaseSpeed` (and default optimized builds): run all JS-engine post-passes.
+    /// `Profile::ReleaseSpeed` / `Profile::ReleaseFast` (and default optimized builds): run all
+    /// JS-engine post-passes.
     SpeedFirst,
 }
 

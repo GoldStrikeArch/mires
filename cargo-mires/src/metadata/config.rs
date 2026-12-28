@@ -44,6 +44,9 @@ pub struct PackageInfo {
     pub edition: String,
     pub manifest_path: PathBuf,
     pub manifest_dir: PathBuf,
+    /// True when the package declares a Cargo `custom-build` target (`build.rs` or explicit
+    /// `package.build`) or has a `build.rs` file in `manifest_dir`.
+    pub has_build_script: bool,
 }
 
 /// Scalar value accepted in `[package.metadata.mires.npm.publish-config]`.
@@ -335,6 +338,9 @@ pub struct PackageContext {
     /// Transitive local dependency files captured when metadata was loaded with full graph
     /// (`--message-format=json`), avoiding a duplicate `cargo metadata` invocation.
     pub dep_files: Vec<PathBuf>,
+    /// Manifest directories of all local packages reported by `cargo metadata`, used to detect
+    /// nested Cargo packages residing inside another crate's directory.
+    pub workspace_package_dirs: Vec<PathBuf>,
 }
 
 /// Validated `[package.metadata.mires]` table parsed from `cargo metadata` JSON.

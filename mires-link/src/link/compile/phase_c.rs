@@ -103,39 +103,117 @@ pub(super) fn offered(
     names
 }
 
+pub(crate) struct DeclPayload {
+    stmt: Arc<jsast::Stmt>,
+    /// Immutable cached AST digest and hoist pre-scan valid ONLY while `stmt` is untouched.
+    /// Automatically cleared on every mutation through [`Decl::edit_mut`] or [`Decl::edit_if_changed`].
+    cached: Option<Arc<super::phase_c_cache::CachedRetainedAst>>,
+}
+
 /// Verified declaration proof wrapper.
 ///
 /// The wrapped `jsast::Stmt` cannot be mutably borrowed without demoting back to
 /// [`Decl::Unverified`] through [`Decl::edit_mut`] or [`Decl::edit_if_changed`].
 pub(crate) struct VerifiedDecl {
-    stmt: jsast::Stmt,
+    payload: DeclPayload,
 }
 
-/// Self-invalidating declaration AST carrying its verification proof inline.
+/// Self-invalidating declaration AST carrying its verification proof and CoW cached AST metadata
+/// inline.
 ///
 /// Replaces the parallel `ast_verified_flags: Vec<bool>` and manual `rewrote_decl` /
 /// `coalesced` / `hoist_touched` verification checks.
 pub(crate) enum Decl {
-    Unverified(jsast::Stmt),
+    Unverified(DeclPayload),
     Verified(VerifiedDecl),
 }
 
 impl Decl {
     #[inline]
     pub(crate) fn from_stmt(stmt: jsast::Stmt, ast_verified: bool) -> Self {
+        let payload = DeclPayload {
+            stmt: Arc::new(stmt),
+            cached: None,
+        };
         if ast_verified {
-            Self::Verified(VerifiedDecl { stmt })
+            Self::Verified(VerifiedDecl { payload })
         } else {
-            Self::Unverified(stmt)
+            Self::Unverified(payload)
+        }
+    }
+
+    /// Constructs a CoW [`Decl`] sharing an immutable cached `Arc<jsast::Stmt>` and its
+    /// precomputed digest/scan metadata with zero AST cloning until mutated.
+    #[inline]
+    pub(crate) fn from_cached_arc(
+        cached: Arc<super::phase_c_cache::CachedRetainedAst>,
+        ast_verified: bool,
+    ) -> Self {
+        let payload = DeclPayload {
+            stmt: Arc::clone(&cached.stmt),
+            cached: Some(cached),
+        };
+        if ast_verified {
+            Self::Verified(VerifiedDecl { payload })
+        } else {
+            Self::Unverified(payload)
+        }
+    }
+
+    #[inline]
+    fn payload(&self) -> &DeclPayload {
+        match self {
+            Self::Unverified(p) => p,
+            Self::Verified(v) => &v.payload,
+        }
+    }
+
+    #[inline]
+    fn payload_mut(&mut self) -> &mut DeclPayload {
+        match self {
+            Self::Unverified(p) => p,
+            Self::Verified(v) => &mut v.payload,
         }
     }
 
     #[inline]
     pub(crate) fn as_stmt(&self) -> &jsast::Stmt {
-        match self {
-            Self::Unverified(stmt) => stmt,
-            Self::Verified(v) => &v.stmt,
-        }
+        self.payload().stmt.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn as_stmt_arc(&self) -> &Arc<jsast::Stmt> {
+        &self.payload().stmt
+    }
+
+    #[inline]
+    pub(crate) fn cached_ast(&self) -> Option<&super::phase_c_cache::CachedRetainedAst> {
+        self.payload().cached.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn cached_ast_arc(&self) -> Option<Arc<super::phase_c_cache::CachedRetainedAst>> {
+        self.payload().cached.as_ref().map(Arc::clone)
+    }
+
+    #[inline]
+    pub(crate) fn cached_stmt_hash(&self) -> Option<mires_object::jir::hash::Hash128> {
+        self.payload()
+            .cached
+            .as_ref()
+            .map(|c| c.stmt_canonical_hash)
+    }
+
+    /// Attaches a freshly built [`CachedRetainedAst`] sharing the exact same underlying `Arc<Stmt>`
+    /// (zero AST clone; fails closed via debug assertion if the `Arc` pointer disagrees).
+    #[inline]
+    pub(crate) fn attach_cached_ast(
+        &mut self,
+        cached: Arc<super::phase_c_cache::CachedRetainedAst>,
+    ) {
+        let p = self.payload_mut();
+        debug_assert!(Arc::ptr_eq(&p.stmt, &cached.stmt));
+        p.cached = Some(cached);
     }
 
     #[inline]
@@ -143,33 +221,73 @@ impl Decl {
         matches!(self, Self::Verified(_))
     }
 
-    /// Demotes `Verified` -> `Unverified` before returning `&mut jsast::Stmt`.
+    /// Demotes `Verified` -> `Unverified` and invalidates any cached immutable AST metadata
+    /// before returning `&mut jsast::Stmt` via copy-on-write.
     pub(crate) fn edit_mut(&mut self) -> &mut jsast::Stmt {
         if matches!(self, Self::Verified(_)) {
-            let prev = std::mem::replace(self, Self::Unverified(jsast::Stmt::Return(None)));
-            let Self::Verified(VerifiedDecl { stmt }) = prev else {
+            let dummy = DeclPayload {
+                stmt: Arc::new(jsast::Stmt::Return(None)),
+                cached: None,
+            };
+            let prev = std::mem::replace(self, Self::Unverified(dummy));
+            let Self::Verified(VerifiedDecl { payload }) = prev else {
                 unreachable!("matched Verified above");
             };
-            *self = Self::Unverified(stmt);
+            *self = Self::Unverified(payload);
         }
-        let Self::Unverified(stmt) = self else {
+        let Self::Unverified(payload) = self else {
             unreachable!("demoted above");
         };
-        stmt
+        // Drop `cached` before `Arc::make_mut` so a single-owner AST mutates in place.
+        payload.cached = None;
+        Arc::make_mut(&mut payload.stmt)
     }
 
-    /// Runs `f` on the statement, automatically demoting `Verified` -> `Unverified` iff `f`
-    /// reports a mutation (`true`).
+    /// Runs `f` on the statement, automatically demoting `Verified` -> `Unverified` and clearing
+    /// cached AST metadata iff `f` reports a mutation (`true`).
     pub(crate) fn edit_if_changed(&mut self, f: impl FnOnce(&mut jsast::Stmt) -> bool) -> bool {
-        match self {
-            Self::Unverified(stmt) => f(stmt),
-            Self::Verified(v) => {
-                let changed = f(&mut v.stmt);
-                if changed {
-                    let _ = self.edit_mut();
-                }
-                changed
+        let prev_cached = self.payload_mut().cached.take();
+        let changed = f(Arc::make_mut(&mut self.payload_mut().stmt));
+        if changed {
+            if matches!(self, Self::Verified(_)) {
+                let dummy = DeclPayload {
+                    stmt: Arc::new(jsast::Stmt::Return(None)),
+                    cached: None,
+                };
+                let prev = std::mem::replace(self, Self::Unverified(dummy));
+                let Self::Verified(VerifiedDecl { payload }) = prev else {
+                    unreachable!("matched Verified above");
+                };
+                *self = Self::Unverified(payload);
             }
+            self.payload_mut().cached = None;
+        } else if let Some(cached) = prev_cached {
+            let p = self.payload_mut();
+            p.stmt = Arc::clone(&cached.stmt);
+            p.cached = Some(cached);
+        }
+        changed
+    }
+
+    /// Replaces the declaration with a cached post-rewrite [`CachedRetainedAst`] without cloning
+    /// the AST, preserving its precomputed canonical digest and BigInt scan metadata.
+    ///
+    /// When `demote_verified` is `true`, always demotes `Verified` -> `Unverified` so rewritten
+    /// ASTs are never treated as pre-verified.
+    #[inline]
+    pub(crate) fn replace_with_cached_arc(
+        &mut self,
+        cached: Arc<super::phase_c_cache::CachedRetainedAst>,
+        demote_verified: bool,
+    ) {
+        let payload = DeclPayload {
+            stmt: Arc::clone(&cached.stmt),
+            cached: Some(cached),
+        };
+        if demote_verified || matches!(self, Self::Unverified(_)) {
+            *self = Self::Unverified(payload);
+        } else {
+            *self = Self::Verified(VerifiedDecl { payload });
         }
     }
 
@@ -191,20 +309,26 @@ impl Decl {
             );
             return Err((message, Decline::Proof(ProofDecline::Witness)));
         }
-        let prev = std::mem::replace(self, Self::Unverified(jsast::Stmt::Return(None)));
-        let Self::Unverified(stmt) = prev else {
+        let dummy = DeclPayload {
+            stmt: Arc::new(jsast::Stmt::Return(None)),
+            cached: None,
+        };
+        let prev = std::mem::replace(self, Self::Unverified(dummy));
+        let Self::Unverified(payload) = prev else {
             unreachable!("checked not Verified above");
         };
-        *self = Self::Verified(VerifiedDecl { stmt });
+        *self = Self::Verified(VerifiedDecl { payload });
         Ok(())
     }
 
     #[inline]
     pub(super) fn into_stmt(self) -> jsast::Stmt {
-        match self {
-            Self::Unverified(stmt) => stmt,
-            Self::Verified(VerifiedDecl { stmt }) => stmt,
-        }
+        let payload = match self {
+            Self::Unverified(payload) => payload,
+            Self::Verified(VerifiedDecl { payload }) => payload,
+        };
+        drop(payload.cached);
+        Arc::unwrap_or_clone(payload.stmt)
     }
 }
 
@@ -955,6 +1079,8 @@ pub(super) fn lower_one_item(
     crate::profile::bump(crate::profile::Counter::LowerFinal);
     let mut stats = OptStats::default();
     let mut alloc = None;
+    let mut func_for_soa: Option<VerifiedFunc<AbiRewritten>> = None;
+    let mut pre_opt_soa_touched: Option<bool> = None;
     let mut result: Result<LoweredBody, Decline> = match lcx
         .repr_body_overrides
         .and_then(|m| m.get(name))
@@ -962,16 +1088,21 @@ pub(super) fn lower_one_item(
     {
         // A committed standard-operation item: the registry's native body replaces the `Func`
         // whole.
-        Some(body) => Ok(LoweredBody::from_item(
-            native_body_item(
-                name,
-                body,
-                (!lcx.ctx.opts.is_optimized())
-                    .then_some(lcx.bigints)
-                    .flatten(),
-            ),
-            false,
-        )),
+        Some(body) => {
+            if let Some(Ok(f)) = func {
+                func_for_soa = Some(f);
+            }
+            Ok(LoweredBody::from_item(
+                native_body_item(
+                    name,
+                    body,
+                    (!lcx.ctx.opts.is_optimized())
+                        .then_some(lcx.bigints)
+                        .flatten(),
+                ),
+                false,
+            ))
+        }
         None => match func {
             // A `static` or a vtable: no `Func`, no passes, lowered from its own tree using the
             // exact same `&plans` as functions (eliminating `..default()` divergence).
@@ -981,15 +1112,27 @@ pub(super) fn lower_one_item(
             Some(Ok(func)) => {
                 let prepared = match prepared {
                     Some((opt_stats, opt_alloc)) => Ok((func, opt_stats, opt_alloc)),
-                    None => prepare_opt_func(name, func, input.interns, opt_cx),
+                    None => {
+                        if !skip_soa && !lcx.soa.is_empty() {
+                            pre_opt_soa_touched = Some(lcx.soa.func_may_touch_soa(
+                                name,
+                                func.as_func(),
+                                Some(input.body),
+                                input.interns,
+                            ));
+                        }
+                        prepare_opt_func(name, func, input.interns, opt_cx)
+                    }
                 };
                 match prepared {
                     Err(decline) => Err(decline),
                     Ok((func, opt_stats, opt_alloc)) => {
                         stats = opt_stats;
                         alloc = opt_alloc;
-                        lower_func_final_verified(&input, &func, final_phase)
-                            .map(|out| LoweredBody::from_item(out.item, out.ast_verified))
+                        let lowered = lower_func_final_verified(&input, &func, final_phase)
+                            .map(|out| LoweredBody::from_item(out.item, out.ast_verified));
+                        func_for_soa = Some(func);
+                        lowered
                     }
                 }
             }
@@ -1016,19 +1159,14 @@ pub(super) fn lower_one_item(
     let post_o_audited = lcx.flat_fields.is_item_audited(pre_abi_name)
         && lcx.flat_i64_array.is_item_audited(pre_abi_name)
         && (skip_soa || lcx.soa.is_item_audited(name));
-    let soa_touched = !skip_soa && !lcx.soa.is_empty() && lcx.soa.item_may_touch_soa(item);
     let pod_flat_touched = !lcx.pod_flat.is_empty();
     let flat_i64_touched = !lcx.flat_i64_array.is_empty();
     let flat_fields_touched = !lcx.flat_fields.is_empty();
     let str_plan_touched =
         lcx.str_region.is_speculative_region() || input.plans.utf16_str_enabled();
+    let other_touched =
+        touched || pod_flat_touched || flat_i64_touched || flat_fields_touched || str_plan_touched;
     let item_retry = post_o_audited
-        && (touched
-            || soa_touched
-            || pod_flat_touched
-            || flat_i64_touched
-            || flat_fields_touched
-            || str_plan_touched)
         && match &result {
             Err(_) => true,
             Ok(lowering) => refusal(
@@ -1039,7 +1177,19 @@ pub(super) fn lower_one_item(
                 lcx.live,
             )
             .is_err(),
-        };
+        }
+        && (other_touched
+            || (!skip_soa
+                && !lcx.soa.is_empty()
+                && match func_for_soa.as_ref() {
+                    Some(f) => lcx.soa.func_may_touch_soa(
+                        name,
+                        f.as_func(),
+                        Some(input.body),
+                        input.interns,
+                    ),
+                    None => pre_opt_soa_touched.unwrap_or_else(|| lcx.soa.item_may_touch_soa(item)),
+                }));
     (
         idx,
         LoweredRow {
@@ -1229,8 +1379,9 @@ pub(super) fn lower_all(
         effects: lcx.effects,
     };
     let mut prepared_meta: BTreeMap<JsName, (OptStats, Option<String>)> = BTreeMap::new();
-    let ascii = (lcx.ctx.opts.is_optimized() && lcx.str_region.has_non_fat_items())
-        .then(|| prepare_bstr_ascii(lcx, &mut funcs, &opt_cx, &mut prepared_meta));
+    let ascii = (PassConfig::from_opts(lcx.ctx.opts).ascii_analysis()
+        && lcx.str_region.has_non_fat_items())
+    .then(|| prepare_bstr_ascii(lcx, &mut funcs, &opt_cx, &mut prepared_meta));
     let post_dce_out = lcx.ctx.opts.is_optimized().then(|| {
         crate::profile::time("lane.C.post_dce", || {
             let can_use_native_string = |name: &JsName| {
@@ -1375,8 +1526,9 @@ pub(super) fn lower_all_streaming(
         effects: lcx.effects,
     };
     let mut prepared_meta: BTreeMap<JsName, (OptStats, Option<String>)> = BTreeMap::new();
-    let ascii = (opts.is_optimized() && lcx.str_region.has_non_fat_items())
-        .then(|| prepare_bstr_ascii(lcx, &mut funcs, &opt_cx, &mut prepared_meta));
+    let ascii = (PassConfig::from_opts(opts).ascii_analysis()
+        && lcx.str_region.has_non_fat_items())
+    .then(|| prepare_bstr_ascii(lcx, &mut funcs, &opt_cx, &mut prepared_meta));
     let post_dce_out = opts.is_optimized().then(|| {
         crate::profile::time("lane.C.post_dce", || {
             let can_use_native_string = |name: &JsName| {

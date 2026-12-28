@@ -120,7 +120,6 @@ impl FlatI64ArrayPlan {
         self.infos.keys().copied()
     }
 
-    #[cfg(test)]
     pub fn committed_types(&self) -> &BTreeMap<TypeId, FlatI64ArrayInfo> {
         &self.infos
     }
@@ -132,6 +131,20 @@ impl FlatI64ArrayPlan {
         repr_bodies: &BTreeMap<JsName, V>,
         live: &BTreeSet<JsName>,
         opts: &Opts,
+    ) -> Self {
+        Self::analyze_cached(table, funcs, repr_bodies, live, opts, None, None)
+    }
+
+    /// Computes the fail-closed whole-program [`FlatI64ArrayPlan`] with optional daemon-RAM
+    /// per-function audit caching.
+    pub(crate) fn analyze_cached<F: Borrow<Func>, V>(
+        table: &BTreeMap<JsName, LinkItem>,
+        funcs: &BTreeMap<JsName, Result<F, Decline>>,
+        repr_bodies: &BTreeMap<JsName, V>,
+        live: &BTreeSet<JsName>,
+        opts: &Opts,
+        ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+        digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
     ) -> Self {
         let debug = flat_i64_array_debug();
 
@@ -235,6 +248,8 @@ impl FlatI64ArrayPlan {
             live,
             &mut boundary_audit,
             &mut disqualified,
+            ram_cache,
+            digests,
         );
 
         let escape_mask = TypeEscapeFlags::BOUNDARY_WALK | TypeEscapeFlags::VTABLE_CONCRETE;
@@ -885,11 +900,19 @@ impl FuncUseInfo {
     }
 }
 
-#[derive(Default)]
-struct FuncAuditDelta {
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FuncAuditDelta {
     disqualified: BTreeSet<TypeId>,
     escape_roots: Vec<(TypeId, TypeEscapeFlags)>,
     debug_reasons: Vec<(TypeId, &'static str)>,
+}
+
+impl FuncAuditDelta {
+    fn is_empty(&self) -> bool {
+        self.disqualified.is_empty()
+            && self.escape_roots.is_empty()
+            && self.debug_reasons.is_empty()
+    }
 }
 
 fn record_debug_rejects(
@@ -937,6 +960,10 @@ struct FlatAuditPlanCx<'a> {
 }
 
 impl<'a> FlatAuditPlanCx<'a> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal per-item auditor threads candidate sets, boundary audit, and optional daemon cache"
+    )]
     fn audit_live_items<F: Borrow<Func>, V>(
         &self,
         funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -944,6 +971,8 @@ impl<'a> FlatAuditPlanCx<'a> {
         live: &BTreeSet<JsName>,
         boundary_audit: &mut TypeEscapeAudit,
         disqualified: &mut BTreeSet<TypeId>,
+        ram_cache: Option<&crate::link::thin_lto::stage2::post_o_cache::PostOB1MemCache>,
+        digests: Option<&crate::link::thin_lto::stage2::post_o_cache::StageFnDigests>,
     ) {
         let mut fn_items: Vec<(&JsName, &Func, &Interns)> = Vec::new();
         for name in live {
@@ -1004,7 +1033,109 @@ impl<'a> FlatAuditPlanCx<'a> {
             }
         }
 
-        let deltas = crate::par::map(&fn_items, |&(_, func, interns)| {
+        if let (Some(cache), Some(d)) = (ram_cache, digests) {
+            use crate::link::thin_lto::stage2::post_o_cache::{combine_hash, CachedDelta};
+            use mires_object::jir::hash::{Hash128, Hasher128};
+            use std::sync::Arc;
+
+            let env_hash = {
+                let mut h = Hasher128::new();
+                h.write(b"mires.flat_i64.fn_env.v1\0");
+                h.write(&[u8::from(self.debug)]);
+                h.write(&d.universes_digest(live).to_bytes());
+                h.write(&(self.candidates.len() as u64).to_le_bytes());
+                for (&ty, info) in self.candidates {
+                    h.write(&ty.0.to_le_bytes());
+                    h.write(&(info.len as u64).to_le_bytes());
+                    h.write(&[u8::from(info.signed)]);
+                    h.write(&info.elem_ty.0.to_le_bytes());
+                }
+                h.write(&(self.candidate_bearing.len() as u64).to_le_bytes());
+                for &ty in self.candidate_bearing {
+                    h.write(&ty.0.to_le_bytes());
+                }
+                h.finish()
+            };
+            let keys: Vec<Option<Hash128>> = fn_items
+                .iter()
+                .map(|&(name, _, _)| {
+                    d.exact_of(name)
+                        .map(|fh| combine_hash(b"mires.flat_i64.fn.v1\0", fh, env_hash))
+                })
+                .collect();
+            let probe_keys: Vec<Hash128> = keys.iter().copied().flatten().collect();
+            let cached_hits = cache.get_flat_i64_fn_batch(&probe_keys);
+            let mut hit_iter = cached_hits.into_iter();
+            let mut non_empty_hits: Vec<(usize, Arc<FuncAuditDelta>)> = Vec::new();
+            let mut misses: Vec<(usize, Option<Hash128>)> = Vec::new();
+            for (idx, key_opt) in keys.into_iter().enumerate() {
+                let hit = key_opt.and_then(|_| hit_iter.next().flatten());
+                match hit {
+                    Some(CachedDelta::Empty) => {}
+                    Some(CachedDelta::NonEmpty(delta)) => non_empty_hits.push((idx, delta)),
+                    None => misses.push((idx, key_opt)),
+                }
+            }
+            let mut apply_delta = |idx: usize, delta: &FuncAuditDelta| {
+                let (name, _, interns) = fn_items[idx];
+                if self.debug {
+                    for (ty, reason) in &delta.debug_reasons {
+                        if self.candidates.contains_key(ty) && !disqualified.contains(ty) {
+                            eprintln!(
+                                "[flat_i64_array] REJECT {ty:?}: {reason} in {}",
+                                name.as_str(),
+                            );
+                        }
+                    }
+                }
+                disqualified.extend(delta.disqualified.iter().copied());
+                for &(ty, flags) in &delta.escape_roots {
+                    boundary_audit.mark_closure(ty, flags, interns, self.global);
+                }
+            };
+            for (idx, delta) in &non_empty_hits {
+                apply_delta(*idx, delta);
+            }
+            if !misses.is_empty() {
+                let audit_one = |&(idx, key_opt): &(usize, Option<Hash128>)| {
+                    let (_, func, interns) = fn_items[idx];
+                    let delta = FlatFuncAuditor {
+                        plan: self,
+                        func,
+                        interns,
+                        uses: None,
+                        delta: FuncAuditDelta::default(),
+                    }
+                    .audit();
+                    (idx, key_opt, delta)
+                };
+                let scanned: Vec<(usize, Option<Hash128>, FuncAuditDelta)> =
+                    if misses.len() > 16 && crate::par::num_threads() > 1 {
+                        crate::par::map(&misses, audit_one)
+                    } else {
+                        misses.iter().map(audit_one).collect()
+                    };
+                let mut to_insert: Vec<(Hash128, CachedDelta<FuncAuditDelta>)> =
+                    Vec::with_capacity(scanned.len());
+                for (idx, key_opt, delta) in scanned {
+                    if delta.is_empty() {
+                        if let Some(k) = key_opt {
+                            to_insert.push((k, CachedDelta::Empty));
+                        }
+                    } else {
+                        apply_delta(idx, &delta);
+                        if let Some(k) = key_opt {
+                            to_insert.push((k, CachedDelta::NonEmpty(Arc::new(delta))));
+                        }
+                    }
+                }
+                if !to_insert.is_empty() {
+                    cache.insert_flat_i64_fn_batch(to_insert);
+                }
+            }
+            return;
+        }
+        let deltas: Vec<FuncAuditDelta> = crate::par::map(&fn_items, |&(_, func, interns)| {
             FlatFuncAuditor {
                 plan: self,
                 func,

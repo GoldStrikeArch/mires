@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ops::Bound;
 
 use mires_object::index_vec::IndexVec;
+use mires_object::jir::hash::Hash128;
 
 use crate::diag::Sink;
 use crate::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage, Zombie};
@@ -12,7 +13,7 @@ use crate::jir::summary::ItemClass;
 use crate::lower::bigint::BigIntNames;
 use crate::opts::Opts;
 
-use super::cache::{CachedPartition, FullKey, PartitionCache};
+use super::cache::{CachedPartition, FullKey, ItemLexFacts, PartitionCache};
 use super::{is_offered_item, PartIdx};
 
 fn str_range_from(prefix: &str) -> (Bound<&str>, Bound<&str>) {
@@ -35,6 +36,7 @@ pub(crate) struct PreparedCachedItem {
     pub(crate) zombies: Vec<Zombie>,
     pub(crate) refs_changed: bool,
     pub(crate) needs_box_sym_non_enum: bool,
+    pub(crate) lex_facts: ItemLexFacts,
 }
 
 pub(crate) struct PreparedCachedSynth {
@@ -44,6 +46,8 @@ pub(crate) struct PreparedCachedSynth {
     pub(crate) refs: BTreeSet<JsName>,
     pub(crate) map: ItemMap,
     pub(crate) debug_path: String,
+    pub(crate) root_item_id: Option<crate::jir::ItemId>,
+    pub(crate) lex_facts: ItemLexFacts,
 }
 
 pub(crate) struct PreparedCachedPartition {
@@ -57,10 +61,14 @@ pub(crate) struct PreparedCachedPartition {
 
 pub(crate) struct HitSpliceState<O> {
     pub(crate) outcomes: BTreeMap<JsName, O>,
+    pub(crate) lex_facts: BTreeMap<JsName, ItemLexFacts>,
+    pub(crate) root_item_ids: BTreeMap<JsName, crate::jir::ItemId>,
     pub(crate) all_bigints: BTreeSet<String>,
     pub(crate) hit_synth_names: BTreeSet<JsName>,
     pub(crate) hit_hoist_synth_names: BTreeSet<JsName>,
     pub(crate) hit_extra_refs: Vec<JsName>,
+    /// Pre-splice S2 `LinkItem::refs` displaced by cache-hit `item_cache.refs` when misses exist.
+    pub(crate) hit_pre_splice_refs: Vec<(JsName, BTreeSet<JsName>)>,
     pub(crate) miss_indices: Vec<PartIdx>,
     pub(crate) witnesses_recorded: u64,
     pub(crate) max_spills: u32,
@@ -129,6 +137,7 @@ pub(crate) fn accept_cached_partition(
                 zombies: item_cache.zombies.into_iter().map(Into::into).collect(),
                 refs_changed: item_cache.refs_changed,
                 needs_box_sym_non_enum: item_cache.needs_box_sym_non_enum,
+                lex_facts: item_cache.lex_facts,
             })
         })
         .collect();
@@ -142,6 +151,8 @@ pub(crate) fn accept_cached_partition(
             refs: synth.refs.into_iter().collect(),
             map: synth.map,
             debug_path: synth.debug_path,
+            root_item_id: synth.root_item_id,
+            lex_facts: synth.lex_facts,
         })
         .collect();
     Some(PreparedCachedPartition {
@@ -171,6 +182,26 @@ pub(crate) fn lookup_cached_partitions<L: PartitionLane>(
     })
 }
 
+/// Reads and validates every non-empty partition from `cache` in parallel, mixing
+/// `str_region_digest` into each partition's [`FullKey`] for whole-program B1 cache lookups.
+pub(crate) fn lookup_cached_partitions_with_str_region_digest<L: PartitionLane>(
+    cache: &PartitionCache,
+    partitions: &IndexVec<PartIdx, L::Partition>,
+    str_region_digest: Hash128,
+) -> IndexVec<PartIdx, Option<PreparedCachedPartition>> {
+    crate::profile::time(L::read_profile_label(), || {
+        IndexVec::from(crate::par::map(partitions.as_slice(), |part| {
+            let offered = L::offered_items(part);
+            if offered.is_empty() {
+                return None;
+            }
+            let cached = cache
+                .read_partition(L::full_key(part).with_str_region_digest(str_region_digest))?;
+            accept_cached_partition(cached, offered)
+        }))
+    })
+}
+
 /// Splices all cache-hit partitions directly into `table` in one sorted merge-join pass, records
 /// all cache-miss partition indices, and inserts cached synthesized hoisted-constant items.
 pub(crate) fn splice_hit_partitions<L: PartitionLane>(
@@ -182,10 +213,13 @@ pub(crate) fn splice_hit_partitions<L: PartitionLane>(
 ) -> HitSpliceState<L::ItemOutcome> {
     let mut state = HitSpliceState {
         outcomes: BTreeMap::new(),
+        lex_facts: BTreeMap::new(),
+        root_item_ids: BTreeMap::new(),
         all_bigints: BTreeSet::new(),
         hit_synth_names: BTreeSet::new(),
         hit_hoist_synth_names: BTreeSet::new(),
         hit_extra_refs: Vec::new(),
+        hit_pre_splice_refs: Vec::new(),
         miss_indices: Vec::new(),
         witnesses_recorded: 0,
         max_spills: 0,
@@ -243,8 +277,10 @@ pub(crate) fn splice_hit_partitions<L: PartitionLane>(
         });
 
         let mut seen_non_live: HashSet<JsName> = HashSet::new();
-        let mut old_refs_to_drop: Vec<BTreeSet<JsName>> = Vec::with_capacity(sorted_hits.len());
+        let mut hit_pre_splice_refs: Vec<(JsName, BTreeSet<JsName>)> =
+            Vec::with_capacity(sorted_hits.len());
         let mut outcomes_vec: Vec<(JsName, L::ItemOutcome)> = Vec::with_capacity(sorted_hits.len());
+        let mut lex_facts_vec: Vec<(JsName, ItemLexFacts)> = Vec::with_capacity(sorted_hits.len());
         let mut hit_cursor = 0usize;
 
         for (table_key, item) in table.iter_mut() {
@@ -275,14 +311,13 @@ pub(crate) fn splice_hit_partitions<L: PartitionLane>(
                         }
                         item.js = item_cache.js;
                         let old_refs = std::mem::replace(&mut item.refs, item_cache.refs);
-                        if !old_refs.is_empty() {
-                            old_refs_to_drop.push(old_refs);
-                        }
+                        hit_pre_splice_refs.push((item_cache.name.clone(), old_refs));
                         item.map = item_cache.map;
                         if item_cache.dts.is_some() {
                             item.dts = item_cache.dts;
                         }
                         item.zombies = item_cache.zombies;
+                        lex_facts_vec.push((item_cache.name.clone(), item_cache.lex_facts));
                         outcomes_vec.push((
                             item_cache.name,
                             L::make_applied_outcome(class, bytes_jir, item_cache.refs_changed),
@@ -298,10 +333,8 @@ pub(crate) fn splice_hit_partitions<L: PartitionLane>(
             }
         }
         state.outcomes = outcomes_vec.into_iter().collect();
-
-        if old_refs_to_drop.len() > 256 && crate::par::num_threads() > 1 {
-            crate::par::for_each_mut(&mut old_refs_to_drop, BTreeSet::clear);
-        }
+        state.lex_facts = lex_facts_vec.into_iter().collect();
+        state.hit_pre_splice_refs = hit_pre_splice_refs;
     }
 
     let mut seen_synth_extra: HashSet<JsName> = HashSet::new();
@@ -321,6 +354,10 @@ pub(crate) fn splice_hit_partitions<L: PartitionLane>(
                         seen_synth_extra.insert(r.clone());
                         state.hit_extra_refs.push(r.clone());
                     }
+                }
+                state.lex_facts.insert(synth.name.clone(), synth.lex_facts);
+                if let Some(root_item_id) = synth.root_item_id {
+                    state.root_item_ids.insert(synth.name.clone(), root_item_id);
                 }
                 table.insert(
                     synth.name.clone(),
@@ -345,7 +382,94 @@ pub(crate) fn splice_hit_partitions<L: PartitionLane>(
             }
         }
     }
+    if state.miss_indices.is_empty() && state.hit_extra_refs.is_empty() {
+        if state.hit_pre_splice_refs.len() > 256 && crate::par::num_threads() > 1 {
+            crate::par::for_each_mut(&mut state.hit_pre_splice_refs, |(_, refs)| refs.clear());
+        }
+        state.hit_pre_splice_refs.clear();
+    }
     state
+}
+
+/// Read-only pre-splice check for atomic `WholeProgramB1` cache restoration: returns `true` if
+/// splicing `part_lookups` together with `extra_items` would discover any initially-unreachable
+/// offered item in `table` not already covered by the cached batch.
+///
+/// Running this check *before* [`splice_hit_partitions`] ensures a `WholeProgramB1` run that
+/// discovers extra offered misses falls back cleanly to a 100%-miss whole-program rebuild without
+/// partially mutating `table` or running extra items under an incompatible incremental ABI.
+pub(crate) fn hit_batch_has_extra_offered_miss<'a>(
+    table: &'a BTreeMap<JsName, LinkItem>,
+    initial_live: &HashSet<&str>,
+    part_lookups: &'a IndexVec<PartIdx, Option<PreparedCachedPartition>>,
+    extra_items: &'a [super::cache::CachedSynthesizedItem],
+    opts: &Opts,
+) -> bool {
+    fn enqueue<'a>(
+        r: &'a JsName,
+        table: &'a BTreeMap<JsName, LinkItem>,
+        initial_live: &HashSet<&str>,
+        visited: &mut HashSet<&'a str>,
+        queue: &mut VecDeque<&'a str>,
+    ) {
+        let s = r.as_str();
+        if !initial_live.contains(s) && table.contains_key(r) && visited.insert(s) {
+            queue.push_back(s);
+        }
+    }
+
+    let mut covered: HashSet<&'a str> = HashSet::new();
+    let mut visited: HashSet<&'a str> = HashSet::new();
+
+    for slot in part_lookups.iter().flatten() {
+        for item in slot.items.iter().flatten() {
+            covered.insert(item.name.as_str());
+        }
+        for synth in &slot.hoisted_consts {
+            covered.insert(synth.name.as_str());
+            if !initial_live.contains(synth.name.as_str()) {
+                visited.insert(synth.name.as_str());
+            }
+        }
+    }
+    for synth in extra_items {
+        covered.insert(synth.name.as_str());
+        if !initial_live.contains(synth.name.as_str()) {
+            visited.insert(synth.name.as_str());
+        }
+    }
+
+    let mut queue: VecDeque<&'a str> = VecDeque::new();
+    for slot in part_lookups.iter().flatten() {
+        for item in slot.items.iter().flatten() {
+            for r in &item.refs {
+                enqueue(r, table, initial_live, &mut visited, &mut queue);
+            }
+        }
+        for synth in &slot.hoisted_consts {
+            for r in &synth.refs {
+                enqueue(r, table, initial_live, &mut visited, &mut queue);
+            }
+        }
+    }
+    for synth in extra_items {
+        for r in &synth.refs {
+            enqueue(r, table, initial_live, &mut visited, &mut queue);
+        }
+    }
+
+    while let Some(name) = queue.pop_front() {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        if is_offered_item(item, opts) && !covered.contains(name) {
+            return true;
+        }
+        for dep in &item.refs {
+            enqueue(dep, table, initial_live, &mut visited, &mut queue);
+        }
+    }
+    false
 }
 
 /// Follows any table item referenced by a cache HIT that was absent from initial S2 reachability

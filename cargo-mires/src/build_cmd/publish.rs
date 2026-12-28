@@ -23,8 +23,8 @@ use super::manifest::{
 };
 use super::plan::{CompiledBuild, PublishedBuild};
 use super::source_map::{
-    rewrite_dev_parts_dir_imports, rewrite_source_map_for_publish, rewrite_source_mapping_url,
-    shift_source_map_lines,
+    rewrite_dev_parts_dir_imports, rewrite_source_map_for_publish_shifted,
+    rewrite_source_mapping_url,
 };
 
 #[derive(Clone, Debug)]
@@ -72,16 +72,21 @@ pub(crate) struct ArtifactPublisher<'a> {
 impl ArtifactPublisher<'_> {
     /// Publish a completed [`CompiledBuild`] into `out_dir`, consuming it by value.
     pub(crate) fn publish(compiled: CompiledBuild) -> Result<PublishedBuild> {
+        let CompiledBuild {
+            plan,
+            toolchain,
+            artifact_path,
+            recorded_raw,
+            publish_lock,
+        } = compiled;
         let artifacts = ArtifactPublisher::publish_raw(
-            &compiled.plan.ctx,
-            &compiled.toolchain,
-            &compiled.artifact_path,
-            compiled.recorded_raw.as_deref(),
+            &plan.ctx,
+            &toolchain,
+            &artifact_path,
+            recorded_raw.as_deref(),
         )?;
-        Ok(PublishedBuild {
-            plan: compiled.plan,
-            artifacts,
-        })
+        drop(publish_lock);
+        Ok(PublishedBuild { plan, artifacts })
     }
 }
 
@@ -265,8 +270,7 @@ impl<'a> ArtifactPublisher<'a> {
             js_bytes
         };
 
-        fs::write(&out_js_path, &final_js_bytes)
-            .map_err(|err| io_err(format!("failed to write `{}`", out_js_path.display()), err))?;
+        write_if_changed(&out_js_path, &final_js_bytes)?;
 
         self.record_emitted(
             out_js_path.clone(),
@@ -314,23 +318,16 @@ impl<'a> ArtifactPublisher<'a> {
                 err,
             )
         })?;
-        let mut rewritten = rewrite_source_map_for_publish(
+        let rewritten = rewrite_source_map_for_publish_shifted(
             &map_text,
             &primary.out_js_name,
             self.out_dir(),
             &self.ctx.workspace_root,
             self.ctx.config.npm.is_some(),
+            usize::from(primary.prepended_use_client),
         )?;
-        if primary.prepended_use_client {
-            rewritten = shift_source_map_lines(&rewritten, 1)?;
-        }
         let out_map_path = self.out_dir().join(&primary.out_map_name);
-        fs::write(&out_map_path, rewritten.as_bytes()).map_err(|err| {
-            io_err(
-                format!("failed to write source map `{}`", out_map_path.display()),
-                err,
-            )
-        })?;
+        write_if_changed(&out_map_path, rewritten.as_bytes())?;
         self.record_emitted(
             out_map_path.clone(),
             primary.out_map_name.clone(),
@@ -355,8 +352,7 @@ impl<'a> ArtifactPublisher<'a> {
         let bytes = fs::read(&src_dts)
             .map_err(|err| io_err(format!("failed to read `{}`", src_dts.display()), err))?;
         let out_dts_path = self.out_dir().join(&primary.out_dts_name);
-        fs::write(&out_dts_path, &bytes)
-            .map_err(|err| io_err(format!("failed to write `{}`", out_dts_path.display()), err))?;
+        write_if_changed(&out_dts_path, &bytes)?;
         self.record_emitted(
             out_dts_path.clone(),
             primary.out_dts_name.clone(),
@@ -583,12 +579,7 @@ impl<'a> ArtifactPublisher<'a> {
         let out_manifest_name = format!("{stem}.artifacts.json");
         let out_manifest_path = self.out_dir().join(&out_manifest_name);
         if !same_existing_file(manifest_src, &out_manifest_path) {
-            fs::write(&out_manifest_path, &raw_bytes).map_err(|err| {
-                io_err(
-                    format!("failed to write manifest `{}`", out_manifest_path.display()),
-                    err,
-                )
-            })?;
+            write_if_changed(&out_manifest_path, &raw_bytes)?;
         }
         self.record_emitted(
             out_manifest_path.clone(),
@@ -723,8 +714,7 @@ impl<'a> ArtifactPublisher<'a> {
         };
 
         if prepended || !same_existing_file(&src, &dst) {
-            fs::write(&dst, &final_bytes)
-                .map_err(|err| io_err(format!("failed to write `{}`", dst.display()), err))?;
+            write_if_changed(&dst, &final_bytes)?;
         }
         let bytes_len = final_bytes.len() as u64;
         let sha = mires_config::sha256_bytes(&final_bytes);
@@ -757,22 +747,15 @@ impl<'a> ArtifactPublisher<'a> {
                 err,
             )
         })?;
-        let mut rewritten = rewrite_source_map_for_publish(
+        let rewritten = rewrite_source_map_for_publish_shifted(
             &map_text,
             chunk_js_name,
             self.out_dir(),
             &self.ctx.workspace_root,
             self.ctx.config.npm.is_some(),
+            shift_lines,
         )?;
-        if shift_lines > 0 {
-            rewritten = shift_source_map_lines(&rewritten, shift_lines)?;
-        }
-        fs::write(&dst, rewritten.as_bytes()).map_err(|err| {
-            io_err(
-                format!("failed to write source map `{}`", dst.display()),
-                err,
-            )
-        })?;
+        write_if_changed(&dst, rewritten.as_bytes())?;
         self.record_emitted(dst, map_rel_name.to_owned(), rewritten.len() as u64);
         Ok(())
     }
@@ -793,8 +776,7 @@ impl<'a> ArtifactPublisher<'a> {
         let bytes = fs::read(&src)
             .map_err(|err| io_err(format!("failed to read `{}`", src.display()), err))?;
         if !same_existing_file(&src, &dst) {
-            fs::write(&dst, &bytes)
-                .map_err(|err| io_err(format!("failed to write `{}`", dst.display()), err))?;
+            write_if_changed(&dst, &bytes)?;
         }
         self.record_emitted(dst, rel_name.to_owned(), bytes.len() as u64);
         Ok(())
@@ -832,18 +814,35 @@ fn publish_external_runtime_shim(
             .map_err(|err| io_err(format!("failed to create `{}`", parent.display()), err))?;
     }
     if !same_existing_file(&staged_shim_path, &out_shim_path) {
-        fs::copy(&staged_shim_path, &out_shim_path).map_err(|err| {
+        let shim_bytes = fs::read(&staged_shim_path).map_err(|err| {
             io_err(
                 format!(
-                    "failed to copy emitted runtime `{}` to `{}`",
-                    staged_shim_path.display(),
-                    out_shim_path.display()
+                    "failed to read emitted runtime `{}`",
+                    staged_shim_path.display()
                 ),
                 err,
             )
         })?;
+        write_if_changed(&out_shim_path, &shim_bytes)?;
     }
     Ok(out_shim_path)
+}
+
+/// Write `bytes` to `path` only when `path` is missing or its current contents differ.
+/// Preserving the mtime of byte-identical `.mjs`, `.d.mts`, `.mjs.map`, and `.artifacts.json`
+/// files prevents redundant downstream bundler/Vite HMR invalidations.
+fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.is_file() && meta.len() == bytes.len() as u64 {
+            if let Ok(existing) = fs::read(path) {
+                if existing == bytes {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    fs::write(path, bytes)
+        .map_err(|err| io_err(format!("failed to write `{}`", path.display()), err))
 }
 
 pub(super) fn same_existing_file(a: &Path, b: &Path) -> bool {

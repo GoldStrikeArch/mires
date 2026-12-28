@@ -113,23 +113,41 @@ impl TypeLookupCache {
     }
 }
 
-/// Lazily computed [`DefUse`] cache shared across [`forward_slice_views`] sub-passes and
-/// invalidated only when a sub-pass mutates `func`.
-struct DefUseCache {
+/// Lazily computed [`DefUse`] cache shared across [`super::run_with_options_tracked`] sub-passes
+/// and invalidated strictly whenever any sub-pass mutates `func`.
+pub(super) struct DefUseCache {
     du: Option<DefUse>,
+    #[cfg(test)]
+    builds: usize,
 }
 
 impl DefUseCache {
-    fn new() -> Self {
-        Self { du: None }
+    pub(super) fn new() -> Self {
+        Self {
+            du: None,
+            #[cfg(test)]
+            builds: 0,
+        }
     }
 
-    fn get(&mut self, func: &Func) -> &DefUse {
-        self.du.get_or_insert_with(|| DefUse::of(func))
+    pub(super) fn get(&mut self, func: &Func) -> &DefUse {
+        if self.du.is_none() {
+            self.du = Some(DefUse::of(func));
+            #[cfg(test)]
+            {
+                self.builds += 1;
+            }
+        }
+        self.du.as_ref().expect("DefUse populated")
     }
 
-    fn invalidate(&mut self) {
+    pub(super) fn invalidate(&mut self) {
         self.du = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn build_count(&self) -> usize {
+        self.builds
     }
 }
 
@@ -2596,8 +2614,18 @@ pub(super) fn forward_slice_views_with_interns(
         SliceForwardPhase::PrePea
     };
     let presence = PeaPresence::scan(func, table, interns);
+    let mut du_cache = DefUseCache::new();
     let (changed, _) = FuncMut::track(func, |fm| {
-        forward_slice_views_with_presence(fm, table, interns, cfg, phase, presence, false)
+        forward_slice_views_with_presence(
+            fm,
+            table,
+            interns,
+            cfg,
+            phase,
+            presence,
+            false,
+            &mut du_cache,
+        )
     });
     changed
 }
@@ -3061,6 +3089,10 @@ fn apply_slice_view_rewrites(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares caller-managed Cfg, PeaPresence, and DefUseCache across PrePea/PostPea phases"
+)]
 pub(super) fn forward_slice_views_with_presence(
     func: &mut FuncMut<'_>,
     table: &TypeTable,
@@ -3069,19 +3101,19 @@ pub(super) fn forward_slice_views_with_presence(
     phase: SliceForwardPhase,
     presence: PeaPresence,
     pre_slice_clean: bool,
+    du_cache: &mut DefUseCache,
 ) -> bool {
-    let mut du_cache = DefUseCache::new();
     let mut ty_cache = TypeLookupCache::default();
     let mut pre_mutated = false;
     if !(phase == SliceForwardPhase::PostPea && pre_slice_clean) {
         if phase == SliceForwardPhase::PrePea
             && presence.needs_decompose_byte_ptr_stores()
-            && decompose_byte_ptr_stores(func, table, cfg, &mut du_cache, &mut ty_cache)
+            && decompose_byte_ptr_stores(func, table, cfg, du_cache, &mut ty_cache)
         {
             pre_mutated = true;
         }
         if (pre_mutated || presence.has(PeaPresence::PREFIX_CAST_ARRAY))
-            && shrink_prefix_cast_arrays(func, table, &mut du_cache)
+            && shrink_prefix_cast_arrays(func, table, du_cache)
         {
             pre_mutated = true;
         }
@@ -3096,7 +3128,7 @@ pub(super) fn forward_slice_views_with_presence(
         && (pre_mutated
             || (presence.has(PeaPresence::FIELD) && presence.has(PeaPresence::AGGREGATE)))
     {
-        fold_immutable_aggregate_fields(func, table, cfg, &mut du_cache)
+        fold_immutable_aggregate_fields(func, table, cfg, du_cache)
     } else {
         false
     };
@@ -3124,6 +3156,7 @@ pub(super) fn forward_slice_views_with_presence(
         return pre_changed;
     }
     apply_slice_view_rewrites(func.raw_mut(), rewrites);
+    du_cache.invalidate();
     true
 }
 
