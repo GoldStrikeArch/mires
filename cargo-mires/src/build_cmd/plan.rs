@@ -56,12 +56,83 @@ pub(crate) struct BuildPlan {
     pub(super) ctx: PackageContext,
 }
 
+const PUBLISH_LOCK_FILE_NAME: &str = ".mires-publish-lock";
+
+/// RAII exclusive advisory lock on `<target_dir>/<target_name>/<profile_dir>/.mires-publish-lock`
+/// held across `cargo rustc` through [`ArtifactPublisher::publish`].
+///
+/// Cargo releases its own `.cargo-lock` when `cargo rustc` exits, leaving a race window where a
+/// concurrent `cargo-mires` build with different `--features` sharing the same `target_dir` can
+/// uplift its artifact over the shared top-level `target/<triple>/<profile>/<crate>.wasm` path
+/// before the first build reads it during publish. Locking this sibling file (never `.cargo-lock`
+/// itself) serializes `compile + publish` without conflicting with child `cargo rustc`.
+pub(super) struct BuildPublishLock {
+    file: fs::File,
+}
+
+impl BuildPublishLock {
+    pub(super) fn acquire_for_build(
+        target_dir: &Path,
+        target_name: &str,
+        cargo_release: bool,
+    ) -> Result<Option<Self>> {
+        let mut comps = Path::new(target_name).components();
+        if target_name.is_empty()
+            || !matches!(comps.next(), Some(std::path::Component::Normal(_)))
+            || comps.next().is_some()
+        {
+            return Ok(None);
+        }
+        let profile_dir = if cargo_release { "release" } else { "debug" };
+        let lock_dir = target_dir.join(target_name).join(profile_dir);
+        Self::acquire(&lock_dir).map(Some)
+    }
+
+    pub(super) fn acquire(lock_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(lock_dir).map_err(|err| {
+            io_err(
+                format!("failed to create build lock dir `{}`", lock_dir.display()),
+                err,
+            )
+        })?;
+        let lock_path = lock_dir.join(PUBLISH_LOCK_FILE_NAME);
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|err| {
+                io_err(
+                    format!("failed to open build lock `{}`", lock_path.display()),
+                    err,
+                )
+            })?;
+        file.lock().map_err(|err| {
+            io_err(
+                format!("failed to acquire build lock `{}`", lock_path.display()),
+                err,
+            )
+        })?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for BuildPublishLock {
+    fn drop(&mut self) {
+        if self.file.unlock().is_err() {
+            // Closing the file handle also releases the lock on Unix and Windows.
+        }
+    }
+}
+
 /// Output of a completed `cargo rustc` invocation, ready to be published into `out_dir`.
 pub(crate) struct CompiledBuild {
     pub(super) plan: BuildPlan,
     pub(super) toolchain: ToolchainInfo,
     pub(super) artifact_path: PathBuf,
     pub(super) recorded_raw: Option<PathBuf>,
+    pub(super) publish_lock: Option<BuildPublishLock>,
 }
 
 /// Published build outputs paired with their resolved [`BuildPlan`] for reporting or downstream
@@ -120,6 +191,16 @@ impl BuildPlan {
     /// Compile using a pre-validated [`ToolchainInfo`] (retained across `cargo mires watch`
     /// rebuilds to avoid re-hashing `mires-link` and the backend dylib on every edit).
     pub(crate) fn compile_with_toolchain(self, toolchain: ToolchainInfo) -> Result<CompiledBuild> {
+        let target_dir = self
+            .cargo
+            .target_dir
+            .as_deref()
+            .unwrap_or(&self.ctx.target_directory);
+        let publish_lock = BuildPublishLock::acquire_for_build(
+            target_dir,
+            toolchain.target.name(),
+            self.ctx.config.cargo_release(),
+        )?;
         let emit_args = build_emit_args(&self.ctx.config);
         let link_args = build_link_args(&self.ctx);
         let compiled = run_cargo_rustc(&self, &toolchain, &emit_args, &link_args)?;
@@ -129,6 +210,7 @@ impl BuildPlan {
             toolchain,
             artifact_path: compiled.artifact_path,
             recorded_raw: compiled.recorded_raw,
+            publish_lock,
         })
     }
 }

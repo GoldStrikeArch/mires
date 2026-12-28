@@ -72,16 +72,21 @@ pub(crate) struct ArtifactPublisher<'a> {
 impl ArtifactPublisher<'_> {
     /// Publish a completed [`CompiledBuild`] into `out_dir`, consuming it by value.
     pub(crate) fn publish(compiled: CompiledBuild) -> Result<PublishedBuild> {
+        let CompiledBuild {
+            plan,
+            toolchain,
+            artifact_path,
+            recorded_raw,
+            publish_lock,
+        } = compiled;
         let artifacts = ArtifactPublisher::publish_raw(
-            &compiled.plan.ctx,
-            &compiled.toolchain,
-            &compiled.artifact_path,
-            compiled.recorded_raw.as_deref(),
+            &plan.ctx,
+            &toolchain,
+            &artifact_path,
+            recorded_raw.as_deref(),
         )?;
-        Ok(PublishedBuild {
-            plan: compiled.plan,
-            artifacts,
-        })
+        drop(publish_lock);
+        Ok(PublishedBuild { plan, artifacts })
     }
 }
 

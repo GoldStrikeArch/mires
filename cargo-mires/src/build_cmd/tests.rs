@@ -2264,3 +2264,57 @@ fn publish_artifacts_preserves_mtimes_when_mjs_dts_map_and_manifest_are_byte_ide
     assert_ne!(fs::metadata(&out_js).unwrap().modified().unwrap(), js_m1);
     assert_eq!(fs::metadata(&out_dts).unwrap().modified().unwrap(), dts_m1);
 }
+
+#[test]
+fn build_publish_lock_serializes_concurrent_holders_and_releases_on_drop() {
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    use super::plan::BuildPublishLock;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp_dir = env::temp_dir().join(format!(
+        "cargo-mires-publish-lock-test-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let _tmp_guard = crate::util::TempDirGuard::new(tmp_dir.clone());
+    let lock_dir = tmp_dir.join("wasm32-unknown-unknown").join("release");
+    let guard = BuildPublishLock::acquire_for_build(&tmp_dir, "wasm32-unknown-unknown", true)
+        .unwrap()
+        .expect("valid target name acquires publish lock");
+    assert!(lock_dir.join(".mires-publish-lock").exists());
+
+    // Invalid/traversal target names fail closed to `None` without creating directories.
+    assert!(
+        BuildPublishLock::acquire_for_build(&tmp_dir, "../escape", true)
+            .unwrap()
+            .is_none()
+    );
+
+    let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let events_worker = Arc::clone(&events);
+    let target_dir = tmp_dir;
+    let worker = thread::spawn(move || {
+        let _worker_guard =
+            BuildPublishLock::acquire_for_build(&target_dir, "wasm32-unknown-unknown", true)
+                .unwrap()
+                .expect("worker acquires publish lock after main drops it");
+        events_worker.lock().unwrap().push("worker_acquired");
+    });
+
+    thread::sleep(Duration::from_millis(80));
+    events.lock().unwrap().push("main_releasing");
+    drop(guard);
+    worker.join().unwrap();
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["main_releasing", "worker_acquired"],
+        "second build must wait until first build finishes publishing and drops BuildPublishLock"
+    );
+}
