@@ -710,6 +710,16 @@ struct SiteLookupHandles {
     gen_slot: u32,
 }
 
+#[derive(Clone, Copy)]
+enum MissFrameGuard {
+    None,
+    ClearKc0Only,
+    SlotBox {
+        inner_box: ValueId,
+        saved_kc1: ValueId,
+    },
+}
+
 impl<'a> KeyedSiteCfgEmitter<'a> {
     fn emit(
         mut self,
@@ -753,15 +763,15 @@ impl<'a> KeyedSiteCfgEmitter<'a> {
         let saved_deps =
             emit_copy_or_pack_deps(self.func, self.ctx, h.miss_bb, &mat_deps, self.origin);
 
-        let (run_bb, nested_ctx) = self.emit_miss_slot_box_setup(h, &mut miss_blocks);
+        let (run_bb, frame_guard) = self.emit_miss_slot_box_setup(h, &mut miss_blocks);
         let after_sunk =
-            self.emit_sunk_regions(h, run_bb, nested_ctx, sunk_allocs, &mut miss_blocks);
-        let cur_run = self.emit_memo_ops(h, after_sunk, nested_ctx, memo_ops, &mut miss_blocks);
+            self.emit_sunk_regions(h, run_bb, frame_guard, sunk_allocs, &mut miss_blocks);
+        let cur_run = self.emit_memo_ops(h, after_sunk, frame_guard, memo_ops, &mut miss_blocks);
 
         self.emit_miss_store_and_join(
             h,
             cur_run,
-            nested_ctx,
+            frame_guard,
             saved_key,
             &saved_deps,
             &mut miss_blocks,
@@ -1013,9 +1023,25 @@ impl<'a> KeyedSiteCfgEmitter<'a> {
         &mut self,
         h: SiteLookupHandles,
         miss_blocks: &mut Vec<RBlockId>,
-    ) -> (RBlockId, Option<(ValueId, ValueId)>) {
+    ) -> (RBlockId, MissFrameGuard) {
         if self.site.slot_box_len == 0 {
-            return (h.miss_bb, None);
+            if self.site.clear_kc0_on_miss {
+                // Clear `$kc[0]` across the miss body so any inner keyed site reached without a
+                // `slot_box` (e.g. a shared inner helper or blocked 3-level nested call) sees
+                // `undefined` instead of colliding with this outer list's `Map`.
+                let u_clear = emit_undefined(self.func, h.miss_bb, self.ctx.ids, self.origin);
+                emit_slot_set(
+                    self.func,
+                    h.miss_bb,
+                    self.ctx.ids,
+                    h.kc_cell,
+                    0,
+                    u_clear,
+                    self.origin,
+                );
+                return (h.miss_bb, MissFrameGuard::ClearKc0Only);
+            }
+            return (h.miss_bb, MissFrameGuard::None);
         }
         let ids = self.ctx.ids;
         let origin = self.origin;
@@ -1075,14 +1101,62 @@ impl<'a> KeyedSiteCfgEmitter<'a> {
             inner_box_param,
             origin,
         );
-        (run_nested_bb, Some((inner_box_param, saved_kc1)))
+        (
+            run_nested_bb,
+            MissFrameGuard::SlotBox {
+                inner_box: inner_box_param,
+                saved_kc1,
+            },
+        )
+    }
+
+    fn emit_restore_miss_frame(
+        &mut self,
+        h: SiteLookupHandles,
+        block: RBlockId,
+        frame_guard: MissFrameGuard,
+    ) {
+        match frame_guard {
+            MissFrameGuard::None => {}
+            MissFrameGuard::ClearKc0Only => {
+                emit_slot_set(
+                    self.func,
+                    block,
+                    self.ctx.ids,
+                    h.kc_cell,
+                    0,
+                    h.state,
+                    self.origin,
+                );
+            }
+            MissFrameGuard::SlotBox { saved_kc1, .. } => {
+                emit_slot_set(
+                    self.func,
+                    block,
+                    self.ctx.ids,
+                    h.kc_cell,
+                    0,
+                    h.state,
+                    self.origin,
+                );
+                emit_slot_set(
+                    self.func,
+                    block,
+                    self.ctx.ids,
+                    h.kc_cell,
+                    1,
+                    saved_kc1,
+                    self.origin,
+                );
+            }
+        }
     }
 
     fn emit_extracted_op(
         &mut self,
         h: SiteLookupHandles,
         cur_run: RBlockId,
-        nested_ctx: Option<(ValueId, ValueId)>,
+        frame_guard: MissFrameGuard,
         item: ExtractedOp,
         miss_blocks: &mut Vec<RBlockId>,
     ) -> RBlockId {
@@ -1094,31 +1168,15 @@ impl<'a> KeyedSiteCfgEmitter<'a> {
             ExtractedOp::Invoke { op, unwind } => {
                 let next_bb = push_empty_block(self.func);
                 miss_blocks.push(next_bb);
-                let eff_unwind = if let Some((_, saved_kc1)) = nested_ctx {
-                    let tramp = push_empty_block(self.func);
-                    miss_blocks.push(tramp);
-                    emit_slot_set(
-                        self.func,
-                        tramp,
-                        self.ctx.ids,
-                        h.kc_cell,
-                        0,
-                        h.state,
-                        self.origin,
-                    );
-                    emit_slot_set(
-                        self.func,
-                        tramp,
-                        self.ctx.ids,
-                        h.kc_cell,
-                        1,
-                        saved_kc1,
-                        self.origin,
-                    );
-                    self.func.blocks[tramp].term = RTerm::Goto(unwind);
-                    BlockTarget::bare(tramp)
-                } else {
-                    unwind
+                let eff_unwind = match frame_guard {
+                    MissFrameGuard::None => unwind,
+                    MissFrameGuard::ClearKc0Only | MissFrameGuard::SlotBox { .. } => {
+                        let tramp = push_empty_block(self.func);
+                        miss_blocks.push(tramp);
+                        self.emit_restore_miss_frame(h, tramp, frame_guard);
+                        self.func.blocks[tramp].term = RTerm::Goto(unwind);
+                        BlockTarget::bare(tramp)
+                    }
                 };
                 self.func.blocks[cur_run].term = RTerm::Invoke {
                     op,
@@ -1134,12 +1192,12 @@ impl<'a> KeyedSiteCfgEmitter<'a> {
         &mut self,
         h: SiteLookupHandles,
         mut cur_run: RBlockId,
-        nested_ctx: Option<(ValueId, ValueId)>,
+        frame_guard: MissFrameGuard,
         sunk_allocs: Vec<(ExtractedOp, ValueId, &SunkGuardedRegion)>,
         miss_blocks: &mut Vec<RBlockId>,
     ) -> RBlockId {
         for (alloc_op, cond_val, sr) in sunk_allocs {
-            cur_run = self.emit_extracted_op(h, cur_run, nested_ctx, alloc_op, miss_blocks);
+            cur_run = self.emit_extracted_op(h, cur_run, frame_guard, alloc_op, miss_blocks);
             let after_body_bb = push_empty_block(self.func);
             miss_blocks.push(after_body_bb);
             emit_branch_bool(
@@ -1153,41 +1211,17 @@ impl<'a> KeyedSiteCfgEmitter<'a> {
 
             for &bb in &sr.body_blocks {
                 miss_blocks.push(bb);
-                match &mut self.func.blocks[bb].term {
+                let external_unwind = match &mut self.func.blocks[bb].term {
                     RTerm::Invoke { normal, unwind, .. } => {
                         if normal.block == sr.merge_bb {
                             normal.block = after_body_bb;
                         }
-                        if let Some((_, saved_kc1)) = nested_ctx {
-                            if !sr.body_blocks.contains(&unwind.block) {
-                                let orig_unwind = unwind.clone();
-                                let tramp = push_empty_block(self.func);
-                                miss_blocks.push(tramp);
-                                emit_slot_set(
-                                    self.func,
-                                    tramp,
-                                    self.ctx.ids,
-                                    h.kc_cell,
-                                    0,
-                                    h.state,
-                                    self.origin,
-                                );
-                                emit_slot_set(
-                                    self.func,
-                                    tramp,
-                                    self.ctx.ids,
-                                    h.kc_cell,
-                                    1,
-                                    saved_kc1,
-                                    self.origin,
-                                );
-                                self.func.blocks[tramp].term = RTerm::Goto(orig_unwind);
-                                if let RTerm::Invoke { unwind: u_mut, .. } =
-                                    &mut self.func.blocks[bb].term
-                                {
-                                    *u_mut = BlockTarget::bare(tramp);
-                                }
-                            }
+                        if !matches!(frame_guard, MissFrameGuard::None)
+                            && !sr.body_blocks.contains(&unwind.block)
+                        {
+                            Some(unwind.clone())
+                        } else {
+                            None
                         }
                     }
                     term => {
@@ -1196,6 +1230,16 @@ impl<'a> KeyedSiteCfgEmitter<'a> {
                                 t.block = after_body_bb;
                             }
                         });
+                        None
+                    }
+                };
+                if let Some(orig_unwind) = external_unwind {
+                    let tramp = push_empty_block(self.func);
+                    miss_blocks.push(tramp);
+                    self.emit_restore_miss_frame(h, tramp, frame_guard);
+                    self.func.blocks[tramp].term = RTerm::Goto(orig_unwind);
+                    if let RTerm::Invoke { unwind: u_mut, .. } = &mut self.func.blocks[bb].term {
+                        *u_mut = BlockTarget::bare(tramp);
                     }
                 }
             }
@@ -1208,33 +1252,14 @@ impl<'a> KeyedSiteCfgEmitter<'a> {
         &mut self,
         h: SiteLookupHandles,
         mut cur_run: RBlockId,
-        nested_ctx: Option<(ValueId, ValueId)>,
+        frame_guard: MissFrameGuard,
         memo_ops: Vec<ExtractedOp>,
         miss_blocks: &mut Vec<RBlockId>,
     ) -> RBlockId {
         for item in memo_ops {
-            cur_run = self.emit_extracted_op(h, cur_run, nested_ctx, item, miss_blocks);
+            cur_run = self.emit_extracted_op(h, cur_run, frame_guard, item, miss_blocks);
         }
-        if let Some((_, saved_kc1)) = nested_ctx {
-            emit_slot_set(
-                self.func,
-                cur_run,
-                self.ctx.ids,
-                h.kc_cell,
-                0,
-                h.state,
-                self.origin,
-            );
-            emit_slot_set(
-                self.func,
-                cur_run,
-                self.ctx.ids,
-                h.kc_cell,
-                1,
-                saved_kc1,
-                self.origin,
-            );
-        }
+        self.emit_restore_miss_frame(h, cur_run, frame_guard);
         cur_run
     }
 
@@ -1242,13 +1267,17 @@ impl<'a> KeyedSiteCfgEmitter<'a> {
         &mut self,
         h: SiteLookupHandles,
         cur_run: RBlockId,
-        nested_ctx: Option<(ValueId, ValueId)>,
+        frame_guard: MissFrameGuard,
         saved_key: ValueId,
         saved_deps: &[ValueId],
         miss_blocks: &mut Vec<RBlockId>,
     ) {
         let ids = self.ctx.ids;
         let origin = self.origin;
+        let inner_box = match frame_guard {
+            MissFrameGuard::SlotBox { inner_box, .. } => Some(inner_box),
+            MissFrameGuard::None | MissFrameGuard::ClearKc0Only => None,
+        };
         let fresh_out = self
             .func
             .push_value(self.site.out_ty, Carrier::Baseline, origin);
@@ -1291,10 +1320,10 @@ impl<'a> KeyedSiteCfgEmitter<'a> {
         // Brand-new key (`prev_entry === undefined`): allocate packed entry array, `map.set`,
         // `touched++`.
         let mut entry_elems: Vec<ValueId> =
-            Vec::with_capacity(2 + saved_deps.len() + usize::from(nested_ctx.is_some()));
+            Vec::with_capacity(2 + saved_deps.len() + usize::from(inner_box.is_some()));
         entry_elems.push(fresh_out);
         entry_elems.extend(saved_deps.iter().copied());
-        if let Some((inner_box, _)) = nested_ctx {
+        if let Some(inner_box) = inner_box {
             entry_elems.push(inner_box);
         }
         entry_elems.push(gen_w);
@@ -1615,6 +1644,7 @@ impl<'a> NestedListEmitter<'a> {
         self.candidate.blocks[run_bb].params.push(run_state_param);
         self.candidate.blocks[run_bb].params.push(run_gen_param);
 
+        let no_box_bb = push_empty_block(self.candidate);
         let u_nostate = emit_undefined(self.candidate, entry_bb, ids, origin);
         let z_nogen = emit_const_f64(self.candidate, entry_bb, ids, 0.0, origin);
         self.candidate.blocks[entry_bb].term = RTerm::Switch {
@@ -1622,13 +1652,26 @@ impl<'a> NestedListEmitter<'a> {
             scrut_ty: ids.base.bool_ty,
             cases: vec![SwitchCase {
                 value: 1,
-                target: BlockTarget {
-                    block: run_bb,
-                    args: vec![u_nostate, z_nogen],
-                },
+                target: BlockTarget::bare(no_box_bb),
             }],
             default: BlockTarget::bare(push_bb),
         };
+        // Even when called without a parent `slot_box`, clear `$kc[0]` across the inner list so
+        // inner keyed sites never collide with an ambient outer `$kc[0]` frame; `saved_kc0` is
+        // restored unconditionally on exit and unwind.
+        emit_slot_set(
+            self.candidate,
+            no_box_bb,
+            ids,
+            self.box_env.kc_cell,
+            0,
+            u_nostate,
+            origin,
+        );
+        self.candidate.blocks[no_box_bb].term = RTerm::Goto(BlockTarget {
+            block: run_bb,
+            args: vec![u_nostate, z_nogen],
+        });
 
         // Cold/warm init of persistent `state = [new Map(), 0, 0]` stored in `slot_box[0]`.
         let raw_state = emit_slot_get(

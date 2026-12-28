@@ -1235,9 +1235,17 @@ pub(super) fn propagate_reaches_keyed_site(
     env: &KeyedProgramEnv<'_>,
     raw_site_fns: &BTreeSet<JsName>,
 ) -> BTreeSet<JsName> {
+    propagate_reaches_keyed_site_stopping_at(env, raw_site_fns, &BTreeSet::new())
+}
+
+pub(super) fn propagate_reaches_keyed_site_stopping_at(
+    env: &KeyedProgramEnv<'_>,
+    raw_site_fns: &BTreeSet<JsName>,
+    blocked_callers: &BTreeSet<JsName>,
+) -> BTreeSet<JsName> {
     let mut reaches: BTreeSet<JsName> = raw_site_fns
         .iter()
-        .filter(|n| !env.facts.c0_anchors.contains_key(*n))
+        .filter(|n| !env.facts.c0_anchors.contains_key(*n) && !blocked_callers.contains(*n))
         .cloned()
         .collect();
     if reaches.is_empty() {
@@ -1248,6 +1256,9 @@ pub(super) fn propagate_reaches_keyed_site(
     while let Some(callee) = queue.pop() {
         if let Some(callers) = rev.get(&callee) {
             for caller in callers {
+                if blocked_callers.contains(caller) {
+                    continue;
+                }
                 if reaches.insert(caller.clone()) {
                     queue.push(caller.clone());
                 }
