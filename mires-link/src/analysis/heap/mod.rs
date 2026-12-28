@@ -3997,17 +3997,17 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
             }
             let unique_interns: Vec<&Interns> = seen_interns.into_values().collect();
             let unique_tables: Vec<&TypeTable> = unique_interns.iter().map(|i| &i.types).collect();
+            record_addr_taken_rc_hooks(
+                &mut self.native_rc_acc,
+                &self.addr_taken_items,
+                self.table,
+                &self.std_crate_ids,
+            );
             self.native_rc_disqualified = close_disqualified_rcs(
                 &self.native_rc_acc,
                 &unique_tables,
                 self.op_policy.fat_str(),
                 false,
-                &self.std_crate_ids,
-            );
-            record_addr_taken_rc_hooks(
-                &mut self.native_rc_acc,
-                &self.addr_taken_items,
-                self.table,
                 &self.std_crate_ids,
             );
             let has_fallback_fn = self.flags.has(HeapReachFlags::HAS_FALLBACK_FN);

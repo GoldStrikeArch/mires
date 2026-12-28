@@ -65,13 +65,14 @@ pub(crate) struct EsmScanSummary {
 enum JsToken<'a> {
     Ident(&'a str),
     String { start: usize, end: usize },
+    NoSubTemplate { start: usize, end: usize },
     Punct(u8),
     OtherValue,
 }
 
 #[derive(Clone, Copy, Debug)]
 enum TemplateState {
-    Text,
+    Text { start: usize, has_interp: bool },
     Interp(usize),
 }
 
@@ -218,18 +219,33 @@ impl<'a> JsTokenCursor<'a> {
         let len = b.len();
 
         while self.pos < len {
-            if matches!(self.tpl_stack.last(), Some(TemplateState::Text)) {
+            if matches!(self.tpl_stack.last(), Some(TemplateState::Text { .. })) {
                 match b[self.pos] {
                     b'\\' => {
                         self.pos = (self.pos + 2).min(len);
                     }
                     b'`' => {
-                        self.tpl_stack.pop();
+                        let Some(TemplateState::Text { start, has_interp }) = self.tpl_stack.pop()
+                        else {
+                            unreachable!("matched TemplateState::Text")
+                        };
                         self.pos += 1;
                         self.prev_allows_regex = false;
-                        return Some(JsToken::OtherValue);
+                        return Some(if has_interp {
+                            JsToken::OtherValue
+                        } else {
+                            JsToken::NoSubTemplate {
+                                start,
+                                end: self.pos,
+                            }
+                        });
                     }
                     b'$' if self.pos + 1 < len && b[self.pos + 1] == b'{' => {
+                        if let Some(TemplateState::Text { has_interp, .. }) =
+                            self.tpl_stack.last_mut()
+                        {
+                            *has_interp = true;
+                        }
                         self.tpl_stack.push(TemplateState::Interp(1));
                         self.prev_allows_regex = true;
                         self.pos += 2;
@@ -268,7 +284,10 @@ impl<'a> JsTokenCursor<'a> {
                 return Some(JsToken::String { start, end });
             }
             if c == b'`' {
-                self.tpl_stack.push(TemplateState::Text);
+                self.tpl_stack.push(TemplateState::Text {
+                    start: self.pos,
+                    has_interp: false,
+                });
                 self.pos += 1;
                 continue;
             }
@@ -390,6 +409,94 @@ fn decode_js_string_literal(raw_literal: &str) -> Option<String> {
     Some(out)
 }
 
+fn decode_js_no_sub_template(raw_literal: &str) -> Option<String> {
+    let bytes = raw_literal.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'`' || bytes[bytes.len() - 1] != b'`' {
+        return None;
+    }
+    let inner = &raw_literal[1..raw_literal.len() - 1];
+    if !inner.contains('\\') && !inner.contains('\r') {
+        return Some(inner.to_owned());
+    }
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+            continue;
+        }
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let Some(esc) = chars.next() else {
+            break;
+        };
+        match esc {
+            '\n' => {}
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+            }
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            '0' => out.push('\0'),
+            '\\' => out.push('\\'),
+            '`' => out.push('`'),
+            '$' => out.push('$'),
+            '\'' => out.push('\''),
+            '"' => out.push('"'),
+            'x' => {
+                let h1 = chars.next()?;
+                let h2 = chars.next()?;
+                let hex = format!("{h1}{h2}");
+                let code = u32::from_str_radix(&hex, 16).ok()?;
+                out.push(char::from_u32(code)?);
+            }
+            'u' => {
+                if chars.peek() == Some(&'{') {
+                    chars.next();
+                    let mut hex = String::new();
+                    for c in chars.by_ref() {
+                        if c == '}' {
+                            break;
+                        }
+                        hex.push(c);
+                    }
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(code)?);
+                } else {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        hex.push(chars.next()?);
+                    }
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(code)?);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+fn decode_js_static_string_token(src: &str, tok: JsToken<'_>) -> Option<(String, usize, usize)> {
+    match tok {
+        JsToken::String { start, end } => {
+            decode_js_string_literal(&src[start..end]).map(|s| (s, start, end))
+        }
+        JsToken::NoSubTemplate { start, end } => {
+            decode_js_no_sub_template(&src[start..end]).map(|s| (s, start, end))
+        }
+        _ => None,
+    }
+}
+
 fn is_valid_export_next(tok: Option<JsToken<'_>>) -> bool {
     matches!(
         tok,
@@ -437,23 +544,25 @@ fn visit_esm_stream<B>(
                 let mut look = cursor.clone();
                 let t1 = look.next_token();
 
-                // Dynamic import: `import("...")` or `import("...", ...)` at any depth.
+                // Dynamic import: `import("...")`, ``import(`...`)``, or `import("...", ...)` at any depth.
                 if matches!(t1, Some(JsToken::Punct(b'('))) {
-                    if let Some(JsToken::String { start, end }) = look.next_token() {
-                        let after_string = look.clone();
-                        if matches!(look.next_token(), Some(JsToken::Punct(b')' | b','))) {
-                            cursor = after_string;
-                            depth += 1; // consumed `(`
-                            prev_is_dot = false;
-                            if let Some(specifier) = decode_js_string_literal(&src[start..end]) {
+                    if let Some(arg_tok) = look.next_token() {
+                        if let Some((specifier, start, end)) =
+                            decode_js_static_string_token(src, arg_tok)
+                        {
+                            let after_string = look.clone();
+                            if matches!(look.next_token(), Some(JsToken::Punct(b')' | b','))) {
+                                cursor = after_string;
+                                depth += 1; // consumed `(`
+                                prev_is_dot = false;
                                 on_specifier(EsmSpecifierSpan {
                                     specifier,
                                     literal_start: start,
                                     literal_end: end,
                                     kind: EsmSpecifierKind::DynamicImport,
                                 })?;
+                                continue;
                             }
-                            continue;
                         }
                     }
                 } else if depth == 0 {
@@ -757,7 +866,7 @@ fn token_as_module_export_name(src: &str, tok: JsToken<'_>) -> Option<String> {
     match tok {
         JsToken::Ident(id) => Some(id.to_owned()),
         JsToken::String { start, end } => decode_js_string_literal(&src[start..end]),
-        JsToken::Punct(_) | JsToken::OtherValue => None,
+        JsToken::NoSubTemplate { .. } | JsToken::Punct(_) | JsToken::OtherValue => None,
     }
 }
 
@@ -1258,7 +1367,7 @@ fn parse_object_binding_pattern<'a>(
                     }
                 }
             }
-            JsToken::String { .. } | JsToken::OtherValue => {
+            JsToken::String { .. } | JsToken::NoSubTemplate { .. } | JsToken::OtherValue => {
                 if matches!(cursor.next_token(), Some(JsToken::Punct(b':'))) {
                     if let Some(pat) = cursor.next_token() {
                         parse_binding_pattern(pat, cursor, summary);
@@ -2354,6 +2463,108 @@ fn is_plain_esm_extension(path: &Path) -> bool {
         .is_some_and(|ext| matches!(ext, "js" | "mjs"))
 }
 
+fn is_plain_json_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
+fn is_plain_css_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("css"))
+}
+
+fn is_plain_cjs_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cjs"))
+}
+
+/// Returns `true` when CSS source contains an `@import` at-rule outside comments/strings.
+fn css_has_at_import(src: &str) -> bool {
+    let b = src.as_bytes();
+    let len = b.len();
+    let mut i = 0usize;
+    while i < len {
+        let c = b[i];
+        if c == b'/' && i + 1 < len && b[i + 1] == b'*' {
+            i = skip_block_comment(b, i);
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            i = scan_quoted(b, i, c);
+            continue;
+        }
+        if c == b'@' && i + 7 <= len && b[i..i + 7].eq_ignore_ascii_case(b"@import") {
+            let next_ok = i + 7 == len
+                || !b[i + 7].is_ascii_alphanumeric() && b[i + 7] != b'-' && b[i + 7] != b'_';
+            if next_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns `true` when CommonJS source invokes `require(...)` with any non-bare or dynamic
+/// specifier (e.g. `require("./dep")` or `require(expr)`), requiring bundler graph resolution.
+fn cjs_has_local_or_dynamic_require(src: &str) -> bool {
+    let mut cursor = JsTokenCursor::new(src);
+    let mut prev_is_dot = false;
+    while let Some(tok) = cursor.next_token() {
+        if matches!(tok, JsToken::Ident("require")) && !prev_is_dot {
+            let mut look = cursor.clone();
+            if matches!(look.next_token(), Some(JsToken::Punct(b'('))) {
+                let Some(arg_tok) = look.next_token() else {
+                    return true;
+                };
+                let Some((spec, _, _)) = decode_js_static_string_token(src, arg_tok) else {
+                    return true;
+                };
+                if !matches!(look.next_token(), Some(JsToken::Punct(b')'))) {
+                    return true;
+                }
+                if spec == "."
+                    || spec == ".."
+                    || spec.starts_with("./")
+                    || spec.starts_with("../")
+                    || spec.starts_with('/')
+                    || spec.starts_with('\\')
+                {
+                    return true;
+                }
+            }
+        }
+        prev_is_dot = matches!(tok, JsToken::Punct(b'.'));
+    }
+    false
+}
+
+/// Returns `true` when `src` contains a dynamic `import(...)` call whose argument is not a static
+/// string or no-substitution template literal (for example ``import(`./${x}.mjs`)``).
+fn has_non_literal_dynamic_import(src: &str) -> bool {
+    let mut cursor = JsTokenCursor::new(src);
+    let mut prev_is_dot = false;
+    while let Some(tok) = cursor.next_token() {
+        if matches!(tok, JsToken::Ident("import")) && !prev_is_dot {
+            let mut look = cursor.clone();
+            if matches!(look.next_token(), Some(JsToken::Punct(b'('))) {
+                let is_static = look.next_token().is_some_and(|arg_tok| {
+                    decode_js_static_string_token(src, arg_tok).is_some()
+                        && matches!(look.next_token(), Some(JsToken::Punct(b')' | b',')))
+                });
+                if !is_static {
+                    return true;
+                }
+            }
+        }
+        prev_is_dot = matches!(tok, JsToken::Punct(b'.'));
+    }
+    false
+}
+
 fn relative_posix_between(from_dir: &Path, to_file: &Path) -> Option<String> {
     let from_comps: Vec<Component<'_>> = from_dir.components().collect();
     let to_comps: Vec<Component<'_>> = to_file.components().collect();
@@ -2459,15 +2670,18 @@ fn compute_allowed_roots_and_bases(
 /// Result of walking a candidate plain `.js`/`.mjs` entrypoint's transitive relative graph.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PlainGraphWalk {
-    /// Entire transitive relative graph is pure `.js`/`.mjs` with no aliases or CSS.
+    /// Entire transitive relative graph is pure `.js`/`.mjs` (plus optional standalone static
+    /// `.css`/`.json` leaves) with no aliases or transpilation needed.
     Plain {
         /// Map from `out_dir`-relative POSIX path -> canonical source path on disk.
         files: BTreeMap<String, PathBuf>,
+        /// Standalone static `.css` leaf outputs discovered during the plain walk.
+        css_files: BTreeSet<String>,
         /// Transitive bare/non-local external specifiers discovered across walked files.
         external_imports: BTreeSet<String>,
     },
     /// At least one transitive edge requires transpilation or bundling (`.ts`/`.tsx`/`.jsx`,
-    /// extensionless import, TS path alias, CSS, or parent traversal outside the entry's base dir).
+    /// extensionless import, TS path alias, CSS `@import`, or parent traversal outside the entry's base dir).
     NeedsBundler,
 }
 
@@ -2497,6 +2711,7 @@ fn walk_plain_esm_graph(
     }
 
     let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut css_files: BTreeSet<String> = BTreeSet::new();
     let mut external_imports: BTreeSet<String> = BTreeSet::new();
     let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
     let mut queue: VecDeque<(PathBuf, Vec<String>)> = VecDeque::new();
@@ -2512,6 +2727,9 @@ fn walk_plain_esm_graph(
                 err,
             )
         })?;
+        if has_non_literal_dynamic_import(&content) {
+            return Ok(PlainGraphWalk::NeedsBundler);
+        }
         let cur_dir = cur_abs.parent().unwrap_or(entry_base_dir);
         let specs = extract_esm_specifiers(&content);
 
@@ -2537,7 +2755,15 @@ fn walk_plain_esm_graph(
                         allowed_roots,
                         &format!("local import `{spec}` (chain: {})", chain_display()),
                     )?;
-                    if !is_plain_esm_extension(&target_canon) {
+                    let is_esm = is_plain_esm_extension(&target_canon);
+                    let is_json = !is_esm && is_plain_json_extension(&target_canon);
+                    let is_standalone_css = !is_esm
+                        && !is_json
+                        && is_plain_css_extension(&target_canon)
+                        && fs::read_to_string(&target_canon)
+                            .ok()
+                            .is_some_and(|css| !css_has_at_import(&css));
+                    if !is_esm && !is_json && !is_standalone_css {
                         return Ok(PlainGraphWalk::NeedsBundler);
                     }
                     let Some(target_out_rel) = relative_posix_between(&canon_base, &target_canon)
@@ -2549,11 +2775,16 @@ fn walk_plain_esm_graph(
                     {
                         return Ok(PlainGraphWalk::NeedsBundler);
                     }
+                    if is_standalone_css {
+                        css_files.insert(target_out_rel.clone());
+                    }
                     if visited.insert(target_canon.clone()) {
                         files.insert(target_out_rel, target_canon.clone());
-                        let mut next_chain = chain.clone();
-                        next_chain.push(spec.to_owned());
-                        queue.push_back((target_canon, next_chain));
+                        if is_esm {
+                            let mut next_chain = chain.clone();
+                            next_chain.push(spec.to_owned());
+                            queue.push_back((target_canon, next_chain));
+                        }
                     }
                 } else if let Some(resolved_alt) = resolve_file_with_extensions(&exact) {
                     // Extensionless or `.js` -> `.ts`/`.tsx` import: verify inside boundary and
@@ -2620,6 +2851,7 @@ fn walk_plain_esm_graph(
 
     Ok(PlainGraphWalk::Plain {
         files,
+        css_files,
         external_imports,
     })
 }
@@ -2997,17 +3229,88 @@ struct PlainCandidate {
     label: String,
     is_sibling_rel: bool,
     mapped_files: Vec<(String, PathBuf)>,
+    css_files: BTreeSet<String>,
     external_imports: BTreeSet<String>,
 }
 
+fn try_plain_static_asset_entry(
+    entry: &DiscoveredLocalEntry,
+    walk_base: &Path,
+    is_sibling_rel: bool,
+    known_emitted: &BTreeSet<String>,
+    requested_bindings: &BTreeMap<String, (BTreeSet<String>, bool)>,
+) -> Result<Option<(String, bool)>> {
+    let is_json = is_plain_json_extension(&entry.source_path);
+    let is_css = !is_json && is_plain_css_extension(&entry.source_path);
+    let is_cjs = !is_json && !is_css && is_plain_cjs_extension(&entry.source_path);
+    if !is_json && !is_css && !is_cjs {
+        return Ok(None);
+    }
+    if is_css {
+        let css = fs::read_to_string(&entry.source_path).map_err(|err| {
+            io_err(
+                format!(
+                    "failed to read local CSS asset `{}`",
+                    entry.source_path.display()
+                ),
+                err,
+            )
+        })?;
+        if css_has_at_import(&css) {
+            return Ok(None);
+        }
+    }
+    if is_cjs {
+        // CommonJS modules imported with named bindings or `* as ns` need an ESM facade from the
+        // bundler, and modules with relative/dynamic `require(...)` need bundler graph resolution.
+        if requested_bindings
+            .get(&entry.raw_specifier)
+            .is_some_and(|(named, has_ns)| !named.is_empty() || *has_ns)
+        {
+            return Ok(None);
+        }
+        let cjs = fs::read_to_string(&entry.source_path).map_err(|err| {
+            io_err(
+                format!(
+                    "failed to read local CommonJS asset `{}`",
+                    entry.source_path.display()
+                ),
+                err,
+            )
+        })?;
+        if cjs_has_local_or_dynamic_require(&cjs) {
+            return Ok(None);
+        }
+    }
+    let canon_base = canonicalize_clean(walk_base);
+    let Some(out_rel) = relative_posix_between(&canon_base, &entry.source_path) else {
+        return Ok(None);
+    };
+    if SafeRelPath::parse(&out_rel).is_err() || known_emitted.contains(&out_rel) {
+        return Ok(None);
+    }
+    let effective_out_rel = if is_sibling_rel {
+        format!("{LOCAL_BUNDLE_SUBDIR}/sibling/{out_rel}")
+    } else {
+        out_rel
+    };
+    Ok(Some((effective_out_rel, is_css)))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "npm local asset publishing coordinates plain-copy, static-asset, bundler, rewrite, and verification stages"
+)]
 fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOutcome> {
     let npm_config = plan
         .npm_config
         .expect("publish_local_assets_npm requires npm_config");
     let env = prepare_npm_project_env(plan, npm_config);
     let (entries_by_spec, published_js_artifacts) = discover_npm_local_entries(plan, &env)?;
+    let requested_bindings =
+        collect_requested_bindings_by_spec(plan.out_dir, &published_js_artifacts);
 
-    // Partition discovered local entries into pure plain ESM `.js`/`.mjs` graphs vs
+    // Partition discovered local entries into pure plain ESM / standalone static assets vs
     // transpilable/bundlable subgraphs. Use two passes so duplicate plain helper output
     // paths pointing to different source files are detected and promoted cleanly instead of
     // silently overwriting one another.
@@ -3038,6 +3341,36 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
         } else {
             entry.base_dir.clone()
         };
+        if !is_plain_esm_extension(&entry.source_path) {
+            if let Some((effective_out_rel, is_css)) = try_plain_static_asset_entry(
+                &entry,
+                &walk_base,
+                is_sibling_rel,
+                plan.known_emitted,
+                &requested_bindings,
+            )? {
+                out_rel_sources
+                    .entry(effective_out_rel.clone())
+                    .or_default()
+                    .insert(entry.source_path.clone());
+                let mut css_set = BTreeSet::new();
+                if is_css {
+                    css_set.insert(effective_out_rel.clone());
+                }
+                let src_abs = entry.source_path.clone();
+                plain_candidates.push(PlainCandidate {
+                    entry,
+                    label,
+                    is_sibling_rel,
+                    mapped_files: vec![(effective_out_rel, src_abs)],
+                    css_files: css_set,
+                    external_imports: BTreeSet::new(),
+                });
+            } else {
+                transpilable.push(entry);
+            }
+            continue;
+        }
         match walk_plain_esm_graph(
             &entry.source_path,
             &walk_base,
@@ -3050,15 +3383,20 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
         )? {
             PlainGraphWalk::Plain {
                 files,
+                css_files,
                 external_imports,
             } => {
                 let mut mapped_files = Vec::with_capacity(files.len());
+                let mut mapped_css = BTreeSet::new();
                 for (out_rel, src_abs) in files {
                     let effective_out_rel = if is_sibling_rel {
                         format!("{LOCAL_BUNDLE_SUBDIR}/sibling/{out_rel}")
                     } else {
-                        out_rel
+                        out_rel.clone()
                     };
+                    if css_files.contains(&out_rel) {
+                        mapped_css.insert(effective_out_rel.clone());
+                    }
                     out_rel_sources
                         .entry(effective_out_rel.clone())
                         .or_default()
@@ -3070,6 +3408,7 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
                     label,
                     is_sibling_rel,
                     mapped_files,
+                    css_files: mapped_css,
                     external_imports,
                 });
             }
@@ -3080,6 +3419,7 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
     }
 
     let mut plain_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut plain_css_files: BTreeSet<String> = BTreeSet::new();
     let mut spec_to_out_rel: BTreeMap<String, String> = BTreeMap::new();
     let mut extra_externals: BTreeSet<String> = BTreeSet::new();
 
@@ -3093,6 +3433,7 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
             transpilable.push(candidate.entry);
             continue;
         }
+        plain_css_files.extend(candidate.css_files);
         for (effective_out_rel, src_abs) in candidate.mapped_files {
             if candidate.is_sibling_rel && src_abs == candidate.entry.source_path {
                 spec_to_out_rel.insert(
@@ -3149,8 +3490,6 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
             })?;
             normalize_lexical_path(&cwd.join(&local_bundle_dir))
         };
-        let requested_bindings =
-            collect_requested_bindings_by_spec(plan.out_dir, &published_js_artifacts);
         let assigned_names = assign_entry_names(&transpilable, &env.allowed_roots);
         let bundle_res = run_local_bundler(
             &transpilable,
@@ -3191,7 +3530,7 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
                 outcome.copied_outputs.push((full, rel.clone(), bytes));
             }
         }
-        outcome.css_files = bundle_res.css_files;
+        plain_css_files.extend(bundle_res.css_files);
         for ext in bundle_res.external_imports {
             if !emitted_seen.contains(&ext)
                 && !emitted_local_chunks.contains(&ext)
@@ -3215,6 +3554,7 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
             spec_to_out_rel.insert(entry.raw_specifier.clone(), out_rel.clone());
         }
     }
+    outcome.css_files = plain_css_files.into_iter().collect();
 
     if !spec_to_out_rel.is_empty() {
         rewrite_published_rust_artifacts(
@@ -3326,8 +3666,12 @@ fn classify_and_discover_entry(
             } => {
                 let is_safe_plain_rel = SafeRelPath::parse_dot_slash(spec).is_some()
                     || (spec.starts_with("../") && !spec.contains("/./") && !spec.ends_with('/'));
-                let is_plain_candidate =
-                    exact_match && is_safe_plain_rel && is_plain_esm_extension(&source_path);
+                let is_plain_candidate = exact_match
+                    && is_safe_plain_rel
+                    && (is_plain_esm_extension(&source_path)
+                        || is_plain_json_extension(&source_path)
+                        || is_plain_css_extension(&source_path)
+                        || is_plain_cjs_extension(&source_path));
                 entries_by_spec.insert(
                     spec.to_owned(),
                     DiscoveredLocalEntry {
@@ -3992,6 +4336,7 @@ export async function lazy() { return import(\"./src/button.tsx\"); }
         let PlainGraphWalk::Plain {
             files,
             external_imports,
+            ..
         } = walk
         else {
             panic!("expected plain ESM walk result");
@@ -4720,5 +5065,139 @@ export function fnAfterDefault() {}
             specs.contains("./zzz_client.tsx") && specs.contains("@/zzz_client"),
             "must discover zzz_client.tsx past 4,096 files: {specs:?}"
         );
+    }
+
+    #[test]
+    fn no_sub_template_dynamic_import_is_extracted_walked_and_verified() {
+        let dir = TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-tpl-dyn-import")
+            .unwrap();
+        let root = dir.path();
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        let helper = src.join("helper.mjs");
+        let child = src.join("child.mjs");
+        fs::write(
+            &helper,
+            "const { data } = await import(`./child.mjs`);\nexport const run = (s) => s + data;\n",
+        )
+        .unwrap();
+        fs::write(&child, "export const data = 41;\n").unwrap();
+
+        let specs = extract_esm_specifiers(&fs::read_to_string(&helper).unwrap());
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].specifier, "./child.mjs");
+        assert_eq!(specs[0].kind, EsmSpecifierKind::DynamicImport);
+
+        let allowed = vec![canonicalize_clean(root)];
+        let walked = walk_plain_esm_graph(
+            &helper,
+            &src,
+            "./helper.mjs",
+            &allowed,
+            &allowed,
+            &BTreeSet::new(),
+            None,
+            &BTreeSet::new(),
+        )
+        .expect("walk plain graph");
+        match walked {
+            PlainGraphWalk::Plain { files, .. } => {
+                assert!(files.contains_key("helper.mjs"), "{files:?}");
+                assert!(files.contains_key("child.mjs"), "{files:?}");
+            }
+            PlainGraphWalk::NeedsBundler => {
+                panic!("expected Plain walk for static template import")
+            }
+        }
+
+        // Interpolated dynamic import template must NOT be silently ignored as plain.
+        let interp = src.join("interp.mjs");
+        fs::write(
+            &interp,
+            "export const load = (k) => import(`./${k}.mjs`);\n",
+        )
+        .unwrap();
+        assert!(has_non_literal_dynamic_import(
+            &fs::read_to_string(&interp).unwrap()
+        ));
+        let walked_interp = walk_plain_esm_graph(
+            &interp,
+            &src,
+            "./interp.mjs",
+            &allowed,
+            &allowed,
+            &BTreeSet::new(),
+            None,
+            &BTreeSet::new(),
+        )
+        .expect("walk interp graph");
+        assert_eq!(walked_interp, PlainGraphWalk::NeedsBundler);
+    }
+
+    #[test]
+    fn standalone_css_json_and_default_cjs_copy_without_bundler() {
+        let dir =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-plain-static").unwrap();
+        let root = dir.path();
+        let src = root.join("src");
+        let out_dir = root.join("dist");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        fs::write(src.join("styles.css"), ".btn { color: red; }\n").unwrap();
+        fs::write(src.join("data.json"), "{\"ok\": true}\n").unwrap();
+        fs::write(src.join("helper.cjs"), "module.exports = { v: 1 };\n").unwrap();
+        fs::write(
+            out_dir.join("app.mjs"),
+            "import \"./src/styles.css\";\nimport data from \"./src/data.json\";\nimport helper from \"./src/helper.cjs\";\nexport const run = () => Boolean(data && helper);\n",
+        )
+        .unwrap();
+
+        let art = mires_config::Artifact {
+            kind: mires_config::ArtifactKind::Program,
+            bytes: fs::metadata(out_dir.join("app.mjs")).unwrap().len(),
+            sha256: mires_config::Sha256Hex::parse(&"0".repeat(64)).unwrap(),
+            imports: BTreeMap::from([
+                ("./src/styles.css".to_owned(), None),
+                ("./src/data.json".to_owned(), None),
+                ("./src/helper.cjs".to_owned(), None),
+            ]),
+            source_map: None,
+            declarations: None,
+            items: BTreeSet::new(),
+            exports: BTreeSet::from(["run".to_owned()]),
+            runtime: None,
+        };
+        let doc = mires_config::ArtifactManifest {
+            schema: mires_config::ARTIFACT_SCHEMA,
+            object_format: 1,
+            jir_schema: 1,
+            semantic_policy: "default".to_owned(),
+            syntax_ceiling: "latest".to_owned(),
+            entries: BTreeMap::new(),
+            artifacts: BTreeMap::from([("app.mjs".to_owned(), art)]),
+            react: None,
+        };
+        let npm_cfg = ResolvedNpmConfig::default();
+        let known = BTreeSet::from(["app.mjs".to_owned()]);
+        let outcome = publish_local_assets(&LocalAssetsPlan {
+            out_dir: &out_dir,
+            manifest_dir: root,
+            js_dir: None,
+            workspace_root: root,
+            npm_config: Some(&npm_cfg),
+            doc: &doc,
+            primary_raw_name: Some("app.mjs"),
+            primary_out_name: "app.mjs",
+            rewrite_parts_from: None,
+            out_parts_name: "parts",
+            known_emitted: &known,
+        })
+        .expect("standalone css/json/default-cjs must publish without esbuild or rolldown");
+
+        assert!(out_dir.join("src").join("styles.css").is_file());
+        assert!(out_dir.join("src").join("data.json").is_file());
+        assert!(out_dir.join("src").join("helper.cjs").is_file());
+        assert_eq!(outcome.css_files, vec!["src/styles.css".to_owned()]);
     }
 }

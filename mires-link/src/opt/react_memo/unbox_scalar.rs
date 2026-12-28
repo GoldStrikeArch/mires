@@ -241,6 +241,17 @@ fn rc_ty_for_std_op(
     }
 }
 
+fn rc_payload_is_deeply_freeze(interns: &Interns, rc_ty: TypeId) -> bool {
+    let Some(desc) = interns.types.get(rc_ty) else {
+        return false;
+    };
+    let TypeKind::Adt { args, .. } = &desc.kind else {
+        return false;
+    };
+    args.first()
+        .is_some_and(|&payload_ty| super::common::is_freeze_box_payload(interns, payload_ty, 24))
+}
+
 fn compute_eligibility_facts(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
@@ -346,7 +357,7 @@ fn compute_eligibility_facts(
                         RepresentationCandidate::Rc | RepresentationCandidate::Arc
                     )
                 }) {
-                    if is_committed_native {
+                    if is_committed_native && rc_payload_is_deeply_freeze(interns, ty) {
                         committed_rc_candidates.insert(ty);
                     } else {
                         disqualified_rc.insert(ty);
@@ -358,7 +369,10 @@ fn compute_eligibility_facts(
                     if let Some((rc_ty, is_counted_op)) =
                         rc_ty_for_std_op(std_op, &sig.arguments, Some(sig.result), &interns.types)
                     {
-                        if is_counted_op || !is_committed_native {
+                        if is_counted_op
+                            || !is_committed_native
+                            || !rc_payload_is_deeply_freeze(interns, rc_ty)
+                        {
                             disqualified_rc.insert(rc_ty);
                         } else {
                             committed_rc_candidates.insert(rc_ty);
@@ -387,7 +401,8 @@ fn compute_eligibility_facts(
         if let Some((rc_ty, is_counted_op)) =
             rc_ty_for_std_op(std_op, &entry.arguments, entry.result, &interns.types)
         {
-            if is_counted_op || !is_committed_native {
+            if is_counted_op || !is_committed_native || !rc_payload_is_deeply_freeze(interns, rc_ty)
+            {
                 disqualified_rc.insert(rc_ty);
             } else {
                 committed_rc_candidates.insert(rc_ty);

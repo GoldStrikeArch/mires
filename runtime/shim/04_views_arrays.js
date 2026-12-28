@@ -471,6 +471,9 @@ globalThis.__rt.chunk_slice = (p, len, width) => {
   if (p === null || typeof p !== "object" || p.$b === undefined) {
     throw __rt.abort_error(new Error("mires: `as_chunks` through a pointer that names no buffer"));
   }
+  if (typeof p.$o === "string" || p.$f === 1) {
+    p = { $b: globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps), $o: 0 };
+  }
   if (p.$w === undefined && (len === 0 || Array.isArray(p.$b[p.$o]) || ArrayBuffer.isView(p.$b[p.$o]))) {
     return { $b: p.$b, $o: p.$o, $l: len };
   }

@@ -4260,18 +4260,24 @@ pub(super) fn resolve_value_clone_plan(
     let interns = item.jir.interns()?;
     let types = &interns.types;
     let raw_v_ty = map::collection_value_ty(types, kind, map_ty)?;
+    let raw_v_desc = types.get(raw_v_ty)?;
     let v_peeled = types.peeled(raw_v_ty);
     let v_desc = types.get(v_peeled)?;
-    if v_desc.layout.is_zst() {
+    // Inspect UNPEELED `raw_v_desc` before treating ZSTs, primitives, `&str`, or `String` as
+    // trivially copyable/clonable: a user ZST struct (`struct Probe;`) or transparent wrapper
+    // (`#[repr(transparent)] struct Probe(u32);`) can define a custom `impl Clone` with
+    // observable side effects or value transformation.
+    let is_builtin_unit = matches!(&raw_v_desc.kind, TypeKind::Tuple(elems) if elems.is_empty());
+    if is_builtin_unit {
         return None;
     }
-    let is_direct_copy = !v_desc.js.is_indirect
+    let is_direct_copy = !raw_v_desc.js.is_indirect
         && (matches!(
-            v_desc.kind,
+            raw_v_desc.kind,
             TypeKind::Bool | TypeKind::Char | TypeKind::Integer { .. } | TypeKind::Float(_)
         ) || (!cx.heap.fat_str()
             && matches!(
-                v_desc.kind,
+                raw_v_desc.kind,
                 TypeKind::Reference {
                     pointee,
                     mutable: false,
@@ -4282,10 +4288,10 @@ pub(super) fn resolve_value_clone_plan(
     if is_direct_copy {
         return None;
     }
-    if v_desc.js.is_indirect
-        && v_desc.candidate() == RepresentationCandidate::String
-        && v_desc.allocator() == AllocatorIdentity::Global
-        && !v_desc.layout.has_own_drop()
+    if raw_v_desc.js.is_indirect
+        && raw_v_desc.candidate() == RepresentationCandidate::String
+        && raw_v_desc.allocator() == AllocatorIdentity::Global
+        && !raw_v_desc.layout.has_own_drop()
         && cx.heap.native_string_enabled()
         && !cx.heap.fat_str()
     {
@@ -8081,6 +8087,7 @@ struct HybridBTreeMeta<'a> {
     map_desc: &'a TypeDescriptor,
     k_desc: &'a TypeDescriptor,
     k_kind: HybridKeyKind,
+    raw_v_desc: &'a TypeDescriptor,
     v_desc: &'a TypeDescriptor,
     v_repr: HybridValRepr,
     preserve_key: bool,
@@ -8287,6 +8294,9 @@ fn hybrid_btree_meta<'a>(
     if preserve_key && k_kind != HybridKeyKind::OwnedString {
         return Err("legality.unsupported-btree-key preserve_key mismatch".to_owned());
     }
+    let raw_v_desc = types
+        .get(raw_v_ty)
+        .ok_or_else(|| "legality.missing-type missing BTreeMap raw val desc".to_owned())?;
     let v_desc = types
         .get(types.peeled(raw_v_ty))
         .ok_or_else(|| "legality.missing-type missing BTreeMap val desc".to_owned())?;
@@ -8309,6 +8319,7 @@ fn hybrid_btree_meta<'a>(
         map_desc,
         k_desc,
         k_kind,
+        raw_v_desc,
         v_desc,
         v_repr,
         preserve_key,
@@ -9167,8 +9178,11 @@ fn hybrid_range_bounds(
 }
 
 fn hybrid_classify_clone_val(cx: &HybridBTreeCx<'_>) -> Option<HybridCloneValKind> {
-    let v = cx.meta.v_desc;
-    if v.layout.is_zst() {
+    // Classify against UNPEELED `raw_v_desc` so transparent wrappers (`#[repr(transparent)] struct
+    // Probe(u32)`) and user ZST structs (`struct Probe;`) with custom `impl Clone` never silently
+    // skip their `Clone::clone` implementation.
+    let v = cx.meta.raw_v_desc;
+    if matches!(&v.kind, TypeKind::Tuple(elems) if elems.is_empty()) {
         return Some(HybridCloneValKind::Zst);
     }
     if !v.js.is_indirect {
@@ -9184,6 +9198,7 @@ fn hybrid_classify_clone_val(cx: &HybridBTreeCx<'_>) -> Option<HybridCloneValKin
     if v.js.is_indirect
         && v.candidate() == RepresentationCandidate::String
         && v.allocator() == AllocatorIdentity::Global
+        && !v.layout.has_own_drop()
         && cx.lcx.native_string_enabled
         && cx.meta.str_repr.is_bytes()
         && !cx.lcx.str_repr.is_fat()

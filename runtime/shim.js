@@ -4572,6 +4572,9 @@ globalThis.__rt.chunk_slice = (p, len, width) => {
   if (p === null || typeof p !== "object" || p.$b === undefined) {
     throw __rt.abort_error(new Error("mires: `as_chunks` through a pointer that names no buffer"));
   }
+  if (typeof p.$o === "string" || p.$f === 1) {
+    p = { $b: globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps), $o: 0 };
+  }
   if (p.$w === undefined && (len === 0 || Array.isArray(p.$b[p.$o]) || ArrayBuffer.isView(p.$b[p.$o]))) {
     return { $b: p.$b, $o: p.$o, $l: len };
   }
@@ -15428,6 +15431,75 @@ globalThis.__rt.rc_str_to_raw = (p) => {
 // raw-pointer recovery and dangling Weak::new() constants without mutating globalThis.
 let _rc_raw_map = null;
 globalThis.__rt.rc_raw_map = () => _rc_raw_map || (_rc_raw_map = new WeakMap());
+globalThis.__rt.rc_raw_get = (p, mode) => {
+  if (typeof p === "number" && globalThis.__rt._live_addrs !== null && p >= 4096) {
+    p = globalThis.__rt.resolve_addr(p);
+  }
+  if (p === null || p === undefined || typeof p !== "object") return undefined;
+  const H = Object.prototype.hasOwnProperty;
+  if (mode === 0) {
+    const b = H.call(p, "$b") ? p.$b : undefined;
+    if (b === null || b === undefined || typeof b !== "object") return undefined;
+    if (H.call(b, "$rc")) return b;
+    if (globalThis.__rt._field_view_of !== null) {
+      const fv = globalThis.__rt._field_view_of.get(b);
+      if (fv !== undefined && fv.obj !== null && typeof fv.obj === "object" && H.call(fv.obj, "$rc")) {
+        return fv.obj;
+      }
+    }
+    return b;
+  }
+  if (mode === 1) {
+    if (H.call(p, "$rc")) return p;
+    if (H.call(p, "$b") && H.call(p, "$o") && p.$b !== null && typeof p.$b === "object") {
+      const u = p.$b[p.$o];
+      if (u !== null && u !== undefined && typeof u === "object" && H.call(u, "$rc")) return u;
+    }
+    return undefined;
+  }
+  const map = globalThis.__rt.rc_raw_map();
+  if (mode === 2) {
+    let c = map.get(p);
+    if (c !== undefined) return c;
+    if (H.call(p, "$b") && H.call(p, "$o") && p.$b !== null && typeof p.$b === "object") {
+      const u = p.$b[p.$o];
+      if (u !== null && u !== undefined && typeof u === "object") {
+        c = map.get(u);
+        if (c !== undefined) return c;
+      }
+    }
+    return undefined;
+  }
+  let c = map.get(p);
+  if (c !== undefined) return c;
+  if (globalThis.__rt._sign_view_of !== null) {
+    const sv = globalThis.__rt._sign_view_of.get(p);
+    if (sv !== undefined) {
+      c = map.get(sv);
+      if (c !== undefined) return c;
+    }
+  }
+  const blk = globalThis.__rt._blk_get(p);
+  if (blk !== undefined && blk.raw !== undefined) {
+    c = map.get(blk.raw);
+    if (c !== undefined) return c;
+  }
+  if (globalThis.__rt._bv !== null) {
+    const ub = globalThis.__rt._bv.unwrap_buf(p);
+    if (ub !== p && ub !== null && typeof ub === "object") {
+      c = map.get(ub);
+      if (c !== undefined) return c;
+      if (globalThis.__rt._sign_view_of !== null) {
+        const sv = globalThis.__rt._sign_view_of.get(ub);
+        if (sv !== undefined) {
+          c = map.get(sv);
+          if (c !== undefined) return c;
+        }
+      }
+    }
+  }
+  return undefined;
+};
 let _rc_dead_cell = null;
 globalThis.__rt.rc_dead_cell = () =>
   _rc_dead_cell || (_rc_dead_cell = Object.freeze({ $rc: 0, $wc: 0, $v: void 0 }));

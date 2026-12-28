@@ -1950,6 +1950,91 @@ pub(super) fn trivial_pure_leaf(func: &Func) -> bool {
     })
 }
 
+/// Straight-line pure call-free leaf (acyclic `Goto` chain of <= 4 blocks, <= 16 total ops) that
+/// constructs at least one known enum variant (e.g. `Iterator::size_hint` returning
+/// `(len, Some(len))`). Under `ReleaseSize`, probing such leaves lets callers fold known
+/// discriminants and prune dead error/panic branches while still requiring strict `net <= 0`
+/// size reduction in `CostModel`.
+pub(super) fn pure_known_variant_leaf(func: &Func, interns: InternsView<'_>) -> bool {
+    if func.blocks.is_empty() || func.blocks.len() > 4 || func.has_invoke() {
+        return false;
+    }
+    let table = interns.base_types();
+    let mut visited = [false; 4];
+    let mut cur = RBlockId(0);
+    let mut total_ops = 0usize;
+    let mut has_known_variant = false;
+    loop {
+        let idx = cur.0 as usize;
+        if idx >= func.blocks.len() || visited[idx] {
+            return false;
+        }
+        visited[idx] = true;
+        let block = &func.blocks[cur];
+        total_ops += block.plain_ops.len();
+        if total_ops > 16 {
+            return false;
+        }
+        for op in &block.plain_ops {
+            match &op.kind {
+                OpKind::Aggregate { ty, .. } => {
+                    if matches!(
+                        table.get(table.peeled(*ty)).map(|d| &d.kind),
+                        Some(TypeKind::Adt {
+                            kind: AdtKind::Enum { .. },
+                            ..
+                        })
+                    ) {
+                        has_known_variant = true;
+                    }
+                }
+                OpKind::Intrinsic { name, .. }
+                    if matches!(
+                        interns.str(*name).unwrap_or(""),
+                        "unchecked_sub"
+                            | "unchecked_add"
+                            | "unchecked_mul"
+                            | "wrapping_sub"
+                            | "wrapping_add"
+                            | "wrapping_mul"
+                            | "saturating_sub"
+                            | "saturating_add"
+                            | "ptr_metadata"
+                            | "assume"
+                            | "ub_checks"
+                            | "likely"
+                            | "unlikely"
+                            | "select_unpredictable"
+                    ) => {}
+                OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Const(ConstTree::Unit | ConstTree::Scalar { .. })
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::BorrowView { mutable: false, .. }
+                | OpKind::RawView { mutable: false, .. }
+                | OpKind::Deref(_)
+                | OpKind::Field { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                } => {}
+                _ => return false,
+            }
+        }
+        match &block.term {
+            RTerm::Return(Some(_)) => return has_known_variant,
+            RTerm::Goto(target) => cur = target.block,
+            _ => return false,
+        }
+    }
+}
+
 /// Returns the number of fields if `ty` is `&Location` (`file: &str | NonNull<str>, line: u32, col: u32, ZST...`).
 pub(super) fn location_param_fields(table: &TypeTable, ty: TypeId) -> Option<usize> {
     let TypeKind::Reference { pointee, .. } = table.get(table.peeled(ty))?.kind else {

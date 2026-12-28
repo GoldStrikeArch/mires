@@ -1,44 +1,23 @@
-mires: keep ptr::swap_nonoverlapping element-wise on the JavaScript heap.
+mires: keep ptr::swap_nonoverlapping element-wise for non-byte types on the JavaScript heap.
 
 Upstream core::ptr::swap_nonoverlapping casts `*mut T` to `*mut u8` and swaps
 raw `MaybeUninit<[u8; CHUNK_SIZE]>` byte chunks at runtime. On the JavaScript
 object heap, non-scalar aggregates (`String`, `Box`, `Rc`, structs) do not
 occupy raw byte storage, so byte-chunk swapping silently fails to swap or
-corrupts elements. Always swap `T` element-wise via `MaybeUninit<T>` and
-`copy_nonoverlapping` (matching `ptr::swap` and const evaluation).
+corrupts elements. Conversely, byte-level callers (`hashbrown::RawTable::rehash_in_place`
+calling `swap_nonoverlapping::<u8>` over split-region allocations) rely on
+`swap_nonoverlapping_bytes`'s chunked `MaybeUninit<[u8; N]>` swaps so the
+split-allocation runtime exchanges whole typed entries. Dispatch via
+`min_specialization` so `u8` / `MaybeUninit<u8>` keep `swap_nonoverlapping_bytes`
+while all other `T` (including `String`, structs, and 1-byte structs) swap
+element-wise via `MaybeUninit<T>` and `copy_nonoverlapping`.
 
 --- a/library/core/src/ptr/mod.rs
 +++ b/library/core/src/ptr/mod.rs
-@@ -441,10 +441,8 @@
- #![allow(clippy::not_unsafe_ptr_arg_deref)]
- 
- use crate::cmp::Ordering;
--use crate::intrinsics::const_eval_select;
- use crate::marker::{Destruct, PointeeSized};
- use crate::mem::{self, MaybeUninit, SizedTypeProperties};
--use crate::num::NonZero;
- use crate::ops::FnPtr;
- use crate::{fmt, hash, intrinsics, ub_checks};
- 
-@@ -1403,7 +1401,6 @@
- #[stable(feature = "swap_nonoverlapping", since = "1.27.0")]
- #[rustc_const_stable(feature = "const_swap_nonoverlapping", since = "1.88.0")]
- #[rustc_diagnostic_item = "ptr_swap_nonoverlapping"]
--#[rustc_allow_const_fn_unstable(const_eval_select)] // both implementations behave the same
- #[track_caller]
- pub const unsafe fn swap_nonoverlapping<T>(x: *mut T, y: *mut T, count: usize) {
-     ub_checks::assert_unsafe_precondition!(
-@@ -1424,30 +1421,18 @@
-         }
-     );
- 
--    const_eval_select!(
--        @capture[T] { x: *mut T, y: *mut T, count: usize }:
--        if const {
--            // At compile-time we don't need all the special code below.
--            // SAFETY: Same preconditions as this function
--            unsafe { swap_nonoverlapping_const(x, y, count) }
--        } else {
+@@ -1431,16 +1431,10 @@
+             // SAFETY: Same preconditions as this function
+             unsafe { swap_nonoverlapping_const(x, y, count) }
+         } else {
 -            // Going though a slice here helps codegen know the size fits in `isize`
 -            let slice = slice_from_raw_parts_mut(x, count);
 -            // SAFETY: This is all readable from the pointer, meaning it's one
@@ -49,14 +28,14 @@ corrupts elements. Always swap `T` element-wise via `MaybeUninit<T>` and
 -                // type, so they're still non-overlapping.
 -                unsafe { swap_nonoverlapping_bytes(x.cast(), y.cast(), bytes) };
 -            }
--        }
--    )
-+    // mires: swap elements of `T` directly rather than casting `*mut T` to
-+    // `*mut u8` byte chunks on the JavaScript object heap.
-+    // SAFETY: Same preconditions as this function.
-+    unsafe { swap_nonoverlapping_const(x, y, count) }
++            // mires: keep raw byte swaps (`u8` / `MaybeUninit<u8>`, e.g. hashbrown
++            // split-region `rehash_in_place`) on `swap_nonoverlapping_bytes`, and swap
++            // all other `T` element-wise on the JavaScript object heap.
++            unsafe { swap_nonoverlapping_runtime(x, y, count) }
+         }
+     )
  }
- 
+@@ -1448,6 +1442,9 @@
  /// Same behavior and safety conditions as [`swap_nonoverlapping`]
  #[inline]
  const unsafe fn swap_nonoverlapping_const<T>(x: *mut T, y: *mut T, count: usize) {
@@ -66,80 +45,48 @@ corrupts elements. Always swap `T` element-wise via `MaybeUninit<T>` and
      let mut i = 0;
      while i < count {
          // SAFETY: By precondition, `i` is in-bounds because it's below `n`
-@@ -1468,76 +1453,6 @@
-         }
- 
-         i += 1;
--    }
--}
--
--// Don't let MIR inline this, because we really want it to keep its noalias metadata
--#[rustc_no_mir_inline]
--#[inline]
--fn swap_chunk<const N: usize>(x: &mut MaybeUninit<[u8; N]>, y: &mut MaybeUninit<[u8; N]>) {
--    let a = *x;
--    let b = *y;
--    *x = b;
--    *y = a;
--}
--
--#[inline]
--unsafe fn swap_nonoverlapping_bytes(x: *mut u8, y: *mut u8, bytes: NonZero<usize>) {
--    // Same as `swap_nonoverlapping::<[u8; N]>`.
--    unsafe fn swap_nonoverlapping_chunks<const N: usize>(
--        x: *mut MaybeUninit<[u8; N]>,
--        y: *mut MaybeUninit<[u8; N]>,
--        chunks: NonZero<usize>,
--    ) {
--        let chunks = chunks.get();
--        for i in 0..chunks {
--            // SAFETY: i is in [0, chunks) so the adds and dereferences are in-bounds.
--            unsafe { swap_chunk(&mut *x.add(i), &mut *y.add(i)) };
--        }
--    }
--
--    // Same as `swap_nonoverlapping_bytes`, but accepts at most 1+2+4=7 bytes
--    #[inline]
--    unsafe fn swap_nonoverlapping_short(x: *mut u8, y: *mut u8, bytes: NonZero<usize>) {
--        // Tail handling for auto-vectorized code sometimes has element-at-a-time behaviour,
--        // see <https://github.com/rust-lang/rust/issues/134946>.
--        // By swapping as different sizes, rather than as a loop over bytes,
--        // we make sure not to end up with, say, seven byte-at-a-time copies.
--
--        let bytes = bytes.get();
--        let mut i = 0;
--        macro_rules! swap_prefix {
--            ($($n:literal)+) => {$(
--                if (bytes & $n) != 0 {
--                    // SAFETY: `i` can only have the same bits set as those in bytes,
--                    // so these `add`s are in-bounds of `bytes`.  But the bit for
--                    // `$n` hasn't been set yet, so the `$n` bytes that `swap_chunk`
--                    // will read and write are within the usable range.
--                    unsafe { swap_chunk::<$n>(&mut*x.add(i).cast(), &mut*y.add(i).cast()) };
--                    i |= $n;
--                }
--            )+};
--        }
--        swap_prefix!(4 2 1);
--        debug_assert_eq!(i, bytes);
--    }
--
--    const CHUNK_SIZE: usize = size_of::<*const ()>();
--    let bytes = bytes.get();
--
--    let chunks = bytes / CHUNK_SIZE;
--    let tail = bytes % CHUNK_SIZE;
--    if let Some(chunks) = NonZero::new(chunks) {
--        // SAFETY: this is bytes/CHUNK_SIZE*CHUNK_SIZE bytes, which is <= bytes,
--        // so it's within the range of our non-overlapping bytes.
--        unsafe { swap_nonoverlapping_chunks::<CHUNK_SIZE>(x.cast(), y.cast(), chunks) };
--    }
--    if let Some(tail) = NonZero::new(tail) {
--        const { assert!(CHUNK_SIZE <= 8) };
--        let delta = chunks * CHUNK_SIZE;
--        // SAFETY: the tail length is below CHUNK SIZE because of the remainder,
--        // and CHUNK_SIZE is at most 8 by the const assert, so tail <= 7
--        unsafe { swap_nonoverlapping_short(x.add(delta), y.add(delta), tail) };
+@@ -1471,6 +1468,44 @@
      }
  }
  
++trait SpecSwapNonOverlapping: Sized {
++    unsafe fn swap_nonoverlapping_rt(x: *mut Self, y: *mut Self, count: usize);
++}
++
++impl<T> SpecSwapNonOverlapping for T {
++    #[inline]
++    default unsafe fn swap_nonoverlapping_rt(x: *mut Self, y: *mut Self, count: usize) {
++        // SAFETY: Same preconditions as `swap_nonoverlapping`.
++        unsafe { swap_nonoverlapping_const(x, y, count) }
++    }
++}
++
++impl SpecSwapNonOverlapping for u8 {
++    #[inline]
++    unsafe fn swap_nonoverlapping_rt(x: *mut Self, y: *mut Self, count: usize) {
++        if let Some(bytes) = NonZero::new(count) {
++            // SAFETY: `Self` is `u8`, so `count` is the exact byte length.
++            unsafe { swap_nonoverlapping_bytes(x, y, bytes) };
++        }
++    }
++}
++
++impl SpecSwapNonOverlapping for MaybeUninit<u8> {
++    #[inline]
++    unsafe fn swap_nonoverlapping_rt(x: *mut Self, y: *mut Self, count: usize) {
++        if let Some(bytes) = NonZero::new(count) {
++            // SAFETY: `Self` is `MaybeUninit<u8>`, so `count` is the exact byte length.
++            unsafe { swap_nonoverlapping_bytes(x.cast(), y.cast(), bytes) };
++        }
++    }
++}
++
++#[inline]
++unsafe fn swap_nonoverlapping_runtime<T>(x: *mut T, y: *mut T, count: usize) {
++    // SAFETY: Same preconditions as `swap_nonoverlapping`.
++    unsafe { <T as SpecSwapNonOverlapping>::swap_nonoverlapping_rt(x, y, count) }
++}
++
+ // Don't let MIR inline this, because we really want it to keep its noalias metadata
+ #[rustc_no_mir_inline]
+ #[inline]

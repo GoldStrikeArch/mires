@@ -1556,7 +1556,8 @@ impl JsCx<'_> {
                 *operation,
                 StandardOperation::RcPtrEq | StandardOperation::RcSameAlloc
             ) {
-                if let Some(lowered) = self.try_lower_native_rc_ptr_eq(args)? {
+                let check_meta = *operation == StandardOperation::RcSameAlloc;
+                if let Some(lowered) = self.try_lower_native_rc_ptr_eq(args, check_meta)? {
                     return Ok(Some(lowered));
                 }
             }

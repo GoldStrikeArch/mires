@@ -144,41 +144,10 @@ fn dev_box_val_eq_fn() -> JsFn<(JsValue, JsValue), bool> {
             r#"(() => {
   const H = Object.prototype.hasOwnProperty;
   const P = Object.prototype;
+  const isPrim = (x) =>
+    x === null || (typeof x !== "object" && typeof x !== "function");
   const isPlain = (x) =>
     x !== null && typeof x === "object" && Object.getPrototypeOf(x) === P;
-  const samePtrSlot = (a, b) => {
-    if (!H.call(a, "$b") || !H.call(a, "$o") || !H.call(b, "$b") || !H.call(b, "$o")) {
-      return false;
-    }
-    const ka = Object.keys(a);
-    const kb = Object.keys(b);
-    if (ka.length !== kb.length) return false;
-    for (let i = 0; i < ka.length; i++) {
-      const k = ka[i];
-      if (!H.call(b, k) || !Object.is(a[k], b[k])) return false;
-    }
-    return true;
-  };
-  const samePtrChain = (a, b, depth) => {
-    if (Object.is(a, b)) return true;
-    if (depth <= 0 || !isPlain(a) || !isPlain(b)) return false;
-    if (samePtrSlot(a, b)) return true;
-    const ka = Object.keys(a);
-    const kb = Object.keys(b);
-    if (ka.length !== kb.length) return false;
-    let ptrKey = null;
-    for (let i = 0; i < ka.length; i++) {
-      const k = ka[i];
-      if (!H.call(b, k)) return false;
-      if (k === "ptr" || k === "pointer") {
-        if (ptrKey !== null) return false;
-        ptrKey = k;
-      } else if (a[k] !== undefined || b[k] !== undefined) {
-        return false;
-      }
-    }
-    return ptrKey !== null && samePtrChain(a[ptrKey], b[ptrKey], depth - 1);
-  };
   const sameNativeStr = (a, b) => {
     if (!H.call(a, "s") || !H.call(a, "cap") || !H.call(b, "s") || !H.call(b, "cap")) {
       return false;
@@ -191,10 +160,9 @@ fn dev_box_val_eq_fn() -> JsFn<(JsValue, JsValue), bool> {
       && a.s === b.s && a.cap === b.cap;
   };
   const sameLeaf = (a, b) => {
-    if (Object.is(a, b)) return true;
+    if (isPrim(a) && isPrim(b)) return Object.is(a, b);
     if (!isPlain(a) || !isPlain(b)) return false;
-    if (sameNativeStr(a, b)) return true;
-    return samePtrChain(a, b, 3);
+    return sameNativeStr(a, b);
   };
   const sameTagged = (a, b) => {
     if (!H.call(a, "TAG") || !H.call(b, "TAG")) return false;
@@ -1324,11 +1292,10 @@ pub fn use_callback<T: 'static>(
                 if let Some(val) = created {
                     return val;
                 }
-                let cb = Callback::new(
-                    callback_slot
-                        .take()
-                        .expect("use_callback factory initialized once per render"),
-                );
+                let Some(cb_fn) = callback_slot.take() else {
+                    mires::abort("use_callback factory initialized once per render");
+                };
+                let cb = Callback::new(cb_fn);
                 let val = cb.dep_value();
                 created = Some(val);
                 val

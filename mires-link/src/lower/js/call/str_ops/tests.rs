@@ -2359,11 +2359,7 @@ fn str_is_ascii_and_core_slice_is_ascii_runtime_lower_and_run_in_node() {
          if (str_ascii_host('a'.repeat(32) + '\\uD800') !== false) throw new Error('long lone surrogate');\n\
          console.log('ok');\n"
     );
-    let out = std::process::Command::new("node")
-        .arg("-e")
-        .arg(&script)
-        .output()
-        .expect("node execution");
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node execution");
     assert!(
         out.status.success(),
         "node failed: {}",
@@ -3143,11 +3139,7 @@ fn wave7a_host_utf16_str_byte_at_find_char_and_trim_matches_execute_in_node() {
          if (trim_end_clos('🎉😀 🎉', void 0) !== '🎉😀') throw new Error('trim_end_clos');\n\
          console.log('OK');\n"
     );
-    let out = std::process::Command::new("node")
-        .arg("-e")
-        .arg(&script)
-        .output()
-        .expect("node execution");
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node execution");
     assert!(
         out.status.success(),
         "node failed: {}",
@@ -4234,11 +4226,7 @@ fn wave7b_host_utf16_internal_utf8_search_and_div_panic_fmt_execute_in_node() {
          }}\n\
          console.log('OK');\n"
     );
-    let out = std::process::Command::new("node")
-        .arg("-e")
-        .arg(&script)
-        .output()
-        .expect("node execution");
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node execution");
     assert!(
         out.status.success(),
         "node failed:\nstdout: {}\nstderr: {}",

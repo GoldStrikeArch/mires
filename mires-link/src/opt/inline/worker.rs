@@ -43,10 +43,10 @@ use super::eligibility::{
     callee_may_unlock_payload_merge, callee_returns_pea_aggregate, callee_takes_closure_param,
     callee_total_ops, clean_candidate_scoped, cold_diverging_blocks, count_item_refs,
     is_compact_acyclic_leaf, is_optional_assert, is_small_flat_struct_mutator,
-    rewrite_forwarded_track_caller, site_has_const_or_foldable_arg, site_has_small_const_int_arg,
-    site_has_str_derived_byte_arg, site_result_consumed_in_loop, strip_unused_last_param,
-    trivial_pure_leaf, try_import_assert_panic_dep, unused_caller_location, virtualizable,
-    Criterion, SENTINEL_ASSERT_ORIGIN,
+    pure_known_variant_leaf, rewrite_forwarded_track_caller, site_has_const_or_foldable_arg,
+    site_has_small_const_int_arg, site_has_str_derived_byte_arg, site_result_consumed_in_loop,
+    strip_unused_last_param, trivial_pure_leaf, try_import_assert_panic_dep,
+    unused_caller_location, virtualizable, Criterion, SENTINEL_ASSERT_ORIGIN,
 };
 use super::remap::{InternsDelta, MetaRef, PreparedCalleeTemplate, WorkMeta};
 use super::sites::{is_conditional_loop_block, SiteCollector};
@@ -5141,6 +5141,32 @@ where
     /// The criterion one located site meets, if any (the checks that need the graph and interns
     /// were made when the site was collected). The loop shape is checked first: it is the one that
     /// may grow, so a site meeting it and a size criterion keeps the wider allowance.
+    fn qualifies_release_size_shared_callee(
+        &self,
+        callee: &JsName,
+        callee_func: &Func,
+        callee_bytes: u64,
+        caller_func: &Func,
+        site: &Site,
+        lookup: SiteLookup<'_, '_>,
+    ) -> bool {
+        if !matches!(self.config.profile, Some(crate::opts::Profile::ReleaseSize)) {
+            return false;
+        }
+        (callee_func.sig.abi.inline.wants_inline()
+            && callee_bytes <= SPEED_FAST_PATH_ACCESSOR_FOOTPRINT
+            && !callee_has_loop(callee_func)
+            && callee_has_call_free_fast_path(callee_func)
+            && site_has_const_or_foldable_arg(caller_func, site))
+            || (callee_bytes <= SPEED_SHARED_CALLEE_FOOTPRINT
+                && lookup.metadata(callee).is_some_and(|meta| {
+                    pure_known_variant_leaf(
+                        callee_func,
+                        self.backend.callee_view(meta, lookup.delta(callee)),
+                    )
+                }))
+    }
+
     pub(super) fn qualifies_on(
         &self,
         caller: &JsName,
@@ -5350,12 +5376,14 @@ where
             || lookup.func(callee).is_some_and(|f| {
                 trivial_pure_leaf(f)
                     || (!speed
-                        && matches!(self.config.profile, Some(crate::opts::Profile::ReleaseSize))
-                        && f.sig.abi.inline.wants_inline()
-                        && callee_bytes <= SPEED_FAST_PATH_ACCESSOR_FOOTPRINT
-                        && !callee_has_loop(f)
-                        && callee_has_call_free_fast_path(f)
-                        && site_has_const_or_foldable_arg(func, site))
+                        && self.qualifies_release_size_shared_callee(
+                            callee,
+                            f,
+                            callee_bytes,
+                            func,
+                            site,
+                            lookup,
+                        ))
                     || (speed
                         && (is_speed_tiny_exempt(f, callee_bytes, false)
                             || (callee_bytes <= SPEED_FLAT_MUTATOR_FOOTPRINT

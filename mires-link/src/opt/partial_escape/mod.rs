@@ -3382,6 +3382,9 @@ fn default_const_tree_at(table: &TypeTable, ty: TypeId, depth: u8) -> Option<Con
         // Inactive enum payload slots holding references (e.g. `Option<&T>`, `Option<ContentMatch>`,
         // `Option<slice::Iter>`) are never dereferenced on the `None` path; `ConstTree::Unit`
         // lowers to `undefined` (`void 0`) in both baseline JS and `fast_dev` with zero allocation.
+        // Downstream speculative-deref passes (`licm`, `slice_sink::promote_deref_only_ptr_block_params`)
+        // and physical-lane lowerings (`assign_physical_slot`/`assign_physical_slice`) fail closed
+        // on `OpKind::Const(_)` / `Expr::Undefined` so an inactive slot is never dereferenced.
         TypeKind::Reference { .. } => Some(ConstTree::Unit),
         TypeKind::FnPtr { .. } => Some(ConstTree::Address(0)),
         TypeKind::RawPointer { pointee, .. } => {

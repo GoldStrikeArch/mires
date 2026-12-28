@@ -761,7 +761,16 @@ macro_rules! impl_into_scoped_js_callback {
                     |$($arg: JsValue),*| self($($arg.read()),*).into_js_value(),
                     |raw: JsValue| match scope_slot.take() {
                         Some(run) => run(JsFn::from_callback_value(raw)),
-                        None => unreachable!("mires scoped callback scope invoked more than once"),
+                        None => {
+                            #[cfg(mires)]
+                            {
+                                abort("mires scoped callback scope invoked more than once")
+                            }
+                            #[cfg(not(mires))]
+                            {
+                                unreachable!("mires scoped callback scope invoked more than once")
+                            }
+                        }
                     },
                 )
             }
@@ -812,7 +821,16 @@ macro_rules! impl_into_scoped_js_mut_callback {
                     |$($arg: JsValue),*| self($($arg.read()),*).into_js_value(),
                     |raw: JsValue| match scope_slot.take() {
                         Some(run) => run(JsFn::from_callback_value(raw)),
-                        None => unreachable!("mires scoped callback scope invoked more than once"),
+                        None => {
+                            #[cfg(mires)]
+                            {
+                                abort("mires scoped callback scope invoked more than once")
+                            }
+                            #[cfg(not(mires))]
+                            {
+                                unreachable!("mires scoped callback scope invoked more than once")
+                            }
+                        }
                     },
                 )
             }
@@ -867,7 +885,16 @@ macro_rules! impl_into_scoped_js_once_callback {
                     },
                     |raw: JsValue| match scope_slot.take() {
                         Some(run) => run(JsFn::from_callback_value(raw)),
-                        None => unreachable!("mires scoped callback scope invoked more than once"),
+                        None => {
+                            #[cfg(mires)]
+                            {
+                                abort("mires scoped callback scope invoked more than once")
+                            }
+                            #[cfg(not(mires))]
+                            {
+                                unreachable!("mires scoped callback scope invoked more than once")
+                            }
+                        }
                     },
                 )
             }

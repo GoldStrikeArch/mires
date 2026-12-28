@@ -193,30 +193,6 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
     let (key_stmt, key_arg) = expand_html_key(el.key.as_ref(), expander);
 
     if has_spread {
-        // Sole spread with no other attributes and no children (`<div {...rest} />`): pass the
-        // spread object straight to `react/jsx-runtime`'s `jsx` (which copies own properties into
-        // the element's fresh `props` object) without allocating `{}` + `Object.assign`.
-        if el.attrs.len() == 1 && el.children.is_empty() {
-            if let HtmlAttr::Spread(expr) = &el.attrs[0] {
-                let spread_tokens = expander.expand_expr(expr);
-                let spread_in = Ident::new("__mires_spread_in", Span::mixed_site());
-                let props_ident = Ident::new("__mires_props", Span::mixed_site());
-                let jsx_call = emit_html_jsx_call(
-                    &el.tag,
-                    quote! { #props_ident },
-                    false,
-                    HtmlRefMode::Runtime,
-                    key_arg,
-                );
-                return quote! {{
-                    #key_stmt
-                    let #spread_in = #spread_tokens;
-                    let #props_ident = ::mires_react::__private::single_spread_probe(&#spread_in)
-                        .into_single_spread(#spread_in);
-                    #jsx_call
-                }};
-            }
-        }
         let props_ident = Ident::new("__mires_props", Span::mixed_site());
         // Batch leading unique static-key attributes before the first spread into a single
         // `objN(...)` JS object literal, preserving exact source evaluation and override order.

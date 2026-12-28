@@ -806,6 +806,7 @@ define_runtime_registry! {
         RcStrFromRaw => ("rc_str_from_raw", READ_ALLOC_DIVERGE, true, arity!(1)),
         RcStrToRaw => ("rc_str_to_raw", READ_ALLOC_DIVERGE, true, arity!(1)),
         RcRawMap => ("rc_raw_map", ALLOC, true, arity!(0)),
+        RcRawGet => ("rc_raw_get", READ_ALLOC, true, arity!(2)),
         RcDeadCell => ("rc_dead_cell", ALLOC, true, arity!(0)),
         W2Alloc => ("w2_alloc", WRITE_ALLOC_DIVERGE, true, arity!(2)),
         W2AllocZeroed => ("w2_alloc_zeroed", WRITE_ALLOC_DIVERGE, true, arity!(2)),
@@ -1245,6 +1246,7 @@ impl ShimHelper {
             | Self::RcStrFromRaw
             | Self::RcStrToRaw
             | Self::RcRawMap
+            | Self::RcRawGet
             | Self::RcDeadCell
             | Self::W2Alloc
             | Self::W2AllocZeroed

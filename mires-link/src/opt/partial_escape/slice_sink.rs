@@ -6650,6 +6650,151 @@ fn apply_ptr_param_merge_plans(func: &mut FuncMut<'_>, plans: Vec<PtrParamGroupP
     true
 }
 
+/// Proves that `val` (at the end of `pred_bb`) is a guaranteed-non-null, initialized Rust `&T`
+/// reference that may be safely dereferenced speculatively in `pred_bb` by
+/// `promote_deref_only_ptr_block_params`.
+///
+/// Fails closed on `OpKind::Const(_)` (such as `ConstTree::Unit` materialized by PEA for an
+/// inactive `Option<&T>` / `Bound<&T>` payload), `RawView`, pointer casts from integers, bounds-
+/// checked slice/index projections, and unverified `BlockParam`s.
+fn ptr_arg_is_guaranteed_deref(
+    func: &Func,
+    table: &TypeTable,
+    cfg: &Cfg,
+    idx: &PtrMergeUseIndex,
+    mut val: ValueId,
+    pred_bb: RBlockId,
+    depth: u8,
+) -> bool {
+    if depth >= 4 {
+        return false;
+    }
+    for _ in 0..8 {
+        let Some((bb, oi)) = idx.def_plain[val] else {
+            break;
+        };
+        match &func.blocks[bb].plain_ops[oi].kind {
+            OpKind::Copy(src) | OpKind::Move(src) => val = *src,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::Subtype,
+                v: src,
+                from,
+                to,
+            } if table.pointee(*from).is_some() && table.pointee(*from) == table.pointee(*to) => {
+                val = *src;
+            }
+            _ => break,
+        }
+    }
+    if let Some((param_bb, param_pos)) = idx.param_def[val] {
+        if param_bb == FuncBuilder::ENTRY {
+            return matches!(
+                table.get(func.values[val].ty).map(|d| &d.kind),
+                Some(TypeKind::Reference { .. })
+            );
+        }
+        let mut saw_edge = false;
+        for &p_bb in &idx.all_preds[param_bb] {
+            if !cfg.doms.is_reachable(p_bb) {
+                continue;
+            }
+            let mut edge_ok = true;
+            func.blocks[p_bb].term.for_each_target(|t| {
+                if t.block != param_bb {
+                    return;
+                }
+                let Some(&arg) = t.args.get(param_pos) else {
+                    edge_ok = false;
+                    return;
+                };
+                saw_edge = true;
+                if arg != val
+                    && !ptr_arg_is_guaranteed_deref(func, table, cfg, idx, arg, p_bb, depth + 1)
+                {
+                    edge_ok = false;
+                }
+            });
+            if !edge_ok {
+                return false;
+            }
+        }
+        return saw_edge;
+    }
+    if let Some(inv_bb) = idx.def_invoke_bb[val] {
+        return cfg.doms.dominates(inv_bb, pred_bb)
+            && matches!(
+                table.get(func.values[val].ty).map(|d| &d.kind),
+                Some(TypeKind::Reference { .. })
+            );
+    }
+    let Some((def_bb, def_oi)) = idx.def_plain[val] else {
+        return false;
+    };
+    match &func.blocks[def_bb].plain_ops[def_oi].kind {
+        OpKind::BorrowView {
+            root,
+            path,
+            mutable: false,
+        } => {
+            let (has_leading_deref, rest) = match path.as_slice() {
+                [Proj::Deref, rest @ ..] => (true, rest),
+                other => (false, other),
+            };
+            if !rest.iter().all(|p| matches!(p, Proj::Field { .. })) {
+                return false;
+            }
+            match *root {
+                Root::Value(r) => {
+                    if has_leading_deref {
+                        ptr_arg_is_guaranteed_deref(func, table, cfg, idx, r, def_bb, depth + 1)
+                    } else {
+                        true
+                    }
+                }
+                Root::Cell(c) => {
+                    if has_leading_deref {
+                        return false;
+                    }
+                    // Require a dominating `CellStore` to `c` before `def_oi` (or in a strictly
+                    // dominating block) so we never speculatively read an uninitialized cell.
+                    let in_same_bb = func.blocks[def_bb].plain_ops[..def_oi]
+                        .iter()
+                        .any(|op| matches!(op.kind, OpKind::CellStore { cell, .. } if cell == c));
+                    if in_same_bb {
+                        return true;
+                    }
+                    let mut cur = cfg.doms.idom[def_bb];
+                    while let Some(dom_bb) = cur {
+                        if func.blocks[dom_bb].plain_ops.iter().any(
+                            |op| matches!(op.kind, OpKind::CellStore { cell, .. } if cell == c),
+                        ) {
+                            return true;
+                        }
+                        if dom_bb == FuncBuilder::ENTRY {
+                            break;
+                        }
+                        cur = cfg.doms.idom[dom_bb];
+                    }
+                    false
+                }
+            }
+        }
+        OpKind::Call { .. } => matches!(
+            table.get(func.values[val].ty).map(|d| &d.kind),
+            Some(TypeKind::Reference { .. })
+        ),
+        OpKind::Deref(inner) => {
+            matches!(
+                table.get(func.values[val].ty).map(|d| &d.kind),
+                Some(TypeKind::Reference { .. })
+            ) && ptr_arg_is_guaranteed_deref(func, table, cfg, idx, *inner, def_bb, depth + 1)
+        }
+        // Fail closed on `OpKind::Const(_)` (inactive `Option<&T>` / `Bound<&T>` `ConstTree::Unit`),
+        // `RawView`, `Cast`, `Field`, `CellLoad`, etc.
+        _ => false,
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "verifies alias closure, chained merge groups, and per-edge dominating-Deref reuse"
@@ -7024,7 +7169,11 @@ fn promote_deref_only_ptr_block_params(
                         continue;
                     }
 
-                    if func.blocks[pred_bb].invoke_op().is_some() {
+                    if func.blocks[pred_bb].invoke_op().is_some()
+                        || !ptr_arg_is_guaranteed_deref(
+                            func, table, cfg, &idx, peeled_arg, pred_bb, 0,
+                        )
+                    {
                         edges_ok = false;
                         break;
                     }

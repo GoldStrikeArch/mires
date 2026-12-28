@@ -4077,7 +4077,6 @@ impl JsCx<'_> {
                 // in a single pass.
                 let res_name = self.alloc_temp();
                 let res_id = jsast::id(res_name.clone());
-                setup.push(jsast::let_uninit(res_name.clone()));
                 let (bsb, sb) = self.temp(jsast::member(v, "buf"));
                 let (bnb, nb) = self.temp(jsast::array(Vec::new()));
                 let (bi, i_name) = self.temp_var(jsast::num(0));
@@ -4520,7 +4519,6 @@ impl JsCx<'_> {
                 }
                 let res_name = self.alloc_temp();
                 let res_id = jsast::id(res_name.clone());
-                setup.push(jsast::let_uninit(res_name.clone()));
                 let mut non_empty = Vec::new();
                 let nb = emit_loop(self, &mut non_empty);
                 non_empty.push(jsast::assign_stmt(
@@ -4541,7 +4539,6 @@ impl JsCx<'_> {
 
         let res_name = self.alloc_temp();
         let res_id = jsast::id(res_name.clone());
-        setup.push(jsast::let_uninit(res_name.clone()));
         let non_empty_body = match info.storage {
             NativeVecStorage::Zst | NativeVecStorage::Utf16Str => return Ok(None),
             NativeVecStorage::JsArray { .. } => {

@@ -435,54 +435,58 @@ pub fn single_spread_probe<T>(_: &T) -> SingleSpreadProbe<T> {
 }
 
 impl SingleSpreadProbe<RestProps> {
-    /// Extracts the underlying [`mires::JsObject`] without cloning.
+    /// Snapshots the underlying [`mires::JsObject`] into a fresh own-property props bag so React
+    /// dev mode cannot freeze caller-owned props and subsequent mutations cannot alias earlier elements.
     #[inline(always)]
     #[must_use]
     pub fn into_single_spread(&self, val: RestProps) -> mires::JsObject {
-        val.into_object()
+        let props = props_new();
+        props_assign(&props, val);
+        props
     }
 }
 
 impl SingleSpreadProbe<&RestProps> {
-    /// Extracts the underlying [`mires::JsObject`] without cloning.
+    /// Snapshots the underlying [`mires::JsObject`] into a fresh own-property props bag.
     #[inline(always)]
     #[must_use]
     pub fn into_single_spread(&self, val: &RestProps) -> mires::JsObject {
-        (*val).as_object()
+        let props = props_new();
+        props_assign(&props, *val);
+        props
     }
 }
 
 impl SingleSpreadProbe<mires::JsObject> {
-    /// Returns the [`mires::JsObject`] directly without cloning.
+    /// Snapshots the [`mires::JsObject`] into a fresh own-property props bag.
     #[inline(always)]
     #[must_use]
     pub fn into_single_spread(&self, val: mires::JsObject) -> mires::JsObject {
-        val
+        let props = props_new();
+        props_assign(&props, val);
+        props
     }
 }
 
 impl SingleSpreadProbe<&mires::JsObject> {
-    /// Returns the [`mires::JsObject`] directly without cloning.
+    /// Snapshots the [`mires::JsObject`] into a fresh own-property props bag.
     #[inline(always)]
     #[must_use]
     pub fn into_single_spread(&self, val: &mires::JsObject) -> mires::JsObject {
-        *val
+        let props = props_new();
+        props_assign(&props, *val);
+        props
     }
 }
 
 impl<T: Into<mires::JsValue>> SingleSpreadFallback<T> {
-    /// Passes non-null JS objects straight through and falls back to cloning into `{}` otherwise.
+    /// Snapshots `val` into a fresh own-property props bag.
     #[inline(always)]
     #[must_use]
     pub fn into_single_spread(&self, val: T) -> mires::JsObject {
-        let raw = val.into();
-        if !raw.is_null() && !raw.is_undefined() && raw.is_object() {
-            mires::JsObject::from_value_unchecked(raw)
-        } else {
-            let props = props_new();
-            props_assign(&props, raw);
-            props
-        }
+        let props = props_new();
+        props_assign(&props, val.into());
+        props
     }
 }
 

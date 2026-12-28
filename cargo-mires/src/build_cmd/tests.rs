@@ -3342,11 +3342,20 @@ fn npm_build_with_infer_peer_dependencies_false_passes_static_and_full_verify() 
 
 #[test]
 fn npm_build_supports_relative_out_dir_and_rolldown_jsx_preserve_override() {
-    let dir = crate::util::TempDirGuard::create_unique(
-        &env::temp_dir(),
-        "cargo-mires-rel-out-and-rolldown-jsx",
-    )
-    .unwrap();
+    // Keep the fixture on the same volume as `cwd` so a relative path from `cwd` to `root/dist`
+    // exists on Windows CI (where `TEMP` is often on `C:` while the checkout is on `D:`).
+    let cwd = env::current_dir().unwrap();
+    let base_tmp = env::var_os("CARGO_TARGET_TMPDIR")
+        .map(PathBuf::from)
+        .filter(|p| p.components().next() == cwd.components().next())
+        .unwrap_or_else(|| {
+            let p = cwd.join("target").join("tmp");
+            fs::create_dir_all(&p).unwrap();
+            p
+        });
+    let dir =
+        crate::util::TempDirGuard::create_unique(&base_tmp, "cargo-mires-rel-out-and-rolldown-jsx")
+            .unwrap();
     let root = dir.path();
     let crate_dir = root.join("app");
     let src_dir = crate_dir.join("src");

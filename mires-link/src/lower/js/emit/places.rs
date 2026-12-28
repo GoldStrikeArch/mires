@@ -395,6 +395,19 @@ impl<'a> JsCx<'a> {
                 format!("physical slice {} has no name", result.0),
             ));
         };
+        if matches!(value, Expr::Undefined) {
+            let mut out = Vec::with_capacity(3);
+            for suffix in ["$buf", "$off", "$len"] {
+                let mut lane_name = String::with_capacity(name.len() + suffix.len());
+                lane_name.push_str(name);
+                lane_name.push_str(suffix);
+                out.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(lane_name),
+                    jsast::undefined(),
+                ));
+            }
+            return Ok(out);
+        }
         let (setup, value) = self.reread(value, &[ptr::BUF, ptr::OFF, ptr::LEN]);
         let mut out = Vec::with_capacity(4);
         if let Some(setup) = setup {
@@ -424,6 +437,19 @@ impl<'a> JsCx<'a> {
                 format!("physical slot {} has no name", result.0),
             ));
         };
+        if matches!(value, Expr::Undefined) {
+            let mut out = Vec::with_capacity(2);
+            for suffix in ["$buf", "$off"] {
+                let mut lane_name = String::with_capacity(name.len() + suffix.len());
+                lane_name.push_str(name);
+                lane_name.push_str(suffix);
+                out.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(lane_name),
+                    jsast::undefined(),
+                ));
+            }
+            return Ok(out);
+        }
         let (setup, value) = self.reread(value, &[ptr::BUF, ptr::OFF]);
         let mut out = Vec::with_capacity(3);
         if let Some(setup) = setup {

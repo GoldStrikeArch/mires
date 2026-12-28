@@ -13748,11 +13748,7 @@ console.log("FAST_AST_MARKERS_OK");
              if (got !== 42) throw new Error('expected 42, got ' + got);\n\
              console.log('ok');\n"
         );
-        let out = std::process::Command::new("node")
-            .arg("-e")
-            .arg(&script)
-            .output()
-            .expect("node execution");
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node execution");
         assert!(
             out.status.success(),
             "node failed: {}",

@@ -3149,7 +3149,8 @@ impl JsCx<'_> {
                 zst: false,
                 ..
             } => {
-                let (b_c, c_id) = self.temp(ptr::slot_buf(p_id));
+                let (b_c, c_id) =
+                    self.temp(call_rt(ShimHelper::RcRawGet, vec![p_id, jsast::num(0)]));
                 prelude.push(b_c);
                 (c_id.clone(), c_id)
             }
@@ -3159,30 +3160,17 @@ impl JsCx<'_> {
                 field_keys,
                 ..
             } => {
-                if !zst
+                let mode = if !zst
                     && self
                         .intrusive_field_keys_for_sized(ty, &field_keys)
                         .is_some()
                 {
-                    prelude.push(jsast::if_(
-                        jsast::binary(
-                            BinOp::Or,
-                            jsast::not(p_id.clone()),
-                            jsast::binary(
-                                BinOp::StrictEq,
-                                jsast::member(p_id.clone(), RC_STRONG),
-                                jsast::undefined(),
-                            ),
-                        ),
-                        vec![jsast::expr_stmt(call_rt(
-                            ShimHelper::JsAbort,
-                            vec![jsast::string(abort_msg)],
-                        ))],
-                    ));
-                    return Ok((p_id.clone(), p_id));
-                }
-                let map_id = self.bind_rc_raw_map(prelude);
-                let (b_c, c_id) = self.temp(jsast::method_call(map_id, "get", vec![p_id]));
+                    1
+                } else {
+                    2
+                };
+                let (b_c, c_id) =
+                    self.temp(call_rt(ShimHelper::RcRawGet, vec![p_id, jsast::num(mode)]));
                 prelude.push(b_c);
                 (c_id.clone(), c_id)
             }
@@ -3200,11 +3188,9 @@ impl JsCx<'_> {
                 ..
             }
             | NativeRcPointee::Str => {
-                let map_id = self.bind_rc_raw_map(prelude);
-                let (b_c, c_id) = self.temp(jsast::method_call(
-                    map_id,
-                    "get",
-                    vec![ptr::slot_buf(p_id.clone())],
+                let (b_c, c_id) = self.temp(call_rt(
+                    ShimHelper::RcRawGet,
+                    vec![ptr::slot_buf(p_id.clone()), jsast::num(3)],
                 ));
                 prelude.push(b_c);
                 let carrier = ptr::fat_dyn(c_id.clone(), ptr::slot_len(p_id));
@@ -3215,19 +3201,22 @@ impl JsCx<'_> {
                 prelude.push(b_m);
                 let c_name = self.alloc_temp();
                 let c_id = jsast::id(c_name.clone());
-                let mut ind_stmts = Vec::new();
-                let map_id = self.bind_rc_raw_map(&mut ind_stmts);
-                ind_stmts.push(jsast::assign_stmt(
-                    jsast::AssignTarget::ident(c_name.clone()),
-                    jsast::method_call(map_id, "get", vec![jsast::member(p_id.clone(), ptr::PTR)]),
-                ));
                 prelude.push(jsast::if_else(
                     jsast::member(m_id.clone(), VTABLE_DIRECT_FLAG),
                     vec![jsast::assign_stmt(
-                        jsast::AssignTarget::ident(c_name),
-                        ptr::slot_buf(jsast::member(p_id, ptr::PTR)),
+                        jsast::AssignTarget::ident(c_name.clone()),
+                        call_rt(
+                            ShimHelper::RcRawGet,
+                            vec![jsast::member(p_id.clone(), ptr::PTR), jsast::num(0)],
+                        ),
                     )],
-                    ind_stmts,
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident(c_name),
+                        call_rt(
+                            ShimHelper::RcRawGet,
+                            vec![jsast::member(p_id, ptr::PTR), jsast::num(2)],
+                        ),
+                    )],
                 ));
                 let carrier = ptr::fat_dyn(c_id.clone(), m_id);
                 (c_id, carrier)
@@ -4043,69 +4032,41 @@ impl JsCx<'_> {
                 field_keys,
                 ..
             } => {
-                if !zst
+                let mode = if !zst
                     && self
                         .intrusive_field_keys_for_sized(ty, &field_keys)
                         .is_some()
                 {
-                    prelude.push(jsast::if_else(
-                        jsast::binary(
-                            BinOp::StrictEq,
-                            jsast::unary(UnOp::TypeOf, p_id.clone()),
-                            jsast::string("number"),
-                        ),
-                        vec![jsast::assign_stmt(
-                            jsast::AssignTarget::ident(c_name.clone()),
-                            rc_dead_cell_expr(),
-                        )],
-                        vec![
-                            jsast::if_(
-                                jsast::binary(
-                                    BinOp::Or,
-                                    jsast::not(p_id.clone()),
-                                    jsast::binary(
-                                        BinOp::StrictEq,
-                                        jsast::member(p_id.clone(), RC_STRONG),
-                                        jsast::undefined(),
-                                    ),
-                                ),
-                                vec![jsast::expr_stmt(call_rt(
-                                    ShimHelper::JsAbort,
-                                    vec![jsast::string("Weak::from_raw: invalid raw pointer")],
-                                ))],
-                            ),
-                            jsast::assign_stmt(jsast::AssignTarget::ident(c_name), p_id),
-                        ],
-                    ));
-                    c_id
+                    1
                 } else {
-                    let mut non_dangling = Vec::new();
-                    let map_id = self.bind_rc_raw_map(&mut non_dangling);
-                    non_dangling.push(jsast::assign_stmt(
+                    2
+                };
+                let non_dangling = vec![
+                    jsast::assign_stmt(
                         jsast::AssignTarget::ident(c_name.clone()),
-                        jsast::method_call(map_id, "get", vec![p_id.clone()]),
-                    ));
-                    non_dangling.push(jsast::if_(
+                        call_rt(ShimHelper::RcRawGet, vec![p_id.clone(), jsast::num(mode)]),
+                    ),
+                    jsast::if_(
                         jsast::not(c_id.clone()),
                         vec![jsast::expr_stmt(call_rt(
                             ShimHelper::JsAbort,
                             vec![jsast::string("Weak::from_raw: invalid raw pointer")],
                         ))],
-                    ));
-                    prelude.push(jsast::if_else(
-                        jsast::binary(
-                            BinOp::StrictEq,
-                            jsast::unary(UnOp::TypeOf, p_id),
-                            jsast::string("number"),
-                        ),
-                        vec![jsast::assign_stmt(
-                            jsast::AssignTarget::ident(c_name),
-                            rc_dead_cell_expr(),
-                        )],
-                        non_dangling,
-                    ));
-                    c_id
-                }
+                    ),
+                ];
+                prelude.push(jsast::if_else(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::unary(UnOp::TypeOf, p_id),
+                        jsast::string("number"),
+                    ),
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident(c_name),
+                        rc_dead_cell_expr(),
+                    )],
+                    non_dangling,
+                ));
+                c_id
             }
             NativeRcPointee::Slice {
                 elem_utf16_str: true,
@@ -4123,19 +4084,19 @@ impl JsCx<'_> {
             | NativeRcPointee::Str => {
                 let (b_buf, buf_id) = self.temp(ptr::slot_buf(p_id.clone()));
                 prelude.push(b_buf);
-                let mut non_dangling = Vec::new();
-                let map_id = self.bind_rc_raw_map(&mut non_dangling);
-                non_dangling.push(jsast::assign_stmt(
-                    jsast::AssignTarget::ident(c_name.clone()),
-                    jsast::method_call(map_id, "get", vec![buf_id.clone()]),
-                ));
-                non_dangling.push(jsast::if_(
-                    jsast::not(c_id.clone()),
-                    vec![jsast::expr_stmt(call_rt(
-                        ShimHelper::JsAbort,
-                        vec![jsast::string("Weak::from_raw: invalid raw pointer")],
-                    ))],
-                ));
+                let non_dangling = vec![
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident(c_name.clone()),
+                        call_rt(ShimHelper::RcRawGet, vec![buf_id.clone(), jsast::num(3)]),
+                    ),
+                    jsast::if_(
+                        jsast::not(c_id.clone()),
+                        vec![jsast::expr_stmt(call_rt(
+                            ShimHelper::JsAbort,
+                            vec![jsast::string("Weak::from_raw: invalid raw pointer")],
+                        ))],
+                    ),
+                ];
                 prelude.push(jsast::if_else(
                     jsast::binary(
                         BinOp::StrictEq,
@@ -4155,20 +4116,17 @@ impl JsCx<'_> {
                 let (b_m, m_id) = self.temp(jsast::member(p_id, ptr::META));
                 prelude.push(b_p);
                 prelude.push(b_m);
-                let mut ind_stmts = Vec::new();
-                let map_id = self.bind_rc_raw_map(&mut ind_stmts);
-                ind_stmts.push(jsast::assign_stmt(
-                    jsast::AssignTarget::ident(c_name.clone()),
-                    jsast::method_call(map_id, "get", vec![p_data.clone()]),
-                ));
                 let non_dangling = vec![
                     jsast::if_else(
                         jsast::member(m_id.clone(), VTABLE_DIRECT_FLAG),
                         vec![jsast::assign_stmt(
                             jsast::AssignTarget::ident(c_name.clone()),
-                            ptr::slot_buf(p_data.clone()),
+                            call_rt(ShimHelper::RcRawGet, vec![p_data.clone(), jsast::num(0)]),
                         )],
-                        ind_stmts,
+                        vec![jsast::assign_stmt(
+                            jsast::AssignTarget::ident(c_name.clone()),
+                            call_rt(ShimHelper::RcRawGet, vec![p_data.clone(), jsast::num(2)]),
+                        )],
                     ),
                     jsast::if_(
                         jsast::not(c_id.clone()),
@@ -4199,9 +4157,15 @@ impl JsCx<'_> {
         )))
     }
 
-    /// Lowers `Rc::ptr_eq` / `Arc::ptr_eq` (`StandardOperation::RcPtrEq`) for `NativeRc` types
-    /// directly to single-instruction identity equality (`a === b` / `a.$p === b.$p`).
-    pub(super) fn try_lower_native_rc_ptr_eq(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
+    /// Lowers `Rc::ptr_eq` / `Arc::ptr_eq` (`RcPtrEq`, thin data address only) and
+    /// `mires_rc_same_alloc` / `mires_arc_same_alloc` (`RcSameAlloc`, checking both `$p` and slice
+    /// `$m` length metadata for unsized slices/strings so `from_raw`-resliced `Rc<[T]>` never
+    /// falsely compares equal).
+    pub(super) fn try_lower_native_rc_ptr_eq(
+        &mut self,
+        args: &[ValueId],
+        check_meta: bool,
+    ) -> Res<Option<Lowered>> {
         if !self.heap().native_rc_enabled() {
             return Ok(None);
         }
@@ -4220,11 +4184,34 @@ impl JsCx<'_> {
         let a_car = self.unwrap_native_rc_ref(rc_ty, a_expr, &mut prelude);
         let b_car = self.unwrap_native_rc_ref(rc_ty, b_expr, &mut prelude);
         let eq = if pointee.is_fat() {
-            jsast::binary(
-                BinOp::StrictEq,
-                jsast::member(a_car, ptr::PTR),
-                jsast::member(b_car, ptr::PTR),
-            )
+            if check_meta
+                && matches!(
+                    pointee,
+                    NativeRcPointee::Slice { .. } | NativeRcPointee::Str
+                )
+            {
+                let a_id = self.bind_ident_or_temp(a_car, &mut prelude);
+                let b_id = self.bind_ident_or_temp(b_car, &mut prelude);
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(a_id.clone(), ptr::PTR),
+                        jsast::member(b_id.clone(), ptr::PTR),
+                    ),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(a_id, ptr::META),
+                        jsast::member(b_id, ptr::META),
+                    ),
+                )
+            } else {
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(a_car, ptr::PTR),
+                    jsast::member(b_car, ptr::PTR),
+                )
+            }
         } else {
             jsast::binary(BinOp::StrictEq, a_car, b_car)
         };
@@ -7907,6 +7894,19 @@ mod tests {
              let _dead = null;\n\
              const __rt = {{\n\
                rc_dead_cell() {{ return _dead || (_dead = {{ $rc: 0, $wc: 0, $v: undefined }}); }},\n\
+               rc_raw_get(p, mode) {{\n\
+                 if (p !== null && typeof p === 'object') {{\n\
+                   const H = Object.prototype.hasOwnProperty;\n\
+                   if (mode === 1) {{\n\
+                     if (H.call(p, '$rc') && H.call(p, '$wc')) return p;\n\
+                     if (H.call(p, '$b') && H.call(p, '$o') && p.$b !== null && typeof p.$b === 'object') {{\n\
+                       const v = p.$b[p.$o];\n\
+                       if (v !== null && typeof v === 'object' && H.call(v, '$rc') && H.call(v, '$wc')) return v;\n\
+                     }}\n\
+                   }}\n\
+                 }}\n\
+                 return undefined;\n\
+               }},\n\
                js_abort(msg) {{ throw new Error('ABORT: ' + msg); }},\n\
              }};\n\
              let dropEvents = [];\n\

@@ -1623,8 +1623,14 @@ package = "dep-lib"
         // 3. Non-idempotent `build.rs` writing changing content (e.g. timestamp) into `src/`
         //    breaks the loop after detecting self-triggered writes while still honoring genuine
         //    mid-build user edits to `src/lib.rs`!
+        let set_mtime = |path: &Path, secs: u64| {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
         let pre_b1 = last.clone();
         fs::write(&gen_rs, "pub const BUILD_TS: u64 = 1001;\n").unwrap();
+        set_mtime(&gen_rs, 1_700_000_010);
         let post_b1 = state.snapshot();
         guard.reconcile_after_build(None, &pre_b1, &post_b1, &mut last);
         // After build #1, `gen_rs` differs once (could have been a user edit during initial build).
@@ -1636,7 +1642,9 @@ package = "dep-lib"
         last = post_b1;
         let pre_b2 = last.clone();
         fs::write(&gen_rs, "pub const BUILD_TS: u64 = 1002;\n").unwrap();
+        set_mtime(&gen_rs, 1_700_000_020);
         fs::write(&lib_rs, "pub fn hi() -> i32 { 99 }\n").unwrap();
+        set_mtime(&lib_rs, 1_700_000_020);
         let post_b2 = state.snapshot();
         let detected =
             guard.reconcile_after_build(Some(&changed_after_b1), &pre_b2, &post_b2, &mut last);
@@ -1662,7 +1670,13 @@ package = "dep-lib"
         let src_dir = root.join("src");
         fs::create_dir_all(&src_dir).expect("mkdir src");
         let lib_rs = src_dir.join("lib.rs");
+        let set_mtime = |path: &Path, secs: u64| {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
         fs::write(&lib_rs, "pub fn answer() -> i32 { 41 }\n").unwrap();
+        set_mtime(&lib_rs, 1_700_000_000);
 
         let state = WatchState::new(
             root.clone(),
@@ -1677,6 +1691,7 @@ package = "dep-lib"
 
         // Save 1: user changes `src/lib.rs` to 42 -> triggers Build 1.
         fs::write(&lib_rs, "pub fn answer() -> i32 { 42 }\n").unwrap();
+        set_mtime(&lib_rs, 1_700_000_010);
         let snap_42 = state.snapshot();
         let changed_1 = guard.filter_real_changes(&mut last, &snap_42);
         assert_eq!(changed_1, vec![lib_rs.clone()]);
@@ -1685,6 +1700,7 @@ package = "dep-lib"
 
         // While Build 1 is running, user saves `src/lib.rs` AGAIN (43).
         fs::write(&lib_rs, "pub fn answer() -> i32 { 43 }\n").unwrap();
+        set_mtime(&lib_rs, 1_700_000_020);
         let post_b1 = state.snapshot();
         let warned_1 = guard.reconcile_after_build(Some(&changed_1), &pre_b1, &post_b1, &mut last);
         assert!(
@@ -1709,6 +1725,7 @@ package = "dep-lib"
 
         // Later, user saves 43 -> 430 (starts Build 3), then saves 44 WHILE Build 3 runs.
         fs::write(&lib_rs, "pub fn answer() -> i32 { 430 }\n").unwrap();
+        set_mtime(&lib_rs, 1_700_000_030);
         let snap_430 = state.snapshot();
         let changed_3 = guard.filter_real_changes(&mut last, &snap_430);
         assert_eq!(changed_3, vec![lib_rs.clone()]);
@@ -1716,6 +1733,7 @@ package = "dep-lib"
         let pre_b3 = last.clone();
 
         fs::write(&lib_rs, "pub fn answer() -> i32 { 44 }\n").unwrap();
+        set_mtime(&lib_rs, 1_700_000_040);
         let post_b3 = state.snapshot();
         let warned_3 = guard.reconcile_after_build(Some(&changed_3), &pre_b3, &post_b3, &mut last);
         assert!(

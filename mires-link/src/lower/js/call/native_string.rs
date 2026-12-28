@@ -1809,7 +1809,6 @@ impl JsCx<'_> {
             return Ok(None);
         };
         let r_name = self.alloc_temp();
-        setup.push(jsast::Stmt::Let(r_name.clone(), None));
         let r_id = jsast::id(r_name.clone());
         setup.push(jsast::if_else(
             jsast::binary(
@@ -6066,11 +6065,7 @@ mod tests {
              const out = cases.map(s => host_lower_enc(s));\n\
              console.log(JSON.stringify(out));"
         );
-        let node = std::process::Command::new("node")
-            .arg("-e")
-            .arg(&script)
-            .output()
-            .expect("node execution");
+        let node = test_node::run(test_node::Node::Stdin(&script)).expect("node execution");
         assert!(
             node.status.success(),
             "node failed: {}\njs:\n{js}",
@@ -6758,11 +6753,7 @@ mod tests {
              if (__rt.bstr_out(join_bytes_cast(bss(['x', '😀', 'z']), __rt.bstr_in('::')).s) !== 'x::😀::z') throw new Error('bytes cast sep');\n\
              console.log('ok');\n"
         );
-        let node = std::process::Command::new("node")
-            .arg("-e")
-            .arg(&script)
-            .output()
-            .expect("node execution");
+        let node = test_node::run(test_node::Node::Stdin(&script)).expect("node execution");
         assert!(
             node.status.success(),
             "node failed:\nstderr: {}\njs_dyn:\n{js_dyn}",
@@ -7248,11 +7239,7 @@ mod tests {
              if (b_em.TAG !== 'Some' || b_em._0 !== 0xDE00) throw new Error('bytes emoji low surrogate: ' + JSON.stringify(b_em));\n\
              console.log('ok');\n"
         );
-        let node = std::process::Command::new("node")
-            .arg("-e")
-            .arg(&script)
-            .output()
-            .expect("node execution");
+        let node = test_node::run(test_node::Node::Stdin(&script)).expect("node execution");
         assert!(
             node.status.success(),
             "node failed:\nstderr: {}\njs_host:\n{js_host}\njs_bytes:\n{js_bytes}",
@@ -7816,11 +7803,7 @@ mod tests {
              }}\n\
              console.log('ok');\n"
         );
-        let node = std::process::Command::new("node")
-            .arg("-e")
-            .arg(&script)
-            .output()
-            .expect("node execution");
+        let node = test_node::run(test_node::Node::Stdin(&script)).expect("node execution");
         assert!(
             node.status.success(),
             "node failed:\nstderr: {}\njs_cnt_b:\n{js_cnt_b}",

@@ -17652,6 +17652,8 @@ fn unbox_scalar_rewrites_option_string_str_ref_and_rcfree_and_fails_closed_on_fl
     let ref_rc_drop_counter_ty = TypeId(2420);
     let rc_counted_i32_ty = TypeId(2421);
     let ref_rc_counted_i32_ty = TypeId(2422);
+    let rc_refcell_ty = TypeId(2423);
+    let ref_rc_refcell_ty = TypeId(2424);
 
     let box_opt_i32 = TypeId(2430);
     let box_opt_f64 = TypeId(2431);
@@ -17661,6 +17663,7 @@ fn unbox_scalar_rewrites_option_string_str_ref_and_rcfree_and_fails_closed_on_fl
     let box_rc_registry = TypeId(2435);
     let box_rc_drop = TypeId(2436);
     let box_rc_counted = TypeId(2437);
+    let box_rc_refcell = TypeId(2438);
 
     let clos_opt_i32 = TypeId(2440);
     let clos_thin_str = TypeId(2441);
@@ -17900,7 +17903,9 @@ fn unbox_scalar_rewrites_option_string_str_ref_and_rcfree_and_fails_closed_on_fl
         });
     }
 
-    // `Registry { items: RefCell<Vec<i32>> }` + `DropCounter` (custom `DropKind::Own`).
+    // `Registry { items: Vec<i32> }` (deeply immutable), `RefCell<Vec<i32>>` (interior-mutable ->
+    // MUST fail closed so `set_state.set(state.get())` re-renders after `borrow_mut()`), and
+    // `DropCounter` (custom `DropKind::Own`).
     interns.intern_type(TypeDescriptor {
         id: vec_i32_ty,
         name: Some(s_vec),
@@ -17979,7 +17984,7 @@ fn unbox_scalar_rewrites_option_string_str_ref_and_rcfree_and_fails_closed_on_fl
                 name: s_registry,
                 fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(s_items),
-                    ty: refcell_vec_ty,
+                    ty: vec_i32_ty,
                     offset: 0,
                 }]),
                 meta: StructMeta::default(),
@@ -18030,6 +18035,7 @@ fn unbox_scalar_rewrites_option_string_str_ref_and_rcfree_and_fails_closed_on_fl
             2419u64,
         ),
         (rc_counted_i32_ty, ref_rc_counted_i32_ty, i32_ty, 2421u64),
+        (rc_refcell_ty, ref_rc_refcell_ty, refcell_vec_ty, 2423u64),
     ] {
         interns.intern_type(TypeDescriptor {
             id: rc_id,
@@ -18085,6 +18091,7 @@ fn unbox_scalar_rewrites_option_string_str_ref_and_rcfree_and_fails_closed_on_fl
         (box_rc_registry, rc_registry_ty, 2435u64),
         (box_rc_drop, rc_drop_counter_ty, 2436u64),
         (box_rc_counted, rc_counted_i32_ty, 2437u64),
+        (box_rc_refcell, rc_refcell_ty, 2438u64),
     ] {
         interns.intern_type(TypeDescriptor {
             id: box_id,
@@ -18229,6 +18236,13 @@ fn unbox_scalar_rewrites_option_string_str_ref_and_rcfree_and_fails_closed_on_fl
             StandardOperation::RcStrongCount,
             vec![ref_rc_counted_i32_ty],
             U32,
+        ),
+        (
+            "rc_refcell_clone",
+            2464u64,
+            StandardOperation::RcClone,
+            vec![ref_rc_refcell_ty],
+            rc_refcell_ty,
         ),
     ] {
         let id = mk_id(id_n);
@@ -18472,11 +18486,13 @@ fn unbox_scalar_rewrites_option_string_str_ref_and_rcfree_and_fails_closed_on_fl
         );
     }
 
-    // Negative controls: `Option<f64>`, `Rc<DropCounter>`, and `Rc<i32>` with `RcStrongCount`.
+    // Negative controls: `Option<f64>`, `Rc<DropCounter>`, `Rc<i32>` with `RcStrongCount`, and
+    // interior-mutable `Rc<RefCell<Vec<i32>>>`.
     for (name, id_n, inner_ty, box_ty) in [
         ("neg_opt_f64", 2510u64, opt_f64_ty, box_opt_f64),
         ("neg_rc_drop", 2511u64, rc_drop_counter_ty, box_rc_drop),
         ("neg_rc_counted", 2512u64, rc_counted_i32_ty, box_rc_counted),
+        ("neg_rc_refcell", 2513u64, rc_refcell_ty, box_rc_refcell),
     ] {
         let id = mk_id(id_n);
         let mut b = FuncBuilder::new(id, mk_sig(vec![inner_ty], box_ty));
@@ -18615,7 +18631,12 @@ fn unbox_scalar_rewrites_option_string_str_ref_and_rcfree_and_fails_closed_on_fl
     }
 
     // Negative controls remain completely untouched.
-    for neg in ["neg_opt_f64", "neg_rc_drop", "neg_rc_counted"] {
+    for neg in [
+        "neg_opt_f64",
+        "neg_rc_drop",
+        "neg_rc_counted",
+        "neg_rc_refcell",
+    ] {
         assert!(
             !touched.contains(&JsName::from(neg)),
             "{neg} must NOT be unboxed"

@@ -3529,42 +3529,159 @@ pub(super) fn close_disqualified_rcs_from_entries(
         }
         return TrackedSet::All;
     }
-    let mut adj: BTreeMap<TypeId, BTreeSet<TypeId>> = BTreeMap::new();
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum DisqNode {
+        Type(TypeId),
+        RawPointee(TypeId),
+    }
+
+    let entries_vec: Vec<RcFamilyEntry> = entries.into_iter().collect();
+    let mut adj: BTreeMap<DisqNode, BTreeSet<DisqNode>> = BTreeMap::new();
     let mut known_inners: BTreeSet<TypeId> = acc.disqualified_inners.clone();
     let mut seed_ineligible: BTreeSet<TypeId> = BTreeSet::new();
 
-    for entry in entries {
+    for &entry in &entries_vec {
         if let Some(inner_ty) = entry.inner_ty {
             known_inners.insert(inner_ty);
-            adj.entry(entry.handle_ty).or_default().insert(inner_ty);
-            adj.entry(inner_ty).or_default().insert(entry.handle_ty);
+            adj.entry(DisqNode::Type(entry.handle_ty))
+                .or_default()
+                .insert(DisqNode::Type(inner_ty));
+            adj.entry(DisqNode::Type(inner_ty))
+                .or_default()
+                .insert(DisqNode::Type(entry.handle_ty));
         }
         if !entry.is_eligible(fat_str) {
             seed_ineligible.insert(entry.handle_ty);
         }
     }
     for &(a, b) in &acc.equiv_edges {
-        adj.entry(a).or_default().insert(b);
-        adj.entry(b).or_default().insert(a);
+        adj.entry(DisqNode::Type(a))
+            .or_default()
+            .insert(DisqNode::Type(b));
+        adj.entry(DisqNode::Type(b))
+            .or_default()
+            .insert(DisqNode::Type(a));
     }
 
-    let mut closed: BTreeSet<TypeId> = BTreeSet::new();
-    let mut queue: VecDeque<TypeId> = VecDeque::new();
+    // Couple `Rc`/`Arc`/`Weak` families that can exchange raw pointers into a reachable
+    // raw-pointer recovery (`from_raw` / `increment_strong_count` / `decrement_strong_count`)
+    // via `raw_ptr_cast_edges` or shared peeled pointee types (e.g. `Rc<[u8]>::into_raw as
+    // *const CStr` -> `Rc::<CStr>::from_raw`). If either side is disqualified to raw `RcInner`,
+    // both sides must stay on raw `RcInner` so `into_raw` and `from_raw` agree on layout.
+    if !acc.raw_map_handles.is_empty() || !acc.raw_map_pointees.is_empty() {
+        let mut handles_by_pointee: BTreeMap<TypeId, BTreeSet<TypeId>> = BTreeMap::new();
+        let mut entry_by_handle: BTreeMap<TypeId, RcFamilyEntry> = BTreeMap::new();
+        for &entry in &entries_vec {
+            handles_by_pointee
+                .entry(entry.pointee_ty)
+                .or_default()
+                .insert(entry.handle_ty);
+            handles_by_pointee
+                .entry(entry.peeled_pointee_ty)
+                .or_default()
+                .insert(entry.handle_ty);
+            entry_by_handle.insert(entry.handle_ty, entry);
+        }
+        let mut rev_ptr_cast: BTreeMap<TypeId, BTreeSet<TypeId>> = BTreeMap::new();
+        for &(from_pt, to_pt) in &acc.raw_ptr_cast_edges {
+            rev_ptr_cast.entry(to_pt).or_default().insert(from_pt);
+        }
+
+        let mut raw_pointees: BTreeSet<TypeId> = BTreeSet::new();
+        let mut pt_queue: VecDeque<TypeId> = VecDeque::new();
+        if acc.raw_map_handles.is_all() {
+            for &entry in &entries_vec {
+                if raw_pointees.insert(entry.pointee_ty) {
+                    pt_queue.push_back(entry.pointee_ty);
+                }
+                if raw_pointees.insert(entry.peeled_pointee_ty) {
+                    pt_queue.push_back(entry.peeled_pointee_ty);
+                }
+            }
+        } else {
+            let mut raw_handles: BTreeSet<TypeId> = BTreeSet::new();
+            let mut h_queue: VecDeque<TypeId> = VecDeque::new();
+            if let Some(exact) = acc.raw_map_handles.exact() {
+                for &h in exact {
+                    if raw_handles.insert(h) {
+                        h_queue.push_back(h);
+                    }
+                }
+            }
+            while let Some(cur) = h_queue.pop_front() {
+                if let Some(neighbors) = adj.get(&DisqNode::Type(cur)) {
+                    for &next in neighbors {
+                        if let DisqNode::Type(ty) = next {
+                            if raw_handles.insert(ty) {
+                                h_queue.push_back(ty);
+                            }
+                        }
+                    }
+                }
+                if let Some(e) = entry_by_handle.get(&cur) {
+                    if raw_pointees.insert(e.pointee_ty) {
+                        pt_queue.push_back(e.pointee_ty);
+                    }
+                    if raw_pointees.insert(e.peeled_pointee_ty) {
+                        pt_queue.push_back(e.peeled_pointee_ty);
+                    }
+                }
+            }
+            for &pt in &acc.raw_map_pointees {
+                if raw_pointees.insert(pt) {
+                    pt_queue.push_back(pt);
+                }
+            }
+        }
+
+        while let Some(pt) = pt_queue.pop_front() {
+            if let Some(handles) = handles_by_pointee.get(&pt) {
+                for &h in handles {
+                    adj.entry(DisqNode::Type(h))
+                        .or_default()
+                        .insert(DisqNode::RawPointee(pt));
+                    adj.entry(DisqNode::RawPointee(pt))
+                        .or_default()
+                        .insert(DisqNode::Type(h));
+                }
+            }
+            if let Some(prev_pts) = rev_ptr_cast.get(&pt) {
+                for &prev in prev_pts {
+                    adj.entry(DisqNode::RawPointee(prev))
+                        .or_default()
+                        .insert(DisqNode::RawPointee(pt));
+                    adj.entry(DisqNode::RawPointee(pt))
+                        .or_default()
+                        .insert(DisqNode::RawPointee(prev));
+                    if raw_pointees.insert(prev) {
+                        pt_queue.push_back(prev);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut closed: BTreeSet<DisqNode> = BTreeSet::new();
+    let mut queue: VecDeque<DisqNode> = VecDeque::new();
     if let Some(exact) = acc.disqualified_handles.exact() {
         for &h in exact {
-            if closed.insert(h) {
-                queue.push_back(h);
+            let node = DisqNode::Type(h);
+            if closed.insert(node) {
+                queue.push_back(node);
             }
         }
     }
     for &inner in &acc.disqualified_inners {
-        if closed.insert(inner) {
-            queue.push_back(inner);
+        let node = DisqNode::Type(inner);
+        if closed.insert(node) {
+            queue.push_back(node);
         }
     }
     for &ineligible in &seed_ineligible {
-        if closed.insert(ineligible) {
-            queue.push_back(ineligible);
+        let node = DisqNode::Type(ineligible);
+        if closed.insert(node) {
+            queue.push_back(node);
         }
     }
 
@@ -3580,7 +3697,10 @@ pub(super) fn close_disqualified_rcs_from_entries(
 
     let handles: BTreeSet<TypeId> = closed
         .into_iter()
-        .filter(|ty| !known_inners.contains(ty))
+        .filter_map(|node| match node {
+            DisqNode::Type(ty) if !known_inners.contains(&ty) => Some(ty),
+            _ => None,
+        })
         .collect();
     if native_rc_debug_enabled() {
         eprintln!(
@@ -6770,5 +6890,91 @@ mod tests {
             "SOUNDNESS: split_i64_fields on T must disable intrusive NativeRc"
         );
         assert!(!hp.is_intrusive_native_rc_pointee(&interns.types, s_good));
+    }
+
+    #[test]
+    fn close_disqualified_rcs_couples_families_across_raw_ptr_casts_into_from_raw() {
+        let rc_u8 = TypeId(100);
+        let inner_u8 = TypeId(101);
+        let pt_u8 = TypeId(102);
+
+        let rc_cstr = TypeId(200);
+        let inner_cstr = TypeId(201);
+        let pt_cstr = TypeId(202);
+
+        let rc_i32 = TypeId(300);
+        let inner_i32 = TypeId(301);
+        let pt_i32 = TypeId(302);
+
+        let pt_void = TypeId(400);
+
+        let entries = [
+            RcFamilyEntry {
+                handle_ty: rc_u8,
+                pointee_ty: pt_u8,
+                peeled_pointee_ty: pt_u8,
+                inner_ty: Some(inner_u8),
+                elig_non_fat: true,
+                elig_fat: true,
+                is_dyn_pointee: false,
+                intrusive_payload_elig: false,
+                pointee_has_own_drop: false,
+            },
+            RcFamilyEntry {
+                handle_ty: rc_cstr,
+                pointee_ty: pt_cstr,
+                peeled_pointee_ty: pt_cstr,
+                inner_ty: Some(inner_cstr),
+                elig_non_fat: true,
+                elig_fat: true,
+                is_dyn_pointee: false,
+                intrusive_payload_elig: false,
+                pointee_has_own_drop: false,
+            },
+            RcFamilyEntry {
+                handle_ty: rc_i32,
+                pointee_ty: pt_i32,
+                peeled_pointee_ty: pt_i32,
+                inner_ty: Some(inner_i32),
+                elig_non_fat: true,
+                elig_fat: true,
+                is_dyn_pointee: false,
+                intrusive_payload_elig: false,
+                pointee_has_own_drop: false,
+            },
+        ];
+
+        // Direction 1: Rc<[u8]> disqualified, `*const [u8] -> *const () -> *const CStr`, and
+        // `Rc<CStr>::from_raw` is reachable -> Rc<CStr> MUST also be disqualified, while an
+        // unrelated Rc<i32> without a cast path into `from_raw` stays NativeRc.
+        let mut acc = NativeRcAuditAcc::default();
+        acc.disqualified_handles.insert(rc_u8);
+        acc.raw_map_handles.insert(rc_cstr);
+        acc.raw_ptr_cast_edges.insert((pt_u8, pt_void));
+        acc.raw_ptr_cast_edges.insert((pt_void, pt_cstr));
+        let closed = close_disqualified_rcs_from_entries(&acc, entries, false);
+        assert!(closed.contains(&rc_u8));
+        assert!(
+            closed.contains(&rc_cstr),
+            "SOUNDNESS: Rc<CStr>::from_raw reachable from disqualified Rc<[u8]> via raw ptr cast must also be disqualified"
+        );
+        assert!(
+            !closed.contains(&rc_i32),
+            "unrelated Rc<i32> without cast path into from_raw must remain NativeRc"
+        );
+
+        // Direction 2: Rc<CStr> disqualified, `*const [u8] -> *const CStr`, `Rc<CStr>::from_raw`
+        // reachable -> Rc<[u8]> MUST also be disqualified so `into_raw` emits raw RcInner.
+        let mut acc_rev = NativeRcAuditAcc::default();
+        acc_rev.disqualified_handles.insert(rc_cstr);
+        acc_rev.raw_map_handles.insert(rc_cstr);
+        acc_rev.raw_ptr_cast_edges.insert((pt_u8, pt_cstr));
+        let closed_rev = close_disqualified_rcs_from_entries(&acc_rev, entries, false);
+        assert!(closed_rev.contains(&rc_cstr));
+        assert!(
+            closed_rev.contains(&rc_u8),
+            "SOUNDNESS: Rc<[u8]> feeding disqualified Rc<CStr>::from_raw must also be disqualified"
+        );
+        assert!(!closed_rev.contains(&rc_i32));
     }
 }

@@ -582,11 +582,10 @@ fn style_spread_and_inline_if_for_expand_cleanly() {
 
     let single_spread = expand_ok(r#"<div {...rest} />"#);
     assert!(
-        single_spread.contains("single_spread_probe (& __mires_spread_in)")
-            && single_spread.contains(". into_single_spread (__mires_spread_in)")
-            && !single_spread.contains("props_assign (")
-            && !single_spread.contains("obj0 ()"),
-        "sole spread HTML element must avoid obj0() + props_assign:\n{single_spread}"
+        single_spread.contains("obj0 ()")
+            && single_spread.contains("props_assign (& __mires_props , rest)")
+            && !single_spread.contains("single_spread_probe"),
+        "sole spread HTML element must snapshot caller-owned props via obj0() + props_assign:\n{single_spread}"
     );
 
     let single_spread_with_child = expand_ok(r#"<div {...rest}>"hi"</div>"#);

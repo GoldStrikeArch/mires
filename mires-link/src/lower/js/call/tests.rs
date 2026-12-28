@@ -4897,6 +4897,27 @@ let _rcDeadCell = null;\n\
 const __rt = {{\n\
   js_abort(msg) {{ throw new Error('ABORT:' + msg); }},\n\
   rc_raw_map() {{ return _rcRawMap || (_rcRawMap = new WeakMap()); }},\n\
+  rc_raw_get(p, mode) {{\n\
+    if (p === null || typeof p !== 'object') return undefined;\n\
+    const H = Object.prototype.hasOwnProperty;\n\
+    if (mode === 0) return H.call(p, '$b') && p.$o === '$v' && p.$b !== null && typeof p.$b === 'object' ? p.$b : undefined;\n\
+    if (mode === 1) {{\n\
+      if (H.call(p, '$rc') && H.call(p, '$wc')) return p;\n\
+      if (H.call(p, '$b') && H.call(p, '$o') && p.$b !== null && typeof p.$b === 'object') {{\n\
+        const v = p.$b[p.$o];\n\
+        if (v !== null && typeof v === 'object' && H.call(v, '$rc') && H.call(v, '$wc')) return v;\n\
+      }}\n\
+      return undefined;\n\
+    }}\n\
+    const m = __rt.rc_raw_map();\n\
+    let c = m.get(p);\n\
+    if (c !== undefined) return c;\n\
+    if (mode === 2 && H.call(p, '$b') && H.call(p, '$o') && p.$b !== null && typeof p.$b === 'object') {{\n\
+      const v = p.$b[p.$o];\n\
+      if (v !== null && typeof v === 'object') return m.get(v);\n\
+    }}\n\
+    return undefined;\n\
+  }},\n\
   rc_dead_cell() {{ return _rcDeadCell || (_rcDeadCell = {{ $rc: 0, $wc: 0, $v: undefined }}); }},\n\
 }};\n\
 const slot = (v) => ({{ $b: [v], $o: 0 }});\n\
@@ -5367,6 +5388,27 @@ const __rt = {{\n\
   js_abort(msg) {{ throw new Error('ABORT:' + msg); }},\n\
   is_abort(e) {{ return e instanceof Error && String(e.message).startsWith('ABORT:'); }},\n\
   rc_raw_map() {{ return _rcRawMap || (_rcRawMap = new WeakMap()); }},\n\
+  rc_raw_get(p, mode) {{\n\
+    if (p === null || typeof p !== 'object') return undefined;\n\
+    const H = Object.prototype.hasOwnProperty;\n\
+    if (mode === 0) return H.call(p, '$b') && p.$o === '$v' && p.$b !== null && typeof p.$b === 'object' ? p.$b : undefined;\n\
+    if (mode === 1) {{\n\
+      if (H.call(p, '$rc') && H.call(p, '$wc')) return p;\n\
+      if (H.call(p, '$b') && H.call(p, '$o') && p.$b !== null && typeof p.$b === 'object') {{\n\
+        const v = p.$b[p.$o];\n\
+        if (v !== null && typeof v === 'object' && H.call(v, '$rc') && H.call(v, '$wc')) return v;\n\
+      }}\n\
+      return undefined;\n\
+    }}\n\
+    const m = __rt.rc_raw_map();\n\
+    let c = m.get(p);\n\
+    if (c !== undefined) return c;\n\
+    if (mode === 2 && H.call(p, '$b') && H.call(p, '$o') && p.$b !== null && typeof p.$b === 'object') {{\n\
+      const v = p.$b[p.$o];\n\
+      if (v !== null && typeof v === 'object') return m.get(v);\n\
+    }}\n\
+    return undefined;\n\
+  }},\n\
   rc_dead_cell() {{ return _rcDeadCell || (_rcDeadCell = {{ $rc: 0, $wc: 0, $v: undefined }}); }},\n\
   unwind_enter() {{ unwindDepth++; }},\n\
   unwind_exit() {{ unwindDepth--; }},\n\
@@ -6226,6 +6268,19 @@ let _rcDeadCell = null;\n\
 const __rt = {{\n\
   js_abort(msg) {{ throw new Error('ABORT:' + msg); }},\n\
   rc_raw_map() {{ return _rcRawMap || (_rcRawMap = new WeakMap()); }},\n\
+  rc_raw_get(p, mode) {{\n\
+    if (p === null || typeof p !== 'object') return undefined;\n\
+    const H = Object.prototype.hasOwnProperty;\n\
+    if (mode === 0) return H.call(p, '$b') && p.$o === '$v' && p.$b !== null && typeof p.$b === 'object' ? p.$b : undefined;\n\
+    const m = __rt.rc_raw_map();\n\
+    let c = m.get(p);\n\
+    if (c !== undefined) return c;\n\
+    if (mode === 2 && H.call(p, '$b') && H.call(p, '$o') && p.$b !== null && typeof p.$b === 'object') {{\n\
+      const v = p.$b[p.$o];\n\
+      if (v !== null && typeof v === 'object') return m.get(v);\n\
+    }}\n\
+    return undefined;\n\
+  }},\n\
   rc_dead_cell() {{ return _rcDeadCell || (_rcDeadCell = Object.freeze({{ $rc: 0, $wc: 0, $v: undefined }})); }},\n\
 }};\n\
 const slot = (v) => ({{ $b: [v], $o: 0 }});\n\

@@ -8952,35 +8952,38 @@ impl FuncScanCx<'_> {
                 if let CallSemantic::Standard(std_op) = semantic {
                     if std_op_requires_bytes(*std_op, args, op.result, self.func, self.interns) {
                         scan.mark_requires_bytes(|| format!("std_op({std_op:?})"));
-                        return;
-                    }
-                    if matches!(
-                        std_op,
-                        StandardOperation::StrToLowercase
-                            | StandardOperation::StrToUppercase
-                            | StandardOperation::StrFromUtf16
-                            | StandardOperation::StrFromUtf16Lossy
-                            | StandardOperation::StrEncodeUtf16
-                            | StandardOperation::EncodeUtf16Next
-                            | StandardOperation::EncodeUtf16SizeHint
-                            | StandardOperation::EncodeUtf16Count
-                            | StandardOperation::VecFromEncodeUtf16
-                            | StandardOperation::VecExtendEncodeUtf16
-                            | StandardOperation::StrReplace
-                            | StandardOperation::StrReplacen
-                    ) {
-                        scan.has_host_win = true;
-                        scan.str_presence.mark_erased();
-                    }
-                    if is_host_native_intercepted_op(
-                        *std_op,
-                        args,
-                        op.result,
-                        self.func,
-                        self.interns,
-                        self.native_vec_enabled,
-                    ) {
-                        return;
+                        // Do NOT return before recording `scan.direct_calls`: a `StandardOperation`
+                        // that requires `Bytes` can still lower to a direct Rust call (e.g.
+                        // `str::get`), and its callee must agree on the `Bytes` representation.
+                    } else {
+                        if matches!(
+                            std_op,
+                            StandardOperation::StrToLowercase
+                                | StandardOperation::StrToUppercase
+                                | StandardOperation::StrFromUtf16
+                                | StandardOperation::StrFromUtf16Lossy
+                                | StandardOperation::StrEncodeUtf16
+                                | StandardOperation::EncodeUtf16Next
+                                | StandardOperation::EncodeUtf16SizeHint
+                                | StandardOperation::EncodeUtf16Count
+                                | StandardOperation::VecFromEncodeUtf16
+                                | StandardOperation::VecExtendEncodeUtf16
+                                | StandardOperation::StrReplace
+                                | StandardOperation::StrReplacen
+                        ) {
+                            scan.has_host_win = true;
+                            scan.str_presence.mark_erased();
+                        }
+                        if is_host_native_intercepted_op(
+                            *std_op,
+                            args,
+                            op.result,
+                            self.func,
+                            self.interns,
+                            self.native_vec_enabled,
+                        ) {
+                            return;
+                        }
                     }
                 }
                 if let CallSemantic::Host(payload) = semantic {

@@ -48,7 +48,7 @@ rsx! {
 }
 ```
 
-Custom elements (tags containing `-`, such as `<my-widget>`) map standard React/HTML global attributes (for example `tab_index` -> `tabIndex`, `read_only` -> `readOnly`, `class_name` -> `className`) while keeping custom element attributes as written.
+Custom elements (tags containing `-`, such as `<my-widget>`) are exempt from HTML/SVG tag and attribute validation so arbitrary custom attributes work without `attr:` escapes. Note that standard React/HTML global attributes on custom elements now map to their React camelCase prop names (for example `tab_index` -> `tabIndex`, `read_only` -> `readOnly`, `class_name` -> `className`) while non-global custom attributes stay as written; use `attr:tab_index=...` if a custom element expects a literal snake_case attribute name.
 
 ### 5. RSX `{...rest}` spread override semantics
 
@@ -78,9 +78,9 @@ pub fn RangePicker(
 ) -> Element { /* ... */ }
 ```
 
-### 8. Rust `#[component]` `Callback<T>` props
+### 8. Rust `#[component]` `Callback<T>` props and `use_effect_with_cleanup`
 
-`Callback<T>` props on Rust `#[component]` functions now accept closures directly in `rsx!` without `Callback::new(...)`:
+- **`Callback<T>` props on Rust `#[component]` functions** now accept closures directly in `rsx!` without `Callback::new(...)` (via `IntoComponentCallback`):
 
 ```rust
 // 0.2.2 (still works)
@@ -89,6 +89,20 @@ rsx! { <Counter on_change={Callback::new(move |n| set_count.set(n))} /> }
 // 0.3.0
 rsx! { <Counter on_change={move |n| set_count.set(n)} /> }
 ```
+
+  Because closures are now passed directly through a generic conversion trait, closures whose parameter type cannot be inferred from context may need an explicit parameter type annotation (for example `move |n: i32| ...`) or `Callback::new(...)`.
+
+- **`use_effect_with_cleanup` and `use_layout_effect_with_cleanup`** are now generic over the cleanup closure type `C: FnOnce() + 'static` instead of requiring `Option<Box<dyn FnOnce()>>`:
+
+```rust
+// 0.2.2 (still works when returning Some(Box::new(...) as Box<dyn FnOnce()>))
+use_effect_with_cleanup(|| Some(Box::new(move || cleanup()) as Box<dyn FnOnce()>), deps);
+
+// 0.3.0 (unboxed cleanup closure)
+use_effect_with_cleanup(|| Some(move || cleanup()), deps);
+```
+
+  If an existing call returns an untyped `None` (for example `use_effect_with_cleanup(|| { setup(); None }, deps)`), Rust can no longer infer `C` — switch to `use_effect` when there is no cleanup, or specify `None::<fn()>` (or `use_effect_with_cleanup::<fn()>(...)`).
 
 ### 9. Monorepos, sibling directories, and `@mires/cli`
 
