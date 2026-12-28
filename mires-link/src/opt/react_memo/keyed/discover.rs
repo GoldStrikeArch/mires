@@ -117,6 +117,7 @@ pub(super) fn propagate_strict_callers_of(
 pub(super) fn propagate_slot_box_lens(
     env: &KeyedProgramEnv<'_>,
     mut lens: BTreeMap<JsName, u32>,
+    blocked_callers: &BTreeSet<JsName>,
 ) -> BTreeMap<JsName, u32> {
     if lens.is_empty() {
         return lens;
@@ -129,6 +130,9 @@ pub(super) fn propagate_slot_box_lens(
         };
         if let Some(callers) = rev.get(&callee) {
             for caller in callers {
+                if blocked_callers.contains(caller) {
+                    continue;
+                }
                 let prev = lens.get(caller).copied().unwrap_or(0);
                 if clen > prev {
                     lens.insert(caller.clone(), clen);
@@ -188,6 +192,7 @@ fn build_reverse_callers<'a>(
 pub(super) fn collect_reachable_from_set(
     env: &KeyedProgramEnv<'_>,
     seeds: &BTreeSet<JsName>,
+    stop_descent_at: &BTreeSet<JsName>,
 ) -> BTreeSet<JsName> {
     let mut seen: BTreeSet<JsName> = BTreeSet::new();
     let mut work: Vec<JsName> = seeds.iter().cloned().collect();
@@ -199,7 +204,10 @@ pub(super) fn collect_reachable_from_set(
             continue;
         };
         for callee in direct_and_boxref_callees(func, interns, env.items) {
-            if !env.facts.c0_anchors.contains_key(&callee) && seen.insert(callee.clone()) {
+            if !env.facts.c0_anchors.contains_key(&callee)
+                && seen.insert(callee.clone())
+                && !stop_descent_at.contains(&callee)
+            {
                 work.push(callee);
             }
         }

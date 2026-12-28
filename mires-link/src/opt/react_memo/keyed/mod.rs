@@ -316,6 +316,11 @@ struct KeyedRoundState {
     instrumented_site_fns: BTreeSet<JsName>,
     committed_outer_with_box: BTreeSet<JsName>,
     r1_inline_nested_snapshots: BTreeMap<JsName, (VerifiedFunc<PreAbi>, Interns, bool)>,
+    /// 3-level `InlineLoop` functions deferred by `strict_calls_cand_nested_after` whose
+    /// `InlineLoop` nested frame plan was pruned; they must NOT be instrumented unframed in
+    /// Round 2 and must block `$kc[1]` `slot_box` propagation / reachability descent into their
+    /// unframed loop bodies.
+    blocked_r2_inline_nested: BTreeSet<JsName>,
 }
 
 struct KeyedPassState<'a> {
@@ -479,14 +484,21 @@ impl<'a> KeyedPassState<'a> {
             .filter(|(_, p)| p.slot_box_len > 0)
             .map(|(k, p)| (k.clone(), p.slot_box_len))
             .collect();
-        let callee_slot_box_len = propagate_slot_box_lens(&self.env(), initial_callee_lens);
+        let callee_slot_box_len = propagate_slot_box_lens(
+            &self.env(),
+            initial_callee_lens,
+            &round_state.blocked_r2_inline_nested,
+        );
         for (wname, winfo) in &mut keyed_wrappers {
             winfo.slot_box_len = callee_slot_box_len.get(wname).copied().unwrap_or(0);
         }
 
-        // 6B. Round 2: Instrument remaining (outer) keyed site functions with exact `slot_box_len`.
+        // 6B. Round 2: Instrument remaining (outer) keyed site functions with exact `slot_box_len`,
+        //     skipping pruned 3-level `InlineLoop` functions so they never emit unframed `$kc[0]`.
         for fn_name in &all_site_targets {
-            if attempted_site_fns.contains(fn_name) {
+            if attempted_site_fns.contains(fn_name)
+                || round_state.blocked_r2_inline_nested.contains(fn_name)
+            {
                 continue;
             }
             self.instrument_and_record(
@@ -554,8 +566,11 @@ impl<'a> KeyedPassState<'a> {
                 }
                 callee_cache_plans.remove(&fname);
             }
-            active_callee_plans =
-                collect_reachable_from_set(&self.env(), &round_state.committed_outer_with_box);
+            active_callee_plans = collect_reachable_from_set(
+                &self.env(),
+                &round_state.committed_outer_with_box,
+                &round_state.blocked_r2_inline_nested,
+            );
         }
 
         // 7B. Instrument remaining surviving keyed callees (`CalleeCall` nested lists and
@@ -851,7 +866,12 @@ impl<'a> KeyedPassState<'a> {
                 (len > 0).then(|| (fname.clone(), len))
             })
             .collect();
-        propagate_slot_box_lens(&self.env(), r1_initial_lens)
+        let cand_nested_names: BTreeSet<JsName> = cand_callee_plans
+            .iter()
+            .filter(|(_, p)| p.nested.is_some())
+            .map(|(fname, _)| fname.clone())
+            .collect();
+        propagate_slot_box_lens(&self.env(), r1_initial_lens, &cand_nested_names)
     }
 
     fn rollback_inline_nested_fn(
@@ -880,8 +900,11 @@ impl<'a> KeyedPassState<'a> {
         round_state: &mut KeyedRoundState,
     ) -> BTreeSet<JsName> {
         loop {
-            let active =
-                collect_reachable_from_set(&self.env(), &round_state.committed_outer_with_box);
+            let active = collect_reachable_from_set(
+                &self.env(),
+                &round_state.committed_outer_with_box,
+                &round_state.blocked_r2_inline_nested,
+            );
             let stale: Vec<JsName> = round_state
                 .r1_inline_nested_snapshots
                 .keys()
@@ -929,9 +952,12 @@ impl<'a> KeyedPassState<'a> {
             .collect();
         let mut any_rolled_back = false;
         for fname in inline_names {
-            // Fail closed on 3-level `InlineLoop` functions deferred to Round 2: Round 2 will
-            // split their loop blocks AFTER this point, which would invalidate cached `loop_blocks`.
+            // Fail closed on 3-level `InlineLoop` functions deferred to Round 2: Round 2 would
+            // either split their loop blocks (invalidating cached `loop_blocks`) or emit unframed
+            // `$kc[0]` lookups inside a loop without a nested frame push. Block them from Round 2
+            // and stop `$kc[1]` propagation/descent through their loop body.
             let refreshed = if strict_calls_cand_nested_after.contains(&fname) {
+                round_state.blocked_r2_inline_nested.insert(fname.clone());
                 None
             } else {
                 detect_nested_inline_loop_plan_post_r1(

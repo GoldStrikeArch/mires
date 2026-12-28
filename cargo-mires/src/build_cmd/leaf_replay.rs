@@ -4292,8 +4292,8 @@ C:\\Users\\dev\\my\\ proj\\inc.txt:
             argv,
             env: BTreeMap::new(),
             cargo_injected_keys: Vec::new(),
-            raw_output_path: raw_output,
-            cargo_expected_path: out_dir.join("app_e2e"),
+            raw_output_path: raw_output.clone(),
+            cargo_expected_path: raw_output,
             dep_info_path: Some(dep_info),
         };
         wrapper::write_wrapper_leaf_capture(&capture_path, &capture);
