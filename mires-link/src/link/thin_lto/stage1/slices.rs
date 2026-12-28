@@ -112,13 +112,29 @@ pub(super) struct ImportCandidateIdx {
     pub(super) parent_import: Option<u32>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct ImportEdgeFlags(u8);
+
+impl ImportEdgeFlags {
+    pub(super) const IN_LOOP: u8 = 1 << 0;
+    pub(super) const HAS_CONST_ARG: u8 = 1 << 1;
+    pub(super) const CALLER_DIVERGING: u8 = 1 << 2;
+    pub(super) const DEEP_HOP: u8 = 1 << 3;
+
+    pub(super) const fn from_bits(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    pub(super) const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ImportEdgeQuery {
     pub(super) callee_idx: u32,
-    pub(super) in_loop: bool,
-    pub(super) has_const_arg: bool,
+    pub(super) flags: ImportEdgeFlags,
     pub(super) sole_root: u32,
-    pub(super) deep_hop: bool,
     pub(super) parent_import: Option<u32>,
 }
 
@@ -219,15 +235,28 @@ pub(super) fn collect_partition_pre_slice<'a>(
                     } else {
                         NO_SOLE_CALLER
                     };
+                    let edge_flags = ImportEdgeFlags::from_bits(
+                        if edge.in_loop {
+                            ImportEdgeFlags::IN_LOOP
+                        } else {
+                            0
+                        } | if edge.const_arg_mask != 0 {
+                            ImportEdgeFlags::HAS_CONST_ARG
+                        } else {
+                            0
+                        } | if thin.flags.contains(ThinFlags::IS_DIVERGING) {
+                            ImportEdgeFlags::CALLER_DIVERGING
+                        } else {
+                            0
+                        },
+                    );
                     consider_import_edge(
                         ctx,
                         thresholds,
                         ImportEdgeQuery {
                             callee_idx,
-                            in_loop: edge.in_loop,
-                            has_const_arg: edge.const_arg_mask != 0,
+                            flags: edge_flags,
                             sole_root,
-                            deep_hop: false,
                             parent_import: None,
                         },
                         &mut hop0_candidates,
@@ -350,15 +379,32 @@ pub(super) fn collect_partition_pre_slice<'a>(
                 } else {
                     NO_SOLE_CALLER
                 };
+                let edge_flags = ImportEdgeFlags::from_bits(
+                    if edge_in_loop {
+                        ImportEdgeFlags::IN_LOOP
+                    } else {
+                        0
+                    } | if edge.const_arg_mask != 0 {
+                        ImportEdgeFlags::HAS_CONST_ARG
+                    } else {
+                        0
+                    } | if thin.flags.contains(ThinFlags::IS_DIVERGING) {
+                        ImportEdgeFlags::CALLER_DIVERGING
+                    } else {
+                        0
+                    } | if deep_hop {
+                        ImportEdgeFlags::DEEP_HOP
+                    } else {
+                        0
+                    },
+                );
                 consider_import_edge(
                     ctx,
                     thresholds,
                     ImportEdgeQuery {
                         callee_idx,
-                        in_loop: edge_in_loop,
-                        has_const_arg: edge.const_arg_mask != 0,
+                        flags: edge_flags,
                         sole_root,
-                        deep_hop,
                         parent_import: Some(caller_idx),
                     },
                     &mut next_candidates,
@@ -428,10 +474,18 @@ pub(super) fn collect_partition_pre_slice<'a>(
     );
 
     let ssa_pic = matches!(ctx.opts.profile(), Some(Profile::ReleaseSpeed));
+    let mono_cha_import = matches!(ctx.opts.profile(), Some(Profile::ReleaseSize));
     let item_needs_cha = |item: &LinkItem| {
         item_has_virtual_call(item)
-            || (ssa_pic && valid_thin(item).is_some_and(|t| t.drop_glue_ty().is_some()))
+            || ((ssa_pic || mono_cha_import)
+                && valid_thin(item).is_some_and(|t| t.drop_glue_ty().is_some()))
     };
+    let part_has_virtual_call = part_items
+        .iter()
+        .any(|&idx| item_has_virtual_call(ctx.entries[idx as usize].1))
+        || accepted
+            .keys()
+            .any(|&idx| item_has_virtual_call(ctx.entries[idx as usize].1));
     let has_virtual_calls = !ctx.globals.cha_targets.is_empty()
         && (part_items
             .iter()
@@ -441,71 +495,102 @@ pub(super) fn collect_partition_pre_slice<'a>(
                 .any(|&idx| item_needs_cha(ctx.entries[idx as usize].1)));
 
     // Under `ReleaseSpeed`, import small CHA/PIC target methods and concrete drop glues across
-    // partitions so Stage 2 can inline them directly into SSA PIC arms.
-    if has_virtual_calls && ssa_pic {
+    // partitions so Stage 2 can inline them directly into SSA PIC arms. Under `ReleaseSize`,
+    // import compact methods of closed-world monomorphic (`complete && vtables.len() == 1`) CHA
+    // traits and compile-time constant vtables directly referenced by this virtual-calling
+    // partition so Stage 2 local/monomorphic devirtualization can collapse calls and drop vtables.
+    if (has_virtual_calls && (ssa_pic || mono_cha_import))
+        || (mono_cha_import && part_has_virtual_call)
+    {
         let remaining = thresholds
             .max_imports_per_partition
             .saturating_sub(accepted.len());
         if remaining > 0 {
             let mut pic_candidates: Vec<ImportCandidateIdx> = Vec::new();
-            for target in ctx.globals.cha_targets.values() {
-                let Some((vtables, _)) = target.vtables() else {
-                    continue;
-                };
-                // Never blindly import methods/drop-glues from wide traits (> MAX_PIC_TARGETS);
-                // signature-filtered devirtualization still runs in Stage 2 via `relevant_cha`.
-                if vtables.len() > MAX_PIC_TARGETS {
-                    continue;
+            let vtable_thresholds = if mono_cha_import {
+                ImportThresholds {
+                    general_max_bytes: thresholds.always_max_bytes,
+                    cleanup_general_max_bytes: thresholds.cleanup_always_max_bytes,
+                    ..thresholds
                 }
-                for vtable_name in vtables {
-                    let Some(&vt_idx) = ctx.reach_index.get(vtable_name.as_str()) else {
+            } else {
+                thresholds
+            };
+            let mut vtable_indices: Vec<u32> = Vec::new();
+            if has_virtual_calls {
+                for target in ctx.globals.cha_targets.values() {
+                    let Some((vtables, complete)) = target.vtables() else {
                         continue;
                     };
-                    let Some(vfact) =
-                        valid_thin(ctx.entries[vt_idx as usize].1).and_then(|t| t.as_vtable())
-                    else {
+                    if !ssa_pic && !(complete && vtables.len() == 1) {
                         continue;
-                    };
-                    for method in vfact.methods.iter().flatten() {
-                        if let Some(&m_idx) = ctx.reach_index.get(method.as_str()) {
-                            if ctx.item_part[m_idx as usize] != part_idx
-                                && !accepted.contains_key(&m_idx)
-                            {
-                                consider_import_edge(
-                                    ctx,
-                                    thresholds,
-                                    ImportEdgeQuery {
-                                        callee_idx: m_idx,
-                                        in_loop: false,
-                                        has_const_arg: false,
-                                        sole_root: NO_SOLE_CALLER,
-                                        deep_hop: false,
-                                        parent_import: None,
-                                    },
-                                    &mut pic_candidates,
-                                );
+                    }
+                    // Never blindly import methods/drop-glues from wide traits (> MAX_PIC_TARGETS);
+                    // signature-filtered devirtualization still runs in Stage 2 via `relevant_cha`.
+                    if vtables.len() > MAX_PIC_TARGETS {
+                        continue;
+                    }
+                    for vtable_name in vtables {
+                        if let Some(&vt_idx) = ctx.reach_index.get(vtable_name.as_str()) {
+                            vtable_indices.push(vt_idx);
+                        }
+                    }
+                }
+            }
+            if mono_cha_import && part_has_virtual_call {
+                for &src_idx in part_items.iter().chain(accepted.keys()) {
+                    for dep in &ctx.entries[src_idx as usize].1.refs {
+                        if let Some(&vt_idx) = ctx.reach_index.get(dep.as_str()) {
+                            if ctx.entries[vt_idx as usize].1.kind == ItemKind::Vtable {
+                                vtable_indices.push(vt_idx);
                             }
                         }
                     }
-                    if let Some(dg) = ctx.drop_glue_from_summary.get(&vfact.concrete) {
-                        if let Some(&dg_idx) = ctx.reach_index.get(dg.as_str()) {
-                            if ctx.item_part[dg_idx as usize] != part_idx
-                                && !accepted.contains_key(&dg_idx)
-                            {
-                                consider_import_edge(
-                                    ctx,
-                                    thresholds,
-                                    ImportEdgeQuery {
-                                        callee_idx: dg_idx,
-                                        in_loop: false,
-                                        has_const_arg: false,
-                                        sole_root: NO_SOLE_CALLER,
-                                        deep_hop: false,
-                                        parent_import: None,
-                                    },
-                                    &mut pic_candidates,
-                                );
-                            }
+                }
+            }
+            vtable_indices.sort_unstable();
+            vtable_indices.dedup();
+            for vt_idx in vtable_indices {
+                let Some(vfact) =
+                    valid_thin(ctx.entries[vt_idx as usize].1).and_then(|t| t.as_vtable())
+                else {
+                    continue;
+                };
+                for method in vfact.methods.iter().flatten() {
+                    if let Some(&m_idx) = ctx.reach_index.get(method.as_str()) {
+                        if ctx.item_part[m_idx as usize] != part_idx
+                            && !accepted.contains_key(&m_idx)
+                        {
+                            consider_import_edge(
+                                ctx,
+                                vtable_thresholds,
+                                ImportEdgeQuery {
+                                    callee_idx: m_idx,
+                                    flags: ImportEdgeFlags::default(),
+                                    sole_root: NO_SOLE_CALLER,
+                                    parent_import: None,
+                                },
+                                &mut pic_candidates,
+                            );
+                        }
+                    }
+                }
+                if let Some(dg) = ctx.drop_glue_from_summary.get(&vfact.concrete) {
+                    if let Some(&dg_idx) = ctx.reach_index.get(dg.as_str()) {
+                        if ctx.item_part[dg_idx as usize] != part_idx
+                            && !accepted.contains_key(&dg_idx)
+                        {
+                            consider_import_edge(
+                                ctx,
+                                thresholds,
+                                ImportEdgeQuery {
+                                    callee_idx: dg_idx,
+                                    flags: ImportEdgeFlags::default(),
+                                    sole_root: NO_SOLE_CALLER,
+                                    parent_import: None,
+                                },
+                                &mut pic_candidates,
+                            );
                         }
                     }
                 }
@@ -779,16 +864,16 @@ fn fn_body_has_only_independent_host_ops(fb: &FnBody, interns: &Interns) -> bool
 
 /// Whether an item flagged `ThinFlags::HAS_HOST_OR_ZOMBIE` is a compact, zombie-free,
 /// `#[inline(always)]` or tiny-block wrapper over independent `HostPayload::Marker | Extern` ops
-/// that can safely be imported across ThinLTO partitions in speed mode.
+/// that can safely be imported across ThinLTO partitions under `ReleaseSpeed` and `ReleaseSize`.
 ///
 /// Fails closed (`false`) whenever zombies exist, `HAS_HOST_BLOCK` or `IS_DIVERGING` is set, the
-/// profile is not `ReleaseSpeed`, or the body is undecodable / `SummaryOnly`.
+/// profile is neither `ReleaseSpeed` nor `ReleaseSize`, or the body is undecodable / `SummaryOnly`.
 fn is_importable_independent_host_fn(
     callee_item: &LinkItem,
     callee_thin: &ThinSummary,
-    speed: bool,
+    allow_host_import: bool,
 ) -> bool {
-    if !speed
+    if !allow_host_import
         || !callee_item.zombies.is_empty()
         || callee_thin.flags.contains(ThinFlags::HAS_HOST_BLOCK)
         || callee_thin.flags.contains(ThinFlags::IS_DIVERGING)
@@ -856,10 +941,13 @@ fn is_local_in_loop_bridge(
         return false;
     }
     let flags = callee_thin.flags;
-    let speed = matches!(ctx.opts.profile(), Some(Profile::ReleaseSpeed));
+    let allow_host_import = matches!(
+        ctx.opts.profile(),
+        Some(Profile::ReleaseSpeed | Profile::ReleaseSize)
+    );
     if flags.contains(ThinFlags::IS_DIVERGING)
         || (flags.contains(ThinFlags::HAS_HOST_OR_ZOMBIE)
-            && !is_importable_independent_host_fn(callee_item, callee_thin, speed))
+            && !is_importable_independent_host_fn(callee_item, callee_thin, allow_host_import))
     {
         return false;
     }
@@ -947,15 +1035,31 @@ fn expand_local_in_loop_bridges(
             } else {
                 NO_SOLE_CALLER
             };
+            let edge_flags = ImportEdgeFlags::from_bits(
+                ImportEdgeFlags::IN_LOOP
+                    | if edge.const_arg_mask != 0 {
+                        ImportEdgeFlags::HAS_CONST_ARG
+                    } else {
+                        0
+                    }
+                    | if thin.flags.contains(ThinFlags::IS_DIVERGING) {
+                        ImportEdgeFlags::CALLER_DIVERGING
+                    } else {
+                        0
+                    }
+                    | if deep_hop {
+                        ImportEdgeFlags::DEEP_HOP
+                    } else {
+                        0
+                    },
+            );
             consider_import_edge(
                 ctx,
                 thresholds,
                 ImportEdgeQuery {
                     callee_idx,
-                    in_loop: true,
-                    has_const_arg: edge.const_arg_mask != 0,
+                    flags: edge_flags,
                     sole_root,
-                    deep_hop,
                     parent_import,
                 },
                 candidates,
@@ -976,15 +1080,21 @@ pub(super) fn consider_drop_glue_ref_import(
     candidates: &mut Vec<ImportCandidateIdx>,
 ) {
     if valid_thin(ctx.entries[callee_idx as usize].1).is_some_and(|t| t.drop_glue_ty().is_some()) {
+        let edge_flags = ImportEdgeFlags::from_bits(
+            if in_loop { ImportEdgeFlags::IN_LOOP } else { 0 }
+                | if deep_hop {
+                    ImportEdgeFlags::DEEP_HOP
+                } else {
+                    0
+                },
+        );
         consider_import_edge(
             ctx,
             thresholds,
             ImportEdgeQuery {
                 callee_idx,
-                in_loop,
-                has_const_arg: false,
+                flags: edge_flags,
                 sole_root: NO_SOLE_CALLER,
-                deep_hop,
                 parent_import,
             },
             candidates,
@@ -1023,14 +1133,24 @@ pub(super) fn consider_import_edge(
     }
     let flags = callee_thin.flags;
     let est_bytes = u64::from(callee_thin.est_bytes);
-    let speed = matches!(ctx.opts.profile(), Some(Profile::ReleaseSpeed));
-    if flags.contains(ThinFlags::IS_DIVERGING)
+    let allow_host_import = matches!(
+        ctx.opts.profile(),
+        Some(Profile::ReleaseSpeed | Profile::ReleaseSize)
+    );
+    let allow_tiny_diverging = matches!(ctx.opts.profile(), Some(Profile::ReleaseSize))
+        && query.flags.has(ImportEdgeFlags::CALLER_DIVERGING)
+        && !flags.contains(ThinFlags::HAS_HOST_OR_ZOMBIE)
+        && est_bytes <= super::IMPORT_CLEANUP_SMALL_MAX_BYTES;
+    if (flags.contains(ThinFlags::IS_DIVERGING) && !allow_tiny_diverging)
         || (flags.contains(ThinFlags::HAS_HOST_OR_ZOMBIE)
-            && !is_importable_independent_host_fn(callee_item, callee_thin, speed))
+            && !is_importable_independent_host_fn(callee_item, callee_thin, allow_host_import))
     {
         return;
     }
 
+    let in_loop = query.flags.has(ImportEdgeFlags::IN_LOOP);
+    let has_const_arg = query.flags.has(ImportEdgeFlags::HAS_CONST_ARG);
+    let deep_hop = query.flags.has(ImportEdgeFlags::DEEP_HOP);
     let inline_always = callee_thin.inline_hint().is_always();
     let inline_hint = callee_thin.inline_hint().is_hint();
     let is_pure_leaf = flags.contains(ThinFlags::IS_PURE_LEAF);
@@ -1038,9 +1158,9 @@ pub(super) fn consider_import_edge(
     let is_small_drop_glue =
         callee_thin.drop_glue_ty().is_some() && est_bytes <= thresholds.drop_glue_max_bytes;
     let qualifies = is_small_drop_glue
-        || if query.deep_hop {
+        || if deep_hop {
             if flags.contains(ThinFlags::HAS_CLEANUP) {
-                (query.in_loop && est_bytes <= thresholds.cleanup_in_loop_max_bytes)
+                (in_loop && est_bytes <= thresholds.cleanup_in_loop_max_bytes)
                     || (inline_always
                         && est_bytes
                             <= thresholds
@@ -1049,7 +1169,7 @@ pub(super) fn consider_import_edge(
                     || (is_sole_caller && est_bytes <= thresholds.cleanup_sole_caller_max_bytes)
                     || est_bytes <= thresholds.cleanup_general_max_bytes
             } else {
-                (query.in_loop && est_bytes <= thresholds.in_loop_max_bytes)
+                (in_loop && est_bytes <= thresholds.in_loop_max_bytes)
                     || (inline_always && est_bytes <= thresholds.inline_hint_max_bytes)
                     || (inline_hint && est_bytes <= thresholds.deep_hop_small_max_bytes)
                     || (is_pure_leaf && est_bytes <= thresholds.deep_hop_small_max_bytes)
@@ -1058,15 +1178,15 @@ pub(super) fn consider_import_edge(
             }
         } else if flags.contains(ThinFlags::HAS_CLEANUP) {
             (inline_always && est_bytes <= thresholds.cleanup_always_max_bytes)
-                || (query.in_loop && est_bytes <= thresholds.cleanup_in_loop_max_bytes)
+                || (in_loop && est_bytes <= thresholds.cleanup_in_loop_max_bytes)
                 || (is_sole_caller && est_bytes <= thresholds.cleanup_sole_caller_max_bytes)
                 || est_bytes <= thresholds.cleanup_general_max_bytes
         } else {
             (inline_always && est_bytes <= thresholds.always_max_bytes)
                 || (inline_hint && est_bytes <= thresholds.inline_hint_max_bytes)
                 || (is_pure_leaf && est_bytes <= thresholds.pure_leaf_max_bytes)
-                || (query.in_loop && est_bytes <= thresholds.in_loop_max_bytes)
-                || (query.has_const_arg && est_bytes <= thresholds.const_arg_max_bytes)
+                || (in_loop && est_bytes <= thresholds.in_loop_max_bytes)
+                || (has_const_arg && est_bytes <= thresholds.const_arg_max_bytes)
                 || (is_sole_caller && est_bytes <= thresholds.sole_caller_max_bytes)
                 || est_bytes <= thresholds.general_max_bytes
         };
@@ -1076,7 +1196,7 @@ pub(super) fn consider_import_edge(
     }
 
     let mut cand_flags = ImportFlags::default();
-    if query.in_loop {
+    if in_loop {
         cand_flags.set(ImportFlags::IN_LOOP);
     }
     if inline_always {
@@ -1088,7 +1208,7 @@ pub(super) fn consider_import_edge(
     if is_pure_leaf {
         cand_flags.set(ImportFlags::IS_PURE_LEAF);
     }
-    if query.deep_hop {
+    if deep_hop {
         cand_flags.set(ImportFlags::DEEP_HOP);
     }
     candidates.push(ImportCandidateIdx {
@@ -1790,7 +1910,9 @@ mod tests {
             speed_plan_2.slices[&pid_a].full_key
         );
 
-        // ReleaseSize fails closed and imports none of the HAS_HOST_OR_ZOMBIE wrappers.
+        // ReleaseSize also imports the 3 valid compact independent-host wrappers (so SizeFirst
+        // can collapse shrinking host wrappers when `net <= 0`), while still failing closed on
+        // zombies, `HAS_HOST_BLOCK`, `IS_DIVERGING`, `Root::Module` externs, and `SummaryOnly`.
         let size_opts = Opts::for_profile(Profile::ReleaseSize);
         let size_plan = solve_stage1_with_str_prov_mode(
             &table,
@@ -1799,6 +1921,204 @@ mod tests {
             None,
             StrProvenanceMode::Auto,
         );
-        assert!(size_plan.slices[&pid_a].inline_imports.is_empty());
+        assert_eq!(size_plan.slices[&pid_a].inline_imports, expected);
+
+        // ReleaseFast fails closed and imports none of the HAS_HOST_OR_ZOMBIE wrappers.
+        let fast_opts = Opts::for_profile(Profile::ReleaseFast);
+        let fast_plan = solve_stage1_with_str_prov_mode(
+            &table,
+            &reachable,
+            &fast_opts,
+            None,
+            StrProvenanceMode::Auto,
+        );
+        assert!(fast_plan.slices[&pid_a].inline_imports.is_empty());
+    }
+
+    #[test]
+    fn release_size_imports_direct_vtable_methods_and_diverging_to_diverging_tiny_wrappers() {
+        use mires_object::jir::summary::ThinVtableFact;
+
+        let mk_fn = |name: &str,
+                     krate: &str,
+                     est_bytes: u32,
+                     flags: ThinFlags,
+                     edges: &[&str],
+                     refs: &[&str],
+                     disqualified: Vec<DefinitionId>| {
+            let thin = ThinSummary::new(
+                flags,
+                est_bytes,
+                ThinSummaryKind::Function(ThinFnSummary {
+                    inline_hint: InlineHint::None,
+                    block_count: 1,
+                    op_count: 4,
+                    param_count: 0,
+                    call_edges: edges
+                        .iter()
+                        .map(|c| ThinCallEdge {
+                            callee: JsName::new((*c).to_owned()),
+                            in_loop: false,
+                            const_arg_mask: 0,
+                            call_count: 1,
+                        })
+                        .collect(),
+                    dyn_disqualified_traits: disqualified,
+                    enum_escape_types: Vec::new(),
+                    drop_glue_ty: None,
+                }),
+            );
+            let mut all_refs: Vec<&str> = refs.to_vec();
+            all_refs.extend_from_slice(edges);
+            mk_host_item(
+                name,
+                krate,
+                &format!("{krate}::{name}"),
+                thin,
+                None,
+                Vec::new(),
+                &all_refs,
+            )
+        };
+
+        let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+        table.insert(
+            JsName::new("buf_extend".to_owned()),
+            mk_fn(
+                "buf_extend",
+                "crate_b",
+                320,
+                ThinFlags::HAS_CLEANUP,
+                &[],
+                &[],
+                Vec::new(),
+            ),
+        );
+        table.insert(
+            JsName::new("buf_huge".to_owned()),
+            mk_fn(
+                "buf_huge",
+                "crate_b",
+                900,
+                ThinFlags::EMPTY,
+                &[],
+                &[],
+                Vec::new(),
+            ),
+        );
+        table.insert(
+            JsName::new("panic_leaf_tiny".to_owned()),
+            mk_fn(
+                "panic_leaf_tiny",
+                "crate_b",
+                64,
+                ThinFlags::IS_DIVERGING,
+                &[],
+                &[],
+                Vec::new(),
+            ),
+        );
+
+        let trait_def = DefinitionId {
+            crate_id: 77,
+            local_hash: 1,
+        };
+        let vt_name = JsName::new("vt_buf".to_owned());
+        let vt_hash = Hash128::of(b"vt_buf");
+        let vt_thin = ThinSummary::new(
+            ThinFlags::HAS_BOX_OR_UNSIZE,
+            32,
+            ThinSummaryKind::Vtable(ThinVtableFact {
+                concrete: TypeId(42),
+                trait_ref: Some(trait_def),
+                methods: vec![
+                    Some(JsName::new("buf_extend".to_owned())),
+                    Some(JsName::new("buf_huge".to_owned())),
+                ],
+            }),
+        );
+        let vt_summary = ItemSummary::synthetic_available(vt_name.clone(), None)
+            .with_kind(ItemKind::Vtable)
+            .with_hashes(vt_hash, vt_hash)
+            .with_class(ItemClass::VTABLE)
+            .with_thin(Some(vt_thin));
+        table.insert(
+            vt_name.clone(),
+            LinkItem {
+                name: vt_name,
+                kind: ItemKind::Vtable,
+                js: String::new(),
+                refs: BTreeSet::from([
+                    JsName::new("buf_extend".to_owned()),
+                    JsName::new("buf_huge".to_owned()),
+                ]),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: "crate_b::vt_buf".to_owned(),
+                crate_name: "crate_b".to_owned(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: AllocatorProvider::Unknown,
+                jir: LinkJir::from_summary(vt_summary),
+            },
+        );
+
+        let caller_virt = mk_fn(
+            "caller_virt",
+            "crate_a",
+            200,
+            ThinFlags::HAS_INDIRECT_OR_VIRTUAL_CALL,
+            &["panic_leaf_tiny"],
+            &["vt_buf"],
+            vec![trait_def],
+        );
+        let pid_a = partition_id_for(&caller_virt);
+        table.insert(caller_virt.name.clone(), caller_virt);
+
+        let caller_div = mk_fn(
+            "unwrap_failed_wrap",
+            "crate_c",
+            120,
+            ThinFlags::IS_DIVERGING,
+            &["panic_leaf_tiny"],
+            &[],
+            Vec::new(),
+        );
+        let pid_c = partition_id_for(&caller_div);
+        table.insert(caller_div.name.clone(), caller_div);
+
+        let reachable: Vec<JsName> = table.keys().cloned().collect();
+        let size_plan = solve_stage1_with_str_prov_mode(
+            &table,
+            &reachable,
+            &Opts::for_profile(Profile::ReleaseSize),
+            None,
+            StrProvenanceMode::Auto,
+        );
+        assert_eq!(
+            size_plan.slices[&pid_a].inline_imports,
+            BTreeSet::from([JsName::new("buf_extend".to_owned())]),
+            "ReleaseSize must import compact direct-vtable method `buf_extend`, skipping oversized `buf_huge` and normal->diverging `panic_leaf_tiny`"
+        );
+        assert_eq!(
+            size_plan.slices[&pid_c].inline_imports,
+            BTreeSet::from([JsName::new("panic_leaf_tiny".to_owned())]),
+            "ReleaseSize must import tiny non-host diverging leaf into diverging wrapper"
+        );
+
+        let fast_plan = solve_stage1_with_str_prov_mode(
+            &table,
+            &reachable,
+            &Opts::for_profile(Profile::ReleaseFast),
+            None,
+            StrProvenanceMode::Auto,
+        );
+        assert!(
+            fast_plan.slices[&pid_a].inline_imports.is_empty()
+                && fast_plan.slices[&pid_c].inline_imports.is_empty(),
+            "ReleaseFast must fail closed on both direct-vtable and diverging imports"
+        );
     }
 }

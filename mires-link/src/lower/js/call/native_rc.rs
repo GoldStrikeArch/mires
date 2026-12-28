@@ -1715,6 +1715,25 @@ fn rc_dead_cell_expr() -> Expr {
     shim_call(ShimHelper::RcDeadCell, Vec::new())
 }
 
+fn rc_raw_sentinel_expr(cell: &Expr, init: Expr) -> Expr {
+    jsast::binary(
+        BinOp::Or,
+        jsast::member(cell.clone(), RC_RAW_SENTINEL),
+        jsast::assign(
+            jsast::AssignTarget::member(cell.clone(), RC_RAW_SENTINEL),
+            init,
+        ),
+    )
+}
+
+fn rc_raw_val_or_sentinel_expr(cell: &Expr, val_id: Expr, init: Expr) -> Expr {
+    jsast::cond(
+        jsast::binary(BinOp::StrictNe, val_id.clone(), jsast::undefined()),
+        val_id,
+        rc_raw_sentinel_expr(cell, init),
+    )
+}
+
 fn ensure_str_cell_u8_buf_stmts(cell: &Expr, is_host_utf16: bool) -> Stmt {
     let cur = jsast::member(cell.clone(), RC_VAL);
     let bstr_arg = if is_host_utf16 {
@@ -2958,12 +2977,33 @@ impl JsCx<'_> {
         prelude: &mut Vec<Stmt>,
     ) -> Res<Expr> {
         match pointee {
+            NativeRcPointee::Sized { zst: true, .. } => {
+                // ZST payloads store `undefined` in `cell.$v` (invalid as a `WeakMap` key and
+                // unable to distinguish distinct `Rc`/`Arc` allocations), so materialize a stable
+                // per-cell `$rp` sentinel object matching `emit_weak_cell_to_raw_ptr` and `Dyn`.
+                let c_id = self.bind_ident_or_temp(carrier, prelude);
+                let (b_k, k_id) =
+                    self.temp(rc_raw_sentinel_expr(&c_id, jsast::object_of(Vec::new())));
+                prelude.push(b_k);
+                if needs_raw_map {
+                    let map_id = self.bind_rc_raw_map(prelude);
+                    prelude.push(jsast::expr_stmt(jsast::method_call(
+                        map_id,
+                        "set",
+                        vec![k_id.clone(), c_id],
+                    )));
+                }
+                Ok(k_id)
+            }
             NativeRcPointee::Sized {
-                indirect: false, ..
+                indirect: false,
+                zst: false,
+                ..
             } => Ok(ptr::slot(carrier, jsast::string(RC_VAL))),
             NativeRcPointee::Sized {
                 ty,
                 indirect: true,
+                zst: false,
                 field_keys,
                 ..
             } => {
@@ -2999,23 +3039,26 @@ impl JsCx<'_> {
                 ..
             } => {
                 let r_id = self.bind_ident_or_temp(carrier, prelude);
-                if !needs_raw_map {
-                    return Ok(ptr::fat_slice(
-                        jsast::member(jsast::member(r_id.clone(), ptr::PTR), RC_VAL),
-                        jsast::num(0),
-                        jsast::member(r_id, ptr::META),
-                    ));
-                }
                 let (b_c, c_id) = self.temp(jsast::member(r_id.clone(), ptr::PTR));
-                let (b_b, b_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
+                let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
+                // `Rc<[T; 0]>` and `Rc<[ZST; N]>` store `$v: undefined` and keep the same cell
+                // when coerced to `Rc<[T]>`; guard with `$rp` to match `Weak<[T]>`.
+                let (b_b, b_id) = self.temp(rc_raw_val_or_sentinel_expr(
+                    &c_id,
+                    v_id,
+                    jsast::array(Vec::new()),
+                ));
                 prelude.push(b_c);
+                prelude.push(b_v);
                 prelude.push(b_b);
-                let map_id = self.bind_rc_raw_map(prelude);
-                prelude.push(jsast::expr_stmt(jsast::method_call(
-                    map_id,
-                    "set",
-                    vec![b_id.clone(), c_id],
-                )));
+                if needs_raw_map {
+                    let map_id = self.bind_rc_raw_map(prelude);
+                    prelude.push(jsast::expr_stmt(jsast::method_call(
+                        map_id,
+                        "set",
+                        vec![b_id.clone(), c_id],
+                    )));
+                }
                 Ok(ptr::fat_slice(
                     b_id,
                     jsast::num(0),
@@ -3056,27 +3099,28 @@ impl JsCx<'_> {
                 let (b_m, m_id) = self.temp(jsast::member(r_id, ptr::META));
                 prelude.push(b_c);
                 prelude.push(b_m);
-                if !needs_raw_map {
-                    let data = jsast::cond(
-                        jsast::member(m_id.clone(), VTABLE_DIRECT_FLAG),
-                        ptr::slot(c_id.clone(), jsast::string(RC_VAL)),
-                        jsast::member(c_id, RC_VAL),
-                    );
-                    return Ok(ptr::fat_dyn(data, m_id));
-                }
                 let data_name = self.alloc_temp();
                 let data_id = jsast::id(data_name.clone());
                 let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
-                let mut ind_stmts = vec![b_v];
-                let map_id = self.bind_rc_raw_map(&mut ind_stmts);
-                ind_stmts.push(jsast::expr_stmt(jsast::method_call(
-                    map_id,
-                    "set",
-                    vec![v_id.clone(), c_id.clone()],
-                )));
+                // Concrete ZST pointees omit `vtable.$r` and store `$v: undefined`; fall back to
+                // the per-cell `$rp` sentinel matching `Sized { zst: true }` and `Weak<dyn Trait>`.
+                let (b_k, k_id) = self.temp(rc_raw_val_or_sentinel_expr(
+                    &c_id,
+                    v_id,
+                    jsast::object_of(Vec::new()),
+                ));
+                let mut ind_stmts = vec![b_v, b_k];
+                if needs_raw_map {
+                    let map_id = self.bind_rc_raw_map(&mut ind_stmts);
+                    ind_stmts.push(jsast::expr_stmt(jsast::method_call(
+                        map_id,
+                        "set",
+                        vec![k_id.clone(), c_id.clone()],
+                    )));
+                }
                 ind_stmts.push(jsast::assign_stmt(
                     jsast::AssignTarget::ident(data_name.clone()),
-                    v_id,
+                    k_id,
                 ));
                 prelude.push(jsast::if_else(
                     jsast::member(m_id.clone(), VTABLE_DIRECT_FLAG),
@@ -3101,7 +3145,9 @@ impl JsCx<'_> {
         let p_id = self.bind_ident_or_temp(ptr_expr, prelude);
         let (c_id, carrier) = match pointee {
             NativeRcPointee::Sized {
-                indirect: false, ..
+                indirect: false,
+                zst: false,
+                ..
             } => {
                 let (b_c, c_id) = self.temp(ptr::slot_buf(p_id));
                 prelude.push(b_c);
@@ -3109,13 +3155,14 @@ impl JsCx<'_> {
             }
             NativeRcPointee::Sized {
                 ty,
-                indirect: true,
+                zst,
                 field_keys,
                 ..
             } => {
-                if self
-                    .intrusive_field_keys_for_sized(ty, &field_keys)
-                    .is_some()
+                if !zst
+                    && self
+                        .intrusive_field_keys_for_sized(ty, &field_keys)
+                        .is_some()
                 {
                     prelude.push(jsast::if_(
                         jsast::binary(
@@ -3758,7 +3805,9 @@ impl JsCx<'_> {
     ) -> Res<Expr> {
         match pointee {
             NativeRcPointee::Sized {
-                indirect: false, ..
+                indirect: false,
+                zst: false,
+                ..
             } => {
                 let c_id = self.bind_ident_or_temp(carrier, prelude);
                 Ok(jsast::cond(
@@ -3773,14 +3822,15 @@ impl JsCx<'_> {
             }
             NativeRcPointee::Sized {
                 ty,
-                indirect: true,
+                zst,
                 field_keys,
                 ..
             } => {
                 let c_id = self.bind_ident_or_temp(carrier, prelude);
-                if self
-                    .intrusive_field_keys_for_sized(ty, &field_keys)
-                    .is_some()
+                if !zst
+                    && self
+                        .intrusive_field_keys_for_sized(ty, &field_keys)
+                        .is_some()
                 {
                     return Ok(jsast::cond(
                         jsast::binary(
@@ -3795,21 +3845,22 @@ impl JsCx<'_> {
                 let out_name = self.alloc_temp();
                 let out_id = jsast::id(out_name.clone());
                 let mut non_dangling = Vec::new();
-                let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
-                non_dangling.push(b_v);
-                let (b_k, k_id) = self.temp(jsast::cond(
-                    jsast::binary(BinOp::StrictNe, v_id.clone(), jsast::undefined()),
-                    v_id,
-                    jsast::binary(
-                        BinOp::Or,
-                        jsast::member(c_id.clone(), RC_RAW_SENTINEL),
-                        jsast::assign(
-                            jsast::AssignTarget::member(c_id.clone(), RC_RAW_SENTINEL),
-                            jsast::object_of(Vec::new()),
-                        ),
-                    ),
-                ));
-                non_dangling.push(b_k);
+                let k_id = if zst {
+                    let (b_k, k_id) =
+                        self.temp(rc_raw_sentinel_expr(&c_id, jsast::object_of(Vec::new())));
+                    non_dangling.push(b_k);
+                    k_id
+                } else {
+                    let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
+                    non_dangling.push(b_v);
+                    let (b_k, k_id) = self.temp(rc_raw_val_or_sentinel_expr(
+                        &c_id,
+                        v_id,
+                        jsast::object_of(Vec::new()),
+                    ));
+                    non_dangling.push(b_k);
+                    k_id
+                };
                 if needs_raw_map {
                     let map_id = self.bind_rc_raw_map(&mut non_dangling);
                     non_dangling.push(jsast::expr_stmt(jsast::method_call(
@@ -3861,18 +3912,8 @@ impl JsCx<'_> {
                 };
                 let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
                 non_dangling.push(b_v);
-                let (b_k, k_id) = self.temp(jsast::cond(
-                    jsast::binary(BinOp::StrictNe, v_id.clone(), jsast::undefined()),
-                    v_id,
-                    jsast::binary(
-                        BinOp::Or,
-                        jsast::member(c_id.clone(), RC_RAW_SENTINEL),
-                        jsast::assign(
-                            jsast::AssignTarget::member(c_id.clone(), RC_RAW_SENTINEL),
-                            sentinel_init,
-                        ),
-                    ),
-                ));
+                let (b_k, k_id) =
+                    self.temp(rc_raw_val_or_sentinel_expr(&c_id, v_id, sentinel_init));
                 non_dangling.push(b_k);
                 if needs_raw_map {
                     let map_id = self.bind_rc_raw_map(&mut non_dangling);
@@ -3909,17 +3950,10 @@ impl JsCx<'_> {
                 let data_name = self.alloc_temp();
                 let data_id = jsast::id(data_name.clone());
                 let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
-                let (b_k, k_id) = self.temp(jsast::cond(
-                    jsast::binary(BinOp::StrictNe, v_id.clone(), jsast::undefined()),
+                let (b_k, k_id) = self.temp(rc_raw_val_or_sentinel_expr(
+                    &c_id,
                     v_id,
-                    jsast::binary(
-                        BinOp::Or,
-                        jsast::member(c_id.clone(), RC_RAW_SENTINEL),
-                        jsast::assign(
-                            jsast::AssignTarget::member(c_id.clone(), RC_RAW_SENTINEL),
-                            jsast::object_of(Vec::new()),
-                        ),
-                    ),
+                    jsast::object_of(Vec::new()),
                 ));
                 let mut ind_stmts = vec![b_v, b_k];
                 if needs_raw_map {
@@ -3934,13 +3968,23 @@ impl JsCx<'_> {
                     jsast::AssignTarget::ident(data_name.clone()),
                     k_id,
                 ));
-                prelude.push(jsast::if_else(
+                // Guard `c.$wc === 0` (frozen `rc_dead_cell` from `Weak::<T>::new()` coerced to
+                // `Weak<dyn Trait>`) before mutating `c.$rp`.
+                let non_dangling = vec![jsast::if_else(
                     jsast::member(m_id.clone(), VTABLE_DIRECT_FLAG),
                     vec![jsast::assign_stmt(
-                        jsast::AssignTarget::ident(data_name),
-                        ptr::slot(c_id, jsast::string(RC_VAL)),
+                        jsast::AssignTarget::ident(data_name.clone()),
+                        ptr::slot(c_id.clone(), jsast::string(RC_VAL)),
                     )],
                     ind_stmts,
+                )];
+                prelude.push(jsast::if_else(
+                    jsast::binary(BinOp::StrictEq, jsast::member(c_id, RC_WEAK), jsast::num(0)),
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident(data_name),
+                        jsast::num(DANGLING_PTR_NUM),
+                    )],
+                    non_dangling,
                 ));
                 Ok(ptr::fat_dyn(data_id, m_id))
             }
@@ -3966,7 +4010,9 @@ impl JsCx<'_> {
 
         let carrier = match pointee {
             NativeRcPointee::Sized {
-                indirect: false, ..
+                indirect: false,
+                zst: false,
+                ..
             } => {
                 prelude.push(jsast::if_else(
                     jsast::binary(
@@ -3993,13 +4039,14 @@ impl JsCx<'_> {
             }
             NativeRcPointee::Sized {
                 ty,
-                indirect: true,
+                zst,
                 field_keys,
                 ..
             } => {
-                if self
-                    .intrusive_field_keys_for_sized(ty, &field_keys)
-                    .is_some()
+                if !zst
+                    && self
+                        .intrusive_field_keys_for_sized(ty, &field_keys)
+                        .is_some()
                 {
                     prelude.push(jsast::if_else(
                         jsast::binary(
@@ -4104,28 +4151,44 @@ impl JsCx<'_> {
                 ptr::fat_dyn(c_id, ptr::slot_len(p_id))
             }
             NativeRcPointee::Dyn => {
-                let (b_m, m_id) = self.temp(jsast::member(p_id.clone(), ptr::META));
+                let (b_p, p_data) = self.temp(jsast::member(p_id.clone(), ptr::PTR));
+                let (b_m, m_id) = self.temp(jsast::member(p_id, ptr::META));
+                prelude.push(b_p);
                 prelude.push(b_m);
                 let mut ind_stmts = Vec::new();
                 let map_id = self.bind_rc_raw_map(&mut ind_stmts);
                 ind_stmts.push(jsast::assign_stmt(
                     jsast::AssignTarget::ident(c_name.clone()),
-                    jsast::method_call(map_id, "get", vec![jsast::member(p_id.clone(), ptr::PTR)]),
+                    jsast::method_call(map_id, "get", vec![p_data.clone()]),
                 ));
+                let non_dangling = vec![
+                    jsast::if_else(
+                        jsast::member(m_id.clone(), VTABLE_DIRECT_FLAG),
+                        vec![jsast::assign_stmt(
+                            jsast::AssignTarget::ident(c_name.clone()),
+                            ptr::slot_buf(p_data.clone()),
+                        )],
+                        ind_stmts,
+                    ),
+                    jsast::if_(
+                        jsast::not(c_id.clone()),
+                        vec![jsast::expr_stmt(call_rt(
+                            ShimHelper::JsAbort,
+                            vec![jsast::string("Weak::from_raw: invalid raw pointer")],
+                        ))],
+                    ),
+                ];
                 prelude.push(jsast::if_else(
-                    jsast::member(m_id.clone(), VTABLE_DIRECT_FLAG),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::unary(UnOp::TypeOf, p_data),
+                        jsast::string("number"),
+                    ),
                     vec![jsast::assign_stmt(
                         jsast::AssignTarget::ident(c_name),
-                        ptr::slot_buf(jsast::member(p_id, ptr::PTR)),
+                        rc_dead_cell_expr(),
                     )],
-                    ind_stmts,
-                ));
-                prelude.push(jsast::if_(
-                    jsast::not(c_id.clone()),
-                    vec![jsast::expr_stmt(call_rt(
-                        ShimHelper::JsAbort,
-                        vec![jsast::string("Weak::from_raw: invalid raw pointer")],
-                    ))],
+                    non_dangling,
                 ));
                 ptr::fat_dyn(c_id, m_id)
             }
@@ -4468,6 +4531,10 @@ mod tests {
     use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises elided and WeakMap-tracked NativeRc/NativeWeak raw-ptr lowering across Sized, ZST, Slice, Str, and Dyn in Node"
+    )]
     fn emit_live_and_weak_raw_ptr_elides_rc_raw_map_when_unneeded_and_keeps_when_needed() {
         let interns = Interns::default();
         let table = TypeTable::new();
@@ -4546,6 +4613,20 @@ mod tests {
             field_keys: None,
             gc_field_keys: Vec::new(),
         };
+        let zst_ind_pt = NativeRcPointee::Sized {
+            ty: TypeId(3),
+            indirect: true,
+            zst: true,
+            field_keys: None,
+            gc_field_keys: Vec::new(),
+        };
+        let zst_dir_pt = NativeRcPointee::Sized {
+            ty: TypeId(4),
+            indirect: false,
+            zst: true,
+            field_keys: None,
+            gc_field_keys: Vec::new(),
+        };
         let slice_pt = NativeRcPointee::Slice {
             elem_ty: TypeId(2),
             elem_zst: false,
@@ -4554,14 +4635,19 @@ mod tests {
             elem_utf16_str: false,
         };
 
-        let mut node_fns = String::new();
+        let mut elided_node_fns = String::new();
+        let mut tracked_node_fns = String::new();
         for (name, weak, pt) in [
             ("live_ind", false, ind_pt.clone()),
             ("live_dir", false, dir_pt),
+            ("live_zst_ind", false, zst_ind_pt.clone()),
+            ("live_zst_dir", false, zst_dir_pt.clone()),
             ("live_slice", false, slice_pt.clone()),
             ("live_str", false, NativeRcPointee::Str),
             ("live_dyn", false, NativeRcPointee::Dyn),
             ("weak_ind", true, ind_pt),
+            ("weak_zst_ind", true, zst_ind_pt),
+            ("weak_zst_dir", true, zst_dir_pt),
             ("weak_slice", true, slice_pt),
             ("weak_str", true, NativeRcPointee::Str),
             ("weak_dyn", true, NativeRcPointee::Dyn),
@@ -4576,6 +4662,7 @@ mod tests {
                 pt,
                 NativeRcPointee::Sized {
                     indirect: false,
+                    zst: false,
                     ..
                 }
             ) {
@@ -4584,14 +4671,17 @@ mod tests {
                     "{name}_tracked must register in rc_raw_map:\n{tracked}"
                 );
             }
-            node_fns.push_str(&elided);
-            node_fns.push('\n');
+            elided_node_fns.push_str(&elided);
+            elided_node_fns.push('\n');
+            tracked_node_fns.push_str(&tracked);
+            tracked_node_fns.push('\n');
         }
 
         // Execute elided raw-ptr conversions in Node (with NO `rc_raw_map` on `__rt`!) to verify
-        // exact pointer values, `Str` UTF-8 materialization, `Dyn` direct/indirect dispatch,
-        // non-decrementing strong count (for `into_raw`), and dead-Weak `$rp` identity.
-        let script = format!(
+        // exact pointer values, ZST `$rp` sentinel identity, `Str` UTF-8 materialization, `Dyn`
+        // direct/indirect/ZST dispatch, coerced ZST slice `$v: undefined`, non-decrementing strong
+        // count (for `into_raw`), and frozen dead-Weak handling.
+        let elided_script = format!(
             "'use strict';\n\
              const assert = require('node:assert/strict');\n\
              const __rt = {{\n\
@@ -4601,7 +4691,7 @@ mod tests {
                  return {{ $b: b, $o: 0, $l: b.length }};\n\
                }},\n\
              }};\n\
-             {node_fns}\n\
+             {elided_node_fns}\n\
              const payload = {{ x: 42 }};\n\
              const cInd = {{ $rc: 1, $wc: 1, $v: payload }};\n\
              assert.strictEqual(live_ind_elided(cInd), payload);\n\
@@ -4609,12 +4699,31 @@ mod tests {
              const cDir = {{ $rc: 1, $wc: 1, $v: 99 }};\n\
              const sDir = live_dir_elided(cDir);\n\
              assert.strictEqual(sDir.$b[sDir.$o], 99);\n\
+             const cZst1 = {{ $rc: 1, $wc: 1, $v: undefined }};\n\
+             const cZst2 = {{ $rc: 1, $wc: 1, $v: undefined }};\n\
+             const pZ1a = live_zst_ind_elided(cZst1);\n\
+             const pZ1b = live_zst_ind_elided(cZst1);\n\
+             const pZ2 = live_zst_ind_elided(cZst2);\n\
+             assert.strictEqual(typeof pZ1a, 'object');\n\
+             assert.notStrictEqual(pZ1a, null);\n\
+             assert.strictEqual(pZ1a, pZ1b, 'same ZST cell must reuse stable $rp sentinel');\n\
+             assert.notStrictEqual(pZ1a, pZ2, 'distinct ZST cells must have distinct raw pointers');\n\
+             assert.strictEqual(weak_zst_ind_elided(cZst1), pZ1a, 'Weak::as_ptr must match Arc::as_ptr for ZST');\n\
+             const cZstDir = {{ $rc: 1, $wc: 1, $v: undefined }};\n\
+             const pZd = live_zst_dir_elided(cZstDir);\n\
+             assert.strictEqual(typeof pZd, 'object');\n\
+             assert.strictEqual(weak_zst_dir_elided(cZstDir), pZd);\n\
              const buf = new Uint8Array([1, 2, 3]);\n\
              const cSl = {{ $p: {{ $rc: 1, $wc: 1, $v: buf }}, $m: 3 }};\n\
              const sl = live_slice_elided(cSl);\n\
              assert.strictEqual(sl.$b, buf);\n\
              assert.strictEqual(sl.$o, 0);\n\
              assert.strictEqual(sl.$l, 3);\n\
+             const cZstSl = {{ $p: {{ $rc: 1, $wc: 1, $v: undefined }}, $m: 0 }};\n\
+             const slZst1 = live_slice_elided(cZstSl);\n\
+             const slZst2 = weak_slice_elided(cZstSl);\n\
+             assert.ok(Array.isArray(slZst1.$b), 'coerced ZST slice with $v: undefined must materialize array sentinel');\n\
+             assert.strictEqual(slZst1.$b, slZst2.$b);\n\
              const cStr = {{ $p: {{ $rc: 1, $wc: 1, $v: 'hi' }}, $m: 2 }};\n\
              const st = live_str_elided(cStr);\n\
              assert.ok(st.$b instanceof Uint8Array);\n\
@@ -4628,18 +4737,70 @@ mod tests {
              const dInd = live_dyn_elided({{ $p: cInd, $m: vtInd }});\n\
              assert.strictEqual(dInd.$p, payload);\n\
              assert.strictEqual(dInd.$m, vtInd);\n\
+             const dZst = live_dyn_elided({{ $p: cZst1, $m: vtInd }});\n\
+             assert.strictEqual(dZst.$p, pZ1a, 'Dyn ZST live raw ptr must share concrete $rp sentinel');\n\
+             assert.strictEqual(weak_dyn_elided({{ $p: cZst1, $m: vtInd }}).$p, pZ1a);\n\
              const deadWk = {{ $rc: 0, $wc: 1, $v: undefined }};\n\
              const p1 = weak_ind_elided(deadWk);\n\
              const p2 = weak_ind_elided(deadWk);\n\
              assert.strictEqual(p1, p2, 'dead Weak must keep stable $rp sentinel identity');\n\
-             assert.strictEqual(weak_ind_elided({{ $rc: 0, $wc: 0, $v: undefined }}), 4294967295);\n"
+             const frozenDead = Object.freeze({{ $rc: 0, $wc: 0, $v: undefined }});\n\
+             assert.strictEqual(weak_ind_elided(frozenDead), 4294967295);\n\
+             assert.strictEqual(weak_zst_ind_elided(frozenDead), 4294967295);\n\
+             assert.strictEqual(weak_zst_dir_elided(frozenDead), 4294967295);\n\
+             assert.strictEqual(weak_dyn_elided({{ $p: frozenDead, $m: vtInd }}).$p, 4294967295);\n\
+             assert.strictEqual(weak_dyn_elided({{ $p: frozenDead, $m: vtDir }}).$p, 4294967295);\n"
         );
-        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node");
+        let out = test_node::run(test_node::Node::Stdin(&elided_script)).expect("node");
         assert!(
             out.status.success(),
             "elided NativeRc raw-ptr Node test failed:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr),
+        );
+
+        // Execute tracked raw-ptr conversions against a REAL JS `WeakMap` to verify that ZST
+        // `Sized` (`indirect: true` and `indirect: false`), `Dyn` over ZST, coerced ZST `Slice`,
+        // and frozen dead `Weak<dyn Trait>` never pass `undefined` to `WeakMap.prototype.set`.
+        let tracked_script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             const rawMap = new WeakMap();\n\
+             const __rt = {{\n\
+               rc_raw_map() {{ return rawMap; }},\n\
+               bstr_bytes_mut(s) {{\n\
+                 const b = new Uint8Array(s.length);\n\
+                 for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);\n\
+                 return {{ $b: b, $o: 0, $l: b.length }};\n\
+               }},\n\
+             }};\n\
+             {tracked_node_fns}\n\
+             const vtInd = {{}};\n\
+             const cZstInd = {{ $rc: 1, $wc: 1, $v: undefined }};\n\
+             const kZstInd = live_zst_ind_tracked(cZstInd);\n\
+             assert.strictEqual(rawMap.get(kZstInd), cZstInd);\n\
+             assert.strictEqual(weak_zst_ind_tracked(cZstInd), kZstInd);\n\
+             const cZstDir = {{ $rc: 1, $wc: 1, $v: undefined }};\n\
+             const kZstDir = live_zst_dir_tracked(cZstDir);\n\
+             assert.strictEqual(rawMap.get(kZstDir), cZstDir);\n\
+             assert.strictEqual(weak_zst_dir_tracked(cZstDir), kZstDir);\n\
+             const cZstDyn = {{ $rc: 1, $wc: 1, $v: undefined }};\n\
+             const dZst = live_dyn_tracked({{ $p: cZstDyn, $m: vtInd }});\n\
+             assert.strictEqual(rawMap.get(dZst.$p), cZstDyn);\n\
+             assert.strictEqual(weak_dyn_tracked({{ $p: cZstDyn, $m: vtInd }}).$p, dZst.$p);\n\
+             const cZstSl = {{ $rc: 1, $wc: 1, $v: undefined }};\n\
+             const slZst = live_slice_tracked({{ $p: cZstSl, $m: 3 }});\n\
+             assert.strictEqual(rawMap.get(slZst.$b), cZstSl);\n\
+             assert.strictEqual(weak_slice_tracked({{ $p: cZstSl, $m: 3 }}).$b, slZst.$b);\n\
+             const frozenDead = Object.freeze({{ $rc: 0, $wc: 0, $v: undefined }});\n\
+             assert.strictEqual(weak_dyn_tracked({{ $p: frozenDead, $m: vtInd }}).$p, 4294967295);\n"
+        );
+        let out_tracked = test_node::run(test_node::Node::Stdin(&tracked_script)).expect("node");
+        assert!(
+            out_tracked.status.success(),
+            "tracked NativeRc raw-ptr Node test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out_tracked.stdout),
+            String::from_utf8_lossy(&out_tracked.stderr),
         );
     }
 

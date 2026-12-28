@@ -322,7 +322,11 @@ impl SiteCollector<'_> {
             callee,
             has_track_caller: track_caller.is_tracked()
                 || (callee_func.sig.abi.caller_location && unused_caller_location(callee_func)),
-            host_boundary: callee_has_host_boundary(callee_func, callee_interns, speed),
+            host_boundary: callee_has_host_boundary(
+                callee_func,
+                callee_interns,
+                speed || self.config.allow_std_post_repr,
+            ),
         }))
     }
 
@@ -831,7 +835,9 @@ impl SiteCollector<'_> {
             || (caller_caller_location && site_track_caller.is_none());
         let site_is_not_tracked = site_track_caller.is_not_tracked();
 
-        if callee.has_invoke() && !(speed && callee_has_only_noop_invokes(callee)) {
+        if callee.has_invoke()
+            && !((speed || config.allow_std_post_repr) && callee_has_only_noop_invokes(callee))
+        {
             return Some(InlineDecline::ExceptionalControlFlow);
         }
         let expected_params = if callee.sig.abi.caller_location {
@@ -899,7 +905,13 @@ impl SiteCollector<'_> {
                     (!ok).then_some(InlineDecline::TrackCallerUnavailable)
                 }
                 // Host and template lowering may own item-local bindings and observable ordering.
-                _ if !allow_host_boundary && is_host_boundary_op(&op.kind, interns, speed) => {
+                _ if !allow_host_boundary
+                    && is_host_boundary_op(
+                        &op.kind,
+                        interns,
+                        speed || config.allow_std_post_repr,
+                    ) =>
+                {
                     Some(InlineDecline::HostBoundary)
                 }
                 // Do not inline bodies that call the raw global allocator directly: splicing a

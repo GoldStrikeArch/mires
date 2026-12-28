@@ -338,8 +338,9 @@ struct Tier1Native3Way {
     guard_undef: bool,
     /// Whether numeric JS TypedArrays (`Int8`/`Uint8`/`Uint8Clamped`/`Int16`/`Uint16`/`Int32`/
     /// `Uint32`/`Float32`/`Float64`) may use ES2019+ spec-stable `TypedArray.prototype.sort(cmp)`
-    /// (never enabled on ES2018, `panic=unwind`, indirect elements, `BigInt64Array`/`BigUint64Array`,
-    /// or `DataView`).
+    /// (requires `pass_direct_elem` so boxed `{ $b, $o }` scratch-array comparators fail closed to
+    /// inline JS merge-sort; never enabled on ES2018, `panic=unwind`, indirect elements,
+    /// `BigInt64Array`/`BigUint64Array`, or `DataView`).
     allow_typed_array: bool,
 }
 
@@ -1497,7 +1498,8 @@ pub(super) fn try_lower_slice_sort_verified(
             Some(Tier1Native3Way {
                 ord,
                 guard_undef: undef_policy == Tier1UndefPolicy::RuntimeUndefGuard,
-                allow_typed_array: !is_indirect
+                allow_typed_array: pass_direct_elem
+                    && !is_indirect
                     && undef_policy == Tier1UndefPolicy::ProvablyDefined
                     && is_numeric_typed_array_elem(input.table, sig.elem_ty),
             })
@@ -1943,7 +1945,7 @@ impl<'a> SortEmit<'a> {
         };
 
         let arr_body = vec![jsast::if_else(is_full.clone(), full_body, else_branch)];
-        if !tier1.allow_typed_array {
+        if !tier1.allow_typed_array || !pass_direct_elem {
             return jsast::if_(is_arr, arr_body);
         }
 
@@ -1981,27 +1983,21 @@ impl<'a> SortEmit<'a> {
                 vec![id("_so"), jsast::binary(BinOp::Add, id("_so"), id("_sl"))],
             ),
         );
-        let mut ta_body = if pass_direct_elem {
-            if self.capture_params.is_empty() && ord.equal == 0.0 {
-                vec![jsast::expr_stmt(jsast::method_call(
-                    ta_view,
-                    "sort",
-                    vec![id(self.cmp_name)],
-                ))]
-            } else {
-                vec![
-                    jsast::function(
-                        "_sf3",
-                        vec!["_sx".to_owned(), "_sy".to_owned()],
-                        vec![jsast::ret(self.cmp_3way_expr(id("_sx"), id("_sy"), ord))],
-                    ),
-                    jsast::expr_stmt(jsast::method_call(ta_view, "sort", vec![id("_sf3")])),
-                ]
-            }
+        let mut ta_body = if self.capture_params.is_empty() && ord.equal == 0.0 {
+            vec![jsast::expr_stmt(jsast::method_call(
+                ta_view,
+                "sort",
+                vec![id(self.cmp_name)],
+            ))]
         } else {
-            let mut stmts = vec![jsast::const_("_sv", ta_view)];
-            stmts.extend(build_sort_stmts("_sv", "_sf3"));
-            stmts
+            vec![
+                jsast::function(
+                    "_sf3",
+                    vec!["_sx".to_owned(), "_sy".to_owned()],
+                    vec![jsast::ret(self.cmp_3way_expr(id("_sx"), id("_sy"), ord))],
+                ),
+                jsast::expr_stmt(jsast::method_call(ta_view, "sort", vec![id("_sf3")])),
+            ]
         };
         if self.emit_dw {
             ta_body.push(self.post_invariant_check());
@@ -7597,11 +7593,7 @@ mod tests {
         let js_u32_dv = jsast::stmt_to_string(&sort_u32_dv.decl);
         let js_u32_canon = jsast::stmt_to_string(&sort_u32_canon.decl);
         let js_f64_dv = jsast::stmt_to_string(&sort_f64_dv.decl);
-        for (label, js) in [
-            ("u32_dv", &js_u32_dv),
-            ("u32_canon", &js_u32_canon),
-            ("f64_dv", &js_f64_dv),
-        ] {
+        for (label, js) in [("u32_dv", &js_u32_dv), ("f64_dv", &js_f64_dv)] {
             assert!(
                 js.contains("ArrayBuffer.isView(_sb)")
                     && js.contains("_sb.BYTES_PER_ELEMENT > 0")
@@ -7610,6 +7602,13 @@ mod tests {
                 "{label} on ES2020 must emit numeric TypedArray.prototype.sort fast path:\n{js}"
             );
         }
+        // Fail-closed: boxed slot comparators (`pass_direct_elem == false`, e.g. canonical `{ $b, $o }`
+        // closures) MUST NOT route scratch-boxing closures through `TypedArray.prototype.sort`.
+        assert!(
+            !js_u32_canon.contains("typeof _sb[0] === \"number\"")
+                && !js_u32_canon.contains(".subarray("),
+            "canonical boxed slot comparator must fail closed without TypedArray.prototype.sort:\n{js_u32_canon}"
+        );
 
         // 2. Fail-closed: ES2018, panic=unwind, i64 (BigInt), and bool NEVER emit TypedArray sort.
         let sort_es2018 = build_typed_elem_case(
@@ -7773,12 +7772,14 @@ mod tests {
              assert.deepStrictEqual(Array.from(sub.slice(0, 5)), headSnap);\n\
              assert.deepStrictEqual(Array.from(sub.slice(45)), tailSnap);\n\
              checkStableMod(sub, 5, 40, 7, 'u32_sub');\n\
-             // 4d. Canonical direct Uint32Array sub-slice (len=36, o=3).\n\
+             // 4d. Canonical boxed-slot Uint32Array sub-slice (len=36, o=3) fails closed to Tier-2\n\
+             //     inline JS merge-sort (no TypedArray.prototype.sort / subarray scratch-boxing).\n\
              const csub = Uint32Array.from({{ length: 42 }}, (_, i) => i < 3 ? 777 : i >= 39 ? 888 : 100 - (i - 3));\n\
              taSortCalls = subarrayCalls = arrSortCalls = 0;\n\
              sort_u32_canon({{ $b: csub, $o: 3, $l: 36 }}, 5);\n\
-             assert.strictEqual(taSortCalls, 1);\n\
-             assert.strictEqual(subarrayCalls, 1);\n\
+             assert.strictEqual(taSortCalls, 0, 'boxed slot comparator must not use TypedArray.prototype.sort');\n\
+             assert.strictEqual(subarrayCalls, 0);\n\
+             assert.strictEqual(arrSortCalls, 0);\n\
              assert.strictEqual(csub[0], 777); assert.strictEqual(csub[2], 777);\n\
              assert.strictEqual(csub[39], 888); assert.strictEqual(csub[41], 888);\n\
              checkStableMod(csub, 3, 36, 5, 'u32_canon_sub');\n\

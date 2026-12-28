@@ -34,7 +34,8 @@ use super::{
     caller_probe_budget, InlineConfig, InlineDecline, InlineStats, Site,
     IMPORTED_PREINLINE_LEAF_MAX_BYTES, IMPORTED_PREINLINE_MAX_BYTES_SIZE,
     IMPORTED_PREINLINE_MAX_BYTES_SPEED, SHARED_CALLEE_FOOTPRINT,
-    SPEED_EARLY_EXIT_SINGLE_LOOP_MAX_BYTES, SPEED_EXEMPT_GROWTH_CAP, SPEED_HOT_LOOP_CALLER_CAP,
+    SPEED_EARLY_EXIT_SINGLE_LOOP_MAX_BYTES, SPEED_EXEMPT_GROWTH_CAP,
+    SPEED_FAST_PATH_ACCESSOR_FOOTPRINT, SPEED_HOT_LOOP_CALLER_CAP,
     SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT, SPEED_LOOP_CALLEE_FOOTPRINT,
     SPEED_RECURSIVE_LOOP_CALLER_CAP, SPEED_SINGLE_LOOP_CLOSURE_HELPER_FOOTPRINT,
 };
@@ -877,7 +878,13 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             return Vec::new();
         };
         let speed = self.cost.is_speed();
-        let defer_margin: u64 = if speed { 2_048 } else { 512 };
+        let defer_margin: u64 = if speed {
+            2_048
+        } else if matches!(self.config.profile, Some(crate::opts::Profile::ReleaseSize)) {
+            SPEED_FAST_PATH_ACCESSOR_FOOTPRINT
+        } else {
+            512
+        };
         let caller_interns = self.pool.interns_of(caller_meta);
         let caller_retargets = self.config.call_retargets.and_then(|map| map.get(caller));
         let direct_site_counts = if speed {
@@ -1962,6 +1969,8 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             }
             let shrink_threshold = if self.cost.is_speed() {
                 SPEED_LOOP_CALLEE_FOOTPRINT
+            } else if matches!(self.config.profile, Some(crate::opts::Profile::ReleaseSize)) {
+                SPEED_FAST_PATH_ACCESSOR_FOOTPRINT
             } else {
                 SHARED_CALLEE_FOOTPRINT
             };

@@ -168,7 +168,10 @@ pub(in super::super) fn print_units(
                     .iter()
                     .flat_map(|unit| unit.items.iter().copied())
                     .collect();
-                collect_small_acyclic_callback_callees(&items)
+                let prologues: Vec<String> =
+                    units.iter().map(|unit| prologue(&unit.label)).collect();
+                let (_, single_use) = compute_item_renames_with_single_use(&prologues, &items);
+                collect_small_acyclic_callback_callees(&items, &single_use)
             } else {
                 BTreeSet::new()
             };
@@ -189,7 +192,7 @@ pub(in super::super) fn print_units(
                 BTreeSet::new()
             };
             let strip = if is_speed {
-                collect_small_acyclic_callback_callees(&items)
+                collect_small_acyclic_callback_callees(&items, &single_use)
             } else {
                 BTreeSet::new()
             };
@@ -396,11 +399,18 @@ fn collect_module_noinline_callees(
     out
 }
 
-/// Collects small (`< MODULE_NOINLINE_MIN_BYTES`), loop-free, non-recursive top-level functions
-/// whose pre-stamped arrow-callback `/*#__NOINLINE__*/` call annotations can be safely stripped
-/// under `ReleaseSpeed` so V8 and downstream bundlers can inline tiny callback shims while keeping
-/// large, loop-bearing, and recursive functions protected.
-fn collect_small_acyclic_callback_callees(items: &[&EmittedItem]) -> BTreeSet<String> {
+/// Collects multi-use, small (`< MODULE_NOINLINE_MIN_BYTES`), loop-free, non-recursive top-level
+/// functions whose pre-stamped arrow-callback `/*#__NOINLINE__*/` call annotations can be safely
+/// stripped under `ReleaseSpeed` so V8 and downstream bundlers can inline tiny callback shims
+/// while keeping single-use, large, loop-bearing, and recursive functions protected.
+///
+/// Single-use functions are intentionally excluded so downstream Terser `reduce_funcs` does not
+/// collapse them into per-call anonymous IIFEs (`=> function(...){...}(...)`) inside arrow
+/// callbacks.
+fn collect_small_acyclic_callback_callees(
+    items: &[&EmittedItem],
+    single_use: &BTreeSet<String>,
+) -> BTreeSet<String> {
     let small: Vec<&EmittedItem> = items
         .iter()
         .copied()
@@ -461,7 +471,7 @@ fn collect_small_acyclic_callback_callees(items: &[&EmittedItem]) -> BTreeSet<St
     let cyclic = crate::analysis::graph::cyclic_nodes(small.len(), |i| edges[i].iter().copied());
     let mut out = BTreeSet::new();
     for (i, item) in small.iter().enumerate() {
-        if !cyclic[i] {
+        if !cyclic[i] && !single_use.contains(item.name.as_str()) {
             out.insert(item.name.as_str().to_owned());
         }
     }
@@ -1019,7 +1029,7 @@ mod noinline_strip_tests {
         let big = mk_fn("big_cb", &big_body);
 
         let all = [&tiny, &loopy, &self_rec, &mut_a, &mut_b, &big];
-        let strip = collect_small_acyclic_callback_callees(&all);
+        let strip = collect_small_acyclic_callback_callees(&all, &BTreeSet::new());
         assert!(
             strip.contains("tiny_cb"),
             "small acyclic fn must strip: {strip:?}"
@@ -1098,5 +1108,112 @@ mod noinline_strip_tests {
         let new_loopy_col = rewritten.find("loopy_cb").unwrap() as u32;
         assert_eq!(out[0].map.segments[0].col, new_tiny_col);
         assert_eq!(out[0].map.segments[1].col, new_loopy_col);
+    }
+
+    #[test]
+    fn single_use_small_acyclic_callback_callee_retains_noinline_while_multi_use_strips() {
+        let single_cb = mk_fn("single_cb", "function single_cb(x) { return x + 1; }\n");
+        let multi_cb = mk_fn("multi_cb", "function multi_cb(x) { return x + 2; }\n");
+        // Cycle passing through a single-use function must still mark the multi-use peer cyclic.
+        let cyc_single = mk_fn(
+            "cyc_single",
+            "function cyc_single(n) { return n <= 0 ? 0 : cyc_multi(n - 1); }\n",
+        );
+        let cyc_multi = mk_fn(
+            "cyc_multi",
+            "function cyc_multi(n) { return n <= 0 ? 0 : cyc_single(n - 1); }\n",
+        );
+        let caller_a = mk_fn(
+            "caller_a",
+            "function caller_a() { return (x) => /*#__NOINLINE__*/single_cb(x) + /*#__NOINLINE__*/multi_cb(x) + /*#__NOINLINE__*/cyc_multi(x); }\n",
+        );
+        let caller_b = mk_fn(
+            "caller_b",
+            "function caller_b() { return (x) => /*#__NOINLINE__*/multi_cb(x); }\n",
+        );
+        let all = [
+            &single_cb,
+            &multi_cb,
+            &cyc_single,
+            &cyc_multi,
+            &caller_a,
+            &caller_b,
+        ];
+        let (renames, single_use) = compute_item_renames_with_single_use(&[], &all);
+        assert!(
+            single_use.contains("single_cb"),
+            "single_cb must be single-use: {single_use:?}"
+        );
+        assert!(
+            !single_use.contains("multi_cb"),
+            "multi_cb must be multi-use: {single_use:?}"
+        );
+        assert!(
+            single_use.contains("cyc_single"),
+            "cyc_single must be single-use: {single_use:?}"
+        );
+        assert!(
+            !single_use.contains("cyc_multi"),
+            "cyc_multi must be multi-use: {single_use:?}"
+        );
+
+        let strip = collect_small_acyclic_callback_callees(&all, &single_use);
+        assert!(
+            !strip.contains("single_cb"),
+            "single-use small acyclic callback callee must retain /*#__NOINLINE__*/: {strip:?}"
+        );
+        assert!(
+            strip.contains("multi_cb"),
+            "multi-use small acyclic callback callee must strip /*#__NOINLINE__*/: {strip:?}"
+        );
+        assert!(
+            !strip.contains("cyc_multi") && !strip.contains("cyc_single"),
+            "cycle through a single-use function must remain protected: {strip:?}"
+        );
+
+        let opts = Opts::default().with_optimized();
+        let unrenamed = rename_unit_items_with_strip(
+            &[&caller_a],
+            &opts,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &strip,
+        );
+        assert!(
+            unrenamed[0].js.contains("/*#__NOINLINE__*/single_cb(x)"),
+            "unrenamed caller_a must keep noinline on single_cb: {}",
+            unrenamed[0].js
+        );
+        assert!(
+            !unrenamed[0].js.contains("/*#__NOINLINE__*/multi_cb(x)")
+                && unrenamed[0].js.contains("multi_cb(x)"),
+            "unrenamed caller_a must strip noinline on multi_cb: {}",
+            unrenamed[0].js
+        );
+        assert!(
+            unrenamed[0].js.contains("/*#__NOINLINE__*/cyc_multi(x)"),
+            "unrenamed caller_a must keep noinline on cyc_multi: {}",
+            unrenamed[0].js
+        );
+
+        let renamed =
+            rename_unit_items_with_strip(&[&caller_a], &opts, &renames, &BTreeSet::new(), &strip);
+        let r_single = &renames["single_cb"];
+        let r_multi = &renames["multi_cb"];
+        assert!(
+            renamed[0]
+                .js
+                .contains(&format!("/*#__NOINLINE__*/{r_single}(x)")),
+            "renamed caller_a must keep noinline on single_cb ({r_single}): {}",
+            renamed[0].js
+        );
+        assert!(
+            !renamed[0]
+                .js
+                .contains(&format!("/*#__NOINLINE__*/{r_multi}(x)"))
+                && renamed[0].js.contains(&format!("{r_multi}(x)")),
+            "renamed caller_a must strip noinline on multi_cb ({r_multi}): {}",
+            renamed[0].js
+        );
     }
 }

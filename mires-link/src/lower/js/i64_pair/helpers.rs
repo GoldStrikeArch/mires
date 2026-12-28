@@ -150,7 +150,7 @@ fn synth_i64_helper(
         name,
         ItemKind::Fn,
         refs,
-        format!("\nfunction {name}({params}) {{\n{body_js}}}\n"),
+        format!("function {name}({params}){{{body_js}}}\n"),
     )
 }
 
@@ -197,7 +197,7 @@ fn static_helper(
                 name,
                 ItemKind::Static,
                 &writers,
-                format!("\nlet {HELPER_HI} = 0;\n"),
+                format!("let {HELPER_HI}=0;\n"),
             ))
         }
         HELPER_OVF => {
@@ -206,7 +206,7 @@ fn static_helper(
                 name,
                 ItemKind::Static,
                 &writers,
-                format!("\nlet {HELPER_OVF} = false;\n"),
+                format!("let {HELPER_OVF}=false;\n"),
             ))
         }
         HELPER_RL => {
@@ -219,7 +219,7 @@ fn static_helper(
                 name,
                 ItemKind::Static,
                 &writers,
-                format!("\nlet {HELPER_RL} = 0;\n"),
+                format!("let {HELPER_RL}=0;\n"),
             ))
         }
         HELPER_RH => {
@@ -232,20 +232,20 @@ fn static_helper(
                 name,
                 ItemKind::Static,
                 &writers,
-                format!("\nlet {HELPER_RH} = 0;\n"),
+                format!("let {HELPER_RH}=0;\n"),
             ))
         }
         HELPER_F64_VIEW => Some(synth_i64_item(
             name,
             ItemKind::Static,
             &[],
-            format!("\nconst {HELPER_F64_VIEW} = new Float64Array(new ArrayBuffer(8));\n"),
+            format!("const {HELPER_F64_VIEW}=new Float64Array(new ArrayBuffer(8));\n"),
         )),
         HELPER_I32_VIEW => Some(synth_i64_item(
             name,
             ItemKind::Static,
             &[HELPER_F64_VIEW],
-            format!("\nconst {HELPER_I32_VIEW} = new Int32Array({HELPER_F64_VIEW}.buffer);\n"),
+            format!("const {HELPER_I32_VIEW}=new Int32Array({HELPER_F64_VIEW}.buffer);\n"),
         )),
         _ => None,
     }
@@ -256,45 +256,30 @@ fn mul_helpers(name: &'static str) -> Option<LinkItem> {
         HELPER_MUL => Some(synth_i64_helper(
             name,
             &[HELPER_HI],
-            "al, ah, bl, bh",
+            "a,b,c,d",
             format!(
-                "  const a0 = al & 65535, a1 = (al >>> 16) | 0;\n  \
-                 const b0 = bl & 65535, b1 = (bl >>> 16) | 0;\n  \
-                 const p00 = Math.imul(a0, b0);\n  \
-                 const v = (((p00 >>> 16) | 0) + Math.imul(a1, b0)) | 0;\n  \
-                 const f = ((v & 65535) + Math.imul(a0, b1)) | 0;\n  \
-                 {HELPER_HI} = (((Math.imul(ah, bl) + Math.imul(a1, b1)) | 0) + Math.imul(al, bh) + (v >>> 16) + (f >>> 16)) | 0;\n  \
-                 return (p00 & 65535) | (f << 16);\n"
+                "const e=a&65535,f=a>>>16|0,g=c&65535,h=c>>>16|0,i=Math.imul(e,g),\
+                 j=(i>>>16|0)+Math.imul(f,g)|0,k=(j&65535)+Math.imul(e,h)|0;\
+                 {HELPER_HI}=(Math.imul(b,c)+Math.imul(f,h)|0)+Math.imul(a,d)+(j>>>16)+(k>>>16)|0;\
+                 return i&65535|k<<16;"
             ),
         )),
         HELPER_MUL_OVF => Some(synth_i64_helper(
             name,
             &[HELPER_HI, HELPER_OVF],
-            "al, ah, bl, bh, signed",
+            "a,b,c,d,e",
             format!(
-                "  let negA = false, negB = false, ual = al, uah = ah, ubl = bl, ubh = bh;\n  \
-                 if (signed) {{\n    \
-                   if (ah < 0) {{ negA = true; ual = (-al) | 0; uah = (~ah + ((ual === 0) | 0)) | 0; }}\n    \
-                   if (bh < 0) {{ negB = true; ubl = (-bl) | 0; ubh = (~bh + ((ubl === 0) | 0)) | 0; }}\n  \
-                 }}\n  \
-                 const a0 = ual & 65535, a1 = (ual >>> 16) | 0;\n  \
-                 const b0 = ubl & 65535, b1 = (ubl >>> 16) | 0;\n  \
-                 const p00 = Math.imul(a0, b0);\n  \
-                 const v = (((p00 >>> 16) | 0) + Math.imul(a1, b0)) | 0;\n  \
-                 const f = ((v & 65535) + Math.imul(a0, b1)) | 0;\n  \
-                 let lo = (p00 & 65535) | (f << 16);\n  \
-                 const crossHi = (uah >>> 0) * (ubl >>> 0) + (ual >>> 0) * (ubh >>> 0) + a1 * b1 + (v >>> 16) + (f >>> 16);\n  \
-                 let hi = (((Math.imul(uah, ubl) + Math.imul(a1, b1)) | 0) + Math.imul(ual, ubh) + (v >>> 16) + (f >>> 16)) | 0;\n  \
-                 const uovf = (uah !== 0 && ubh !== 0) || crossHi > 4294967295;\n  \
-                 if (signed) {{\n    \
-                   const negRes = negA !== negB;\n    \
-                   {HELPER_OVF} = uovf || (negRes ? (hi < 0 && (lo !== 0 || hi !== -2147483648)) : hi < 0);\n    \
-                   if (negRes) {{ lo = (-lo) | 0; hi = (~hi + ((lo === 0) | 0)) | 0; }}\n  \
-                 }} else {{\n    \
-                   {HELPER_OVF} = uovf;\n  \
-                 }}\n  \
-                 {HELPER_HI} = hi;\n  \
-                 return lo;\n"
+                "let f=false,g=false,h=a,i=b,j=c,k=d;\
+                 if(e){{if(b<0){{f=true;h=-a|0;i=~b+(h===0|0)|0}}if(d<0){{g=true;j=-c|0;k=~d+(j===0|0)|0}}}}\
+                 const l=h&65535,m=h>>>16|0,n=j&65535,o=j>>>16|0,p=Math.imul(l,n),\
+                 q=(p>>>16|0)+Math.imul(m,n)|0,r=(q&65535)+Math.imul(l,o)|0;\
+                 let s=p&65535|r<<16;\
+                 const t=(i>>>0)*(j>>>0)+(h>>>0)*(k>>>0)+m*o+(q>>>16)+(r>>>16);\
+                 let u=(Math.imul(i,j)+Math.imul(m,o)|0)+Math.imul(h,k)+(q>>>16)+(r>>>16)|0;\
+                 const v=i!==0&&k!==0||t>4294967295;\
+                 if(e){{const w=f!==g;{HELPER_OVF}=v||(w?u<0&&(s!==0||u!==-2147483648):u<0);\
+                 if(w){{s=-s|0;u=~u+(s===0|0)|0}}}}else{{{HELPER_OVF}=v}}\
+                 {HELPER_HI}=u;return s;"
             ),
         )),
         _ => None,
@@ -315,119 +300,37 @@ fn div_generic_helper() -> LinkItem {
     synth_i64_helper(
         HELPER_DIV,
         &[HELPER_HI],
-        "al, ah, bl, bh, signed, rem",
+        "a,b,c,d,e,f",
         format!(
-            "  if (!signed && (ah | bh) === 0 && bl !== 0) {{\n    \
-               const u = al >>> 0, v = bl >>> 0;\n    \
-               {HELPER_HI} = 0;\n    \
-               return rem ? (u % v) | 0 : ((u / v) >>> 0) | 0;\n  \
-             }}\n  \
-             if (signed && ah === (al >> 31) && bh === (bl >> 31) && (al !== -2147483648 || bl !== -1)) {{\n    \
-               const r = rem ? (al % bl) | 0 : (al / bl) | 0;\n    \
-               {HELPER_HI} = r >> 31;\n    \
-               return r;\n  \
-             }}\n  \
-             if (signed && ((ah + 2097152) >>> 0) < 4194304 && ((bh + 2097152) >>> 0) < 4194304) {{\n    \
-               const fa = ah * 4294967296 + (al >>> 0), fb = bh * 4294967296 + (bl >>> 0);\n    \
-               const q = Math.trunc(fa / fb);\n    \
-               const v = rem ? fa - q * fb : q;\n    \
-               {HELPER_HI} = Math.floor(v / 4294967296) | 0;\n    \
-               return v | 0;\n  \
-             }}\n  \
-             if (!signed && (ah >>> 0) < 2097152 && (bh >>> 0) < 2097152) {{\n    \
-               const fa = (ah >>> 0) * 4294967296 + (al >>> 0), fb = (bh >>> 0) * 4294967296 + (bl >>> 0);\n    \
-               const q = Math.floor(fa / fb);\n    \
-               const v = rem ? fa - q * fb : q;\n    \
-               {HELPER_HI} = Math.floor(v / 4294967296) | 0;\n    \
-               return v | 0;\n  \
-             }}\n  \
-             let negA = false, negB = false;\n  \
-             if (signed) {{\n    \
-               if (ah < 0) {{ negA = true; al = (-al) | 0; ah = (~ah + ((al === 0) | 0)) | 0; }}\n    \
-               if (bh < 0) {{ negB = true; bl = (-bl) | 0; bh = (~bh + ((bl === 0) | 0)) | 0; }}\n  \
-             }}\n  \
-             const ual = al >>> 0, uah = ah >>> 0, ubl = bl >>> 0, ubh = bh >>> 0;\n  \
-             let ql = 0, qh = 0, rl = 0, rh = 0;\n  \
-             if (ubh === 0) {{\n    \
-               if (uah === 0) {{\n      \
-                 if (rem) rl = ual % ubl; else ql = (ual / ubl) >>> 0;\n    \
-               }} else if (ubl <= 2097152) {{\n      \
-                 qh = (uah / ubl) >>> 0;\n      \
-                 const mid = (uah - qh * ubl) * 4294967296 + ual;\n      \
-                 ql = (mid / ubl) >>> 0;\n      \
-                 if (rem) rl = (mid - ql * ubl) >>> 0;\n    \
-               }} else {{\n      \
-                 qh = (uah / ubl) >>> 0;\n      \
-                 const r0 = uah - qh * ubl;\n      \
-                 let est = Math.floor((r0 * 4294967296 + ual) / ubl);\n      \
-                 if (est > 4294967295) est = 4294967295;\n      \
-                 const t0 = est * (ubl & 65535);\n      \
-                 const t1 = est * (ubl >>> 16) + Math.floor(t0 / 65536);\n      \
-                 let plo = ((t1 & 65535) * 65536 + (t0 & 65535)) >>> 0;\n      \
-                 let phi = Math.floor(t1 / 65536);\n      \
-                 while (phi > r0 || (phi === r0 && plo > ual)) {{\n        \
-                   est--;\n        \
-                   if (plo < ubl) phi--;\n        \
-                   plo = (plo - ubl) >>> 0;\n      \
-                 }}\n      \
-                 let rlo = (ual - plo) >>> 0;\n      \
-                 let rhi = r0 - phi - ((ual < plo) | 0);\n      \
-                 while (rhi > 0 || rlo >= ubl) {{\n        \
-                   est++;\n        \
-                   if (rlo < ubl) rhi--;\n        \
-                   rlo = (rlo - ubl) >>> 0;\n      \
-                 }}\n      \
-                 ql = est >>> 0;\n      \
-                 rl = rlo;\n    \
-               }}\n  \
-             }} else if (ubh > uah || (ubh === uah && ubl > ual)) {{\n    \
-               rl = ual; rh = uah;\n  \
-             }} else if (uah < 2097152 && ubh < 2097152) {{\n    \
-               const fa = uah * 4294967296 + ual;\n    \
-               const fb = ubh * 4294967296 + ubl;\n    \
-               const q = Math.floor(fa / fb);\n    \
-               if (rem) {{\n      \
-                 const r = fa - q * fb;\n      \
-                 rh = Math.floor(r / 4294967296) >>> 0;\n      \
-                 rl = (r - rh * 4294967296) >>> 0;\n    \
-               }} else {{\n      \
-                 ql = q >>> 0;\n    \
-               }}\n  \
-             }} else {{\n    \
-               const fa = uah * 4294967296 + ual;\n    \
-               const fb = ubh * 4294967296 + ubl;\n    \
-               let est = Math.floor(fa / fb);\n    \
-               if (est > 4294967295) est = 4294967295;\n    \
-               const t0 = est * (ubl & 65535);\n    \
-               const t1 = est * (ubl >>> 16) + Math.floor(t0 / 65536);\n    \
-               let plo = ((t1 & 65535) * 65536 + (t0 & 65535)) >>> 0;\n    \
-               let phi = est * ubh + Math.floor(t1 / 65536);\n    \
-               while (phi > uah || (phi === uah && plo > ual)) {{\n      \
-                 est--;\n      \
-                 const b = (plo < ubl) | 0;\n      \
-                 plo = (plo - ubl) >>> 0;\n      \
-                 phi -= ubh + b;\n    \
-               }}\n    \
-               let rlo = (ual - plo) >>> 0;\n    \
-               let rhi = uah - phi - ((ual < plo) | 0);\n    \
-               while (rhi > ubh || (rhi === ubh && rlo >= ubl)) {{\n      \
-                 est++;\n      \
-                 const b = (rlo < ubl) | 0;\n      \
-                 rlo = (rlo - ubl) >>> 0;\n      \
-                 rhi -= ubh + b;\n    \
-               }}\n    \
-               ql = est >>> 0;\n    \
-               rl = rlo;\n    \
-               rh = rhi >>> 0;\n  \
-             }}\n  \
-             let lo = (rem ? rl : ql) | 0;\n  \
-             let hi = (rem ? rh : qh) | 0;\n  \
-             if (signed && (rem ? negA : negA !== negB)) {{\n    \
-               lo = (-lo) | 0;\n    \
-               hi = (~hi + ((lo === 0) | 0)) | 0;\n  \
-             }}\n  \
-             {HELPER_HI} = hi;\n  \
-             return lo;\n"
+            "if(!e&&(b|d)===0&&c!==0){{const u=a>>>0,v=c>>>0;{HELPER_HI}=0;return f?(u%v)|0:((u/v)>>>0)|0}}\
+             if(e&&b===(a>>31)&&d===(c>>31)&&(a!==-2147483648||c!==-1)){{const r=f?(a%c)|0:(a/c)|0;{HELPER_HI}=r>>31;return r}}\
+             if(e&&((b+2097152)>>>0)<4194304&&((d+2097152)>>>0)<4194304){{const g=b*4294967296+(a>>>0),h=d*4294967296+(c>>>0),q=Math.trunc(g/h),v=f?g-q*h:q;{HELPER_HI}=Math.floor(v/4294967296)|0;return v|0}}\
+             if(!e&&(b>>>0)<2097152&&(d>>>0)<2097152){{const g=(b>>>0)*4294967296+(a>>>0),h=(d>>>0)*4294967296+(c>>>0),q=Math.floor(g/h),v=f?g-q*h:q;{HELPER_HI}=Math.floor(v/4294967296)|0;return v|0}}\
+             let g=false,h=false;\
+             if(e){{if(b<0){{g=true;a=-a|0;b=~b+(a===0|0)|0}}if(d<0){{h=true;c=-c|0;d=~d+(c===0|0)|0}}}}\
+             const i=a>>>0,j=b>>>0,k=c>>>0,l=d>>>0;\
+             let m=0,n=0,o=0,p=0;\
+             if(l===0){{\
+               if(j===0){{if(f)o=i%k;else m=(i/k)>>>0}}\
+               else if(k<=2097152){{n=(j/k)>>>0;const q=(j-n*k)*4294967296+i;m=(q/k)>>>0;if(f)o=(q-m*k)>>>0}}\
+               else{{n=(j/k)>>>0;const r=j-n*k;let s=Math.floor((r*4294967296+i)/k);if(s>4294967295)s=4294967295;\
+                 const t=s*(k&65535),u=s*(k>>>16)+Math.floor(t/65536);let v=((u&65535)*65536+(t&65535))>>>0,w=Math.floor(u/65536);\
+                 while(w>r||w===r&&v>i){{s--;if(v<k)w--;v=(v-k)>>>0}}\
+                 let x=(i-v)>>>0,y=r-w-(i<v|0);\
+                 while(y>0||x>=k){{s++;if(x<k)y--;x=(x-k)>>>0}}\
+                 m=s>>>0;o=x}}\
+             }}else if(l>j||l===j&&k>i){{o=i;p=j}}\
+             else if(j<2097152&&l<2097152){{const q=j*4294967296+i,r=l*4294967296+k,s=Math.floor(q/r);\
+               if(f){{const t=q-s*r;p=Math.floor(t/4294967296)>>>0;o=(t-p*4294967296)>>>0}}else m=s>>>0}}\
+             else{{const q=j*4294967296+i,r=l*4294967296+k;let s=Math.floor(q/r);if(s>4294967295)s=4294967295;\
+               const t=s*(k&65535),u=s*(k>>>16)+Math.floor(t/65536);let v=((u&65535)*65536+(t&65535))>>>0,w=s*l+Math.floor(u/65536);\
+               while(w>j||w===j&&v>i){{s--;const z=v<k|0;v=(v-k)>>>0;w-=l+z}}\
+               let x=(i-v)>>>0,y=j-w-(i<v|0);\
+               while(y>l||y===l&&x>=k){{s++;const z=x<k|0;x=(x-k)>>>0;y-=l+z}}\
+               m=s>>>0;o=x;p=y>>>0}}\
+             let q=(f?o:m)|0,r=(f?p:n)|0;\
+             if(e&&(f?g:g!==h)){{q=-q|0;r=~r+(q===0|0)|0}}\
+             {HELPER_HI}=r;return q;"
         ),
     )
 }
@@ -436,134 +339,36 @@ fn divrem_generic_helper() -> LinkItem {
     synth_i64_helper(
         HELPER_DIVREM,
         &[HELPER_HI, HELPER_RL, HELPER_RH],
-        "al, ah, bl, bh, signed",
+        "a,b,c,d,e",
         format!(
-            "  if (!signed && (ah | bh) === 0 && bl !== 0) {{\n    \
-               const u = al >>> 0, v = bl >>> 0;\n    \
-               const q = (u / v) >>> 0;\n    \
-               {HELPER_HI} = 0;\n    \
-               {HELPER_RL} = (u - q * v) | 0;\n    \
-               {HELPER_RH} = 0;\n    \
-               return q | 0;\n  \
-             }}\n  \
-             if (signed && ah === (al >> 31) && bh === (bl >> 31) && (al !== -2147483648 || bl !== -1)) {{\n    \
-               const q = (al / bl) | 0;\n    \
-               const r = (al - Math.imul(q, bl)) | 0;\n    \
-               {HELPER_HI} = q >> 31;\n    \
-               {HELPER_RL} = r;\n    \
-               {HELPER_RH} = r >> 31;\n    \
-               return q;\n  \
-             }}\n  \
-             if (signed && ((ah + 2097152) >>> 0) < 4194304 && ((bh + 2097152) >>> 0) < 4194304) {{\n    \
-               const fa = ah * 4294967296 + (al >>> 0), fb = bh * 4294967296 + (bl >>> 0);\n    \
-               const q = Math.trunc(fa / fb);\n    \
-               const r = fa - q * fb;\n    \
-               {HELPER_HI} = Math.floor(q / 4294967296) | 0;\n    \
-               {HELPER_RL} = r | 0;\n    \
-               {HELPER_RH} = Math.floor(r / 4294967296) | 0;\n    \
-               return q | 0;\n  \
-             }}\n  \
-             if (!signed && (ah >>> 0) < 2097152 && (bh >>> 0) < 2097152) {{\n    \
-               const fa = (ah >>> 0) * 4294967296 + (al >>> 0), fb = (bh >>> 0) * 4294967296 + (bl >>> 0);\n    \
-               const q = Math.floor(fa / fb);\n    \
-               const r = fa - q * fb;\n    \
-               {HELPER_HI} = Math.floor(q / 4294967296) | 0;\n    \
-               {HELPER_RL} = r | 0;\n    \
-               {HELPER_RH} = Math.floor(r / 4294967296) | 0;\n    \
-               return q | 0;\n  \
-             }}\n  \
-             let negA = false, negB = false;\n  \
-             if (signed) {{\n    \
-               if (ah < 0) {{ negA = true; al = (-al) | 0; ah = (~ah + ((al === 0) | 0)) | 0; }}\n    \
-               if (bh < 0) {{ negB = true; bl = (-bl) | 0; bh = (~bh + ((bl === 0) | 0)) | 0; }}\n  \
-             }}\n  \
-             const ual = al >>> 0, uah = ah >>> 0, ubl = bl >>> 0, ubh = bh >>> 0;\n  \
-             let ql = 0, qh = 0, rl = 0, rh = 0;\n  \
-             if (ubh === 0) {{\n    \
-               if (uah === 0) {{\n      \
-                 ql = (ual / ubl) >>> 0;\n      \
-                 rl = (ual - ql * ubl) >>> 0;\n    \
-               }} else if (ubl <= 2097152) {{\n      \
-                 qh = (uah / ubl) >>> 0;\n      \
-                 const mid = (uah - qh * ubl) * 4294967296 + ual;\n      \
-                 ql = (mid / ubl) >>> 0;\n      \
-                 rl = (mid - ql * ubl) >>> 0;\n    \
-               }} else {{\n      \
-                 qh = (uah / ubl) >>> 0;\n      \
-                 const r0 = uah - qh * ubl;\n      \
-                 let est = Math.floor((r0 * 4294967296 + ual) / ubl);\n      \
-                 if (est > 4294967295) est = 4294967295;\n      \
-                 const t0 = est * (ubl & 65535);\n      \
-                 const t1 = est * (ubl >>> 16) + Math.floor(t0 / 65536);\n      \
-                 let plo = ((t1 & 65535) * 65536 + (t0 & 65535)) >>> 0;\n      \
-                 let phi = Math.floor(t1 / 65536);\n      \
-                 while (phi > r0 || (phi === r0 && plo > ual)) {{\n        \
-                   est--;\n        \
-                   if (plo < ubl) phi--;\n        \
-                   plo = (plo - ubl) >>> 0;\n      \
-                 }}\n      \
-                 let rlo = (ual - plo) >>> 0;\n      \
-                 let rhi = r0 - phi - ((ual < plo) | 0);\n      \
-                 while (rhi > 0 || rlo >= ubl) {{\n        \
-                   est++;\n        \
-                   if (rlo < ubl) rhi--;\n        \
-                   rlo = (rlo - ubl) >>> 0;\n      \
-                 }}\n      \
-                 ql = est >>> 0;\n      \
-                 rl = rlo;\n    \
-               }}\n  \
-             }} else if (ubh > uah || (ubh === uah && ubl > ual)) {{\n    \
-               rl = ual; rh = uah;\n  \
-             }} else if (uah < 2097152 && ubh < 2097152) {{\n    \
-               const fa = uah * 4294967296 + ual;\n    \
-               const fb = ubh * 4294967296 + ubl;\n    \
-               const q = Math.floor(fa / fb);\n    \
-               ql = q >>> 0;\n    \
-               const r = fa - q * fb;\n    \
-               rh = Math.floor(r / 4294967296) >>> 0;\n    \
-               rl = (r - rh * 4294967296) >>> 0;\n  \
-             }} else {{\n    \
-               const fa = uah * 4294967296 + ual;\n    \
-               const fb = ubh * 4294967296 + ubl;\n    \
-               let est = Math.floor(fa / fb);\n    \
-               if (est > 4294967295) est = 4294967295;\n    \
-               const t0 = est * (ubl & 65535);\n    \
-               const t1 = est * (ubl >>> 16) + Math.floor(t0 / 65536);\n    \
-               let plo = ((t1 & 65535) * 65536 + (t0 & 65535)) >>> 0;\n    \
-               let phi = est * ubh + Math.floor(t1 / 65536);\n    \
-               while (phi > uah || (phi === uah && plo > ual)) {{\n      \
-                 est--;\n      \
-                 const b = (plo < ubl) | 0;\n      \
-                 plo = (plo - ubl) >>> 0;\n      \
-                 phi -= ubh + b;\n    \
-               }}\n    \
-               let rlo = (ual - plo) >>> 0;\n    \
-               let rhi = uah - phi - ((ual < plo) | 0);\n    \
-               while (rhi > ubh || (rhi === ubh && rlo >= ubl)) {{\n      \
-                 est++;\n      \
-                 const b = (rlo < ubl) | 0;\n      \
-                 rlo = (rlo - ubl) >>> 0;\n      \
-                 rhi -= ubh + b;\n    \
-               }}\n    \
-               ql = est >>> 0;\n    \
-               rl = rlo;\n    \
-               rh = rhi >>> 0;\n  \
-             }}\n  \
-             let qlo = ql | 0, qhi = qh | 0, rlo = rl | 0, rhi = rh | 0;\n  \
-             if (signed) {{\n    \
-               if (negA !== negB) {{\n      \
-                 qlo = (-qlo) | 0;\n      \
-                 qhi = (~qhi + ((qlo === 0) | 0)) | 0;\n    \
-               }}\n    \
-               if (negA) {{\n      \
-                 rlo = (-rlo) | 0;\n      \
-                 rhi = (~rhi + ((rlo === 0) | 0)) | 0;\n    \
-               }}\n  \
-             }}\n  \
-             {HELPER_HI} = qhi;\n  \
-             {HELPER_RL} = rlo;\n  \
-             {HELPER_RH} = rhi;\n  \
-             return qlo;\n"
+            "if(!e&&(b|d)===0&&c!==0){{const u=a>>>0,v=c>>>0,q=(u/v)>>>0;{HELPER_HI}=0;{HELPER_RL}=(u-q*v)|0;{HELPER_RH}=0;return q|0}}\
+             if(e&&b===(a>>31)&&d===(c>>31)&&(a!==-2147483648||c!==-1)){{const q=(a/c)|0,r=(a-Math.imul(q,c))|0;{HELPER_HI}=q>>31;{HELPER_RL}=r;{HELPER_RH}=r>>31;return q}}\
+             if(e&&((b+2097152)>>>0)<4194304&&((d+2097152)>>>0)<4194304){{const g=b*4294967296+(a>>>0),h=d*4294967296+(c>>>0),q=Math.trunc(g/h),r=g-q*h;{HELPER_HI}=Math.floor(q/4294967296)|0;{HELPER_RL}=r|0;{HELPER_RH}=Math.floor(r/4294967296)|0;return q|0}}\
+             if(!e&&(b>>>0)<2097152&&(d>>>0)<2097152){{const g=(b>>>0)*4294967296+(a>>>0),h=(d>>>0)*4294967296+(c>>>0),q=Math.floor(g/h),r=g-q*h;{HELPER_HI}=Math.floor(q/4294967296)|0;{HELPER_RL}=r|0;{HELPER_RH}=Math.floor(r/4294967296)|0;return q|0}}\
+             let f=false,g=false;\
+             if(e){{if(b<0){{f=true;a=-a|0;b=~b+(a===0|0)|0}}if(d<0){{g=true;c=-c|0;d=~d+(c===0|0)|0}}}}\
+             const h=a>>>0,i=b>>>0,j=c>>>0,k=d>>>0;\
+             let l=0,m=0,n=0,o=0;\
+             if(k===0){{\
+               if(i===0){{l=(h/j)>>>0;n=(h-l*j)>>>0}}\
+               else if(j<=2097152){{m=(i/j)>>>0;const p=(i-m*j)*4294967296+h;l=(p/j)>>>0;n=(p-l*j)>>>0}}\
+               else{{m=(i/j)>>>0;const q=i-m*j;let r=Math.floor((q*4294967296+h)/j);if(r>4294967295)r=4294967295;\
+                 const s=r*(j&65535),t=r*(j>>>16)+Math.floor(s/65536);let u=((t&65535)*65536+(s&65535))>>>0,v=Math.floor(t/65536);\
+                 while(v>q||v===q&&u>h){{r--;if(u<j)v--;u=(u-j)>>>0}}\
+                 let w=(h-u)>>>0,x=q-v-(h<u|0);\
+                 while(x>0||w>=j){{r++;if(w<j)x--;w=(w-j)>>>0}}\
+                 l=r>>>0;n=w}}\
+             }}else if(k>i||k===i&&j>h){{n=h;o=i}}\
+             else if(i<2097152&&k<2097152){{const p=i*4294967296+h,q=k*4294967296+j,r=Math.floor(p/q);l=r>>>0;const s=p-r*q;o=Math.floor(s/4294967296)>>>0;n=(s-o*4294967296)>>>0}}\
+             else{{const p=i*4294967296+h,q=k*4294967296+j;let r=Math.floor(p/q);if(r>4294967295)r=4294967295;\
+               const s=r*(j&65535),t=r*(j>>>16)+Math.floor(s/65536);let u=((t&65535)*65536+(s&65535))>>>0,v=r*k+Math.floor(t/65536);\
+               while(v>i||v===i&&u>h){{r--;const y=u<j|0;u=(u-j)>>>0;v-=k+y}}\
+               let w=(h-u)>>>0,x=i-v-(h<u|0);\
+               while(x>k||x===k&&w>=j){{r++;const y=w<j|0;w=(w-j)>>>0;x-=k+y}}\
+               l=r>>>0;n=w;o=x>>>0}}\
+             let p=l|0,q=m|0,r=n|0,s=o|0;\
+             if(e){{if(f!==g){{p=-p|0;q=~q+(p===0|0)|0}}if(f){{r=-r|0;s=~s+(r===0|0)|0}}}}\
+             {HELPER_HI}=q;{HELPER_RL}=r;{HELPER_RH}=s;return p;"
         ),
     )
 }
@@ -571,99 +376,29 @@ fn divrem_generic_helper() -> LinkItem {
 fn div_specialized_helpers(name: &'static str) -> Option<LinkItem> {
     let body = match name {
         HELPER_SDIV => format!(
-            "  if (bh === 0 && bl > 0 && bl <= 2097152) {{\n    \
-               const m = ah >> 31;\n    \
-               const sal = ((al ^ m) - m) | 0;\n    \
-               const sah = ((ah ^ m) + (((sal === 0) | 0) & m)) >>> 0;\n    \
-               const inv = 1 / bl;\n    \
-               let qh = (sah * inv) | 0;\n    \
-               let rh = (sah - Math.imul(qh, bl)) | 0;\n    \
-               if (rh < 0) {{ qh = (qh - 1) | 0; rh = (rh + bl) | 0; }} else if (rh >= bl) {{ qh = (qh + 1) | 0; rh = (rh - bl) | 0; }}\n    \
-               const mid = rh * 4294967296 + (sal >>> 0);\n    \
-               let ql = (mid * inv) | 0;\n    \
-               const rl = (sal - Math.imul(ql, bl)) | 0;\n    \
-               if (rl < 0) ql = (ql - 1) | 0; else if (rl >= bl) ql = (ql + 1) | 0;\n    \
-               const lo = ((ql ^ m) - m) | 0;\n    \
-               {HELPER_HI} = ((qh ^ m) + (((lo === 0) | 0) & m)) | 0;\n    \
-               return lo;\n  \
-             }}\n  \
-             if (ah === (al >> 31) && bh === (bl >> 31) && (al !== -2147483648 || bl !== -1)) {{\n    \
-               const q = (al / bl) | 0;\n    \
-               {HELPER_HI} = q >> 31;\n    \
-               return q;\n  \
-             }}\n  \
-             return {HELPER_DIV}(al, ah, bl, bh, true, false);\n"
+            "if(d===0&&c>0&&c<=2097152){{const m=b>>31,e=(a^m)-m|0,f=((b^m)+((e===0|0)&m))>>>0,g=1/c;let h=f*g|0,i=f-Math.imul(h,c)|0;if(i<0){{h=h-1|0;i=i+c|0}}else if(i>=c){{h=h+1|0;i=i-c|0}}const j=i*4294967296+(e>>>0);let k=j*g|0;const l=e-Math.imul(k,c)|0;if(l<0)k=k-1|0;else if(l>=c)k=k+1|0;const n=(k^m)-m|0;{HELPER_HI}=(h^m)+((n===0|0)&m)|0;return n}}\
+             if(b===(a>>31)&&d===(c>>31)&&(a!==-2147483648||c!==-1)){{const q=(a/c)|0;{HELPER_HI}=q>>31;return q}}\
+             return {HELPER_DIV}(a,b,c,d,true,false);"
         ),
         HELPER_UDIV => format!(
-            "  if (bh === 0 && bl !== 0) {{\n    \
-               const v = bl >>> 0;\n    \
-               if (ah === 0) {{ {HELPER_HI} = 0; return ((al >>> 0) / v) | 0; }}\n    \
-               if (v <= 2097152) {{\n      \
-                 const inv = 1 / v;\n      \
-                 const uh = ah >>> 0;\n      \
-                 let qh = (uh * inv) | 0;\n      \
-                 let rh = (uh - Math.imul(qh, v)) | 0;\n      \
-                 if (rh < 0) {{ qh = (qh - 1) | 0; rh = (rh + v) | 0; }} else if (rh >= v) {{ qh = (qh + 1) | 0; rh = (rh - v) | 0; }}\n      \
-                 const mid = rh * 4294967296 + (al >>> 0);\n      \
-                 let ql = (mid * inv) | 0;\n      \
-                 const rl = (al - Math.imul(ql, v)) | 0;\n      \
-                 if (rl < 0) ql = (ql - 1) | 0; else if (rl >= v) ql = (ql + 1) | 0;\n      \
-                 {HELPER_HI} = qh;\n      \
-                 return ql;\n    \
-               }}\n  \
-             }}\n  \
-             return {HELPER_DIV}(al, ah, bl, bh, false, false);\n"
+            "if(d===0&&c!==0){{const v=c>>>0;if(b===0){{{HELPER_HI}=0;return((a>>>0)/v)|0}}if(v<=2097152){{const g=1/v,h=b>>>0;let i=h*g|0,j=h-Math.imul(i,v)|0;if(j<0){{i=i-1|0;j=j+v|0}}else if(j>=v){{i=i+1|0;j=j-v|0}}const k=j*4294967296+(a>>>0);let l=k*g|0;const m=a-Math.imul(l,v)|0;if(m<0)l=l-1|0;else if(m>=v)l=l+1|0;{HELPER_HI}=i;return l}}}}\
+             return {HELPER_DIV}(a,b,c,d,false,false);"
         ),
         HELPER_SREM => format!(
-            "  if (bh === 0 && bl > 0 && bl <= 2097152) {{\n    \
-               const m = ah >> 31;\n    \
-               const sal = ((al ^ m) - m) | 0;\n    \
-               const sah = ((ah ^ m) + (((sal === 0) | 0) & m)) >>> 0;\n    \
-               const inv = 1 / bl;\n    \
-               let qh = (sah * inv) | 0;\n    \
-               let rh = (sah - Math.imul(qh, bl)) | 0;\n    \
-               if (rh < 0) {{ rh = (rh + bl) | 0; }} else if (rh >= bl) {{ rh = (rh - bl) | 0; }}\n    \
-               const mid = rh * 4294967296 + (sal >>> 0);\n    \
-               const ql = (mid * inv) | 0;\n    \
-               let r = (sal - Math.imul(ql, bl)) | 0;\n    \
-               if (r < 0) r = (r + bl) | 0; else if (r >= bl) r = (r - bl) | 0;\n    \
-               const lo = ((r ^ m) - m) | 0;\n    \
-               {HELPER_HI} = lo >> 31;\n    \
-               return lo;\n  \
-             }}\n  \
-             if (ah === (al >> 31) && bh === (bl >> 31) && (al !== -2147483648 || bl !== -1)) {{\n    \
-               const r = (al % bl) | 0;\n    \
-               {HELPER_HI} = r >> 31;\n    \
-               return r;\n  \
-             }}\n  \
-             return {HELPER_DIV}(al, ah, bl, bh, true, true);\n"
+            "if(d===0&&c>0&&c<=2097152){{const m=b>>31,e=(a^m)-m|0,f=((b^m)+((e===0|0)&m))>>>0,g=1/c,h=f*g|0;let i=f-Math.imul(h,c)|0;if(i<0)i=i+c|0;else if(i>=c)i=i-c|0;const j=i*4294967296+(e>>>0),k=j*g|0;let l=e-Math.imul(k,c)|0;if(l<0)l=l+c|0;else if(l>=c)l=l-c|0;const n=(l^m)-m|0;{HELPER_HI}=n>>31;return n}}\
+             if(b===(a>>31)&&d===(c>>31)&&(a!==-2147483648||c!==-1)){{const r=(a%c)|0;{HELPER_HI}=r>>31;return r}}\
+             return {HELPER_DIV}(a,b,c,d,true,true);"
         ),
         HELPER_UREM => format!(
-            "  if (bh === 0 && bl !== 0) {{\n    \
-               const v = bl >>> 0;\n    \
-               if (ah === 0) {{ {HELPER_HI} = 0; return ((al >>> 0) % v) | 0; }}\n    \
-               if (v <= 2097152) {{\n      \
-                 const inv = 1 / v;\n      \
-                 const uh = ah >>> 0;\n      \
-                 let qh = (uh * inv) | 0;\n      \
-                 let rh = (uh - Math.imul(qh, v)) | 0;\n      \
-                 if (rh < 0) rh = (rh + v) | 0; else if (rh >= v) rh = (rh - v) | 0;\n      \
-                 const mid = rh * 4294967296 + (al >>> 0);\n      \
-                 const ql = (mid * inv) | 0;\n      \
-                 let r = (al - Math.imul(ql, v)) | 0;\n      \
-                 if (r < 0) r = (r + v) | 0; else if (r >= v) r = (r - v) | 0;\n      \
-                 {HELPER_HI} = 0;\n      \
-                 return r;\n    \
-               }}\n  \
-             }}\n  \
-             return {HELPER_DIV}(al, ah, bl, bh, false, true);\n"
+            "if(d===0&&c!==0){{const v=c>>>0;if(b===0){{{HELPER_HI}=0;return((a>>>0)%v)|0}}if(v<=2097152){{const g=1/v,h=b>>>0,i=h*g|0;let j=h-Math.imul(i,v)|0;if(j<0)j=j+v|0;else if(j>=v)j=j-v|0;const k=j*4294967296+(a>>>0),l=k*g|0;let m=a-Math.imul(l,v)|0;if(m<0)m=m+v|0;else if(m>=v)m=m-v|0;{HELPER_HI}=0;return m}}}}\
+             return {HELPER_DIV}(a,b,c,d,false,true);"
         ),
         _ => return None,
     };
     Some(synth_i64_helper(
         name,
         &[HELPER_HI, HELPER_DIV],
-        "al, ah, bl, bh",
+        "a,b,c,d",
         body,
     ))
 }
@@ -671,77 +406,20 @@ fn div_specialized_helpers(name: &'static str) -> Option<LinkItem> {
 fn divrem_specialized_helpers(name: &'static str) -> Option<LinkItem> {
     let body = match name {
         HELPER_SDIVREM => format!(
-            "  if (bh === 0 && bl > 0 && bl <= 2097152) {{\n    \
-               const m = ah >> 31;\n    \
-               const sal = ((al ^ m) - m) | 0;\n    \
-               const sah = ((ah ^ m) + (((sal === 0) | 0) & m)) >>> 0;\n    \
-               const inv = 1 / bl;\n    \
-               let qh = (sah * inv) | 0;\n    \
-               let rh = (sah - Math.imul(qh, bl)) | 0;\n    \
-               if (rh < 0) {{ qh = (qh - 1) | 0; rh = (rh + bl) | 0; }} else if (rh >= bl) {{ qh = (qh + 1) | 0; rh = (rh - bl) | 0; }}\n    \
-               const mid = rh * 4294967296 + (sal >>> 0);\n    \
-               let ql = (mid * inv) | 0;\n    \
-               let r = (sal - Math.imul(ql, bl)) | 0;\n    \
-               if (r < 0) {{ ql = (ql - 1) | 0; r = (r + bl) | 0; }} else if (r >= bl) {{ ql = (ql + 1) | 0; r = (r - bl) | 0; }}\n    \
-               const rlo = ((r ^ m) - m) | 0;\n    \
-               const qlo = ((ql ^ m) - m) | 0;\n    \
-               {HELPER_HI} = ((qh ^ m) + (((qlo === 0) | 0) & m)) | 0;\n    \
-               {HELPER_RL} = rlo;\n    \
-               {HELPER_RH} = rlo >> 31;\n    \
-               return qlo;\n  \
-             }}\n  \
-             if (ah === (al >> 31) && bh === (bl >> 31) && (al !== -2147483648 || bl !== -1)) {{\n    \
-               const q = (al / bl) | 0;\n    \
-               const r = (al - Math.imul(q, bl)) | 0;\n    \
-               {HELPER_HI} = q >> 31;\n    \
-               {HELPER_RL} = r;\n    \
-               {HELPER_RH} = r >> 31;\n    \
-               return q;\n  \
-             }}\n  \
-             return {HELPER_DIVREM}(al, ah, bl, bh, true);\n"
+            "if(d===0&&c>0&&c<=2097152){{const m=b>>31,e=(a^m)-m|0,f=((b^m)+((e===0|0)&m))>>>0,g=1/c;let h=f*g|0,i=f-Math.imul(h,c)|0;if(i<0){{h=h-1|0;i=i+c|0}}else if(i>=c){{h=h+1|0;i=i-c|0}}const j=i*4294967296+(e>>>0);let k=j*g|0,l=e-Math.imul(k,c)|0;if(l<0){{k=k-1|0;l=l+c|0}}else if(l>=c){{k=k+1|0;l=l-c|0}}const n=(l^m)-m|0,o=(k^m)-m|0;{HELPER_HI}=(h^m)+((o===0|0)&m)|0;{HELPER_RL}=n;{HELPER_RH}=n>>31;return o}}\
+             if(b===(a>>31)&&d===(c>>31)&&(a!==-2147483648||c!==-1)){{const q=(a/c)|0,r=(a-Math.imul(q,c))|0;{HELPER_HI}=q>>31;{HELPER_RL}=r;{HELPER_RH}=r>>31;return q}}\
+             return {HELPER_DIVREM}(a,b,c,d,true);"
         ),
         HELPER_UDIVREM => format!(
-            "  if (bh === 0 && bl !== 0) {{\n    \
-               const v = bl >>> 0;\n    \
-               if ((v & (v - 1)) === 0) {{\n      \
-                 const s = 31 - Math.clz32(v);\n      \
-                 {HELPER_RL} = al & (v - 1);\n      \
-                 {HELPER_RH} = 0;\n      \
-                 {HELPER_HI} = (ah >>> s) | 0;\n      \
-                 return s === 0 ? al | 0 : (al >>> s) | (ah << (32 - s));\n    \
-               }}\n    \
-               if (ah === 0) {{\n      \
-                 const u = al >>> 0;\n      \
-                 const q = (u / v) >>> 0;\n      \
-                 {HELPER_HI} = 0;\n      \
-                 {HELPER_RL} = (u - q * v) | 0;\n      \
-                 {HELPER_RH} = 0;\n      \
-                 return q | 0;\n    \
-               }}\n    \
-               if (v <= 2097152) {{\n      \
-                 const inv = 1 / v;\n      \
-                 const uh = ah >>> 0;\n      \
-                 let qh = (uh * inv) | 0;\n      \
-                 let rh = (uh - Math.imul(qh, v)) | 0;\n      \
-                 if (rh < 0) {{ qh = (qh - 1) | 0; rh = (rh + v) | 0; }} else if (rh >= v) {{ qh = (qh + 1) | 0; rh = (rh - v) | 0; }}\n      \
-                 const mid = rh * 4294967296 + (al >>> 0);\n      \
-                 let ql = (mid * inv) | 0;\n      \
-                 let r = (al - Math.imul(ql, v)) | 0;\n      \
-                 if (r < 0) {{ ql = (ql - 1) | 0; r = (r + v) | 0; }} else if (r >= v) {{ ql = (ql + 1) | 0; r = (r - v) | 0; }}\n      \
-                 {HELPER_HI} = qh;\n      \
-                 {HELPER_RL} = r;\n      \
-                 {HELPER_RH} = 0;\n      \
-                 return ql;\n    \
-               }}\n  \
-             }}\n  \
-             return {HELPER_DIVREM}(al, ah, bl, bh, false);\n"
+            "if(d===0&&c!==0){{const v=c>>>0;if((v&(v-1))===0){{const s=31-Math.clz32(v);{HELPER_RL}=a&(v-1);{HELPER_RH}=0;{HELPER_HI}=(b>>>s)|0;return s===0?a|0:(a>>>s)|(b<<(32-s))}}if(b===0){{const u=a>>>0,q=(u/v)>>>0;{HELPER_HI}=0;{HELPER_RL}=(u-q*v)|0;{HELPER_RH}=0;return q|0}}if(v<=2097152){{const g=1/v,h=b>>>0;let i=h*g|0,j=h-Math.imul(i,v)|0;if(j<0){{i=i-1|0;j=j+v|0}}else if(j>=v){{i=i+1|0;j=j-v|0}}const k=j*4294967296+(a>>>0);let l=k*g|0,m=a-Math.imul(l,v)|0;if(m<0){{l=l-1|0;m=m+v|0}}else if(m>=v){{l=l+1|0;m=m-v|0}}{HELPER_HI}=i;{HELPER_RL}=m;{HELPER_RH}=0;return l}}}}\
+             return {HELPER_DIVREM}(a,b,c,d,false);"
         ),
         _ => return None,
     };
     Some(synth_i64_helper(
         name,
         &[HELPER_HI, HELPER_RL, HELPER_RH, HELPER_DIVREM],
-        "al, ah, bl, bh",
+        "a,b,c,d",
         body,
     ))
 }
@@ -751,58 +429,42 @@ fn float_conv_helpers(name: &'static str) -> Option<LinkItem> {
         HELPER_F2I => Some(synth_i64_helper(
             name,
             &[HELPER_HI],
-            "x, signed",
+            "a,b",
             format!(
-                "  if (Number.isNaN(x)) {{ {HELPER_HI} = 0; return 0; }}\n  \
-                 if (signed) {{\n    \
-                   if (x <= -9223372036854775808) {{ {HELPER_HI} = -2147483648; return 0; }}\n    \
-                   if (x >= 9223372036854775808) {{ {HELPER_HI} = 2147483647; return -1; }}\n  \
-                 }} else {{\n    \
-                   if (x <= 0) {{ {HELPER_HI} = 0; return 0; }}\n    \
-                   if (x >= 18446744073709551616) {{ {HELPER_HI} = -1; return -1; }}\n  \
-                 }}\n  \
-                 const t = Math.trunc(x);\n  \
-                 const h = Math.floor(t / 4294967296) | 0;\n  \
-                 {HELPER_HI} = h;\n  \
-                 return (t - (signed ? h : (h >>> 0)) * 4294967296) | 0;\n"
+                "if(Number.isNaN(a)){{{HELPER_HI}=0;return 0}}\
+                 if(b){{if(a<=-9223372036854775808){{{HELPER_HI}=-2147483648;return 0}}if(a>=9223372036854775808){{{HELPER_HI}=2147483647;return -1}}}}\
+                 else{{if(a<=0){{{HELPER_HI}=0;return 0}}if(a>=18446744073709551616){{{HELPER_HI}=-1;return -1}}}}\
+                 const t=Math.trunc(a),h=Math.floor(t/4294967296)|0;{HELPER_HI}=h;return(t-(b?h:h>>>0)*4294967296)|0;"
             ),
         )),
         HELPER_F64_TO_BITS => Some(synth_i64_helper(
             name,
             &[HELPER_HI, HELPER_F64_VIEW, HELPER_I32_VIEW],
-            "x",
+            "a",
             format!(
-                "  {HELPER_F64_VIEW}[0] = x;\n  \
-                 {HELPER_HI} = {HELPER_I32_VIEW}[1];\n  \
-                 return {HELPER_I32_VIEW}[0];\n"
+                "{HELPER_F64_VIEW}[0]=a;{HELPER_HI}={HELPER_I32_VIEW}[1];return {HELPER_I32_VIEW}[0];"
             ),
         )),
         HELPER_BITS_TO_F64 => Some(synth_i64_helper(
             name,
             &[HELPER_F64_VIEW, HELPER_I32_VIEW],
-            "lo, hi",
+            "a,b",
             format!(
-                "  {HELPER_I32_VIEW}[0] = lo;\n  \
-                 {HELPER_I32_VIEW}[1] = hi;\n  \
-                 return {HELPER_F64_VIEW}[0];\n"
+                "{HELPER_I32_VIEW}[0]=a;{HELPER_I32_VIEW}[1]=b;return {HELPER_F64_VIEW}[0];"
             ),
         )),
         HELPER_U64_F32 => Some(synth_i64_helper(
             name,
             &[],
-            "lo, hi",
-            "  const h = hi >>> 0;\n  \
-             const l = h >= 2097152 ? (((lo & -4096) | ((lo & 4095) !== 0 ? 2048 : 0)) >>> 0) : (lo >>> 0);\n  \
-             return Math.fround(h * 4294967296 + l);\n"
+            "a,b",
+            "const h=b>>>0,l=h>=2097152?((a&-4096)|((a&4095)!==0?2048:0))>>>0:a>>>0;return Math.fround(h*4294967296+l);"
                 .to_owned(),
         )),
         HELPER_I64_F32 => Some(synth_i64_helper(
             name,
             &[],
-            "lo, hi",
-            "  const h = hi | 0;\n  \
-             const l = (((h + 2097152) | 0) >>> 0) >= 4194304 ? (((lo & -4096) | ((lo & 4095) !== 0 ? 2048 : 0)) >>> 0) : (lo >>> 0);\n  \
-             return Math.fround(h * 4294967296 + l);\n"
+            "a,b",
+            "const h=b|0,l=(((h+2097152)|0)>>>0)>=4194304?((a&-4096)|((a&4095)!==0?2048:0))>>>0:a>>>0;return Math.fround(h*4294967296+l);"
                 .to_owned(),
         )),
         _ => None,
@@ -827,4 +489,40 @@ pub fn helper_preamble_js() -> String {
         out.push_str(&item.js);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthesized_i64_helpers_are_compact_single_line_es2018() {
+        let all: BTreeSet<JsName> = HELPER_NAMES
+            .iter()
+            .map(|n| JsName::new((*n).to_owned()))
+            .collect();
+        let items = needed_helper_items(&all, &BTreeSet::new());
+        assert_eq!(items.len(), HELPER_NAMES.len());
+        for item in &items {
+            assert!(
+                !item.js.starts_with('\n'),
+                "{} must not have leading blank line: {:?}",
+                item.name.as_str(),
+                item.js
+            );
+            assert_eq!(
+                item.js.lines().count(),
+                1,
+                "{} must emit as a single compact line: {:?}",
+                item.name.as_str(),
+                item.js
+            );
+            assert!(
+                !item.js.contains("BigInt") && !item.js.contains("??") && !item.js.contains("?."),
+                "{} must stay ES2018-compatible without BigInt: {:?}",
+                item.name.as_str(),
+                item.js
+            );
+        }
+    }
 }

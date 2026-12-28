@@ -231,8 +231,16 @@ impl ImportThresholds {
     };
 
     const SIZE: Self = Self {
-        max_imports_per_partition: 192,
-        max_deep_hop_imports_per_partition: 48,
+        always_max_bytes: 768,
+        inline_hint_max_bytes: 768,
+        const_arg_max_bytes: 768,
+        sole_caller_max_bytes: 4_096,
+        cleanup_always_max_bytes: 512,
+        cleanup_sole_caller_max_bytes: 2_048,
+        drop_glue_max_bytes: 512,
+        deep_hop_sole_caller_max_bytes: 2_048,
+        max_imports_per_partition: 512,
+        max_deep_hop_imports_per_partition: 128,
         ..Self::COMPACT
     };
 

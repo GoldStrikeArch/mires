@@ -5644,16 +5644,17 @@ fn is_dyn_addr_eq_unit_cast(
 }
 
 /// Cold, non-loop, strictly read-only `&str -> &[u8]` (`str::as_bytes`) used exclusively for
-/// slice length checks and immutable byte reads (`slice::get(i)` / `&bytes[i]` -> `u8`), never
-/// escaping, mutating, subslicing, or comparing pointer addresses. Under `HostUtf16`, lowering
-/// emits `__rt.bstr_utf8_bytes(s)` (exact UTF-8 byte sequence for all Unicode strings), preserving
-/// exact Rust semantics while keeping cold conditional checks (e.g. `name.as_bytes().get(4)`) from
-/// forcing hot `HostUtf16` callers/callees into `Bytes`.
+/// slice length checks and immutable byte reads (`slice::get(i)` / `&bytes[i]` -> `u8`) outside
+/// loops, never escaping, mutating, subslicing, or comparing pointer addresses. Under `HostUtf16`,
+/// lowering emits `__rt.bstr_utf8_bytes(s)` (exact UTF-8 byte sequence for all Unicode strings),
+/// preserving exact Rust semantics while keeping cold conditional checks (e.g.
+/// `name.as_bytes().get(4)`) from forcing hot `HostUtf16` callers/callees into `Bytes`.
 fn is_cold_readonly_str_as_bytes_index(
     func: &Func,
     interns: &Interns,
     cast_res: ValueId,
     call_hotness: CallHotness,
+    looping_blocks: &[bool],
 ) -> bool {
     if call_hotness != CallHotness::Cold {
         return false;
@@ -5672,7 +5673,8 @@ fn is_cold_readonly_str_as_bytes_index(
         if seen.len() > 32 {
             return false;
         }
-        for block in func.blocks.iter() {
+        for (bi, block) in func.blocks.iter_enumerated() {
+            let block_in_loop = looping_blocks.get(bi.0 as usize).copied().unwrap_or(false);
             match &block.term {
                 RTerm::Return(Some(u)) | RTerm::Throw(Some(u)) if *u == v => return false,
                 RTerm::Switch { scrut, .. } if *scrut == v => return false,
@@ -5682,7 +5684,14 @@ fn is_cold_readonly_str_as_bytes_index(
             block.term.for_each_target(|t| {
                 for (ai, &arg) in t.args.iter().enumerate() {
                     if arg == v {
-                        if let Some(&param) = func.blocks[t.block].params.get(ai) {
+                        if block_in_loop
+                            || looping_blocks
+                                .get(t.block.0 as usize)
+                                .copied()
+                                .unwrap_or(false)
+                        {
+                            bad_edge = true;
+                        } else if let Some(&param) = func.blocks[t.block].params.get(ai) {
                             if seen.insert((param, kind)) {
                                 worklist.push((param, kind));
                             }
@@ -5704,6 +5713,17 @@ fn is_cold_readonly_str_as_bytes_index(
                 });
                 if !uses_v {
                     continue;
+                }
+                if block_in_loop
+                    && !matches!(
+                        op.kind,
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        }
+                    )
+                {
+                    return false;
                 }
                 match (&op.kind, kind) {
                     (
@@ -8177,6 +8197,7 @@ pub(crate) fn func_locally_requires_bytes(func: &Func, interns: &Interns) -> boo
                                     interns,
                                     r,
                                     block_hotness,
+                                    &looping_blocks,
                                 )
                         })
                     {
@@ -8451,6 +8472,9 @@ struct FuncScan {
     requires_bytes: bool,
     req_reasons: Vec<String>,
     has_host_win: bool,
+    /// Relies on `is_cold_readonly_str_as_bytes_index` (`__rt.bstr_utf8_bytes`) or
+    /// `is_cold_readonly_mut_bytes_to_str_cast` (`__rt.fstr_out`) under `HostUtf16`.
+    has_cold_as_bytes_or_mut_bytes_bridge: bool,
     str_presence: StrPresence,
     /// Direct calls `(callee_name, hotness)`.
     direct_calls: Vec<(JsName, CallHotness)>,
@@ -8573,6 +8597,7 @@ struct FuncScanCx<'a> {
     div_const_panics: DivConstPanicFmtOps,
     roundtrip_erased_ptr_casts: BTreeSet<ValueId>,
     pure_str_subslice_casts: BTreeSet<ValueId>,
+    looping_blocks: Vec<bool>,
 }
 
 impl FuncScanCx<'_> {
@@ -9472,6 +9497,7 @@ impl FuncScanCx<'_> {
                             self.interns,
                             r,
                             call_hotness,
+                            &self.looping_blocks,
                         )
                     });
                 let is_cold_mut_bytes_to_str = !is_elided_join_sep
@@ -9563,6 +9589,9 @@ impl FuncScanCx<'_> {
                     || is_pure_str_subslice_cast
                 {
                     scan.str_presence.mark_real();
+                    if is_cold_readonly_as_bytes || is_cold_mut_bytes_to_str {
+                        scan.has_cold_as_bytes_or_mut_bytes_bridge = true;
+                    }
                 } else if !is_elided_join_sep
                     && !is_div_const_panic_cast
                     && !is_core_ascii_cast
@@ -9874,6 +9903,7 @@ fn scan_func(item: &LinkItem, func: &Func, env: &ScanEnv<'_>) -> FuncScan {
         requires_bytes: false,
         req_reasons: Vec::new(),
         has_host_win: false,
+        has_cold_as_bytes_or_mut_bytes_bridge: false,
         str_presence: StrPresence::None,
         direct_calls: Vec::new(),
         coupled_items: BTreeSet::new(),
@@ -9986,6 +10016,9 @@ fn scan_func(item: &LinkItem, func: &Func, env: &ScanEnv<'_>) -> FuncScan {
     let pure_str_subslice_casts = collect_pure_str_subslice_casts(func, interns);
     scan.div_panic_bytes_formatters
         .extend(div_const_panics.bytes_seed_formatters.iter().cloned());
+    let looping_blocks: Vec<bool> = (0..func.blocks.len())
+        .map(|i| in_loop.contains(&RBlockId::new(i)))
+        .collect();
     let cx = FuncScanCx {
         func,
         interns,
@@ -10001,6 +10034,7 @@ fn scan_func(item: &LinkItem, func: &Func, env: &ScanEnv<'_>) -> FuncScan {
         div_const_panics,
         roundtrip_erased_ptr_casts,
         pure_str_subslice_casts,
+        looping_blocks,
     };
 
     for (b_idx, block) in func.blocks.iter().enumerate() {
@@ -10133,10 +10167,44 @@ fn is_stdlib_str_hash_link_name(name: &str) -> bool {
             && (stem.ends_with("$make_hash") || stem.ends_with("$write_str")))
 }
 
+/// Computes the set of functions that directly carry an achievable host-string win
+/// (`has_host_win && !requires_bytes`) or reach one via direct calls through non-`requires_bytes`
+/// intermediates. Used to keep genuine host-win workloads out of cold-only relaxation and out of
+/// non-host-win cold byte-bridge helper tainting.
+fn compute_transitively_has_host_win(scans: &BTreeMap<JsName, FuncScan>) -> BTreeSet<JsName> {
+    let mut has_win: BTreeSet<JsName> = scans
+        .iter()
+        .filter(|(_, scan)| scan.has_host_win && !scan.requires_bytes)
+        .map(|(name, _)| name.clone())
+        .collect();
+    if has_win.is_empty() {
+        return has_win;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (caller, scan) in scans {
+            if scan.requires_bytes || has_win.contains(caller) {
+                continue;
+            }
+            if scan
+                .direct_calls
+                .iter()
+                .any(|(callee, _)| has_win.contains(callee))
+            {
+                has_win.insert(caller.clone());
+                changed = true;
+            }
+        }
+    }
+    has_win
+}
+
 struct RegionFixpointCx<'a> {
     table: &'a BTreeMap<JsName, LinkItem>,
     scans: &'a BTreeMap<JsName, FuncScan>,
     coupling: &'a GlobalStrCoupling,
+    transitively_has_host_win: BTreeSet<JsName>,
 }
 
 impl RegionFixpointCx<'_> {
@@ -10288,8 +10356,30 @@ impl RegionFixpointCx<'_> {
         self.scans
             .iter()
             .filter(|(name, scan)| {
-                !hot_reached.contains(*name)
-                    && (treat_conditional_loop_as_hot || !scan.has_host_win)
+                if hot_reached.contains(*name)
+                    || scan.has_host_win
+                    || self.transitively_has_host_win.contains(*name)
+                {
+                    return false;
+                }
+                // Only relax cold-only helpers that cannot be bridged cleanly at their own entry
+                // (or are coupled via shared statics/containers/vtables/fn-ptrs/hot helpers); a
+                // standalone bridgeable cold-branch workload stays in `Bytes` and bridges once at
+                // its entry rather than emitting per-iteration `$h2b` crossings inside its loop.
+                let has_global_or_hot_coupling = !scan.str_statics.is_empty()
+                    || !scan.str_repr_callees.is_empty()
+                    || !scan.str_repr_types.is_empty()
+                    || !scan.opaque_transfer_types.is_empty()
+                    || !scan.virtual_principals.is_empty()
+                    || !scan.virtual_slot_calls.is_empty()
+                    || !scan.str_unsize_principals.is_empty()
+                    || !scan.str_concrete_unsizes.is_empty()
+                    || !scan.dyn_drop_principals.is_empty()
+                    || !scan.str_fn_ptr_sigs.is_empty()
+                    || scan.direct_calls.iter().any(|(callee, _)| {
+                        hot_reached.contains(callee) && self.callee_carries_str(callee)
+                    });
+                self.bridge_spec(name).is_none() || has_global_or_hot_coupling
             })
             .map(|(name, _)| name.clone())
             .collect()
@@ -10322,21 +10412,24 @@ impl RegionFixpointCx<'_> {
                 if cur_bytes.contains(name) || uncond_h2b_helpers.contains(name) {
                     continue;
                 }
-                let hits_h2b = scan.direct_calls.iter().any(|(callee, hotness)| {
-                    matches!(
-                        hotness,
-                        CallHotness::ColdUnconditional | CallHotness::UnconditionalInLoop
-                    ) && ((cur_bytes.contains(callee)
-                        && self.callee_carries_str(callee)
-                        && !(policy.relaxes_str_hash_callee()
-                            && self.is_bridgeable_str_hash_callee(callee))
-                        && self.bridge_spec(callee).is_none_or(|spec| {
-                            spec.caller_location
-                                || spec.result != HostBridgeKind::Pass
-                                || spec.params.iter().any(|&p| p != HostBridgeKind::Pass)
-                        }))
-                        || uncond_h2b_helpers.contains(callee))
-                });
+                let hits_cold_bridge = scan.has_cold_as_bytes_or_mut_bytes_bridge
+                    && !self.transitively_has_host_win.contains(name);
+                let hits_h2b = hits_cold_bridge
+                    || scan.direct_calls.iter().any(|(callee, hotness)| {
+                        matches!(
+                            hotness,
+                            CallHotness::ColdUnconditional | CallHotness::UnconditionalInLoop
+                        ) && ((cur_bytes.contains(callee)
+                            && self.callee_carries_str(callee)
+                            && !(policy.relaxes_str_hash_callee()
+                                && self.is_bridgeable_str_hash_callee(callee))
+                            && self.bridge_spec(callee).is_none_or(|spec| {
+                                spec.caller_location
+                                    || spec.result != HostBridgeKind::Pass
+                                    || spec.params.iter().any(|&p| p != HostBridgeKind::Pass)
+                            }))
+                            || uncond_h2b_helpers.contains(callee))
+                    });
                 if hits_h2b {
                     uncond_h2b_helpers.insert(name.clone());
                     helper_changed = true;
@@ -11463,10 +11556,12 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
     }
 
     let coupling = collect_global_str_coupling(table, repr_bodies, &scans);
+    let transitively_has_host_win = compute_transitively_has_host_win(&scans);
     let fp = RegionFixpointCx {
         table,
         scans: &scans,
         coupling: &coupling,
+        transitively_has_host_win,
     };
 
     // Pass 1: strict non-hot `$h2b` bridging (taints both unconditional and conditional loop
@@ -27932,31 +28027,37 @@ mod tests {
             (b.finish(), bytes)
         };
         let (fn_as_bytes_ok, v_bytes_ok) = mk_as_bytes_fn(false);
+        let no_loops_ok = vec![false; fn_as_bytes_ok.blocks.len()];
         assert!(is_cold_readonly_str_as_bytes_index(
             &fn_as_bytes_ok,
             &interns,
             v_bytes_ok,
-            CallHotness::Cold
+            CallHotness::Cold,
+            &no_loops_ok
         ));
         // Fail-closed: loop or unconditional entry hotness, or pointer identity comparison!
         assert!(!is_cold_readonly_str_as_bytes_index(
             &fn_as_bytes_ok,
             &interns,
             v_bytes_ok,
-            CallHotness::ColdUnconditional
+            CallHotness::ColdUnconditional,
+            &no_loops_ok
         ));
         assert!(!is_cold_readonly_str_as_bytes_index(
             &fn_as_bytes_ok,
             &interns,
             v_bytes_ok,
-            CallHotness::UnconditionalInLoop
+            CallHotness::UnconditionalInLoop,
+            &no_loops_ok
         ));
         let (fn_as_bytes_cmp, v_bytes_cmp) = mk_as_bytes_fn(true);
+        let no_loops_cmp = vec![false; fn_as_bytes_cmp.blocks.len()];
         assert!(!is_cold_readonly_str_as_bytes_index(
             &fn_as_bytes_cmp,
             &interns,
             v_bytes_cmp,
-            CallHotness::Cold
+            CallHotness::Cold,
+            &no_loops_cmp
         ));
 
         let mk_mut_str_fn = |mutate: bool| -> (Func, ValueId, ValueId) {
@@ -28495,5 +28596,880 @@ mod tests {
             (p16, ms16),
             CallHotness::UnconditionalInLoop,
         ));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies loop-nested as_bytes rejection, hot-loop cold-bridge helper tainting, and Pass 3a host-win / bridgeable-dispatch exclusion"
+    )]
+    fn cold_as_bytes_loop_use_hot_caller_and_pass3_host_win_guards() {
+        use std::num::NonZeroU64;
+
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, NominalAbi, PinnedBoundary, PointerForm,
+            StructCandidate, StructMeta,
+        };
+
+        let mut interns = Interns::default();
+        let sized = |s: u64, a: u64| LayoutFacts::sized(s, NonZeroU64::new(a).unwrap());
+        let t_bool = TypeId(1);
+        let t_u8 = TypeId(2);
+        let t_usize = TypeId(3);
+        let t_str = TypeId(4);
+        let t_ref_str = TypeId(5);
+        let t_slice_u8 = TypeId(6);
+        let t_ref_slice_u8 = TypeId(7);
+        let t_ref_u8 = TypeId(8);
+        let t_string = TypeId(9);
+        let t_buf = TypeId(10);
+        let t_mut_buf = TypeId(11);
+
+        let s_string = interns.intern_str("String");
+        let s_buf = interns.intern_str("TreeBuf");
+        let s_f0 = interns.intern_str("label");
+        let sym_helper = interns.intern_str("cold_as_bytes_helper");
+        let sym_strat = interns.intern_str("stratify_branch");
+        let sym_parse = interns.intern_str("parent_path_bytes");
+        let sym_err = interns.intern_str("finalize_err_cold");
+        let sym_work = interns.intern_str("bridgeable_work_branch");
+        let sym_str_from = interns.intern_str("mires_str_from_str");
+        let sym_lower = interns.intern_str("str_to_lowercase");
+
+        interns.types.insert(TypeDescriptor {
+            id: t_bool,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: sized(1, 1),
+            js: JsFacts::plain(t_bool),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_u8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: sized(1, 1),
+            js: JsFacts::plain(t_u8),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_usize,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: sized(4, 4),
+            js: JsFacts::plain(t_usize),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_str),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_str,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Str),
+                ..JsFacts::plain(t_ref_str)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_slice_u8,
+            name: None,
+            kind: TypeKind::Slice(t_u8),
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_slice_u8),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_slice_u8,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_slice_u8,
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(t_ref_slice_u8)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_u8,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: t_u8,
+            },
+            layout: sized(4, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(t_ref_u8)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_string,
+            name: Some(s_string),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 201,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_string,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: sized(12, 4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_string)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_buf,
+            name: Some(s_buf),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 202,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_buf,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_string,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: sized(12, 4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_buf)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_mut_buf,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: true,
+                pointee: t_buf,
+            },
+            layout: sized(4, 4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(t_mut_buf)
+            },
+        });
+
+        let mk_id = |local_hash: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash,
+            },
+            instantiation: 0,
+        };
+
+        // 1. `is_cold_readonly_str_as_bytes_index` rejects a non-loop `as_bytes()` cast whose
+        //    byte reads execute inside a downstream loop (e.g. `if n > 0 { slash(s.as_bytes()) }`).
+        let mk_cold_cast_fn = |loop_read: bool, with_host_win: bool| -> (Func, ValueId) {
+            let mut b = FuncBuilder::new(
+                mk_id(10 + u64::from(loop_read) + 2 * u64::from(with_host_win)),
+                Signature {
+                    arguments: vec![t_ref_str, t_bool],
+                    result: t_u8,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let s = b.param(t_ref_str, OriginId(0));
+            let cond = b.param(t_bool, OriginId(0));
+            let e = FuncBuilder::ENTRY;
+            let bb_cold = b.block();
+            let bb_read = b.block();
+            let bb_ret0 = b.block();
+            let bb_exit = b.block();
+            if with_host_win {
+                let _lower = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_id(99),
+                            link_name: sym_lower,
+                        },
+                        args: vec![s],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::StrToLowercase),
+                    },
+                    t_string,
+                    OriginId(0),
+                );
+            }
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::bare(1, bb_cold)],
+                    default: BlockTarget::bare(bb_ret0),
+                },
+            );
+            let bytes = b.op(
+                bb_cold,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: s,
+                    from: t_ref_str,
+                    to: t_ref_slice_u8,
+                },
+                t_ref_slice_u8,
+                OriginId(0),
+            );
+            b.terminate(bb_cold, RTerm::Goto(BlockTarget::bare(bb_read)));
+            let elem_ref = b.op(
+                bb_read,
+                OpKind::BorrowView {
+                    root: Root::Value(bytes),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::ConstantIndex {
+                            offset: 0,
+                            min_length: 1,
+                            from_end: false,
+                        },
+                    ],
+                    mutable: false,
+                },
+                t_ref_u8,
+                OriginId(0),
+            );
+            let byte_v = b.op(bb_read, OpKind::Deref(elem_ref), t_u8, OriginId(0));
+            if loop_read {
+                b.terminate(
+                    bb_read,
+                    RTerm::Switch {
+                        scrut: cond,
+                        scrut_ty: t_bool,
+                        cases: vec![SwitchCase::bare(1, bb_read)],
+                        default: BlockTarget::bare(bb_exit),
+                    },
+                );
+            } else {
+                b.terminate(bb_read, RTerm::Goto(BlockTarget::bare(bb_exit)));
+            }
+            b.terminate(bb_exit, RTerm::Return(Some(byte_v)));
+            let zero = b.op(
+                bb_ret0,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W8,
+                }),
+                t_u8,
+                OriginId(0),
+            );
+            b.terminate(bb_ret0, RTerm::Return(Some(zero)));
+            (b.finish(), bytes)
+        };
+
+        let (fn_loop_read, v_loop_bytes) = mk_cold_cast_fn(true, false);
+        let loop_blocks = crate::opt::cfg::Cfg::of(&fn_loop_read).looping_blocks();
+        assert!(
+            !is_cold_readonly_str_as_bytes_index(
+                &fn_loop_read,
+                &interns,
+                v_loop_bytes,
+                CallHotness::Cold,
+                &loop_blocks,
+            ),
+            "non-loop as_bytes() cast whose byte reads execute inside a loop must fail closed"
+        );
+        assert!(
+            func_locally_requires_bytes(&fn_loop_read, &interns),
+            "func_locally_requires_bytes must reject loop-nested as_bytes() reads"
+        );
+
+        let (fn_cold_helper, v_cold_bytes) = mk_cold_cast_fn(false, false);
+        let non_loop_blocks = crate::opt::cfg::Cfg::of(&fn_cold_helper).looping_blocks();
+        assert!(is_cold_readonly_str_as_bytes_index(
+            &fn_cold_helper,
+            &interns,
+            v_cold_bytes,
+            CallHotness::Cold,
+            &non_loop_blocks,
+        ));
+        assert!(!func_locally_requires_bytes(&fn_cold_helper, &interns));
+        let (fn_cold_helper_host_win, _) = mk_cold_cast_fn(false, true);
+
+        // 2. Calling a non-host-win `has_cold_as_bytes_or_mut_bytes_bridge` helper inside a hot
+        //    loop taints caller + callee to `Bytes`; calling it cold or calling a host-win callee
+        //    stays in `HostUtf16`.
+        let mk_caller = |in_loop: bool, callee_id: ItemId| -> Func {
+            let mut b = FuncBuilder::new(
+                mk_id(20 + u64::from(in_loop)),
+                Signature {
+                    arguments: vec![t_ref_str, t_bool],
+                    result: t_u8,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let s = b.param(t_ref_str, OriginId(0));
+            let cond = b.param(t_bool, OriginId(0));
+            let e = FuncBuilder::ENTRY;
+            if in_loop {
+                let lp = b.block();
+                let exit = b.block();
+                b.terminate(e, RTerm::Goto(BlockTarget::bare(lp)));
+                let res = b.op(
+                    lp,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: callee_id,
+                            link_name: sym_helper,
+                        },
+                        args: vec![s, cond],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    t_u8,
+                    OriginId(0),
+                );
+                b.terminate(
+                    lp,
+                    RTerm::Switch {
+                        scrut: cond,
+                        scrut_ty: t_bool,
+                        cases: vec![SwitchCase::bare(1, lp)],
+                        default: BlockTarget::bare(exit),
+                    },
+                );
+                b.terminate(exit, RTerm::Return(Some(res)));
+            } else {
+                let bb_cold = b.block();
+                let bb_ret = b.block();
+                b.terminate(
+                    e,
+                    RTerm::Switch {
+                        scrut: cond,
+                        scrut_ty: t_bool,
+                        cases: vec![SwitchCase::bare(1, bb_cold)],
+                        default: BlockTarget::bare(bb_ret),
+                    },
+                );
+                let res = b.op(
+                    bb_cold,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: callee_id,
+                            link_name: sym_helper,
+                        },
+                        args: vec![s, cond],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    t_u8,
+                    OriginId(0),
+                );
+                b.terminate(bb_cold, RTerm::Return(Some(res)));
+                let zero = b.op(
+                    bb_ret,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: IntWidth::W8,
+                    }),
+                    t_u8,
+                    OriginId(0),
+                );
+                b.terminate(bb_ret, RTerm::Return(Some(zero)));
+            }
+            b.finish()
+        };
+
+        let f_hot_loop_caller = mk_caller(true, fn_cold_helper.item);
+        let f_cold_branch_caller = mk_caller(false, fn_cold_helper.item);
+        let f_hot_loop_caller_hw = mk_caller(true, fn_cold_helper_host_win.item);
+
+        // 3. Pass 3a (`cold_only_callees`) MUST enforce `!scan.has_host_win` AND exclude
+        //    bridgeable standalone cold-branch workloads while keeping non-bridgeable cold error
+        //    formatters intact.
+        let id_bytes_leaf = mk_id(30);
+        let f_bytes_leaf = {
+            let mut b = FuncBuilder::new(
+                id_bytes_leaf,
+                Signature {
+                    arguments: vec![t_ref_str],
+                    result: t_string,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let s = b.param(t_ref_str, OriginId(0));
+            let _raw = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: s,
+                    from: t_ref_str,
+                    to: t_ref_slice_u8,
+                },
+                t_ref_slice_u8,
+                OriginId(0),
+            );
+            let out = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(98),
+                        link_name: sym_str_from,
+                    },
+                    args: vec![s],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeStrFromStr),
+                },
+                t_string,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+            b.finish()
+        };
+
+        // `stratify_branch(&mut TreeBuf, &str, bool) -> String`: non-bridgeable AND has
+        // `has_host_win == true` (via `StrToLowercase`), looping unconditionally over `f_bytes_leaf`.
+        let id_strat = mk_id(31);
+        let f_strat = {
+            let mut b = FuncBuilder::new(
+                id_strat,
+                Signature {
+                    arguments: vec![t_mut_buf, t_ref_str, t_bool],
+                    result: t_string,
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let _buf = b.param(t_mut_buf, OriginId(0));
+            let s = b.param(t_ref_str, OriginId(0));
+            let cond = b.param(t_bool, OriginId(0));
+            let e = FuncBuilder::ENTRY;
+            let lp = b.block();
+            let exit = b.block();
+            let _hw = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(99),
+                        link_name: sym_lower,
+                    },
+                    args: vec![s],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::StrToLowercase),
+                },
+                t_string,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Goto(BlockTarget::bare(lp)));
+            let res = b.op(
+                lp,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: id_bytes_leaf,
+                        link_name: sym_parse,
+                    },
+                    args: vec![s],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_string,
+                OriginId(0),
+            );
+            b.terminate(
+                lp,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::bare(1, lp)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+            b.terminate(exit, RTerm::Return(Some(res)));
+            b.finish()
+        };
+
+        // `dispatch_strat(&mut TreeBuf, &str, bool) -> String` (exported JsExport): cold branch
+        // calls `stratify_branch`.
+        let id_disp_strat = mk_id(32);
+        let f_disp_strat = {
+            let mut b = FuncBuilder::new(
+                id_disp_strat,
+                Signature {
+                    arguments: vec![t_mut_buf, t_ref_str, t_bool],
+                    result: t_string,
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let buf = b.param(t_mut_buf, OriginId(0));
+            let s = b.param(t_ref_str, OriginId(0));
+            let mode = b.param(t_bool, OriginId(0));
+            let e = FuncBuilder::ENTRY;
+            let bb_ok = b.block();
+            let bb_strat = b.block();
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: mode,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::bare(1, bb_strat)],
+                    default: BlockTarget::bare(bb_ok),
+                },
+            );
+            let ok_s = b.op(
+                bb_ok,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(98),
+                        link_name: sym_str_from,
+                    },
+                    args: vec![s],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeStrFromStr),
+                },
+                t_string,
+                OriginId(0),
+            );
+            b.terminate(bb_ok, RTerm::Return(Some(ok_s)));
+            let st_s = b.op(
+                bb_strat,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: id_strat,
+                        link_name: sym_strat,
+                    },
+                    args: vec![buf, s, mode],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_string,
+                OriginId(0),
+            );
+            b.terminate(bb_strat, RTerm::Return(Some(st_s)));
+            b.finish()
+        };
+
+        // Non-bridgeable cold error helper (no host win) + bridgeable cold-branch workload loop
+        // (no host win) called from the same exported dispatcher.
+        let id_err_cold = mk_id(33);
+        let f_err_cold = {
+            let mut b = FuncBuilder::new(
+                id_err_cold,
+                Signature {
+                    arguments: vec![t_mut_buf, t_ref_str, t_bool],
+                    result: t_string,
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let _buf = b.param(t_mut_buf, OriginId(0));
+            let s = b.param(t_ref_str, OriginId(0));
+            let cond = b.param(t_bool, OriginId(0));
+            let e = FuncBuilder::ENTRY;
+            let lp = b.block();
+            let exit = b.block();
+            b.terminate(e, RTerm::Goto(BlockTarget::bare(lp)));
+            let res = b.op(
+                lp,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: id_bytes_leaf,
+                        link_name: sym_parse,
+                    },
+                    args: vec![s],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_string,
+                OriginId(0),
+            );
+            b.terminate(
+                lp,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::bare(1, lp)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+            b.terminate(exit, RTerm::Return(Some(res)));
+            b.finish()
+        };
+
+        let id_work_bridgeable = mk_id(34);
+        let f_work_bridgeable = {
+            let mut b = FuncBuilder::new(
+                id_work_bridgeable,
+                Signature {
+                    arguments: vec![t_ref_str, t_bool],
+                    result: t_string,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let s = b.param(t_ref_str, OriginId(0));
+            let cond = b.param(t_bool, OriginId(0));
+            let e = FuncBuilder::ENTRY;
+            let lp = b.block();
+            let exit = b.block();
+            b.terminate(e, RTerm::Goto(BlockTarget::bare(lp)));
+            let res = b.op(
+                lp,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: id_bytes_leaf,
+                        link_name: sym_parse,
+                    },
+                    args: vec![s],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_string,
+                OriginId(0),
+            );
+            b.terminate(
+                lp,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase::bare(1, lp)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+            b.terminate(exit, RTerm::Return(Some(res)));
+            b.finish()
+        };
+
+        let id_disp_mixed = mk_id(35);
+        let f_disp_mixed = {
+            let mut b = FuncBuilder::new(
+                id_disp_mixed,
+                Signature {
+                    arguments: vec![t_mut_buf, t_ref_str, t_usize],
+                    result: t_string,
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let buf = b.param(t_mut_buf, OriginId(0));
+            let s = b.param(t_ref_str, OriginId(0));
+            let mode = b.param(t_usize, OriginId(0));
+            let e = FuncBuilder::ENTRY;
+            let bb_ok = b.block();
+            let bb_err = b.block();
+            let bb_work = b.block();
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: mode,
+                    scrut_ty: t_usize,
+                    cases: vec![SwitchCase::bare(1, bb_err), SwitchCase::bare(2, bb_work)],
+                    default: BlockTarget::bare(bb_ok),
+                },
+            );
+            let ok_s = b.op(
+                bb_ok,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(98),
+                        link_name: sym_str_from,
+                    },
+                    args: vec![s],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeStrFromStr),
+                },
+                t_string,
+                OriginId(0),
+            );
+            b.terminate(bb_ok, RTerm::Return(Some(ok_s)));
+            let c_false = b.op(
+                bb_err,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W8,
+                }),
+                t_bool,
+                OriginId(0),
+            );
+            let err_s = b.op(
+                bb_err,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: id_err_cold,
+                        link_name: sym_err,
+                    },
+                    args: vec![buf, s, c_false],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_string,
+                OriginId(0),
+            );
+            b.terminate(bb_err, RTerm::Return(Some(err_s)));
+            let c_false2 = b.op(
+                bb_work,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W8,
+                }),
+                t_bool,
+                OriginId(0),
+            );
+            let work_s = b.op(
+                bb_work,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: id_work_bridgeable,
+                        link_name: sym_work,
+                    },
+                    args: vec![s, c_false2],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_string,
+                OriginId(0),
+            );
+            b.terminate(bb_work, RTerm::Return(Some(work_s)));
+            b.finish()
+        };
+
+        let shared = Arc::new(interns);
+        let run_region = |items: Vec<(String, &Func, bool)>| -> HostStrRegion {
+            let mut table = BTreeMap::new();
+            let mut funcs = BTreeMap::new();
+            for (name, func, exported) in items {
+                let js_name = JsName::new(name.clone());
+                table.insert(
+                    js_name.clone(),
+                    mk_test_str_link_item(&name, func.item, func.sig.clone(), &shared, exported),
+                );
+                funcs.insert(js_name, Ok(func));
+            }
+            compute_host_str_region(HostStrRegionInput {
+                table: &table,
+                funcs: &funcs,
+                repr_bodies: &BTreeMap::new(),
+                item_index: &ItemIndex::new(),
+                drop_glue: &DropGlueIndex::new(),
+                native_string_enabled: true,
+                native_vec_enabled: true,
+                string_capacity_observed: false,
+            })
+        };
+
+        // 2a. Hot loop calling non-host-win `cold_as_bytes_helper` -> taints both to `Bytes`!
+        let r_hot_taint = run_region(vec![
+            ("hot_caller".to_owned(), &f_hot_loop_caller, true),
+            ("cold_as_bytes_helper".to_owned(), &fn_cold_helper, false),
+        ]);
+        assert!(
+            matches!(r_hot_taint, HostStrRegion::Disabled),
+            "hot loop calling non-host-win cold as_bytes helper must taint caller + callee to Bytes, got {r_hot_taint:?}"
+        );
+
+        // 2b. Cold non-loop branch calling `cold_as_bytes_helper` -> stays WholeProgram `HostUtf16`.
+        let r_cold_ok = run_region(vec![
+            ("cold_caller".to_owned(), &f_cold_branch_caller, true),
+            ("cold_as_bytes_helper".to_owned(), &fn_cold_helper, false),
+        ]);
+        assert!(
+            matches!(r_cold_ok, HostStrRegion::WholeProgram),
+            "cold non-loop call to cold as_bytes helper must remain HostUtf16, got {r_cold_ok:?}"
+        );
+
+        // 2c. Hot loop calling a `has_host_win` callee (DOM set_attribute/set_style pattern) -> stays WholeProgram `HostUtf16`.
+        let r_host_win_ok = run_region(vec![
+            ("hot_caller".to_owned(), &f_hot_loop_caller_hw, true),
+            (
+                "cold_as_bytes_helper".to_owned(),
+                &fn_cold_helper_host_win,
+                false,
+            ),
+        ]);
+        assert!(
+            matches!(r_host_win_ok, HostStrRegion::WholeProgram),
+            "hot loop calling host-win callee with cold as_bytes check must remain HostUtf16, got {r_host_win_ok:?}"
+        );
+
+        // 3a. Pass 3a MUST NOT relax `stratify_branch` (which has `has_host_win == true`) into
+        //     per-iteration `parent_path_bytes$h2b`.
+        let r_strat = run_region(vec![
+            ("dispatch_strat".to_owned(), &f_disp_strat, true),
+            ("stratify_branch".to_owned(), &f_strat, false),
+            ("parent_path_bytes".to_owned(), &f_bytes_leaf, false),
+        ]);
+        assert!(
+            matches!(r_strat, HostStrRegion::Disabled),
+            "Pass 3a must never relax a has_host_win cold-branch workload loop into in-loop $h2b, got {r_strat:?}"
+        );
+
+        // 3b. When Pass 3a activates for a genuine non-bridgeable cold error helper
+        //     (`finalize_err_cold`), a sibling bridgeable cold-branch workload loop
+        //     (`bridgeable_work_branch`) stays in `Bytes` (single entry `$h2b`, zero in-loop `$h2b`).
+        let n_disp = JsName::new("dispatch_mixed".to_owned());
+        let n_err = JsName::new("finalize_err_cold".to_owned());
+        let n_work = JsName::new("bridgeable_work_branch".to_owned());
+        let n_leaf = JsName::new("parent_path_bytes".to_owned());
+        let r_mixed = run_region(vec![
+            ("dispatch_mixed".to_owned(), &f_disp_mixed, true),
+            ("finalize_err_cold".to_owned(), &f_err_cold, false),
+            (
+                "bridgeable_work_branch".to_owned(),
+                &f_work_bridgeable,
+                false,
+            ),
+            ("parent_path_bytes".to_owned(), &f_bytes_leaf, false),
+        ]);
+        assert!(
+            matches!(&r_mixed, HostStrRegion::Partitioned(a)
+                if a.host_items.contains(&n_disp)
+                    && a.host_items.contains(&n_err)
+                    && !a.host_items.contains(&n_work)
+                    && !a.host_items.contains(&n_leaf)),
+            "Pass 3a must keep non-bridgeable cold error helper in HostUtf16 while keeping bridgeable cold-branch workload loop in Bytes, got {r_mixed:?}"
+        );
     }
 }

@@ -367,7 +367,7 @@ if [ "$touch_compiler" -eq 1 ]; then
 	MIRES_HEAP_DEBUG=1 SKIP_BUILD=1 MIRES_RUST_OPT_LEVEL=z MIRES_RUST_MIR_INLINE=on \
 		JS_EXTRA_ARGS='js-profile=release-speed' \
 		bash scripts/test.sh --require-core 524_box_str_clone_and_map_tier_a >/dev/null
-	if ! grep -Fq "typed=true typed_mode=Unregistered nvec=true nstr=true raw_alloc=false" \
+	if ! grep -Fq "typed=true typed_mode=Unregistered nvec=true nstr=true nrc=true raw_alloc=false" \
 		"$root/build/logs/524_box_str_clone_and_map_tier_a.compile.log"; then
 		echo "fast-gate: Tier-A regression in 524_box_str_clone_and_map_tier_a:" >&2
 		grep -E '\[heap' "$root/build/logs/524_box_str_clone_and_map_tier_a.compile.log" >&2 || true

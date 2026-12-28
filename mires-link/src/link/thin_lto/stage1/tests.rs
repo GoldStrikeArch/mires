@@ -668,9 +668,18 @@ fn cross_partition_cleanup_import_policy_by_profile() {
         names.iter().map(|s| JsName::new((*s).to_owned())).collect()
     };
 
-    // ReleaseSize and ReleaseFast strictly enforce IMPORT_CLEANUP_SMALL_MAX_BYTES = 128.
-    assert_eq!(imports_for(Profile::ReleaseSize), to_set(&["cleanup_tiny"]));
+    // ReleaseFast (`ImportThresholds::COMPACT`) strictly enforces
+    // IMPORT_CLEANUP_SMALL_MAX_BYTES = 128.
     assert_eq!(imports_for(Profile::ReleaseFast), to_set(&["cleanup_tiny"]));
+
+    // ReleaseSize (`ImportThresholds::SIZE`) admits `#[inline(always)]` (<= 512 B) and
+    // sole-caller (<= 2048 B) cleanup callees so strictly-shrinking cross-partition wrappers
+    // collapse under `SizeFirst`'s `net <= 0` gate, while rejecting cold shared and in-loop
+    // shared cleanup callees as well as >2048 B sole callers.
+    assert_eq!(
+        imports_for(Profile::ReleaseSize),
+        to_set(&["cleanup_tiny", "cleanup_always_500", "cleanup_sole_1500"])
+    );
 
     // ReleaseSpeed admits in_loop / inline(always) / sole-caller (<= 2048 B) and small
     // general (<= 256 B) cleanup callees while rejecting >256 B cold shared and >2048 B sole.
@@ -5232,8 +5241,23 @@ fn stage1_imports_small_cross_partition_drop_glues_via_refs_and_transitive_hops(
         "refs-only drop_glue must not be marked as a sole direct-fn callee"
     );
 
-    // 2. ReleaseSize: keeps tiny forwarding drop glue (`dg_tiny`, 64 B) while skipping the
-    //    400 B cleanup guard drop glue (`dg_guard`) to avoid code-size bloat.
+    // 2. ReleaseFast (`COMPACT`, 128 B cap): keeps tiny forwarding drop glue (`dg_tiny`, 64 B)
+    //    while skipping the 400 B cleanup guard drop glue (`dg_guard`).
+    let fast_plan = solve_stage1_with_str_prov_mode(
+        &table,
+        &reach,
+        &Opts::for_profile(Profile::ReleaseFast),
+        None,
+        StrProvenanceMode::Auto,
+    );
+    assert_eq!(
+        fast_plan.slices[&pid_a].inline_imports,
+        BTreeSet::from([JsName::from("dg_tiny")])
+    );
+
+    // 3. ReleaseSize (`SIZE`, 512 B drop-glue cap): admits the 400 B `dg_guard` and its
+    //    transitive helpers so `SizeFirst` can collapse shrinking cross-partition drop glues
+    //    (still bounded by `drop_glue_max_bytes = 512` and `net <= 0`).
     let size_plan = solve_stage1_with_str_prov_mode(
         &table,
         &reach,
@@ -5241,10 +5265,7 @@ fn stage1_imports_small_cross_partition_drop_glues_via_refs_and_transitive_hops(
         None,
         StrProvenanceMode::Auto,
     );
-    assert_eq!(
-        size_plan.slices[&pid_a].inline_imports,
-        BTreeSet::from([JsName::from("dg_tiny")])
-    );
+    assert_eq!(size_plan.slices[&pid_a].inline_imports, expected_speed);
 }
 
 #[test]
@@ -6309,7 +6330,8 @@ fn deep_hop_sole_caller_with_cleanup_preserved_in_release_speed_and_bounded() {
         "non-sole deep_hop HAS_CLEANUP callee must fail closed"
     );
 
-    // ReleaseSize: compact cap (128 B) must NOT import 1_243 B HAS_CLEANUP deep-hop callee.
+    // ReleaseSize (`SIZE`, 2_048 B cleanup sole-caller cap): admits 1_243 B `fuse_try_fold`
+    // while still failing closed on oversized (> 2_048 B) and non-sole deep-hop callees.
     let size_plan = solve_stage1_with_str_prov_mode(
         &table,
         &reach,
@@ -6317,10 +6339,38 @@ fn deep_hop_sole_caller_with_cleanup_preserved_in_release_speed_and_bounded() {
         None,
         StrProvenanceMode::Auto,
     );
+    let size_slice = &size_plan.slices[&pid_a];
     assert!(
-        !size_plan.slices[&pid_a]
+        size_slice
             .inline_imports
             .contains(&JsName::from("fuse_try_fold")),
-        "ReleaseSize must fail closed on 1_243 B deep_hop HAS_CLEANUP callee"
+        "ReleaseSize must import 1_243 B deep_hop HAS_CLEANUP sole-caller"
+    );
+    assert!(
+        !size_slice
+            .inline_imports
+            .contains(&JsName::from("fuse_oversized")),
+        "ReleaseSize must fail closed on oversized (> 2_048 B) deep_hop HAS_CLEANUP sole-caller"
+    );
+    assert!(
+        !size_slice
+            .inline_imports
+            .contains(&JsName::from("fuse_shared")),
+        "ReleaseSize must fail closed on non-sole deep_hop HAS_CLEANUP callee"
+    );
+
+    // ReleaseFast (`COMPACT`, 128 B cap): must NOT import 1_243 B HAS_CLEANUP deep-hop callee.
+    let fast_plan = solve_stage1_with_str_prov_mode(
+        &table,
+        &reach,
+        &Opts::for_profile(Profile::ReleaseFast),
+        None,
+        StrProvenanceMode::Auto,
+    );
+    assert!(
+        !fast_plan.slices[&pid_a]
+            .inline_imports
+            .contains(&JsName::from("fuse_try_fold")),
+        "ReleaseFast must fail closed on 1_243 B deep_hop HAS_CLEANUP callee"
     );
 }

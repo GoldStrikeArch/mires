@@ -5669,15 +5669,15 @@ fn i64_pair_to_f32_uses_sticky_helpers_without_double_rounding() {
         "(hi >>> 0) * 4294967296 + (lo >>> 0)"
     );
     let preamble = super::i64_pair::helper_preamble_js();
-    assert!(preamble.contains("function $__mires_u64_f32(lo, hi)"));
-    assert!(preamble.contains("function $__mires_i64_f32(lo, hi)"));
+    assert!(preamble.contains("function $__mires_u64_f32(a,b)"));
+    assert!(preamble.contains("function $__mires_i64_f32(a,b)"));
 }
 
 #[test]
 fn i64_pair_fast_ops_mul_rotate_and_div_u32_fast_path() {
     let preamble = super::i64_pair::helper_preamble_js();
     assert!(
-        preamble.contains("if (!signed && (ah | bh) === 0 && bl !== 0)"),
+        preamble.contains("if(!e&&(b|d)===0&&c!==0)"),
         "expected u32 fast path in HELPER_DIV:\n{preamble}"
     );
 

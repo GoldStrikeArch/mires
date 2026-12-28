@@ -1550,6 +1550,48 @@ pub(super) fn site_has_small_const_int_arg(
     })
 }
 
+/// Whether `site` passes at least one constant or compile-time-foldable argument
+/// (`Const` or `Aggregate`, resolving through up to 4 `Copy`/`Move`/`Cast`/`Discriminant` hops)
+/// capable of folding branches or `Switch` arms inside a compact acyclic call-free-fast-path
+/// callee (e.g. `atomic_load(ptr, Ordering::Relaxed)` or `slice::chunks_exact(slice, 4)`).
+pub(super) fn site_has_const_or_foldable_arg(caller: &Func, site: &Site) -> bool {
+    let Some(op) = caller.blocks.get(site.block).and_then(|b| b.op(site.op)) else {
+        return false;
+    };
+    let OpKind::Call { args, .. } = &op.kind else {
+        return false;
+    };
+    if args.is_empty() {
+        return false;
+    }
+    let mut def_of: Vec<Option<&OpKind>> = vec![None; caller.values.len()];
+    for block in &caller.blocks {
+        for bop in &block.plain_ops {
+            if let Some(res) = bop.result {
+                if let Some(slot) = def_of.get_mut(res.0 as usize) {
+                    *slot = Some(&bop.kind);
+                }
+            }
+        }
+    }
+    args.iter().any(|&arg| {
+        let mut cur = arg;
+        for _ in 0..4 {
+            match def_of.get(cur.0 as usize).copied().flatten() {
+                Some(
+                    OpKind::Copy(src)
+                    | OpKind::Move(src)
+                    | OpKind::Cast { v: src, .. }
+                    | OpKind::Discriminant(src),
+                ) => cur = *src,
+                Some(OpKind::Const(_) | OpKind::Aggregate { .. }) => return true,
+                _ => return false,
+            }
+        }
+        false
+    })
+}
+
 fn is_closure_ty(mut ty: TypeId, table: &TypeTable) -> bool {
     for _ in 0..3 {
         let Some(desc) = table.get(table.peeled(ty)) else {
@@ -3851,10 +3893,14 @@ pub(super) fn is_direct_alloc_call<'a>(
 }
 
 /// These dynamic markers have no item-owned template, helper bindings, or scheduling state.
+///
+/// `allow_extended` is `true` in post-representation optimization (`ReleaseSpeed` and
+/// `ReleaseSize`), keeping pre-representation analysis (`allow_extended = false`) conservative
+/// so `HostBox` / `rc_cell` sees raw box-marker boundaries before planning.
 pub(super) fn independent_host<'a>(
     payload: &HostPayload,
     interns: impl Into<InternsView<'a>>,
-    speed: bool,
+    allow_extended: bool,
 ) -> bool {
     let interns = interns.into();
     match payload {
@@ -3882,7 +3928,7 @@ pub(super) fn independent_host<'a>(
                         | "opaquefromjs"
                         | "init"
                 )
-                || (speed
+                || (allow_extended
                     && matches!(
                         marker,
                         "read"
@@ -3899,8 +3945,8 @@ pub(super) fn independent_host<'a>(
                             | "vecarr"
                     ))
         }
-        HostPayload::Block(_) | HostPayload::Map { .. } if speed => true,
-        HostPayload::Extern(bytes_id) if speed => interns
+        HostPayload::Block(_) | HostPayload::Map { .. } if allow_extended => true,
+        HostPayload::Extern(bytes_id) if allow_extended => interns
             .bytes(*bytes_id)
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
             .and_then(|text| crate::descriptor::Descriptor::decode(text).ok())
@@ -4423,6 +4469,61 @@ mod cold_leaf_tests {
         assert!(!check_const_arg(Some(5), u32_ty));
         assert!(!check_const_arg(Some((-1i32 as u32) as u128), i32_ty));
         assert!(!check_const_arg(None, u32_ty));
+
+        // 3. `site_has_const_or_foldable_arg`: accepts `Const` and unit-enum `Aggregate` through
+        //    `Copy`/`Cast`, fails closed on dynamic params.
+        let check_foldable = |kind: Option<OpKind>| -> bool {
+            let mut b = mk_builder(205);
+            let dyn_p = b.param(u32_ty, O);
+            let (arg, call_idx) = if let Some(k) = kind {
+                let v0 = b.op(FuncBuilder::ENTRY, k, u32_ty, O);
+                let v1 = b.op(FuncBuilder::ENTRY, OpKind::Copy(v0), u32_ty, O);
+                (v1, 2)
+            } else {
+                (dyn_p, 0)
+            };
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 206,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: StrId(0),
+                    },
+                    args: vec![arg],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::None,
+                },
+                u32_ty,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            let f = b.finish();
+            let s = Site {
+                block: FuncBuilder::ENTRY,
+                op: call_idx,
+                callee: JsName::new("atomic_load".to_owned()),
+                has_track_caller: false,
+                host_boundary: false,
+            };
+            site_has_const_or_foldable_arg(&f, &s)
+        };
+        assert!(check_foldable(Some(OpKind::Const(ConstTree::Scalar {
+            bits: 2,
+            width: IntWidth::W32,
+        }))));
+        assert!(check_foldable(Some(OpKind::Aggregate {
+            ty: u32_ty,
+            variant: 0,
+            fields: Vec::new(),
+            active_field: None,
+        })));
+        assert!(!check_foldable(None));
     }
 
     #[test]

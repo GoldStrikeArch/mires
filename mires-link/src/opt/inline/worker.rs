@@ -43,10 +43,10 @@ use super::eligibility::{
     callee_may_unlock_payload_merge, callee_returns_pea_aggregate, callee_takes_closure_param,
     callee_total_ops, clean_candidate_scoped, cold_diverging_blocks, count_item_refs,
     is_compact_acyclic_leaf, is_optional_assert, is_small_flat_struct_mutator,
-    rewrite_forwarded_track_caller, site_has_small_const_int_arg, site_has_str_derived_byte_arg,
-    site_result_consumed_in_loop, strip_unused_last_param, trivial_pure_leaf,
-    try_import_assert_panic_dep, unused_caller_location, virtualizable, Criterion,
-    SENTINEL_ASSERT_ORIGIN,
+    rewrite_forwarded_track_caller, site_has_const_or_foldable_arg, site_has_small_const_int_arg,
+    site_has_str_derived_byte_arg, site_result_consumed_in_loop, strip_unused_last_param,
+    trivial_pure_leaf, try_import_assert_panic_dep, unused_caller_location, virtualizable,
+    Criterion, SENTINEL_ASSERT_ORIGIN,
 };
 use super::remap::{InternsDelta, MetaRef, PreparedCalleeTemplate, WorkMeta};
 use super::sites::{is_conditional_loop_block, SiteCollector};
@@ -4406,6 +4406,32 @@ where
             0
         };
         let current_bytes = state.bytes();
+        if !self.cost.is_speed() {
+            let footprint_limit = if site.has_track_caller {
+                super::TRACK_CALLER_SHARED_FOOTPRINT
+            } else {
+                SHARED_CALLEE_FOOTPRINT
+            };
+            let const_fast_path_growth = criterion == Criterion::SmallCallee
+                && !screened.flags.has(SiteFlags::IS_SOLE)
+                && !screened.flags.has(SiteFlags::TRIVIAL_LEAF)
+                && screened.callee_bytes > footprint_limit
+                && after > current_bytes;
+            let mega_caller_growth =
+                matches!(self.config.profile, Some(crate::opts::Profile::ReleaseSize))
+                    && after > SPEED_CALLER_CAP
+                    && after > current_bytes;
+            if const_fast_path_growth || mega_caller_growth {
+                if let Some((scope, outcome)) = clean_info {
+                    probe
+                        .dce
+                        .observe_probe(scope, outcome, false, spliced_facts);
+                }
+                self.stats.declined_budget += 1;
+                self.stats.decline(InlineDecline::CostRejected);
+                return false;
+            }
+        }
         let ticket = match self.cost.evaluate_site(&SiteCostInput {
             caller: state.caller,
             site,
@@ -4667,6 +4693,13 @@ where
             .measure_with_pool(state.caller, &candidate, &trial_meta)
             .ok_or(InlineDecline::CostUnavailable)?;
         let delta = after as i64 - current_bytes as i64;
+        if !self.cost.is_speed()
+            && matches!(self.config.profile, Some(crate::opts::Profile::ReleaseSize))
+            && after > SPEED_CALLER_CAP
+            && delta > 0
+        {
+            return Err(InlineDecline::CostRejected);
+        }
         let removed = if !refs.contains(callee) {
             callee_bytes
         } else {
@@ -5316,6 +5349,13 @@ where
         if callee_bytes <= footprint_limit
             || lookup.func(callee).is_some_and(|f| {
                 trivial_pure_leaf(f)
+                    || (!speed
+                        && matches!(self.config.profile, Some(crate::opts::Profile::ReleaseSize))
+                        && f.sig.abi.inline.wants_inline()
+                        && callee_bytes <= SPEED_FAST_PATH_ACCESSOR_FOOTPRINT
+                        && !callee_has_loop(f)
+                        && callee_has_call_free_fast_path(f)
+                        && site_has_const_or_foldable_arg(func, site))
                     || (speed
                         && (is_speed_tiny_exempt(f, callee_bytes, false)
                             || (callee_bytes <= SPEED_FLAT_MUTATOR_FOOTPRINT
@@ -8997,5 +9037,781 @@ mod tests {
             "Invoke try_host closure with real drop in unwind landing pad must fail closed"
         );
         let _ = Proj::Deref;
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end ReleaseSize fixture covers const-arg fast-path, no-op invoke, independent host wrappers, and pre-repr fail-closed checks"
+    )]
+    fn release_size_const_arg_fast_path_noop_invoke_and_host_wrapper_rules() {
+        use crate::decline::Decline;
+        use crate::jir::interns::StrId;
+        use crate::jir::semantic::{DropGlue, HostPayload};
+        use crate::opt::inline::InlineConfig;
+
+        let mut interns = test_interns();
+        let t_u32 = I32;
+        let t_unit = TypeId(3);
+        interns.intern_type(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_unit),
+        });
+
+        let def_of = |h: u64| DefinitionId {
+            crate_id: 9,
+            local_hash: h,
+        };
+        let item_of = |h: u64| ItemId {
+            definition: def_of(h),
+            instantiation: 0,
+        };
+        let sig_of = |args: Vec<TypeId>, result: TypeId, inline: InlineHint| Signature {
+            abi: AbiSignature {
+                parameters: args.len() as u16,
+                spread: None,
+                caller_location: false,
+                inline,
+            },
+            arguments: args,
+            result,
+        };
+
+        let s_atomic_load = interns.intern_str("atomic_load_like");
+        let s_grow_fast = interns.intern_str("growing_fast_path");
+        let s_panic = interns.intern_str("panic_cold");
+        let s_noop_inv = interns.intern_str("noop_invoke_helper");
+        let s_real_inv = interns.intern_str("real_cleanup_invoke_helper");
+        let s_inner = interns.intern_str("inner_may_panic");
+        let s_drop_real = interns.intern_str("real_drop_glue");
+        let s_host_ext = interns.intern_str("host_extern_wrap");
+        let s_host_mod = interns.intern_str("host_module_wrap");
+        let s_host_boxref = interns.intern_str("host_boxref_wrap");
+        let s_boxref_sec = interns.intern_str("mires.host.boxref");
+        let b_ext_global = interns.intern_bytes(b"3.c-.-.0,13.Object.assign");
+        let b_ext_module = interns.intern_bytes(b"3.cv.-.5,13.reactcreateElement");
+
+        // 1. `atomic_load_like(x, order)`: switch(order) { 1 => panic, 3 => panic, _ => return x }
+        //    Unfolded size = 646 B (> 96 B SHARED_CALLEE_FOOTPRINT, <= 768 B); folds to 1 op when
+        //    `order` is a constant (`0` / `2`), shrinking the caller (`net < 0`).
+        let mk_switch_fast = |h: u64, extra_fast_ops: usize| {
+            let mut b = FuncBuilder::new(
+                item_of(h),
+                sig_of(vec![t_u32, t_u32], t_u32, InlineHint::Hint),
+            );
+            let e = FuncBuilder::ENTRY;
+            let bb_p1 = b.block();
+            let bb_p3 = b.block();
+            let bb_fast = b.block();
+            let x = b.param(t_u32, OriginId(0));
+            let order = b.param(t_u32, OriginId(0));
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: order,
+                    scrut_ty: t_u32,
+                    cases: vec![SwitchCase::bare(1, bb_p1), SwitchCase::bare(3, bb_p3)],
+                    default: BlockTarget::bare(bb_fast),
+                },
+            );
+            for bb_p in [bb_p1, bb_p3] {
+                let _ = b.op(
+                    bb_p,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: item_of(900),
+                            link_name: s_panic,
+                        },
+                        args: vec![],
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::NotTracked,
+                    },
+                    t_unit,
+                    OriginId(0),
+                );
+                b.terminate(bb_p, RTerm::Unreachable);
+            }
+            let mut acc = x;
+            for i in 0..extra_fast_ops {
+                let c = b.op(
+                    bb_fast,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: (i + 1) as u128,
+                        width: IntWidth::W32,
+                    }),
+                    t_u32,
+                    OriginId(0),
+                );
+                acc = b.op(
+                    bb_fast,
+                    OpKind::Binary {
+                        op: BinaryOp::Add,
+                        l: acc,
+                        r: c,
+                        ty: t_u32,
+                    },
+                    t_u32,
+                    OriginId(0),
+                );
+            }
+            b.terminate(bb_fast, RTerm::Return(Some(acc)));
+            b.finish()
+        };
+
+        let atomic_load_fn = mk_switch_fast(10, 0);
+        let growing_fast_fn = mk_switch_fast(11, 8);
+
+        // 2. No-op Invoke callee (`DropGlue::None` + `Throw(None)`) vs real-drop Invoke callee.
+        let mk_invoke_callee = |h: u64, real_drop: bool| {
+            let mut b = FuncBuilder::new(item_of(h), sig_of(vec![t_u32], t_u32, InlineHint::None));
+            let e = FuncBuilder::ENTRY;
+            let bb_ok = b.block();
+            let bb_uw = b.block();
+            let x = b.param(t_u32, OriginId(0));
+            let cell = b.cell(t_u32, false, OriginId(0));
+            b.effect(e, OpKind::CellAlloc(cell), OriginId(0));
+            let r = b.invoke_op(
+                e,
+                mires_jir_ssa::repr::CallLikeThrowingOpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(901),
+                        link_name: s_inner,
+                    },
+                    args: vec![x],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::NotTracked,
+                },
+                t_u32,
+                OriginId(0),
+                BlockTarget::bare(bb_ok),
+                BlockTarget::bare(bb_uw),
+            );
+            b.terminate(bb_ok, RTerm::Return(Some(r)));
+            let glue = if real_drop {
+                DropGlue::Direct(mires_object::jir::semantic::DirectItemRef {
+                    item: item_of(902),
+                    link_name: s_drop_real,
+                })
+            } else {
+                DropGlue::None
+            };
+            b.effect(
+                bb_uw,
+                OpKind::Drop {
+                    root: mires_jir_ssa::repr::Root::Cell(cell),
+                    path: Vec::new(),
+                    glue,
+                },
+                OriginId(0),
+            );
+            b.terminate(bb_uw, RTerm::Throw(None));
+            b.finish()
+        };
+        let noop_inv_fn = mk_invoke_callee(12, false);
+        let real_inv_fn = mk_invoke_callee(13, true);
+
+        // 3. Independent host wrappers: non-module Extern, module Extern, and `mires.host.boxref`.
+        let mk_host_fn = |h: u64, payload: HostPayload| {
+            let mut b = FuncBuilder::new(item_of(h), sig_of(vec![t_u32], t_u32, InlineHint::None));
+            let x = b.param(t_u32, OriginId(0));
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Runtime {
+                        member: s_host_ext,
+                        sysroot: true,
+                    },
+                    args: vec![x],
+                    semantic: CallSemantic::Host(payload),
+                    track_caller: CallerLocation::NotTracked,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            b.finish()
+        };
+        let host_ext_fn = mk_host_fn(14, HostPayload::Extern(b_ext_global));
+        let host_mod_fn = mk_host_fn(15, HostPayload::Extern(b_ext_module));
+        let host_boxref_fn = mk_host_fn(
+            16,
+            HostPayload::Marker {
+                section: s_boxref_sec,
+                def: def_of(16),
+                helpers: Vec::new(),
+            },
+        );
+
+        let mk_const_caller =
+            |h: u64, callee_h: u64, callee_s: StrId, const_order: Option<u128>| {
+                let mut b = FuncBuilder::new(
+                    item_of(h),
+                    sig_of(vec![t_u32, t_u32], t_u32, InlineHint::None),
+                );
+                let e = FuncBuilder::ENTRY;
+                let x = b.param(t_u32, OriginId(0));
+                let dyn_ord = b.param(t_u32, OriginId(0));
+                let ord = if let Some(bits) = const_order {
+                    b.op(
+                        e,
+                        OpKind::Const(ConstTree::Scalar {
+                            bits,
+                            width: IntWidth::W32,
+                        }),
+                        t_u32,
+                        OriginId(0),
+                    )
+                } else {
+                    dyn_ord
+                };
+                let r = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: item_of(callee_h),
+                            link_name: callee_s,
+                        },
+                        args: vec![x, ord],
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::NotTracked,
+                    },
+                    t_u32,
+                    OriginId(0),
+                );
+                b.terminate(e, RTerm::Return(Some(r)));
+                b.finish()
+            };
+        let mk_unary_caller = |h: u64, callee_h: u64, callee_s: StrId| {
+            let mut b = FuncBuilder::new(item_of(h), sig_of(vec![t_u32], t_u32, InlineHint::None));
+            let e = FuncBuilder::ENTRY;
+            let x = b.param(t_u32, OriginId(0));
+            let r = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(callee_h),
+                        link_name: callee_s,
+                    },
+                    args: vec![x],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::NotTracked,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(r)));
+            b.finish()
+        };
+
+        let run_case = |allow_std_post_repr: bool| {
+            let raw_funcs: Vec<(&str, Func)> = vec![
+                ("atomic_load_like", atomic_load_fn.clone()),
+                ("growing_fast_path", growing_fast_fn.clone()),
+                ("noop_invoke_helper", noop_inv_fn.clone()),
+                ("real_cleanup_invoke_helper", real_inv_fn.clone()),
+                ("host_extern_wrap", host_ext_fn.clone()),
+                ("host_module_wrap", host_mod_fn.clone()),
+                ("host_boxref_wrap", host_boxref_fn.clone()),
+                // Callers (shared: `sole_referrer` returns false for all callees).
+                (
+                    "caller_atomic_const",
+                    mk_const_caller(100, 10, s_atomic_load, Some(2)),
+                ),
+                (
+                    "caller_atomic_dyn",
+                    mk_const_caller(101, 10, s_atomic_load, None),
+                ),
+                (
+                    "caller_growing_const",
+                    mk_const_caller(102, 11, s_grow_fast, Some(2)),
+                ),
+                ("caller_noop_inv", mk_unary_caller(103, 12, s_noop_inv)),
+                ("caller_real_inv", mk_unary_caller(104, 13, s_real_inv)),
+                ("caller_host_ext", mk_unary_caller(105, 14, s_host_ext)),
+                ("caller_host_mod", mk_unary_caller(106, 15, s_host_mod)),
+                (
+                    "caller_host_boxref",
+                    mk_unary_caller(107, 16, s_host_boxref),
+                ),
+            ];
+            let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = raw_funcs
+                .into_iter()
+                .map(|(n, f)| {
+                    (
+                        JsName::new(n.to_owned()),
+                        Ok(f.into_verified::<PreAbi>(&interns.types)
+                            .expect("valid test func")),
+                    )
+                })
+                .collect();
+            let interns_map: BTreeMap<JsName, &Interns> =
+                funcs.keys().map(|k| (k.clone(), &interns)).collect();
+            let graph = callgraph::build(&funcs, &interns_map);
+            let sizes: BTreeMap<JsName, u64> = BTreeMap::from([
+                (JsName::new("atomic_load_like".to_owned()), 646),
+                (JsName::new("growing_fast_path".to_owned()), 646),
+                (JsName::new("noop_invoke_helper".to_owned()), 64),
+                (JsName::new("real_cleanup_invoke_helper".to_owned()), 64),
+                (JsName::new("host_extern_wrap".to_owned()), 64),
+                (JsName::new("host_module_wrap".to_owned()), 64),
+                (JsName::new("host_boxref_wrap".to_owned()), 64),
+                (JsName::new("caller_atomic_const".to_owned()), 200),
+                (JsName::new("caller_atomic_dyn".to_owned()), 200),
+                (JsName::new("caller_growing_const".to_owned()), 200),
+                (JsName::new("caller_noop_inv".to_owned()), 200),
+                (JsName::new("caller_real_inv".to_owned()), 200),
+                (JsName::new("caller_host_ext".to_owned()), 200),
+                (JsName::new("caller_host_mod".to_owned()), 200),
+                (JsName::new("caller_host_boxref".to_owned()), 200),
+            ]);
+            let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+                .keys()
+                .map(|k| {
+                    (
+                        k.clone(),
+                        Metadata {
+                            universe: &interns,
+                            interns: std::borrow::Cow::Borrowed(&interns),
+                            origins: None,
+                            header: None,
+                            summary: None,
+                        },
+                    )
+                })
+                .collect();
+            let items = ItemIndex::new();
+            let _ = run_with_config(
+                &mut funcs,
+                &mut metadata,
+                InlineConfig {
+                    graph: &graph,
+                    items: &items,
+                    measure: &|_, func, _| {
+                        // Charge 120 B per Direct call and 20 B per other plain/invoke op so
+                        // folding a 1-op fast path shrinks (`net < 0`), while folding an 8-op
+                        // fast path grows (`net > 0`).
+                        let mut bytes = 40u64;
+                        for blk in &func.blocks {
+                            for op in blk.all_ops() {
+                                bytes += match &op.kind {
+                                    OpKind::Call {
+                                        callee: RCallee::Direct { .. },
+                                        ..
+                                    } => 120,
+                                    _ => 20,
+                                };
+                            }
+                        }
+                        Some((bytes, BTreeSet::new()))
+                    },
+                    sole_referrer: &|_, _| false,
+                    zombie_free: &|_| true,
+                    program_bytes: 100_000,
+                    sizes: &sizes,
+                    allow_std_post_repr,
+                    profile: Some(crate::opts::Profile::ReleaseSize),
+                    call_retargets: None,
+                    fat_str: false,
+                },
+            );
+            funcs
+        };
+
+        let calls_target = |funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+                            caller: &str,
+                            target: StrId| {
+            let f = funcs[&JsName::new(caller.to_owned())].as_ref().unwrap();
+            f.blocks.iter().any(|b| {
+                b.all_ops().any(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::Call {
+                            callee: RCallee::Direct { link_name, .. },
+                            ..
+                        } if link_name == target
+                    )
+                })
+            })
+        };
+
+        // Post-repr ReleaseSize (`SizeFirst`, `allow_std_post_repr = true`):
+        let post = run_case(true);
+        // 1. Positive: `atomic_load_like(x, 2)` folds switch & shrinks -> inlines in ReleaseSize!
+        assert!(
+            !calls_target(&post, "caller_atomic_const", s_atomic_load),
+            "const-arg fast-path switch callee that shrinks must inline in post-repr ReleaseSize"
+        );
+        // 2. Fail-closed negative: dynamic-arg call to 646 B callee does not qualify in SizeFirst.
+        assert!(
+            calls_target(&post, "caller_atomic_dyn", s_atomic_load),
+            "dynamic-arg 646 B fast-path callee must not inline in ReleaseSize"
+        );
+        // 3. Fail-closed negative: growing (`net > 0`) const-arg fast-path callee stays rejected!
+        assert!(
+            calls_target(&post, "caller_growing_const", s_grow_fast),
+            "growing (net > 0) const-arg fast-path callee must still be rejected in ReleaseSize"
+        );
+        // 4. Positive + negative for no-op Invoke vs real-drop Invoke:
+        assert!(
+            !calls_target(&post, "caller_noop_inv", s_noop_inv),
+            "no-op Invoke callee must inline in post-repr ReleaseSize"
+        );
+        assert!(
+            calls_target(&post, "caller_real_inv", s_real_inv),
+            "real-drop Invoke callee must fail closed in ReleaseSize"
+        );
+        // 5. Positive + negative for independent host wrappers in post-repr ReleaseSize:
+        assert!(
+            !calls_target(&post, "caller_host_ext", s_host_ext),
+            "non-module HostPayload::Extern wrapper must inline in post-repr ReleaseSize"
+        );
+        assert!(
+            !calls_target(&post, "caller_host_boxref", s_host_boxref),
+            "empty-helper mires.host.boxref wrapper must inline in post-repr ReleaseSize"
+        );
+        assert!(
+            calls_target(&post, "caller_host_mod", s_host_mod),
+            "Root::Module HostPayload::Extern wrapper must fail closed in ReleaseSize"
+        );
+
+        // Pre-repr (`allow_std_post_repr = false`): pure const-arg fast-path switches (e.g.
+        // `atomic_load(ptr, 0/2)`) inline in `ReleaseSize` before `react_memo` splits entry
+        // blocks, while dynamic/growing fast paths, no-op invokes, and host wrappers stay intact
+        // so `HostBox`/`rc_cell` see raw boundaries before planning!
+        let pre = run_case(false);
+        assert!(
+            !calls_target(&pre, "caller_atomic_const", s_atomic_load),
+            "pre-repr ReleaseSize must fold shrinking const-arg fast-path switches before react_memo"
+        );
+        assert!(
+            calls_target(&pre, "caller_atomic_dyn", s_atomic_load),
+            "pre-repr ReleaseSize must reject dynamic-arg 646 B fast-path callees"
+        );
+        assert!(
+            calls_target(&pre, "caller_growing_const", s_grow_fast),
+            "pre-repr ReleaseSize must reject growing (net > 0) const-arg fast-path callees"
+        );
+        assert!(
+            calls_target(&pre, "caller_noop_inv", s_noop_inv),
+            "pre-repr Phase O must keep no-op Invoke handling unchanged"
+        );
+        assert!(
+            calls_target(&pre, "caller_host_ext", s_host_ext),
+            "pre-repr Phase O must keep HostPayload::Extern wrapper intact"
+        );
+        assert!(
+            calls_target(&pre, "caller_host_boxref", s_host_boxref),
+            "pre-repr Phase O must keep mires.host.boxref intact for HostBox planning"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end ReleaseSize fixture verifies unhinted const-arg fast-path, strict net <= 0, and mega-caller growth guards"
+    )]
+    fn release_size_guards_unhinted_const_fast_path_and_mega_caller_growth() {
+        use crate::decline::Decline;
+        use crate::jir::interns::StrId;
+        use crate::opt::inline::InlineConfig;
+
+        let mut interns = test_interns();
+        let t_u32 = I32;
+        let t_unit = TypeId(3);
+        interns.intern_type(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_unit),
+        });
+
+        let item_of = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 10,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let sig_of = |args: Vec<TypeId>, result: TypeId, inline: InlineHint| Signature {
+            abi: AbiSignature {
+                parameters: args.len() as u16,
+                spread: None,
+                caller_location: false,
+                inline,
+            },
+            arguments: args,
+            result,
+        };
+
+        let s_panic = interns.intern_str("panic_cold_g");
+        let s_unhinted = interns.intern_str("unhinted_const_fast");
+        let s_slight_grow = interns.intern_str("slight_grow_const_fast");
+        let s_mega_grow = interns.intern_str("sole_mega_grow");
+        let s_mega_shrink = interns.intern_str("sole_mega_shrink");
+
+        let mk_switch = |h: u64, hint: InlineHint, fast_ops: usize| {
+            let mut b = FuncBuilder::new(item_of(h), sig_of(vec![t_u32, t_u32], t_u32, hint));
+            let e = FuncBuilder::ENTRY;
+            let bb_p = b.block();
+            let bb_fast = b.block();
+            let x = b.param(t_u32, OriginId(0));
+            let ord = b.param(t_u32, OriginId(0));
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: ord,
+                    scrut_ty: t_u32,
+                    cases: vec![SwitchCase::bare(1, bb_p)],
+                    default: BlockTarget::bare(bb_fast),
+                },
+            );
+            let _ = b.op(
+                bb_p,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(999),
+                        link_name: s_panic,
+                    },
+                    args: Vec::new(),
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::NotTracked,
+                },
+                t_unit,
+                OriginId(0),
+            );
+            b.terminate(bb_p, RTerm::Unreachable);
+            let mut acc = x;
+            for i in 0..fast_ops {
+                let c = b.op(
+                    bb_fast,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: (i + 1) as u128,
+                        width: IntWidth::W32,
+                    }),
+                    t_u32,
+                    OriginId(0),
+                );
+                acc = b.op(
+                    bb_fast,
+                    OpKind::Binary {
+                        op: BinaryOp::Add,
+                        l: acc,
+                        r: c,
+                        ty: t_u32,
+                    },
+                    t_u32,
+                    OriginId(0),
+                );
+            }
+            b.terminate(bb_fast, RTerm::Return(Some(acc)));
+            b.finish()
+        };
+
+        let mk_leaf = |h: u64, ops: usize| {
+            let mut b = FuncBuilder::new(item_of(h), sig_of(vec![t_u32], t_u32, InlineHint::None));
+            let mut acc = b.param(t_u32, OriginId(0));
+            for i in 0..ops {
+                let c = b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: (i + 1) as u128,
+                        width: IntWidth::W32,
+                    }),
+                    t_u32,
+                    OriginId(0),
+                );
+                acc = b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Binary {
+                        op: BinaryOp::Add,
+                        l: acc,
+                        r: c,
+                        ty: t_u32,
+                    },
+                    t_u32,
+                    OriginId(0),
+                );
+            }
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(acc)));
+            b.finish()
+        };
+
+        let mk_const_caller = |h: u64, callee_h: u64, callee_s: StrId| {
+            let mut b = FuncBuilder::new(item_of(h), sig_of(vec![t_u32], t_u32, InlineHint::None));
+            let x = b.param(t_u32, OriginId(0));
+            let ord = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(callee_h),
+                        link_name: callee_s,
+                    },
+                    args: vec![x, ord],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::NotTracked,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            b.finish()
+        };
+
+        let mk_unary_caller = |h: u64, callee_h: u64, callee_s: StrId| {
+            let mut b = FuncBuilder::new(item_of(h), sig_of(vec![t_u32], t_u32, InlineHint::None));
+            let x = b.param(t_u32, OriginId(0));
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(callee_h),
+                        link_name: callee_s,
+                    },
+                    args: vec![x],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::NotTracked,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            b.finish()
+        };
+
+        let raw_funcs = vec![
+            // Unhinted (`InlineHint::None`) shrinking switch -> must NOT inline in ReleaseSize.
+            ("unhinted_const_fast", mk_switch(1, InlineHint::None, 0)),
+            // Hinted (`InlineHint::Hint`) switch that grows slightly (`+60 B`, << `budget=384`)
+            // -> must be rejected by strict non-growing guard!
+            ("slight_grow_const_fast", mk_switch(2, InlineHint::Hint, 5)),
+            // Sole-caller callees for mega-caller (> SPEED_CALLER_CAP = 16_384 B) checks.
+            ("sole_mega_grow", mk_leaf(3, 5)),
+            ("sole_mega_shrink", mk_leaf(4, 0)),
+            ("caller_unhinted", mk_const_caller(10, 1, s_unhinted)),
+            ("caller_slight_grow", mk_const_caller(11, 2, s_slight_grow)),
+            ("mega_caller_grow", mk_unary_caller(12, 3, s_mega_grow)),
+            ("mega_caller_shrink", mk_unary_caller(13, 4, s_mega_shrink)),
+        ];
+        let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = raw_funcs
+            .into_iter()
+            .map(|(n, f)| {
+                (
+                    JsName::new(n.to_owned()),
+                    Ok(f.into_verified::<PreAbi>(&interns.types)
+                        .expect("valid test func")),
+                )
+            })
+            .collect();
+        let interns_map: BTreeMap<JsName, &Interns> =
+            funcs.keys().map(|k| (k.clone(), &interns)).collect();
+        let graph = callgraph::build(&funcs, &interns_map);
+        let sizes: BTreeMap<JsName, u64> = BTreeMap::from([
+            (JsName::new("unhinted_const_fast".to_owned()), 646),
+            (JsName::new("slight_grow_const_fast".to_owned()), 646),
+            (JsName::new("sole_mega_grow".to_owned()), 800),
+            (JsName::new("sole_mega_shrink".to_owned()), 400),
+            (JsName::new("caller_unhinted".to_owned()), 180),
+            (JsName::new("caller_slight_grow".to_owned()), 180),
+            (JsName::new("mega_caller_grow".to_owned()), 17_200),
+            (JsName::new("mega_caller_shrink".to_owned()), 17_200),
+        ]);
+        let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+            .keys()
+            .map(|k| {
+                (
+                    k.clone(),
+                    Metadata {
+                        universe: &interns,
+                        interns: std::borrow::Cow::Borrowed(&interns),
+                        origins: None,
+                        header: None,
+                        summary: None,
+                    },
+                )
+            })
+            .collect();
+        let items = ItemIndex::new();
+        let _ = run_with_config(
+            &mut funcs,
+            &mut metadata,
+            InlineConfig {
+                graph: &graph,
+                items: &items,
+                measure: &|name, func, _| {
+                    let base = if name.as_str().starts_with("mega_caller_") {
+                        17_080u64
+                    } else {
+                        40u64
+                    };
+                    let mut bytes = base;
+                    for blk in &func.blocks {
+                        for op in blk.all_ops() {
+                            bytes += match &op.kind {
+                                OpKind::Call {
+                                    callee: RCallee::Direct { .. },
+                                    ..
+                                } => 120,
+                                _ => 20,
+                            };
+                        }
+                    }
+                    Some((bytes, BTreeSet::new()))
+                },
+                sole_referrer: &|callee, _| {
+                    matches!(callee.as_str(), "sole_mega_grow" | "sole_mega_shrink")
+                },
+                zombie_free: &|_| true,
+                program_bytes: 100_000,
+                sizes: &sizes,
+                allow_std_post_repr: true,
+                profile: Some(crate::opts::Profile::ReleaseSize),
+                call_retargets: None,
+                fat_str: false,
+            },
+        );
+
+        let calls_target = |caller: &str, target: StrId| {
+            let f = funcs[&JsName::new(caller.to_owned())].as_ref().unwrap();
+            f.blocks.iter().any(|b| {
+                b.all_ops().any(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::Call {
+                            callee: RCallee::Direct { link_name, .. },
+                            ..
+                        } if link_name == target
+                    )
+                })
+            })
+        };
+        assert!(
+            calls_target("caller_unhinted", s_unhinted),
+            "unhinted (InlineHint::None) 646 B const-arg fast-path callee must stay outline in ReleaseSize"
+        );
+        assert!(
+            calls_target("caller_slight_grow", s_slight_grow),
+            "slightly growing (+60 B) const-arg fast-path callee must be rejected by strict net <= 0 guard"
+        );
+        assert!(
+            calls_target("mega_caller_grow", s_mega_grow),
+            "growing SoleCaller pushing caller past SPEED_CALLER_CAP (16 KB) must fail closed in ReleaseSize"
+        );
+        assert!(
+            !calls_target("mega_caller_shrink", s_mega_shrink),
+            "shrinking SoleCaller above SPEED_CALLER_CAP must still inline in ReleaseSize"
+        );
     }
 }

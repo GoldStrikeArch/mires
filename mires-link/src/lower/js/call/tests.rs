@@ -5904,4 +5904,421 @@ console.log('OK');\n"
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end Node execution tests for NativeRc ZST (indirect & direct), Dyn-over-ZST, coerced ZST Slice, and frozen dead Weak<dyn Trait> raw-pointer round-trips"
+    )]
+    fn native_rc_zst_dyn_and_slice_raw_ptr_round_trip_execute_in_node() {
+        use StandardOperation as SO;
+        let mut w = RcTestWorld::new();
+
+        // 1. Real rustc-shaped indirect ZST struct (`struct NoopWake;` -> `is_indirect = true, is_zst = true`).
+        let s_noop_wake = w.interns.intern_str("NoopWake");
+        let noop_wake = w.insert_struct(
+            DefinitionId {
+                crate_id: 5,
+                local_hash: 20,
+            },
+            s_noop_wake,
+            None,
+            Vec::new(),
+            Vec::new(),
+            LayoutFacts::zst(),
+            true,
+            StructMeta::default(),
+        );
+        let (arc_nw, wk_nw) = w.mk_rc_pair(noop_wake, true);
+        let ref_arc_nw = w.mk_ref(arc_nw, false);
+        let mut_arc_nw = w.mk_ref(arc_nw, true);
+        let ref_wk_nw = w.mk_ref(wk_nw, false);
+        let mut_wk_nw = w.mk_ref(wk_nw, true);
+        let ptr_nw = w.mk_raw_ptr(noop_wake, false);
+
+        // 2. Direct ZST (e.g. `MaybeUninit<()>` crossing transparent union -> `is_indirect = false, is_zst = true`).
+        let zst_dir = w.insert_plain(TypeKind::Tuple(Vec::new()), LayoutFacts::zst(), false, None);
+        let (arc_zd, wk_zd) = w.mk_rc_pair(zst_dir, true);
+        let ref_arc_zd = w.mk_ref(arc_zd, false);
+        let ref_wk_zd = w.mk_ref(wk_zd, false);
+        let ptr_zd = w.mk_raw_ptr(zst_dir, false);
+
+        // 3. `Arc<dyn Trait>` / `Weak<dyn Trait>` (exercised with ZST vtable omitting `$r` and frozen dead cell).
+        let (arc_dyn, wk_dyn) = w.mk_rc_pair(w.dyn_trait, true);
+        let ref_arc_dyn = w.mk_ref(arc_dyn, false);
+        let ref_wk_dyn = w.mk_ref(wk_dyn, false);
+        let ptr_dyn = w.mk_raw_ptr(w.dyn_trait, false);
+
+        // 4. `Rc<[NoopWake]>` / `Weak<[NoopWake]>` (exercised with `$v: undefined` from coerced `Rc<[NoopWake; N]>`).
+        let slice_nw = w.insert_plain(
+            TypeKind::Slice(noop_wake),
+            LayoutFacts::unsized_layout(0, NonZeroU64::MIN),
+            false,
+            None,
+        );
+        let (rc_sl_nw, wk_sl_nw) = w.mk_rc_pair(slice_nw, false);
+        let ref_rc_sl_nw = w.mk_ref(rc_sl_nw, false);
+        let ref_wk_sl_nw = w.mk_ref(wk_sl_nw, false);
+        let ptr_sl_nw = w.mk_raw_ptr(slice_nw, false);
+
+        let heap = HeapPlan::test_unregistered().with_native_rc(true);
+        let dg = DropGlueIndex::new();
+        let empty_items = ItemIndex::new();
+
+        let ops: Vec<(&str, SO, Vec<TypeId>, TypeId, bool)> = vec![
+            // Indirect ZST `Arc<NoopWake>` + `Weak<NoopWake>` (exact `Waker::from(Arc::new(NoopWake))` flow)
+            (
+                "arc_nw_new",
+                SO::NativeRcNew,
+                vec![noop_wake],
+                arc_nw,
+                false,
+            ),
+            (
+                "arc_nw_drop",
+                SO::NativeRcDrop,
+                vec![mut_arc_nw],
+                w.unit,
+                false,
+            ),
+            (
+                "arc_nw_strong",
+                SO::NativeRcStrongCount,
+                vec![ref_arc_nw],
+                w.u32_ty,
+                false,
+            ),
+            (
+                "arc_nw_downgrade",
+                SO::NativeRcDowngrade,
+                vec![ref_arc_nw],
+                wk_nw,
+                false,
+            ),
+            (
+                "arc_nw_as_ptr",
+                SO::NativeRcAsPtr,
+                vec![ref_arc_nw],
+                ptr_nw,
+                false,
+            ),
+            (
+                "arc_nw_into_raw",
+                SO::NativeRcIntoRaw,
+                vec![arc_nw],
+                ptr_nw,
+                false,
+            ),
+            (
+                "arc_nw_from_raw",
+                SO::NativeRcFromRaw,
+                vec![ptr_nw],
+                arc_nw,
+                false,
+            ),
+            (
+                "arc_nw_inc_strong",
+                SO::NativeRcIncStrong,
+                vec![ptr_nw],
+                w.unit,
+                false,
+            ),
+            (
+                "arc_nw_dec_strong",
+                SO::NativeRcDecStrong,
+                vec![ptr_nw],
+                w.unit,
+                false,
+            ),
+            ("wk_nw_new", SO::NativeWeakNew, Vec::new(), wk_nw, false),
+            (
+                "wk_nw_as_ptr",
+                SO::NativeWeakAsPtr,
+                vec![ref_wk_nw],
+                ptr_nw,
+                false,
+            ),
+            (
+                "wk_nw_into_raw",
+                SO::NativeWeakIntoRaw,
+                vec![wk_nw],
+                ptr_nw,
+                false,
+            ),
+            (
+                "wk_nw_from_raw",
+                SO::NativeWeakFromRaw,
+                vec![ptr_nw],
+                wk_nw,
+                false,
+            ),
+            (
+                "wk_nw_drop",
+                SO::NativeWeakDrop,
+                vec![mut_wk_nw],
+                w.unit,
+                false,
+            ),
+            // Direct ZST `Arc<MaybeUninit<()>>` + `Weak<MaybeUninit<()>>`
+            ("arc_zd_new", SO::NativeRcNew, vec![zst_dir], arc_zd, false),
+            (
+                "arc_zd_downgrade",
+                SO::NativeRcDowngrade,
+                vec![ref_arc_zd],
+                wk_zd,
+                false,
+            ),
+            (
+                "arc_zd_as_ptr",
+                SO::NativeRcAsPtr,
+                vec![ref_arc_zd],
+                ptr_zd,
+                false,
+            ),
+            (
+                "arc_zd_into_raw",
+                SO::NativeRcIntoRaw,
+                vec![arc_zd],
+                ptr_zd,
+                false,
+            ),
+            (
+                "arc_zd_from_raw",
+                SO::NativeRcFromRaw,
+                vec![ptr_zd],
+                arc_zd,
+                false,
+            ),
+            (
+                "wk_zd_as_ptr",
+                SO::NativeWeakAsPtr,
+                vec![ref_wk_zd],
+                ptr_zd,
+                false,
+            ),
+            (
+                "wk_zd_into_raw",
+                SO::NativeWeakIntoRaw,
+                vec![wk_zd],
+                ptr_zd,
+                false,
+            ),
+            (
+                "wk_zd_from_raw",
+                SO::NativeWeakFromRaw,
+                vec![ptr_zd],
+                wk_zd,
+                false,
+            ),
+            // `Arc<dyn Trait>` / `Weak<dyn Trait>`
+            (
+                "arc_dyn_as_ptr",
+                SO::NativeRcAsPtr,
+                vec![ref_arc_dyn],
+                ptr_dyn,
+                false,
+            ),
+            (
+                "arc_dyn_into_raw",
+                SO::NativeRcIntoRaw,
+                vec![arc_dyn],
+                ptr_dyn,
+                false,
+            ),
+            (
+                "arc_dyn_from_raw",
+                SO::NativeRcFromRaw,
+                vec![ptr_dyn],
+                arc_dyn,
+                false,
+            ),
+            (
+                "wk_dyn_as_ptr",
+                SO::NativeWeakAsPtr,
+                vec![ref_wk_dyn],
+                ptr_dyn,
+                false,
+            ),
+            (
+                "wk_dyn_into_raw",
+                SO::NativeWeakIntoRaw,
+                vec![wk_dyn],
+                ptr_dyn,
+                false,
+            ),
+            (
+                "wk_dyn_from_raw",
+                SO::NativeWeakFromRaw,
+                vec![ptr_dyn],
+                wk_dyn,
+                false,
+            ),
+            // `Rc<[NoopWake]>` / `Weak<[NoopWake]>`
+            (
+                "rc_sl_nw_as_ptr",
+                SO::NativeRcAsPtr,
+                vec![ref_rc_sl_nw],
+                ptr_sl_nw,
+                false,
+            ),
+            (
+                "rc_sl_nw_into_raw",
+                SO::NativeRcIntoRaw,
+                vec![rc_sl_nw],
+                ptr_sl_nw,
+                false,
+            ),
+            (
+                "rc_sl_nw_from_raw",
+                SO::NativeRcFromRaw,
+                vec![ptr_sl_nw],
+                rc_sl_nw,
+                false,
+            ),
+            (
+                "wk_sl_nw_as_ptr",
+                SO::NativeWeakAsPtr,
+                vec![ref_wk_sl_nw],
+                ptr_sl_nw,
+                false,
+            ),
+            (
+                "wk_sl_nw_into_raw",
+                SO::NativeWeakIntoRaw,
+                vec![wk_sl_nw],
+                ptr_sl_nw,
+                false,
+            ),
+            (
+                "wk_sl_nw_from_raw",
+                SO::NativeWeakFromRaw,
+                vec![ptr_sl_nw],
+                wk_sl_nw,
+                false,
+            ),
+        ];
+
+        let mut js = String::new();
+        for (name, op_sem, arg_tys, ret_ty, unwind) in ops {
+            let env = LowerTestEnv {
+                heap: &heap,
+                drop_glue: &dg,
+                items: &empty_items,
+                repr: CommittedReprBundle::EMPTY,
+                track_unwind: unwind,
+                str_repr: StrWireRepr::Bytes,
+            };
+            let emitted = w.lower_std_op(name, op_sem, arg_tys, ret_ty, &env);
+            assert!(
+                !emitted.contains("native_rc_hook"),
+                "{name} must intercept instead of calling fallback:\n{emitted}"
+            );
+            assert_es2018_clean(&emitted);
+            js.push_str(&emitted);
+        }
+
+        let script = format!(
+            "'use strict';\n\
+{js}\n\
+const assert = require('node:assert/strict');\n\
+let _rcRawMap = null;\n\
+let _rcDeadCell = null;\n\
+const __rt = {{\n\
+  js_abort(msg) {{ throw new Error('ABORT:' + msg); }},\n\
+  rc_raw_map() {{ return _rcRawMap || (_rcRawMap = new WeakMap()); }},\n\
+  rc_dead_cell() {{ return _rcDeadCell || (_rcDeadCell = Object.freeze({{ $rc: 0, $wc: 0, $v: undefined }})); }},\n\
+}};\n\
+const slot = (v) => ({{ $b: [v], $o: 0 }});\n\
+\n\
+// 1. Indirect ZST `Arc<NoopWake>`: Waker::from(Arc::new(NoopWake)) full lifecycle\n\
+const a1 = arc_nw_new(undefined);\n\
+const a2 = arc_nw_new(undefined);\n\
+assert.strictEqual(a1.$v, undefined);\n\
+const p1 = arc_nw_as_ptr(slot(a1));\n\
+const p2 = arc_nw_as_ptr(slot(a2));\n\
+assert.strictEqual(typeof p1, 'object');\n\
+assert.notStrictEqual(p1, null);\n\
+assert.strictEqual(p1, arc_nw_as_ptr(slot(a1)));\n\
+assert.notStrictEqual(p1, p2, 'distinct Arc<NoopWake> allocations must have distinct raw pointers');\n\
+const w1 = arc_nw_downgrade(slot(a1));\n\
+assert.strictEqual(wk_nw_as_ptr(slot(w1)), p1, 'Weak::as_ptr must equal Arc::as_ptr');\n\
+const raw1 = arc_nw_into_raw(a1);\n\
+assert.strictEqual(raw1, p1);\n\
+arc_nw_inc_strong(raw1);\n\
+assert.strictEqual(arc_nw_strong(slot(a1)), 2);\n\
+const rec1 = arc_nw_from_raw(raw1);\n\
+assert.strictEqual(rec1, a1);\n\
+arc_nw_dec_strong(raw1);\n\
+assert.strictEqual(arc_nw_strong(slot(rec1)), 1);\n\
+arc_nw_drop(slot(rec1));\n\
+assert.strictEqual(a1.$rc, 0);\n\
+assert.strictEqual(a1.$wc, 1);\n\
+assert.strictEqual(wk_nw_as_ptr(slot(w1)), p1, 'Weak::as_ptr must keep same sentinel after strong drop');\n\
+const rawW1 = wk_nw_into_raw(w1);\n\
+assert.strictEqual(rawW1, p1);\n\
+const recW1 = wk_nw_from_raw(rawW1);\n\
+assert.strictEqual(recW1, w1);\n\
+wk_nw_drop(slot(recW1));\n\
+assert.strictEqual(a1.$wc, 0);\n\
+const deadNw = wk_nw_new();\n\
+assert.strictEqual(wk_nw_as_ptr(slot(deadNw)), 4294967295);\n\
+assert.strictEqual(wk_nw_from_raw(wk_nw_into_raw(deadNw)), __rt.rc_dead_cell());\n\
+assert.throws(() => arc_nw_from_raw({{}}), /ABORT:Rc::from_raw/);\n\
+assert.throws(() => wk_nw_from_raw({{}}), /ABORT:Weak::from_raw/);\n\
+\n\
+// 2. Direct ZST `Arc<MaybeUninit<()>>` (`indirect: false, zst: true`)\n\
+const zd = arc_zd_new(undefined);\n\
+const wzd = arc_zd_downgrade(slot(zd));\n\
+const pzd = arc_zd_as_ptr(slot(zd));\n\
+assert.strictEqual(typeof pzd, 'object');\n\
+assert.strictEqual(wk_zd_as_ptr(slot(wzd)), pzd);\n\
+assert.strictEqual(arc_zd_from_raw(arc_zd_into_raw(zd)), zd);\n\
+assert.strictEqual(wk_zd_from_raw(wk_zd_into_raw(wzd)), wzd);\n\
+\n\
+// 3. `Arc<NoopWake> as Arc<dyn Trait>` & frozen `Weak::<NoopWake>::new() as Weak<dyn Trait>`\n\
+const vtZst = [null, 0, 1]; // ZST concrete vtable omits `$r`\n\
+const ad = {{ $p: a2, $m: vtZst }};\n\
+const dynPtr = arc_dyn_as_ptr(slot(ad));\n\
+assert.strictEqual(dynPtr.$p, p2, 'Arc<dyn Trait>::as_ptr must share concrete ZST $rp sentinel');\n\
+const rawDyn = arc_dyn_into_raw(ad);\n\
+assert.strictEqual(rawDyn.$p, p2);\n\
+const recDyn = arc_dyn_from_raw(rawDyn);\n\
+assert.strictEqual(recDyn.$p, a2);\n\
+assert.strictEqual(recDyn.$m, vtZst);\n\
+const wdLive = {{ $p: a2, $m: vtZst }};\n\
+const rawWd = wk_dyn_into_raw(wdLive);\n\
+assert.strictEqual(rawWd.$p, p2);\n\
+const recWd = wk_dyn_from_raw(rawWd);\n\
+assert.strictEqual(recWd.$p, a2);\n\
+const wdFrozen = {{ $p: __rt.rc_dead_cell(), $m: vtZst }};\n\
+const rawWdFrozen = wk_dyn_into_raw(wdFrozen);\n\
+assert.strictEqual(rawWdFrozen.$p, 4294967295);\n\
+const recWdFrozen = wk_dyn_from_raw(rawWdFrozen);\n\
+assert.strictEqual(recWdFrozen.$p, __rt.rc_dead_cell());\n\
+assert.strictEqual(recWdFrozen.$m, vtZst);\n\
+assert.throws(() => wk_dyn_from_raw({{ $p: {{}}, $m: vtZst }}), /ABORT:Weak::from_raw/);\n\
+\n\
+// 4. Coerced `Rc<[NoopWake; 3]> -> Rc<[NoopWake]>` (`$v: undefined` on slice cell)\n\
+const slCell = {{ $rc: 1, $wc: 1, $v: undefined }};\n\
+const rcSl = {{ $p: slCell, $m: 3 }};\n\
+const slPtr = rc_sl_nw_as_ptr(slot(rcSl));\n\
+assert.ok(Array.isArray(slPtr.$b));\n\
+assert.strictEqual(slPtr.$l, 3);\n\
+assert.strictEqual(wk_sl_nw_as_ptr(slot(rcSl)).$b, slPtr.$b);\n\
+const recSl = rc_sl_nw_from_raw(rc_sl_nw_into_raw(rcSl));\n\
+assert.strictEqual(recSl.$p, slCell);\n\
+assert.strictEqual(recSl.$m, 3);\n\
+const recWkSl = wk_sl_nw_from_raw(wk_sl_nw_into_raw(rcSl));\n\
+assert.strictEqual(recWkSl.$p, slCell);\n\
+assert.strictEqual(recWkSl.$m, 3);\n\
+console.log('OK');\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
 }
