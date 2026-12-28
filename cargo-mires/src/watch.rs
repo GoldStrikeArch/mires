@@ -1757,8 +1757,15 @@ package = "dep-lib"
         fs::create_dir_all(&src_dir).expect("mkdir src");
         let gen_rs = src_dir.join("gen.rs");
         let build_rs = root.join("build.rs");
+        let set_mtime = |path: &Path, secs: u64| {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
         fs::write(&gen_rs, "pub const TS: u64 = 0;\n").unwrap();
+        set_mtime(&gen_rs, 1_700_000_000);
         fs::write(&build_rs, "fn main() {}\n").unwrap();
+        set_mtime(&build_rs, 1_700_000_000);
 
         let state = WatchState::new(
             root.clone(),
@@ -1773,6 +1780,7 @@ package = "dep-lib"
 
         // User edits `build.rs` to write a new timestamp into `src/gen.rs` on every build.
         fs::write(&build_rs, "fn main() { /* write gen.rs */ }\n").unwrap();
+        set_mtime(&build_rs, 1_700_000_010);
         let snap_edit = state.snapshot();
         let mut triggered = guard.filter_real_changes(&mut last, &snap_edit);
         assert_eq!(triggered, vec![build_rs]);
@@ -1783,6 +1791,7 @@ package = "dep-lib"
         for step in 1u64..=3 {
             let pre = last.clone();
             fs::write(&gen_rs, format!("pub const TS: u64 = {};\n", 1000 + step)).unwrap();
+            set_mtime(&gen_rs, 1_700_000_020 + step * 10);
             let post = state.snapshot();
             let warned = guard.reconcile_after_build(Some(&triggered), &pre, &post, &mut last);
             if step < 3 {

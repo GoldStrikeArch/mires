@@ -4060,6 +4060,9 @@ struct Analysis {
     /// / slots `>= 64`). Lets loop-header unpinning and param creation stay per-slot so mutating
     /// one field (or an enum's tag slot) never unpins immutable sibling/nested slots.
     mutated_fields: Vec<u64>,
+    /// Whether this node or any nested descendant is mutated (used by immutability predicates
+    /// such as `can_late_materialize`, `can_unpack_loop_header_param`, and `deref_enum` checks).
+    subtree_mutated: Vec<bool>,
     /// Nodes targeted by any mutable `BorrowView` or `RawView` (used to fail closed on loop-header
     /// real-arg unpacking).
     mut_borrowed_nodes: Vec<bool>,
@@ -4164,6 +4167,7 @@ impl Analysis {
             field_snapshot_parents: Vec::new(),
             field_aliased_reads: Vec::new(),
             mutated_fields: Vec::new(),
+            subtree_mutated: Vec::new(),
             mut_borrowed_nodes: Vec::new(),
             unpackable_header_params: Vec::new(),
             fieldless_variant: LookupMap::new(),
@@ -4203,6 +4207,11 @@ impl Analysis {
     #[inline]
     fn is_node_mutated(&self, node: NodeId) -> bool {
         self.mutated_fields.get(node).copied().unwrap_or(0) != 0
+    }
+
+    #[inline]
+    fn is_subtree_mutated(&self, node: NodeId) -> bool {
+        self.subtree_mutated.get(node).copied().unwrap_or(false) || self.is_node_mutated(node)
     }
 
     #[inline]
@@ -4326,7 +4335,7 @@ impl Analysis {
     /// `RTerm::Return`, or cold/exit `OpKind::Call` without escaping its defining block/loop.
     /// Read-only `BorrowView`s are allowed because they stay virtual and never mutate `node`.
     fn can_late_materialize(&self, node: NodeId, table: &TypeTable) -> bool {
-        if self.is_node_mutated(node) {
+        if self.is_subtree_mutated(node) {
             return false;
         }
         let info = &self.nodes[node];
@@ -5260,6 +5269,7 @@ impl Analysis {
 
     fn mark_nested_tree_leaves_mutated(&mut self, node: NodeId, depth: u8) {
         if depth >= 5 {
+            self.mutated_fields[node] = u64::MAX;
             return;
         }
         let arity = self.arity(node);
@@ -5268,6 +5278,74 @@ impl Analysis {
                 self.mark_nested_tree_leaves_mutated(child, depth + 1);
             } else {
                 self.mark_node_slot_mutated(node, slot);
+            }
+        }
+    }
+
+    fn mark_live_or_escaped_tree_mutated(&mut self, node: NodeId, depth: u8) {
+        if depth >= 5 {
+            self.mutated_fields[node] = u64::MAX;
+            return;
+        }
+        let arity = self.arity(node);
+        for slot in 0..arity {
+            if let Some(child) = self
+                .nested_get(node, slot as u32)
+                .filter(|&c| !self.is_escaped(c))
+            {
+                self.mark_live_or_escaped_tree_mutated(child, depth + 1);
+            } else {
+                self.mark_node_slot_mutated(node, slot);
+            }
+        }
+    }
+
+    /// Reconciles `mutated_fields` once final `self.escaped` decisions are known.
+    ///
+    /// Before escape solving, `collect_mutated_nodes` attributes `SetField` / whole-node
+    /// `StoreThrough` writes on a nested slot `(node, slot)` to the nested `target_child` so an
+    /// immutable parent slot stays pinned when `target_child` stays virtual. If `target_child`
+    /// subsequently escapes (for instance when `node` is passed to an escaped block parameter and
+    /// `unpin_merges_and_loops` seeds its children) while `node` stays virtual, `Rewriter::ops`
+    /// falls back to writing `state[node][slot]` directly — which requires `(node, slot)` to be
+    /// marked mutated so `Rewriter::enter` emits loop-header parameters for it.
+    fn finalize_escaped_child_mutations(&mut self, func: &Func) {
+        if !self.has_nested {
+            return;
+        }
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::SetField {
+                        base,
+                        variant,
+                        field,
+                        ..
+                    } => {
+                        let Some(node) = self.live_node(*base) else {
+                            continue;
+                        };
+                        match self.nodes[node].slot_of(*variant, *field) {
+                            Some(slot) => {
+                                if self
+                                    .nested_get(node, slot as u32)
+                                    .is_some_and(|child| self.is_escaped(child))
+                                {
+                                    self.mark_node_slot_mutated(node, slot);
+                                }
+                            }
+                            None => self.mutated_fields[node] = u64::MAX,
+                        }
+                    }
+                    OpKind::StoreThrough { ptr, v } => {
+                        if let Some(ViewTarget::Whole(node)) = self.live_view(*ptr) {
+                            if self.fieldless_store_variant(func, node, *v).is_none() {
+                                self.mark_live_or_escaped_tree_mutated(node, 0);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -5316,6 +5394,23 @@ impl Analysis {
         self.mut_borrowed_nodes = vec![false; n_nodes];
         self.unpackable_header_params = vec![false; n_nodes];
         self.collect_mutated_nodes(func, table);
+        let mut subtree_mutated: Vec<bool> =
+            (0..n_nodes).map(|n| self.is_node_mutated(n)).collect();
+        if self.has_nested {
+            loop {
+                let mut changed = false;
+                for (parent, _, child) in self.iter_nested() {
+                    if subtree_mutated[child] && !subtree_mutated[parent] {
+                        subtree_mutated[parent] = true;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        self.subtree_mutated = subtree_mutated;
         let mut constraints = EscapeConstraints::new(n_nodes, self.has_nested);
         let loop_headers = collect_loop_headers(func, &cfg.doms);
         let loop_depths = compute_loop_depths(func, cfg, &loop_headers);
@@ -5342,6 +5437,7 @@ impl Analysis {
         }
         self.escaped = constraints.escaped;
         self.escaped_count = constraints.escaped_count;
+        self.finalize_escaped_child_mutations(func);
         self.invoke_bwd_live = invoke_bwd_live;
     }
 
@@ -6015,7 +6111,7 @@ impl Analysis {
         p: NodeId,
         edges: &[(RBlockId, &[ValueId])],
     ) -> bool {
-        if self.is_node_mutated(p) || self.mut_borrowed_nodes[p] {
+        if self.is_subtree_mutated(p) || self.mut_borrowed_nodes[p] {
             return false;
         }
         let info = &self.nodes[p];
@@ -6486,7 +6582,7 @@ impl Analysis {
         id: NodeId,
         src: NodeId,
     ) -> bool {
-        if self.is_node_mutated(id) || self.mut_borrowed_nodes[id] {
+        if self.is_subtree_mutated(id) || self.mut_borrowed_nodes[id] {
             return false;
         }
         for block in &func.blocks {
@@ -14688,6 +14784,195 @@ mod guard_tests {
                 assert!(
                     matches!(v, crate::lower::ssa::check::Verdict::Agree),
                     "FlatMap SetField diverged for ({o_n}, {i_n}): {v:?}"
+                );
+            }
+        }
+
+        // 5. Escaped nested child mutated via `SetField` inside a loop (`regex-syntax`
+        //    `Flags::from_ast` shape): `fm_agg` holds nested `Const(Variant(0))` (`OPT_RANGE`),
+        //    is mutated via `SetField(fm_agg, 1, Some(rng))` inside loop `hdr`, and is passed as a
+        //    block argument on loop exit `exit -> sink` to an escaped block parameter (`sink_p`).
+        //    `unpin_merges_and_loops` seeds `OPT_RANGE` as escaped while `fm_agg` stays virtual;
+        //    `finalize_escaped_child_mutations` must still mark `(fm_agg, 1)` mutated so `hdr`
+        //    emits a loop-carried parameter and `exit` materializes the updated variant!
+        {
+            let mut b = make_builder(vec![U32], U32);
+            let entry = FuncBuilder::ENTRY;
+            let hdr = b.block();
+            let i_p = b.block_param(hdr, U32, O);
+            let body = b.block();
+            let exit = b.block();
+            let sink = b.block();
+            let sink_p = b.block_param(sink, FLATMAP, O);
+
+            let n = b.param(U32, O);
+            let c0 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let c1 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let none_opt = b.op(
+                entry,
+                OpKind::Const(ConstTree::Variant {
+                    variant: VariantIdx(0),
+                    fields: vec![],
+                }),
+                OPT_RANGE,
+                O,
+            );
+            let fm_agg = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: FLATMAP,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![c0, none_opt],
+                },
+                FLATMAP,
+                O,
+            );
+            b.terminate(entry, RTerm::Goto(BlockTarget::new(hdr, vec![c0])));
+
+            let done = b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: i_p,
+                    r: n,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: done,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase {
+                        value: 0,
+                        target: BlockTarget::new(body, vec![]),
+                    }],
+                    default: BlockTarget::new(exit, vec![]),
+                },
+            );
+
+            let next_i = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i_p,
+                    r: c1,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            let rng = b.op(
+                body,
+                OpKind::Aggregate {
+                    ty: RANGE,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![i_p, next_i],
+                },
+                RANGE,
+                O,
+            );
+            let some_opt = b.op(
+                body,
+                OpKind::Aggregate {
+                    ty: OPT_RANGE,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![rng],
+                },
+                OPT_RANGE,
+                O,
+            );
+            b.effect(
+                body,
+                OpKind::SetField {
+                    base: fm_agg,
+                    variant: None,
+                    field: 1,
+                    v: some_opt,
+                },
+                O,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![next_i])));
+
+            b.terminate(exit, RTerm::Goto(BlockTarget::new(sink, vec![fm_agg])));
+
+            // Escape `sink_p` via a mutable `RawView` so `sink_p` stays real and `exit -> sink`
+            // materializes `fm_agg`.
+            let raw = b.op(
+                sink,
+                OpKind::RawView {
+                    root: Root::Value(sink_p),
+                    path: vec![],
+                    mutable: true,
+                },
+                MUT_REF_FLATMAP,
+                O,
+            );
+            let loaded = b.op(sink, OpKind::Deref(raw), FLATMAP, O);
+            let opt_f = b.op(
+                sink,
+                OpKind::Field {
+                    base: loaded,
+                    variant: None,
+                    field: 1,
+                },
+                OPT_RANGE,
+                O,
+            );
+            let discr = b.op(sink, OpKind::Discriminant(opt_f), U32, O);
+            b.terminate(sink, RTerm::Return(Some(discr)));
+
+            let before = b.finish();
+            before
+                .verify(&table)
+                .expect("pre verify escaped nested SetField");
+            let mut after = before.clone();
+            let _stats = run(&mut after, &table);
+            after
+                .verify(&table)
+                .expect("post verify escaped nested SetField");
+            for n_val in [0u32, 1, 3] {
+                let args = vec![(
+                    mires_interp::Value::from_int(
+                        u128::from(n_val),
+                        mires_interp::IntWidth::W32,
+                        false,
+                    ),
+                    None,
+                )];
+                let v = crate::lower::ssa::check::compare_funcs(
+                    &before,
+                    &after,
+                    &table,
+                    &interns,
+                    &BTreeMap::new(),
+                    &args,
+                    500,
+                );
+                assert!(
+                    matches!(v, crate::lower::ssa::check::Verdict::Agree),
+                    "escaped nested SetField diverged for n={n_val}: {v:?}"
                 );
             }
         }
