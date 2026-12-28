@@ -214,6 +214,10 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
                                 | mires_jir_ssa::repr::NativeMapAction::Probe { .. }
                                 | mires_jir_ssa::repr::NativeMapAction::SlotIsHit { .. }
                                 | mires_jir_ssa::repr::NativeMapAction::SlotReadVal { .. }
+                                | mires_jir_ssa::repr::NativeMapAction::SlotReadRef {
+                                    mutable: false,
+                                    ..
+                                }
                                 | mires_jir_ssa::repr::NativeMapAction::Tier1Field { .. }
                         ) =>
                 {
@@ -408,6 +412,8 @@ pub(crate) fn run_tracked_with_field_effects(
         addr_taken_cells,
         exprs: ScopedMap::new(multi_block),
         loads: ScopedMap::new(multi_block),
+        diamond_exprs: ScopedMap::new(multi_block),
+        diamond_loads: ScopedMap::new(multi_block),
         thin_borrows: ScopedMap::new(multi_block),
         vec_slices: ScopedMap::new(multi_block),
         deref_alias: ScopedMap::new(multi_block),
@@ -458,7 +464,7 @@ enum LoadClearMode {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum BlockMutation {
+pub(super) enum BlockMutation {
     Clean,
     LocalCellsOnly(Vec<CellId>),
     General,
@@ -641,6 +647,7 @@ fn walk_dominator_tree(
                     state.record_known_value(func, scrut_key, bits, bytes);
                 }
                 state.unify_lockstep_iv_params(func, &cfg, bb);
+                state.try_cse_diamond_params(func, &cfg, &block_mutations, bb);
 
                 state.process_block(func, bb, witnesses);
 

@@ -254,9 +254,13 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
         )
     });
 
-    // 1a. Collapse computed member accesses `obj[s]` -> `obj.prop` when `s` holds the same valid
-    //     non-`__proto__` identifier literal on every incoming path, and fuse non-escaping local
-    //     slot-offset derefs (`u === 0 ? s : { $b, $o: ... + u }; v.$b[v.$o]` -> `B[O + u]`).
+    // 1a. Propagate straight-line local copy chains (e.g. `s = g; w = s.$b[s.$o]` -> `w = g.$b[g.$o]`)
+    //     so pre-LICM slot deref fusion and LICM see unaliased slot/member roots directly, then
+    //     collapse identical-key computed member accesses and fuse non-escaping local slot-offset
+    //     derefs (`u === 0 ? s : { $b, $o: ... + u }; v.$b[v.$o]` -> `B[O + u]`).
+    changed |= crate::profile::time("post_opt.copy_prop_pre", || {
+        dce_copy::propagate_straight_line_copy_chains(body, &local_names)
+    });
     changed |= crate::profile::time("post_opt.same_key", || {
         dce_copy::fold_identical_key_member_access(body, &local_names)
             | dce_copy::cse_straight_line_index_loads(body, &local_names)
@@ -359,6 +363,34 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
             )
         });
         changed |= post_licm_slot_changed;
+    }
+    if post_licm_slot_changed {
+        changed |= crate::profile::time("post_opt.copy_prop_post_slot", || {
+            dce_copy::propagate_straight_line_copy_chains(body, &local_names)
+        });
+        // Post-LICM nullable slot elision can remove the only unsafe dynamic index (`g.$b[g.$o]`)
+        // that forced a mid-loop scalar-counter spill (`f.pos = $lp_0;`). Re-run `hoist_props`
+        // once so bracketed counter spill pruning can drop those now-redundant mid-loop stores.
+        if hoisted
+            && speed_first
+            && features.has(PostOptFeatures::LOOP)
+            && !crate::opt::pass_config::PassGroupMask::disabled_from_env()
+                .contains(crate::opt::pass_config::PassGroup::LoopOpt)
+        {
+            changed |= crate::profile::time("post_opt.hoist_props_post_slot", || {
+                loop_opt::hoist_loop_invariant_props_with_facts(
+                    body,
+                    &mut local_names,
+                    &mut extra_decls,
+                    slice_facts,
+                    readonly_callees,
+                )
+            });
+            if !extra_decls.is_empty() {
+                prepend_decls(body, std::mem::take(&mut extra_decls));
+                changed = true;
+            }
+        }
     }
     if (slot_deref_changed || hoisted || post_licm_slot_changed) && !ran_post_fold {
         changed |= crate::profile::time("post_opt.fold_post_licm", || {

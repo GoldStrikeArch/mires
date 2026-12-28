@@ -249,42 +249,9 @@ impl<'a> JsCx<'a> {
             return Ok(ptr::slot(jsast::array(vec![expr]), jsast::num(0)));
         }
         if self.table.is_indirect(walk.ty) {
-            let elide_pod_init = self.opts.is_optimized()
-                && super::super::ptr::is_deeply_freeze_and_uninit_free(
-                    self.table,
-                    self.interns,
-                    walk.ty,
-                )
-                && !self.path_crosses_union(root, path)
-                && ((!mutable && !track_addr)
-                    || self.is_initialized_container_slot_origin(root, path));
-            if track_addr && !self.is_byte_slice_ref_ty(walk.ty) {
-                return Ok(self.track_indirect_addr_place(
-                    walk.place,
-                    walk.ty,
-                    walk.meta,
-                    elide_pod_init,
-                ));
-            }
-            let value = self.read_indirect_borrow_place(&walk.place, walk.ty, elide_pod_init);
-            if self.needs_byte_slice_ref() {
-                if let Some(TypeKind::Slice(element)) =
-                    value::kind(self.table, self.table.peeled(walk.ty))
-                {
-                    if let Some(TypeKind::Integer {
-                        width: mires_object::jir::types::IntWidth::W8,
-                        signed,
-                    }) = value::kind(self.table, self.table.peeled(*element))
-                    {
-                        let mut args = vec![value];
-                        if *signed {
-                            args.push(Expr::Bool(true));
-                        }
-                        return Ok(shim_call(ShimHelper::ByteSliceRef, args));
-                    }
-                }
-            }
-            return Ok(value);
+            return Ok(self.borrow_indirect_place(
+                root, path, mutable, track_addr, walk.place, walk.ty, walk.meta,
+            ));
         }
         let slot = self.slot_of_view(walk.place, walk.ty, result, root, mutable, track_addr)?;
         if track_addr {
@@ -295,6 +262,51 @@ impl<'a> JsCx<'a> {
             }
         }
         Ok(slot)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors borrow_view_for indirect-place state without introducing a one-off carrier struct"
+    )]
+    fn borrow_indirect_place(
+        &mut self,
+        root: &Root,
+        path: &[Proj],
+        mutable: bool,
+        track_addr: bool,
+        place: JsPlace,
+        ty: TypeId,
+        meta: PlaceMeta,
+    ) -> Expr {
+        if let Some(unwrapped) =
+            self.try_unwrap_immut_dyn_downcast_slot(root, path, mutable, &place, ty, &meta)
+        {
+            return unwrapped;
+        }
+        let elide_pod_init = self.opts.is_optimized()
+            && super::super::ptr::is_deeply_freeze_and_uninit_free(self.table, self.interns, ty)
+            && !self.path_crosses_union(root, path)
+            && ((!mutable && !track_addr) || self.is_initialized_container_slot_origin(root, path));
+        if track_addr && !self.is_byte_slice_ref_ty(ty) {
+            return self.track_indirect_addr_place(place, ty, meta, elide_pod_init);
+        }
+        let value = self.read_indirect_borrow_place(&place, ty, elide_pod_init);
+        if self.needs_byte_slice_ref() {
+            if let Some(TypeKind::Slice(element)) = value::kind(self.table, self.table.peeled(ty)) {
+                if let Some(TypeKind::Integer {
+                    width: mires_object::jir::types::IntWidth::W8,
+                    signed,
+                }) = value::kind(self.table, self.table.peeled(*element))
+                {
+                    let mut args = vec![value];
+                    if *signed {
+                        args.push(Expr::Bool(true));
+                    }
+                    return shim_call(ShimHelper::ByteSliceRef, args);
+                }
+            }
+        }
+        value
     }
 
     fn is_byte_slice_ref_ty(&self, ty: TypeId) -> bool {
@@ -1154,6 +1166,259 @@ impl<'a> JsCx<'a> {
         false
     }
 
+    /// Unwraps `__rt.unref(fat.$p)` (or `__rt.box(inner)`) directly to `fat.$p` for an immutable
+    /// `BorrowView([Proj::Deref])` of a verified `dyn Trait -> *const T` downcast onto an unboxed,
+    /// indirect, non-ZST, non-union concrete `T` (e.g. `Box<dyn Any>::downcast_ref::<Props>()`).
+    ///
+    /// Even when an unrelated function in the program triggers `has_int_to_ptr == true` (causing
+    /// `ptr/cast/emit.rs` to fall back from `__rt.box(fat.$p)` to `__rt.unref(fat.$p)`), a locally
+    /// proven safe `&dyn Trait` / `Box<dyn Trait>` / `Rc<dyn Trait>` source cannot be forged from
+    /// an integer or raw allocation, and for indirect `T` `fat.$p` is always the bare JS object
+    /// `T`. Fails closed on mutable borrows, boxed/tracked `T`, `raw_alloc_reachable`,
+    /// `raw_byte_derefs`, `DynFromRaw` sources, or opaque raw `*const dyn` parameters when
+    /// `has_int_to_ptr` is set.
+    fn try_unwrap_immut_dyn_downcast_slot(
+        &self,
+        root: &Root,
+        path: &[Proj],
+        mutable: bool,
+        place: &JsPlace,
+        ty: TypeId,
+        meta: &PlaceMeta,
+    ) -> Option<Expr> {
+        if mutable
+            || !self.opts.is_optimized()
+            || !matches!(meta, PlaceMeta::Plain)
+            || path != [Proj::Deref]
+            || self.heap().raw_alloc_reachable()
+            || self.plans.byte_views.raw_byte_derefs()
+        {
+            return None;
+        }
+        let Root::Value(raw_ptr_v) = *root else {
+            return None;
+        };
+        let JsPlace::Slot {
+            pointer,
+            access: SlotAccess::IndirectAggregate,
+        } = place
+        else {
+            return None;
+        };
+        let table = self.table;
+        if !table.is_indirect(ty)
+            || table.is_zst(ty)
+            || table.crosses_transparent_union(ty)
+            || table.unsized_tail(ty).is_some()
+            || self.heap().needs_box_tracking(table, ty)
+            || self.heap().ty_needs_field_box_tracking(table, ty)
+        {
+            return None;
+        }
+        if !self.immut_dyn_downcast_from_safe_source(raw_ptr_v, ty) {
+            return None;
+        }
+        let cleaned = super::super::ptr::unwrap_offset_cond(pointer.clone());
+        if let Ok((prefix, inner)) = super::super::ptr::unwrap_rt_box(cleaned.clone()) {
+            return Some(super::super::ptr::sequenced_vec(prefix, inner));
+        }
+        let (prefix, tail) = super::super::ptr::peel_seq(cleaned);
+        if let Expr::Call(callee, mut args) = tail {
+            if matches!(args.as_slice(), [jsast::ArgOrElem::Value(_)])
+                && super::super::ast_util::rt_shim_member(&callee) == Some(ShimHelper::Unref)
+            {
+                if let Some(arg) = args.pop().and_then(jsast::ArgOrElem::into_value) {
+                    if matches!(&arg, Expr::Member(_, prop) if prop == ptr::PTR) {
+                        return Some(super::super::ptr::sequenced_vec(prefix, arg));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn immut_dyn_downcast_from_safe_source(
+        &self,
+        mut raw_ptr_v: ValueId,
+        target_ty: TypeId,
+    ) -> bool {
+        let table = self.table;
+        let target_peeled = table.peeled(target_ty);
+        let mut dyn_src: Option<ValueId> = None;
+        for _ in 0..8 {
+            let Some(def) = self.def_of(raw_ptr_v) else {
+                break;
+            };
+            match &def.kind {
+                OpKind::Copy(u)
+                | OpKind::Move(u)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: u,
+                    ..
+                } => raw_ptr_v = *u,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v,
+                    from,
+                    to,
+                } => {
+                    let from_ok = matches!(
+                        value::kind(table, table.peeled(*from)),
+                        Some(TypeKind::RawPointer {
+                            pointee,
+                            mutable: false,
+                        }) if matches!(
+                            value::kind(table, table.peeled(*pointee)),
+                            Some(TypeKind::Dynamic { .. })
+                        )
+                    );
+                    let to_ok = matches!(
+                        value::kind(table, table.peeled(*to)),
+                        Some(TypeKind::RawPointer {
+                            pointee,
+                            mutable: false,
+                        }) if table.peeled(*pointee) == target_peeled
+                    );
+                    if from_ok && to_ok {
+                        dyn_src = Some(*v);
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let Some(mut cur) = dyn_src else {
+            return false;
+        };
+        let is_safe_managed_ty = |ty: TypeId| -> bool {
+            let peeled = table.peeled(ty);
+            if matches!(
+                value::kind(table, peeled),
+                Some(TypeKind::Reference { mutable: false, .. })
+            ) {
+                return true;
+            }
+            table
+                .get(ty)
+                .or_else(|| table.get(peeled))
+                .is_some_and(|d| {
+                    matches!(
+                        d.candidate(),
+                        mires_object::jir::types::RepresentationCandidate::Box
+                            | mires_object::jir::types::RepresentationCandidate::Rc
+                            | mires_object::jir::types::RepresentationCandidate::Arc
+                    ) && d.allocator() == mires_object::jir::types::AllocatorIdentity::Global
+                })
+        };
+        let mut saw_safe_ref_or_box = self.func.ty(cur).is_some_and(is_safe_managed_ty);
+        for _ in 0..10 {
+            let Some(def) = self.def_of(cur) else {
+                break;
+            };
+            match &def.kind {
+                OpKind::Copy(u)
+                | OpKind::Move(u)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: u,
+                    ..
+                } => {
+                    cur = *u;
+                    saw_safe_ref_or_box |= self.func.ty(cur).is_some_and(is_safe_managed_ty);
+                }
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion | CastKind::PtrToPtr,
+                    v: u,
+                    from,
+                    ..
+                } => {
+                    if value::is_mutable_ptr(table, *from) {
+                        return false;
+                    }
+                    saw_safe_ref_or_box |= is_safe_managed_ty(*from);
+                    cur = *u;
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(u),
+                    path,
+                    mutable: false,
+                }
+                | OpKind::RawView {
+                    root: Root::Value(u),
+                    path,
+                    mutable: false,
+                } if path.iter().all(|p| {
+                    matches!(p, Proj::Deref | Proj::Field { .. } | Proj::Downcast { .. })
+                }) =>
+                {
+                    if self.func.ty(*u).is_some_and(is_safe_managed_ty) {
+                        saw_safe_ref_or_box = true;
+                    }
+                    cur = *u;
+                }
+                OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    path,
+                    mutable: false,
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    path,
+                    mutable: false,
+                } if path.iter().all(|p| {
+                    matches!(p, Proj::Deref | Proj::Field { .. } | Proj::Downcast { .. })
+                }) =>
+                {
+                    if self
+                        .func
+                        .cells
+                        .get(*c)
+                        .is_some_and(|cell| is_safe_managed_ty(cell.ty))
+                    {
+                        saw_safe_ref_or_box = true;
+                    }
+                    break;
+                }
+                OpKind::Field { base, .. } => {
+                    saw_safe_ref_or_box |= self.func.ty(*base).is_some_and(is_safe_managed_ty);
+                    cur = *base;
+                }
+                OpKind::Deref(u) => {
+                    if self.func.ty(*u).is_some_and(is_safe_managed_ty) {
+                        saw_safe_ref_or_box = true;
+                    }
+                    cur = *u;
+                }
+                OpKind::Call { .. } => {
+                    if def
+                        .result
+                        .and_then(|r| self.func.ty(r))
+                        .is_some_and(is_safe_managed_ty)
+                    {
+                        saw_safe_ref_or_box = true;
+                    }
+                    break;
+                }
+                OpKind::SliceView { .. } | OpKind::Aggregate { .. } => return false,
+                OpKind::Intrinsic { name, .. }
+                    if matches!(
+                        self.interns.str(*name),
+                        Some("aggregate_raw_ptr" | "transmute" | "transmute_unchecked")
+                    ) =>
+                {
+                    return false;
+                }
+                OpKind::Cast {
+                    kind: CastKind::Transmute | CastKind::PointerWithExposedProvenance,
+                    ..
+                } => return false,
+                _ => break,
+            }
+        }
+        !self.has_int_to_ptr() || saw_safe_ref_or_box
+    }
+
     fn read_indirect_borrow_place(
         &mut self,
         place: &JsPlace,
@@ -1233,6 +1498,11 @@ impl<'a> JsCx<'a> {
                         pointer,
                         access: SlotAccess::IndirectAggregate,
                     } => {
+                        if let Ok((prefix, inner)) = super::super::ptr::unwrap_rt_box(
+                            super::super::ptr::unwrap_offset_cond(pointer.clone()),
+                        ) {
+                            return super::super::ptr::sequenced_vec(prefix, inner);
+                        }
                         let elem_size = value::size_of(self.table, ty).unwrap_or(1);
                         let (setup, slot) = self.reread(pointer, &[BUF, OFF]);
                         let mut seq = Vec::new();
@@ -4132,6 +4402,529 @@ mod tests {
         assert!(
             js_fmt_esc.contains("_track_field"),
             "escaping borrow with fmt_kernel use MUST fail closed: {js_fmt_esc}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies track_indirect_addr_place unwraps __rt.box(inner) and keeps non-box raw slots tracked, with Node execution"
+    )]
+    fn track_indirect_addr_place_unwraps_rt_box_and_keeps_raw_slot_tracked() {
+        use crate::lower::js::JsCx;
+        use crate::lower::WholeProgramPlans;
+        use crate::opts::{OptimizerConfig, Opts};
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, Proj, RTerm, Root};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::ItemSummary;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::OriginId;
+        use mires_object::jir::semantic::{
+            AbiSignature, CastKind, DefinitionId, ItemId, Signature,
+        };
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, IntWidth, JsFacts, LayoutFacts, NominalAbi,
+            PinnedBoundary, StructMeta, TypeDescriptor, TypeId, TypeKind,
+        };
+        use std::num::NonZeroU64;
+
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let mut interns = Interns::default();
+        let s_props = interns.intern_str("Props");
+        let s_x = interns.intern_str("x");
+        let s_y = interns.intern_str("y");
+        let props_def = DefinitionId {
+            crate_id: 9,
+            local_hash: 0xE001,
+        };
+        let any_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 0xE002,
+        };
+
+        let t_u32 = TypeId(10);
+        let t_props = TypeId(11);
+        let t_ptr_props = TypeId(12);
+        let t_ref_props = TypeId(13);
+        let t_dyn_any = TypeId(14);
+        let t_ptr_dyn = TypeId(15);
+
+        interns.types.insert(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_u32),
+        });
+        let mut js_props = JsFacts::plain(t_props);
+        js_props.is_indirect = true;
+        interns.types.insert(TypeDescriptor {
+            id: t_props,
+            name: Some(s_props),
+            kind: TypeKind::Adt {
+                def: props_def,
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_props,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_x),
+                            ty: t_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_y),
+                            ty: t_u32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: js_props,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ptr_props,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_props,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_ptr_props),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_props,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_props,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_ref_props),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_dyn_any,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(any_def),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::unsized_layout(0, nz4),
+            js: JsFacts::plain(t_dyn_any),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ptr_dyn,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_dyn_any,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: JsFacts::plain(t_ptr_dyn),
+        });
+
+        let heap_boxed = crate::analysis::heap::HeapPlan::default()
+            .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None)
+            .with_boxed_defs(crate::analysis::heap::TrackedSet::Exact(BTreeSet::from([
+                props_def,
+            ])));
+        let heap_unboxed = crate::analysis::heap::HeapPlan::default()
+            .with_typed_heap_mode(crate::analysis::heap::TypedHeapMode::Unregistered)
+            .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None)
+            .with_no_boxes();
+        let opts = Opts::default().with_optimizer(OptimizerConfig::on());
+        let summary =
+            ItemSummary::synthetic_available(crate::item::JsName::new("test".to_owned()), None);
+
+        // Positive 1: Even when `Props` IS in `boxed_defs` (`ty_needs_field_box_tracking == true`),
+        // `track_indirect_addr_place` unwraps `__rt.box($v0)` straight to `$v0` with zero
+        // `_track_elem`, zero `pod_init_slot`, and zero `__rt.box`.
+        let fn_ref_box = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: props_def,
+                    instantiation: 10,
+                },
+                Signature {
+                    arguments: vec![t_ref_props],
+                    result: t_ref_props,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p_ref = b.param(t_ref_props, OriginId(0));
+            let raw_p = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: p_ref,
+                    from: t_ref_props,
+                    to: t_ptr_props,
+                },
+                t_ptr_props,
+                OriginId(0),
+            );
+            let reborrow = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(raw_p),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                t_ref_props,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(reborrow)));
+            b.finish()
+        };
+        let plan_ref_box =
+            crate::lower::fuse::plan_raw(&fn_ref_box, None, &interns.types, &interns, &opts);
+        let plans_boxed = WholeProgramPlans {
+            heap: &heap_boxed,
+            ..WholeProgramPlans::default()
+        };
+        let mut cx_boxed = JsCx::for_test(
+            &fn_ref_box,
+            &plan_ref_box,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans_boxed,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let raw_ref_val = fn_ref_box.blocks[FuncBuilder::ENTRY].plain_ops[0]
+            .result
+            .unwrap();
+        let reborrow_val = fn_ref_box.blocks[FuncBuilder::ENTRY].plain_ops[1]
+            .result
+            .unwrap();
+        let js_boxed_unwrapped = jsast::expr_to_string(
+            &cx_boxed
+                .borrow_view_for(
+                    Some(reborrow_val),
+                    &Root::Value(raw_ref_val),
+                    &[Proj::Deref],
+                    false,
+                )
+                .expect("boxed ref-to-raw-to-ref borrow lowers"),
+        );
+        assert!(
+            !js_boxed_unwrapped.contains("_track_elem")
+                && !js_boxed_unwrapped.contains("pod_init_slot")
+                && !js_boxed_unwrapped.contains("box("),
+            "track_indirect_addr_place must unwrap __rt.box even when Props is boxed: {js_boxed_unwrapped}"
+        );
+
+        // Positive 2: End-to-end `dyn Any` downcast once `scanner.rs` excludes `dyn Any` from
+        // `dyn_unref_principals` (`Props` not boxed): lowers straight to `$v0.$p`!
+        let fn_downcast = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: props_def,
+                    instantiation: 1,
+                },
+                Signature {
+                    arguments: vec![t_ptr_dyn],
+                    result: t_ref_props,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p_dyn = b.param(t_ptr_dyn, OriginId(0));
+            let raw_p = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: p_dyn,
+                    from: t_ptr_dyn,
+                    to: t_ptr_props,
+                },
+                t_ptr_props,
+                OriginId(0),
+            );
+            let ref_p = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(raw_p),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                t_ref_props,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(ref_p)));
+            b.finish()
+        };
+        let plan_downcast =
+            crate::lower::fuse::plan_raw(&fn_downcast, None, &interns.types, &interns, &opts);
+        let plans_unboxed = WholeProgramPlans {
+            heap: &heap_unboxed,
+            has_int_to_ptr: false,
+            ..WholeProgramPlans::default()
+        };
+        let mut cx_down = JsCx::for_test(
+            &fn_downcast,
+            &plan_downcast,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans_unboxed,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let raw_p_val = fn_downcast.blocks[FuncBuilder::ENTRY].plain_ops[0]
+            .result
+            .unwrap();
+        let ref_p_val = fn_downcast.blocks[FuncBuilder::ENTRY].plain_ops[1]
+            .result
+            .unwrap();
+        let js_unwrapped = jsast::expr_to_string(
+            &cx_down
+                .borrow_view_for(
+                    Some(ref_p_val),
+                    &Root::Value(raw_p_val),
+                    &[Proj::Deref],
+                    false,
+                )
+                .expect("downcast borrow lowers"),
+        );
+        assert!(
+            !js_unwrapped.contains("_track_elem")
+                && !js_unwrapped.contains("box(")
+                && !js_unwrapped.contains("unref("),
+            "indirect downcast must unwrap __rt.box directly to fat.$p without _track_elem: {js_unwrapped}"
+        );
+
+        // Node execution check: verify reading `x` and `y` from the unwrapped object returns exact fields.
+        let script = format!(
+            "const $v0 = {{ $p: {{ x: 17, y: 25 }}, $m: [] }};\n\
+             const res = ({js_unwrapped});\n\
+             if (res.x !== 17 || res.y !== 25) throw new Error('bad props: ' + JSON.stringify(res));\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node execution");
+        assert!(
+            out.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Negative (fail-closed): opaque `*const Props` parameter (not `__rt.box(...)`) with
+        // `Props` in `boxed_defs` MUST still emit `_track_elem`.
+        let fn_opaque = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: props_def,
+                    instantiation: 2,
+                },
+                Signature {
+                    arguments: vec![t_ptr_props],
+                    result: t_ref_props,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p_raw = b.param(t_ptr_props, OriginId(0));
+            let ref_p = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(p_raw),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                t_ref_props,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(ref_p)));
+            b.finish()
+        };
+        let plan_opaque =
+            crate::lower::fuse::plan_raw(&fn_opaque, None, &interns.types, &interns, &opts);
+        let mut cx_opaque = JsCx::for_test(
+            &fn_opaque,
+            &plan_opaque,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans_boxed,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let p_raw_val = fn_opaque.params()[0];
+        let ref_p2_val = fn_opaque.blocks[FuncBuilder::ENTRY].plain_ops[0]
+            .result
+            .unwrap();
+        let js_tracked = jsast::expr_to_string(
+            &cx_opaque
+                .borrow_view_for(
+                    Some(ref_p2_val),
+                    &Root::Value(p_raw_val),
+                    &[Proj::Deref],
+                    false,
+                )
+                .expect("opaque raw borrow lowers"),
+        );
+        assert!(
+            js_tracked.contains("_track_elem"),
+            "opaque raw slot borrow of boxed indirect struct must stay tracked with _track_elem: {js_tracked}"
+        );
+
+        // Positive 3: Local `&dyn Any` / `Box<dyn Any>` downcast unwraps `__rt.unref(fat.$p)`
+        // directly to `fat.$p` EVEN when `has_int_to_ptr == true` elsewhere in the program,
+        // while an opaque raw `*const dyn Any` parameter fails closed under `has_int_to_ptr == true`.
+        let t_ref_dyn = TypeId(7);
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_dyn,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_dyn_any,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: JsFacts::plain(t_ref_dyn),
+        });
+        let fn_ref_downcast = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: props_def,
+                    instantiation: 3,
+                },
+                Signature {
+                    arguments: vec![t_ref_dyn],
+                    result: t_ref_props,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let r_dyn = b.param(t_ref_dyn, OriginId(0));
+            let p_dyn = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: r_dyn,
+                    from: t_ref_dyn,
+                    to: t_ptr_dyn,
+                },
+                t_ptr_dyn,
+                OriginId(0),
+            );
+            let raw_p = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: p_dyn,
+                    from: t_ptr_dyn,
+                    to: t_ptr_props,
+                },
+                t_ptr_props,
+                OriginId(0),
+            );
+            let ref_p = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(raw_p),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                t_ref_props,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(ref_p)));
+            b.finish()
+        };
+        let plans_unboxed_int2ptr = WholeProgramPlans {
+            heap: &heap_unboxed,
+            has_int_to_ptr: true,
+            ..WholeProgramPlans::default()
+        };
+        let plan_ref_down =
+            crate::lower::fuse::plan_raw(&fn_ref_downcast, None, &interns.types, &interns, &opts);
+        let mut cx_ref_down = JsCx::for_test(
+            &fn_ref_downcast,
+            &plan_ref_down,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans_unboxed_int2ptr,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let raw_p3 = fn_ref_downcast.blocks[FuncBuilder::ENTRY].plain_ops[1]
+            .result
+            .unwrap();
+        let ref_p3 = fn_ref_downcast.blocks[FuncBuilder::ENTRY].plain_ops[2]
+            .result
+            .unwrap();
+        let js_ref_unwrapped = jsast::expr_to_string(
+            &cx_ref_down
+                .borrow_view_for(Some(ref_p3), &Root::Value(raw_p3), &[Proj::Deref], false)
+                .expect("safe &dyn downcast lowers"),
+        );
+        assert!(
+            !js_ref_unwrapped.contains("unref(")
+                && !js_ref_unwrapped.contains("_track_elem")
+                && !js_ref_unwrapped.contains("pod_init_ref"),
+            "safe &dyn Any downcast must unwrap __rt.unref directly to fat.$p even when has_int_to_ptr=true: {js_ref_unwrapped}"
+        );
+
+        // Fail-closed negative: opaque `*const dyn Any` parameter MUST keep `__rt.unref` when
+        // `has_int_to_ptr == true`.
+        let mut cx_raw_int2ptr = JsCx::for_test(
+            &fn_downcast,
+            &plan_downcast,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans_unboxed_int2ptr,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let js_raw_fail_closed = jsast::expr_to_string(
+            &cx_raw_int2ptr
+                .borrow_view_for(
+                    Some(ref_p_val),
+                    &Root::Value(raw_p_val),
+                    &[Proj::Deref],
+                    false,
+                )
+                .expect("opaque *const dyn downcast lowers"),
+        );
+        assert!(
+            js_raw_fail_closed.contains("unref("),
+            "opaque *const dyn Any param under has_int_to_ptr=true must fail closed and keep __rt.unref: {js_raw_fail_closed}"
         );
     }
 }

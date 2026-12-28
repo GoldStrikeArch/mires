@@ -9,7 +9,7 @@ use super::eligibility::{
     callee_cold_block_hot_bytes, callee_has_entry_early_exit, callee_has_fast_exit_closure_path,
     callee_has_loop, callee_is_inline_leaf, callee_is_single_call_wrapper,
     callee_is_tiny_for_recursive_caller, callee_is_tiny_sole_mutual_helper, callee_total_ops,
-    Criterion,
+    cold_diverging_blocks, is_pure_inline_lowered_std_op, Criterion,
 };
 use super::{
     is_speed_tiny_exempt, InlineDecline, Site, BUDGET_FLOOR, MIN_SITE_CHARGE,
@@ -312,20 +312,74 @@ pub(super) fn is_speed_sole_multi_loop_iter_callee(
         && callee_total_ops(callee) <= SPEED_SOLE_ITER_MULTI_LOOP_MAX_OPS
 }
 
-/// Whether `callee_func` is a small call-free acyclic leaf (`<= SPEED_SMALL_IN_LOOP_LEAF_FOOTPRINT`)
-/// called inside a loop, protected from being stranded out-of-line by recursive caller-size caps
-/// after outer inlining.
+/// Maximum hot-path JS byte footprint for a compact acyclic `&T`/`&mut T` leaf helper
+/// (`CALLEE_HAS_REF_PARAM`, `<= 16` blocks, `<= 80` ops, 0 loops, `callee_is_inline_leaf`)
+/// called inside a loop, protecting per-iteration ref/slot accessors (e.g. `node_size(&Node)`,
+/// `content(&Node)`) from being stranded out-of-line by `SPEED_RECURSIVE_LOOP_CALLER_CAP` when
+/// multi-arm SSA PIC or outer inlining inflates a recursive caller's probe size (still strictly
+/// bounded by `SPEED_HOT_LOOP_CALLER_CAP`).
+const SPEED_SMALL_IN_LOOP_REF_LEAF_FOOTPRINT: u64 = 768;
+const SPEED_SMALL_IN_LOOP_REF_LEAF_MAX_BLOCKS: usize = 16;
+const SPEED_SMALL_IN_LOOP_REF_LEAF_MAX_OPS: usize = 80;
+
+/// Whether `callee_func` executes zero returning non-inline-std calls: every `OpKind::Call`
+/// outside [`is_pure_inline_lowered_std_op`] sits strictly inside a diverging block
+/// (`RTerm::Unreachable` or [`cold_diverging_blocks`], e.g. `panic_bounds_check`), excluding
+/// slow-branch helpers and PIC closures that invoke real returning functions.
+fn callee_has_no_returning_calls(callee_func: &Func) -> bool {
+    use crate::jir::repr::{OpKind, RTerm};
+    use crate::jir::semantic::CallSemantic;
+
+    let is_real_call = |op: &crate::jir::repr::Op| {
+        matches!(op.kind, OpKind::Call { .. })
+            && !matches!(
+                op.kind,
+                OpKind::Call {
+                    semantic: CallSemantic::Standard(std_op),
+                    ..
+                } if is_pure_inline_lowered_std_op(std_op)
+            )
+    };
+    let any_non_unreach_call = callee_func
+        .blocks
+        .iter()
+        .any(|b| !matches!(b.term, RTerm::Unreachable) && b.all_ops().any(is_real_call));
+    if !any_non_unreach_call {
+        return true;
+    }
+    let cfg = crate::opt::cfg::Cfg::of(callee_func);
+    let looping = mires_object::index_vec::IndexVec::from(cfg.looping_blocks());
+    let cold_div = cold_diverging_blocks(callee_func, &looping);
+    callee_func
+        .blocks
+        .iter_enumerated()
+        .all(|(bid, b)| cold_div[bid] || !b.all_ops().any(is_real_call))
+}
+
+/// Whether `callee_func` is a small call-free acyclic leaf (`<= SPEED_SMALL_IN_LOOP_LEAF_FOOTPRINT`,
+/// or a compact `&T`/`&mut T` call-free acyclic leaf within
+/// [`SPEED_SMALL_IN_LOOP_REF_LEAF_FOOTPRINT`], [`SPEED_SMALL_IN_LOOP_REF_LEAF_MAX_BLOCKS`], and
+/// [`SPEED_SMALL_IN_LOOP_REF_LEAF_MAX_OPS`]) called inside a loop, protected from being stranded
+/// out-of-line by recursive caller-size caps after multi-arm SSA PIC or outer inlining.
 pub(super) fn is_speed_small_in_loop_leaf(
     flags: SiteFlags,
     callee_func: &Func,
     callee_bytes: u64,
 ) -> bool {
+    if !flags.has(SiteFlags::IN_LOOP)
+        || flags.has(SiteFlags::COLD_DIVERGING)
+        || callee_has_loop(callee_func)
+        || !callee_is_inline_leaf(callee_func)
+    {
+        return false;
+    }
     let hot_bytes = callee_cold_block_hot_bytes(callee_func, callee_bytes);
-    flags.has(SiteFlags::IN_LOOP)
-        && !flags.has(SiteFlags::COLD_DIVERGING)
-        && hot_bytes <= SPEED_SMALL_IN_LOOP_LEAF_FOOTPRINT
-        && !callee_has_loop(callee_func)
-        && callee_is_inline_leaf(callee_func)
+    hot_bytes <= SPEED_SMALL_IN_LOOP_LEAF_FOOTPRINT
+        || (flags.has(SiteFlags::CALLEE_HAS_REF_PARAM)
+            && hot_bytes <= SPEED_SMALL_IN_LOOP_REF_LEAF_FOOTPRINT
+            && callee_func.blocks.len() <= SPEED_SMALL_IN_LOOP_REF_LEAF_MAX_BLOCKS
+            && callee_total_ops(callee_func) <= SPEED_SMALL_IN_LOOP_REF_LEAF_MAX_OPS
+            && callee_has_no_returning_calls(callee_func))
 }
 
 /// Whether `callee` is a compact, loop-free, low-fanout aggregate constructor (`<= 768 B`) whose
@@ -344,6 +398,168 @@ pub(super) fn is_speed_loop_consumed_agg_ctor(
         && !callee_has_loop(callee)
         && callee_bytes <= SPEED_LOOP_AGG_CTOR_MAX_BYTES
         && caller_bytes <= SPEED_CALLER_CAP
+}
+
+/// Maximum total JS byte footprint for a pure, call-free, 0-loop acyclic leaf with a fast entry
+/// early-exit path bypassing a cold multi-way switch table (`cases.len() >= 4`, e.g. ASCII
+/// fast-path character classification with a cold Unicode lookup switch).
+const SPEED_COLD_SWITCH_LEAF_MAX_BYTES: u64 = 640;
+/// Maximum estimated hot-path byte footprint (discounting blocks dominated by a cold non-entry
+/// multi-way switch) for [`callee_cold_switch_fast_exit_hot_bytes`].
+const SPEED_COLD_SWITCH_LEAF_MAX_HOT_BYTES: u64 = 256;
+
+/// Estimates the hot-path byte footprint of a pure, call-free, invoke-free, 0-loop acyclic leaf
+/// (`<= SPEED_COLD_SWITCH_LEAF_MAX_BYTES`) that has a short entry early-exit path (`<= 6` blocks)
+/// to `RTerm::Return(_)` bypassing one or more cold non-entry multi-way `RTerm::Switch` blocks
+/// (`cases.len() >= 4`, e.g., ASCII fast-path checks guarding a Unicode table `switch (c >>> 8)`).
+///
+/// Returns `Some(hot_bytes)` iff the discounted hot path stays within
+/// [`SPEED_COLD_SWITCH_LEAF_MAX_HOT_BYTES`]; returns `None` for any callee containing calls,
+/// invokes, throws, loops, an entry multi-way switch, or lacking a fast switch-free return path.
+pub(super) fn callee_cold_switch_fast_exit_hot_bytes(
+    callee: &Func,
+    callee_bytes: u64,
+) -> Option<u64> {
+    use crate::jir::repr::{OpKind, RBlockId, RTerm};
+    use crate::jir::semantic::DropGlue;
+
+    if callee_bytes == 0
+        || callee_bytes > SPEED_COLD_SWITCH_LEAF_MAX_BYTES
+        || callee.blocks.len() < 3
+        || callee_has_loop(callee)
+    {
+        return None;
+    }
+
+    let mut cold_switches: Vec<RBlockId> = Vec::new();
+    for (bid, block) in callee.blocks.iter_enumerated() {
+        for op in &block.plain_ops {
+            match &op.kind {
+                OpKind::Call { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop {
+                    glue: DropGlue::Direct(_) | DropGlue::Dynamic,
+                    ..
+                } => return None,
+                _ => {}
+            }
+        }
+        match &block.term {
+            RTerm::Invoke { .. } | RTerm::Throw(_) => return None,
+            RTerm::Switch { cases, .. } if cases.len() >= 4 => {
+                if bid == RBlockId(0) {
+                    return None;
+                }
+                cold_switches.push(bid);
+            }
+            _ => {}
+        }
+    }
+    if cold_switches.is_empty() {
+        return None;
+    }
+
+    // Verify a compact entry early-exit path (`<= 6` blocks) reaches `Return(_)` without
+    // passing through any cold multi-way switch block.
+    let mut visited = vec![false; callee.blocks.len()];
+    let mut work: Vec<(RBlockId, u8)> = vec![(RBlockId(0), 1)];
+    visited[0] = true;
+    let mut has_fast_exit = false;
+    while let Some((cur, depth)) = work.pop() {
+        if cold_switches.contains(&cur) {
+            continue;
+        }
+        let block = &callee.blocks[cur];
+        if matches!(block.term, RTerm::Return(_)) {
+            has_fast_exit = true;
+            break;
+        }
+        if depth >= 6 {
+            continue;
+        }
+        for succ in block.term.successors() {
+            let idx = succ.0 as usize;
+            if idx < visited.len() && !visited[idx] && !cold_switches.contains(&succ) {
+                visited[idx] = true;
+                work.push((succ, depth + 1));
+            }
+        }
+    }
+    if !has_fast_exit {
+        return None;
+    }
+
+    // Discount blocks dominated by any cold multi-way switch (the switch dispatcher itself and
+    // its dedicated arms, leaving any shared fast-path `Return` merge block counted as hot).
+    let cfg = crate::opt::cfg::Cfg::of(callee);
+    let mut hot_weight = 0u64;
+    let mut cold_weight = 0u64;
+    for (bid, block) in callee.blocks.iter_enumerated() {
+        if !cfg.doms.is_reachable(bid) {
+            continue;
+        }
+        let switch_extra = match &block.term {
+            RTerm::Switch { cases, .. } => cases.len() as u64,
+            _ => 0,
+        };
+        let w = (block.op_count() as u64)
+            .saturating_add(1)
+            .saturating_add(switch_extra);
+        let dominated_by_cold_switch = cold_switches
+            .iter()
+            .any(|&sw| cfg.doms.is_reachable(sw) && cfg.doms.dominates(sw, bid));
+        if dominated_by_cold_switch {
+            cold_weight = cold_weight.saturating_add(w);
+        } else {
+            hot_weight = hot_weight.saturating_add(w);
+        }
+    }
+    if hot_weight == 0 || cold_weight == 0 {
+        return None;
+    }
+    let total = hot_weight.saturating_add(cold_weight);
+    let hot_bytes = callee_bytes
+        .saturating_mul(hot_weight)
+        .checked_div(total)
+        .unwrap_or(callee_bytes)
+        .max(callee_bytes / 4);
+    (hot_bytes <= SPEED_COLD_SWITCH_LEAF_MAX_HOT_BYTES).then_some(hot_bytes)
+}
+
+/// Whether `callee` is a pure call-free acyclic leaf with a fast entry early-exit path bypassing
+/// a cold multi-way lookup switch (e.g. ASCII fast-path character classifiers with a cold Unicode
+/// switch table), eligible for budget-free speed-first inlining into loops, compact callers,
+/// recursive loop callers, and parent wrappers of sole closures.
+pub(super) fn is_speed_cold_switch_fast_exit_leaf(
+    flags: SiteFlags,
+    callee: &Func,
+    callee_bytes: u64,
+    caller_bytes: u64,
+) -> bool {
+    if flags.has(SiteFlags::COLD_DIVERGING)
+        || callee_cold_switch_fast_exit_hot_bytes(callee, callee_bytes).is_none()
+    {
+        return false;
+    }
+    let in_loop = flags.has(SiteFlags::IN_LOOP);
+    let allow_cold_site = in_loop
+        || !flags.has(SiteFlags::COLD_FALLBACK_SITE)
+        || (flags.has(SiteFlags::IS_SOLE) && flags.has(SiteFlags::CALLEE_IS_CLOSURE));
+    if !allow_cold_site {
+        return false;
+    }
+    if flags.has(SiteFlags::CALLER_RECURSIVE) {
+        let cap = if in_loop {
+            SPEED_RECURSIVE_LOOP_CALLER_CAP
+        } else {
+            SPEED_RECURSIVE_CALLER_CAP
+        };
+        caller_bytes <= cap
+    } else if in_loop {
+        caller_bytes <= SPEED_HOT_LOOP_CALLER_CAP
+    } else {
+        caller_bytes <= SPEED_NON_LOOP_GROWTH_CAP
+    }
 }
 
 /// Whether `callee` is a compact 0-loop acyclic inline leaf (`<= 512 B` hot footprint) with a
@@ -770,6 +986,8 @@ impl CostModel {
             is_speed_early_exit_single_loop_leaf(f, q.callee_func, q.callee_bytes, q.caller_bytes);
         let early_exit_acyclic_leaf =
             is_speed_early_exit_acyclic_leaf(f, q.callee_func, q.callee_bytes, q.caller_bytes);
+        let cold_switch_fast_exit_leaf =
+            is_speed_cold_switch_fast_exit_leaf(f, q.callee_func, q.callee_bytes, q.caller_bytes);
         let hot_callee_bytes = callee_cold_block_hot_bytes(q.callee_func, q.callee_bytes);
         let const_arg_single_loop_leaf =
             is_speed_const_arg_single_loop_leaf(f, q.callee_func, q.callee_bytes, q.caller_bytes);
@@ -856,6 +1074,7 @@ impl CostModel {
             || loop_consumed_agg_ctor
             || early_exit_single_loop_leaf
             || early_exit_acyclic_leaf
+            || cold_switch_fast_exit_leaf
             || const_arg_single_loop_leaf
             || repr_sole_exempt
             || flat_mutator_exempt;
@@ -977,6 +1196,20 @@ impl CostModel {
                 input.callee_bytes,
                 input.bytes,
             );
+        let early_exit_acyclic_leaf = speed
+            && is_speed_early_exit_acyclic_leaf(
+                f,
+                input.callee_func,
+                input.callee_bytes,
+                input.bytes,
+            );
+        let cold_switch_fast_exit_leaf = speed
+            && is_speed_cold_switch_fast_exit_leaf(
+                f,
+                input.callee_func,
+                input.callee_bytes,
+                input.bytes,
+            );
         let const_arg_single_loop_leaf = speed
             && is_speed_const_arg_single_loop_leaf(
                 f,
@@ -995,6 +1228,7 @@ impl CostModel {
             && caller_recursive
             && (is_speed_tiny_exempt(input.callee_func, input.callee_bytes, trivial_leaf)
                 || is_speed_small_in_loop_leaf(f, input.callee_func, input.callee_bytes)
+                || (in_loop && cold_switch_fast_exit_leaf)
                 || callee_is_tiny_for_recursive_caller(input.callee_func)
                 || (is_sole && callee_is_tiny_sole_mutual_helper(input.callee_func)));
         let rec_caller_cap = if fast_exit_closure_helper {
@@ -1130,7 +1364,10 @@ impl CostModel {
         if self.v8_hot_helper_cliff_capped(
             f,
             input.callee_func,
-            speed_tiny_exempt || repr_sole_exempt || flat_mutator_exempt,
+            speed_tiny_exempt
+                || repr_sole_exempt
+                || flat_mutator_exempt
+                || (cold_switch_fast_exit_leaf && is_sole && f.has(SiteFlags::CALLEE_IS_CLOSURE)),
             input.bytes,
             input.after,
         ) {
@@ -1159,7 +1396,11 @@ impl CostModel {
         let effective_callee_bytes = self.effective_callee_bytes(
             input,
             facts,
-            flat_mutator_exempt || early_exit_single_loop_leaf || const_arg_single_loop_leaf,
+            flat_mutator_exempt
+                || early_exit_single_loop_leaf
+                || early_exit_acyclic_leaf
+                || cold_switch_fast_exit_leaf
+                || const_arg_single_loop_leaf,
             hot_loop_closure,
             hot_loop_closure_helper
                 || single_loop_closure_helper
@@ -1205,6 +1446,7 @@ impl CostModel {
             && !sole_wrapper_collapse
             && !sole_multi_loop_iter
             && !loop_consumed_agg_ctor
+            && !cold_switch_fast_exit_leaf
             && !const_arg_single_loop_leaf
             && !(fast_exit_closure_helper && is_sole)
             && delta > SPEED_NON_LOOP_TINY_DELTA
@@ -3717,5 +3959,471 @@ mod tests {
             750,
             SPEED_EARLY_EXIT_SINGLE_LOOP_CALLER_CAP + 1
         ));
+    }
+
+    #[test]
+    fn wave9b_cold_switch_fast_exit_acyclic_leaf_inlines_and_fails_closed() {
+        use crate::jir::origin::CallerLocation;
+        use crate::jir::repr::{BlockTarget, OpKind, RCallee, SwitchCase};
+        use crate::jir::semantic::CallSemantic;
+
+        let ty = TypeId(1);
+        let mk_item = |local_hash: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash,
+            },
+            instantiation: 0,
+        };
+
+        // Pure call-free 0-loop ASCII-fast-path + cold 6-way Unicode switch leaf (~440..480 B).
+        let mk_char_classifier = |hash: u64, with_call: bool, entry_switch: bool| -> Func {
+            let mut b = FuncBuilder::new(
+                mk_item(hash),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                    arguments: vec![ty],
+                    result: ty,
+                },
+            );
+            let p = b.param(ty, OriginId(0));
+            let bb_ascii_range = b.block();
+            let bb_ascii_limit = b.block();
+            let bb_ret_true = b.block();
+            let bb_ret_false = b.block();
+            let bb_unicode_sw = b.block();
+            let mut sw_arms = Vec::new();
+            for _ in 0..6 {
+                sw_arms.push(b.block());
+            }
+            let bb_sw_def = b.block();
+
+            if entry_switch {
+                b.terminate(
+                    FuncBuilder::ENTRY,
+                    RTerm::Switch {
+                        scrut: p,
+                        scrut_ty: ty,
+                        cases: sw_arms
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &blk)| SwitchCase::bare(i as u128, blk))
+                            .collect(),
+                        default: BlockTarget::bare(bb_ret_false),
+                    },
+                );
+                b.terminate(bb_ascii_range, RTerm::Unreachable);
+                b.terminate(bb_ascii_limit, RTerm::Unreachable);
+                b.terminate(bb_ret_true, RTerm::Return(Some(p)));
+                b.terminate(bb_unicode_sw, RTerm::Unreachable);
+                b.terminate(bb_sw_def, RTerm::Return(Some(p)));
+            } else {
+                // Multi-branch ASCII early exit: entry -> bb_ascii_range -> bb_ascii_limit -> Return.
+                b.terminate(
+                    FuncBuilder::ENTRY,
+                    RTerm::Switch {
+                        scrut: p,
+                        scrut_ty: ty,
+                        cases: vec![SwitchCase::bare(32, bb_ret_true)],
+                        default: BlockTarget::bare(bb_ascii_range),
+                    },
+                );
+                b.terminate(
+                    bb_ascii_range,
+                    RTerm::Switch {
+                        scrut: p,
+                        scrut_ty: ty,
+                        cases: vec![SwitchCase::bare(1, bb_ret_true)],
+                        default: BlockTarget::bare(bb_ascii_limit),
+                    },
+                );
+                b.terminate(
+                    bb_ascii_limit,
+                    RTerm::Switch {
+                        scrut: p,
+                        scrut_ty: ty,
+                        cases: vec![SwitchCase::bare(1, bb_ret_false)],
+                        default: BlockTarget::bare(bb_unicode_sw),
+                    },
+                );
+                b.terminate(bb_ret_true, RTerm::Return(Some(p)));
+                b.terminate(
+                    bb_unicode_sw,
+                    RTerm::Switch {
+                        scrut: p,
+                        scrut_ty: ty,
+                        cases: sw_arms
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &blk)| SwitchCase::bare(i as u128, blk))
+                            .collect(),
+                        default: BlockTarget::bare(bb_sw_def),
+                    },
+                );
+                b.terminate(bb_sw_def, RTerm::Return(Some(p)));
+            }
+            b.terminate(bb_ret_false, RTerm::Return(Some(p)));
+            for (idx, &arm) in sw_arms.iter().enumerate() {
+                let mut cur = p;
+                for _ in 0..3 {
+                    cur = b.op(arm, OpKind::Copy(cur), ty, OriginId(0));
+                }
+                if with_call && idx == 0 {
+                    cur = b.op(
+                        arm,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: mk_item(999),
+                                link_name: crate::jir::StrId(0),
+                            },
+                            args: vec![cur],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        ty,
+                        OriginId(0),
+                    );
+                }
+                b.terminate(arm, RTerm::Return(Some(cur)));
+            }
+            b.finish()
+        };
+
+        let pure_classifier = mk_char_classifier(620, false, false);
+        let calling_classifier = mk_char_classifier(621, true, false);
+        let entry_sw_classifier = mk_char_classifier(622, false, true);
+
+        // 1. Hot-path discount succeeds for 440..480 B pure cold-switch leaf, fails closed on
+        //    calls, entry multi-way switches, and oversized (> 640 B) callees.
+        let hot = callee_cold_switch_fast_exit_hot_bytes(&pure_classifier, 480)
+            .expect("pure cold-switch ASCII-fast-exit leaf must discount");
+        assert!(hot <= SPEED_COLD_SWITCH_LEAF_MAX_HOT_BYTES);
+        assert!(callee_cold_switch_fast_exit_hot_bytes(&calling_classifier, 480).is_none());
+        assert!(callee_cold_switch_fast_exit_hot_bytes(&entry_sw_classifier, 480).is_none());
+        assert!(callee_cold_switch_fast_exit_hot_bytes(&pure_classifier, 641).is_none());
+
+        let mut spent_speed = CostModel::new(CostPolicy::SpeedFirst, 0);
+        spent_speed.growth = spent_speed.budget as i64 + 1;
+        let site = Site {
+            block: RBlockId(1),
+            op: 0,
+            callee: JsName::new("is_space".to_owned()),
+            has_track_caller: false,
+            host_boundary: false,
+        };
+
+        // 2. Sole-closure parent wrapper (`is_break` ~180 B calling `is_break$closure_0` 480 B on
+        //    a COLD_FALLBACK_SITE) collapses cleanly without hitting the V8 cliff rejection.
+        let is_break_caller = JsName::new("is_break".to_owned());
+        assert!(spent_speed
+            .evaluate_site(&SiteCostInput {
+                caller: &is_break_caller,
+                site: &site,
+                criterion: Criterion::SoleCaller,
+                flags: SiteFlags::default()
+                    .with_if(SiteFlags::IS_SOLE, true)
+                    .with_if(SiteFlags::CALLEE_IS_CLOSURE, true)
+                    .with_if(SiteFlags::COLD_FALLBACK_SITE, true),
+                limit: spent_speed.caller_limit(180),
+                bytes: 180,
+                after: 640,
+                callee_bytes: 480,
+                removed: 480,
+                callee_func: &pure_classifier,
+            })
+            .is_ok());
+
+        // 3. Shared `is_space` (440 B) inlines into BOTH:
+        //    (a) a 3,200 B non-recursive caller (`use_value$closure_1`, > 2,048 B cap, +12 B probe overhead),
+        //    (b) a 5,000 B recursive loop caller (`rate`, IN_LOOP + COLD_FALLBACK_SITE from entry early-return).
+        let use_val_caller = JsName::new("use_value_closure".to_owned());
+        assert!(spent_speed
+            .evaluate_site(&SiteCostInput {
+                caller: &use_val_caller,
+                site: &site,
+                criterion: Criterion::SmallCallee,
+                flags: SiteFlags::default(),
+                limit: spent_speed.caller_limit(3_200),
+                bytes: 3_200,
+                after: 3_652,
+                callee_bytes: 440,
+                removed: 0,
+                callee_func: &pure_classifier,
+            })
+            .is_ok());
+
+        let rate_caller = JsName::new("rate".to_owned());
+        assert!(spent_speed
+            .evaluate_site(&SiteCostInput {
+                caller: &rate_caller,
+                site: &site,
+                criterion: Criterion::SmallCallee,
+                flags: SiteFlags::default()
+                    .with_if(SiteFlags::CALLER_RECURSIVE, true)
+                    .with_if(SiteFlags::IN_LOOP, true)
+                    .with_if(SiteFlags::COLD_FALLBACK_SITE, true),
+                limit: spent_speed.caller_limit(5_000),
+                bytes: 5_000,
+                after: 5_460,
+                callee_bytes: 440,
+                removed: 0,
+                callee_func: &pure_classifier,
+            })
+            .is_ok());
+
+        // 4. Fail-closed negatives:
+        //    - Non-loop shared cold-fallback site MUST reject.
+        assert_eq!(
+            spent_speed
+                .evaluate_site(&SiteCostInput {
+                    caller: &use_val_caller,
+                    site: &site,
+                    criterion: Criterion::SmallCallee,
+                    flags: SiteFlags::default().with_if(SiteFlags::COLD_FALLBACK_SITE, true),
+                    limit: spent_speed.caller_limit(1_000),
+                    bytes: 1_000,
+                    after: 1_440,
+                    callee_bytes: 440,
+                    removed: 0,
+                    callee_func: &pure_classifier,
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+        //    - Non-loop caller above SPEED_NON_LOOP_GROWTH_CAP (4,608 B) MUST reject.
+        assert_eq!(
+            spent_speed
+                .evaluate_site(&SiteCostInput {
+                    caller: &use_val_caller,
+                    site: &site,
+                    criterion: Criterion::SmallCallee,
+                    flags: SiteFlags::default(),
+                    limit: spent_speed.caller_limit(SPEED_NON_LOOP_GROWTH_CAP + 100),
+                    bytes: SPEED_NON_LOOP_GROWTH_CAP + 100,
+                    after: SPEED_NON_LOOP_GROWTH_CAP + 540,
+                    callee_bytes: 440,
+                    removed: 0,
+                    callee_func: &pure_classifier,
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+        //    - Calling (non-pure) classifier MUST reject when budget is spent.
+        assert_eq!(
+            spent_speed
+                .evaluate_site(&SiteCostInput {
+                    caller: &use_val_caller,
+                    site: &site,
+                    criterion: Criterion::SmallCallee,
+                    flags: SiteFlags::default(),
+                    limit: spent_speed.caller_limit(3_200),
+                    bytes: 3_200,
+                    after: 3_640,
+                    callee_bytes: 440,
+                    removed: 0,
+                    callee_func: &calling_classifier,
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+    }
+
+    #[test]
+    fn wave9c_compact_in_loop_ref_leaf_bypasses_recursive_cap_and_fails_closed() {
+        use crate::jir::origin::CallerLocation;
+        use crate::jir::repr::{BlockTarget, OpKind, RCallee, SwitchCase};
+        use crate::jir::semantic::CallSemantic;
+
+        let ty = TypeId(1);
+        let mk_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let mk_accessor = |hash: u64, extra_ops: usize, with_hot_call: bool| -> Func {
+            let mut b = FuncBuilder::new(
+                mk_item(hash),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                    arguments: vec![ty],
+                    result: ty,
+                },
+            );
+            let p = b.param(ty, OriginId(0));
+            let b_fast = b.block();
+            let b_slow = b.block();
+            let b_panic = b.block();
+            let b_leaf = b.block();
+            let b_inner = b.block();
+            let b_join = b.block();
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: p,
+                    scrut_ty: ty,
+                    cases: vec![SwitchCase::bare(0, b_fast)],
+                    default: BlockTarget::bare(b_slow),
+                },
+            );
+            b.terminate(b_fast, RTerm::Goto(BlockTarget::bare(b_join)));
+            let mut cur = p;
+            for _ in 0..extra_ops {
+                cur = b.op(b_slow, OpKind::Copy(cur), ty, OriginId(0));
+            }
+            if with_hot_call {
+                cur = b.op(
+                    b_slow,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(888),
+                            link_name: crate::jir::StrId(0),
+                        },
+                        args: vec![cur],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    ty,
+                    OriginId(0),
+                );
+            }
+            b.terminate(
+                b_slow,
+                RTerm::Switch {
+                    scrut: cur,
+                    scrut_ty: ty,
+                    cases: vec![SwitchCase::bare(0, b_panic), SwitchCase::bare(1, b_leaf)],
+                    default: BlockTarget::bare(b_inner),
+                },
+            );
+            b.effect(
+                b_panic,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(999),
+                        link_name: crate::jir::StrId(1),
+                    },
+                    args: vec![cur],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                OriginId(0),
+            );
+            b.terminate(b_panic, RTerm::Unreachable);
+            b.terminate(b_leaf, RTerm::Goto(BlockTarget::bare(b_join)));
+            b.terminate(b_inner, RTerm::Goto(BlockTarget::bare(b_join)));
+            b.terminate(b_join, RTerm::Return(Some(p)));
+            b.finish()
+        };
+
+        let compact_ref_leaf = mk_accessor(701, 16, false);
+        let bloated_ops_leaf = mk_accessor(702, SPEED_SMALL_IN_LOOP_REF_LEAF_MAX_OPS + 1, false);
+        let non_leaf_callee = mk_accessor(703, 4, true);
+        let looping_callee = func_with_natural_loops(1);
+
+        let speed_cost = CostModel::new(CostPolicy::SpeedFirst, 200_000);
+        let caller = JsName::new("recursive_pic_walker".to_owned());
+        let site = Site {
+            block: RBlockId(1),
+            op: 0,
+            callee: JsName::new("node_size_like".to_owned()),
+            has_track_caller: false,
+            host_boundary: false,
+        };
+        let rec_loop_ref_flags = SiteFlags::default()
+            .with_if(SiteFlags::CALLER_RECURSIVE, true)
+            .with_if(SiteFlags::IN_LOOP, true)
+            .with_if(SiteFlags::CALLEE_HAS_REF_PARAM, true);
+
+        // Positive: compact 7-block `&self` acyclic leaf (520 B) inlines into a 10,500 B
+        // PIC-expanded recursive caller's loop (past SPEED_RECURSIVE_LOOP_CALLER_CAP = 8,192 B,
+        // still within SPEED_HOT_LOOP_CALLER_CAP = 18,432 B).
+        assert!(is_speed_small_in_loop_leaf(
+            rec_loop_ref_flags,
+            &compact_ref_leaf,
+            520
+        ));
+        let base_input = SiteCostInput {
+            caller: &caller,
+            site: &site,
+            criterion: Criterion::LoopVirtualizable,
+            flags: rec_loop_ref_flags,
+            limit: speed_cost.caller_limit(10_500),
+            bytes: 10_500,
+            after: 11_020,
+            callee_bytes: 520,
+            removed: 0,
+            callee_func: &compact_ref_leaf,
+        };
+        assert!(speed_cost.evaluate_site(&base_input).is_ok());
+
+        // Negatives (fail closed):
+        // 1. Missing CALLEE_HAS_REF_PARAM stays blocked past 256 B.
+        assert!(!is_speed_small_in_loop_leaf(
+            rec_loop_ref_flags.with_if(SiteFlags::CALLEE_HAS_REF_PARAM, false),
+            &compact_ref_leaf,
+            520
+        ));
+        assert_eq!(
+            speed_cost
+                .evaluate_site(&SiteCostInput {
+                    flags: rec_loop_ref_flags.with_if(SiteFlags::CALLEE_HAS_REF_PARAM, false),
+                    ..base_input
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+        // 2. Non-loop site stays blocked by SPEED_RECURSIVE_CALLER_CAP.
+        assert!(!is_speed_small_in_loop_leaf(
+            rec_loop_ref_flags.with_if(SiteFlags::IN_LOOP, false),
+            &compact_ref_leaf,
+            520
+        ));
+        // 3. Hot bytes exceeding SPEED_SMALL_IN_LOOP_REF_LEAF_FOOTPRINT (768 B) fail closed.
+        assert!(!is_speed_small_in_loop_leaf(
+            rec_loop_ref_flags,
+            &compact_ref_leaf,
+            1_024
+        ));
+        // 4. Op count > SPEED_SMALL_IN_LOOP_REF_LEAF_MAX_OPS fails closed.
+        assert!(!is_speed_small_in_loop_leaf(
+            rec_loop_ref_flags,
+            &bloated_ops_leaf,
+            520
+        ));
+        // 5. Non-leaf callee (hot call) and looping callee fail closed.
+        assert!(!is_speed_small_in_loop_leaf(
+            rec_loop_ref_flags,
+            &non_leaf_callee,
+            520
+        ));
+        assert!(!is_speed_small_in_loop_leaf(
+            rec_loop_ref_flags,
+            &looping_callee,
+            520
+        ));
+        // 6. Oversized recursive caller past SPEED_HOT_LOOP_CALLER_CAP (18,432 B) STILL fails closed.
+        assert_eq!(
+            speed_cost
+                .evaluate_site(&SiteCostInput {
+                    limit: speed_cost.caller_limit(SPEED_HOT_LOOP_CALLER_CAP),
+                    bytes: SPEED_HOT_LOOP_CALLER_CAP,
+                    after: SPEED_HOT_LOOP_CALLER_CAP + 520,
+                    ..base_input
+                })
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
     }
 }

@@ -4632,6 +4632,81 @@ fn is_str_chars_op(op: StandardOperation) -> bool {
     )
 }
 
+fn is_repr_c_prefix_struct_ptr_cast(types: &TypeTable, a: TypeId, b: TypeId) -> bool {
+    let prefix_of = |outer: TypeId, inner: TypeId| -> bool {
+        let Some(outer_desc) = types.get(outer) else {
+            return false;
+        };
+        let Some(inner_desc) = types.get(inner) else {
+            return false;
+        };
+        if !outer_desc.layout.is_sized()
+            || !inner_desc.layout.is_sized()
+            || is_owned_string(types, outer)
+            || is_owned_string(types, inner)
+            || types.byte_element(inner)
+        {
+            return false;
+        }
+        let TypeKind::Adt {
+            abi: mires_object::jir::types::NominalAbi::C,
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } = &outer_desc.kind
+        else {
+            return false;
+        };
+        fields.first().is_some_and(|f0| {
+            f0.offset == 0
+                && !types.crosses_transparent_union(f0.ty)
+                && types.peeled(f0.ty) == inner
+                && is_owned_string(types, f0.ty) == is_owned_string(types, inner)
+        })
+    };
+    prefix_of(a, b) || prefix_of(b, a)
+}
+
+fn is_same_adt_peeled_fields_ptr_cast(types: &TypeTable, a: TypeId, b: TypeId) -> bool {
+    let (Some(da), Some(db)) = (types.get(a), types.get(b)) else {
+        return false;
+    };
+    if !da.layout.is_sized()
+        || !db.layout.is_sized()
+        || is_owned_string(types, a)
+        || is_owned_string(types, b)
+    {
+        return false;
+    }
+    let (
+        TypeKind::Adt {
+            def: def_a,
+            kind: AdtKind::Struct { fields: fa, .. },
+            ..
+        },
+        TypeKind::Adt {
+            def: def_b,
+            kind: AdtKind::Struct { fields: fb, .. },
+            ..
+        },
+    ) = (&da.kind, &db.kind)
+    else {
+        return false;
+    };
+    if def_a != def_b || fa.len() != fb.len() {
+        return false;
+    }
+    fa.iter().zip(fb.iter()).all(|(xa, xb)| {
+        let pa = types.peeled(xa.ty);
+        let pb = types.peeled(xb.ty);
+        xa.offset == xb.offset
+            && pa == pb
+            && !types.byte_element(pa)
+            && !has_direct_str_pointee(types, xa.ty)
+            && !has_direct_str_pointee(types, xb.ty)
+            && is_owned_string(types, xa.ty) == is_owned_string(types, xb.ty)
+    })
+}
+
 fn cast_requires_bytes(types: &TypeTable, kind: CastKind, from: TypeId, to: TypeId) -> bool {
     if matches!(kind, CastKind::Subtype) {
         return false;
@@ -4648,10 +4723,15 @@ fn cast_requires_bytes(types: &TypeTable, kind: CastKind, from: TypeId, to: Type
     }
     // Thin pointer/reference/`NonNull` casts whose peeled sized pointees are identical (e.g.
     // `*const UnsafeCell<T> -> *const T`, `NonNull<T> <-> *const T <-> &T`, `*mut T -> *const T`,
-    // `*const MaybeUninit<T> -> *const T`, `*const ManuallyDrop<T> -> *const T`), as well as thin
-    // slice-to-element data-pointer extraction (`*const [T] -> *const T`, `&[T] -> *const T`,
-    // `NonNull<[T]> -> NonNull<T>` used by `core::slice::Iter<T>` for non-byte sized `T`), perform
-    // no byte reinterpretation; every `String`/`&str` inside `T` keeps its identical wire
+    // `*const MaybeUninit<T> -> *const T`, `*const ManuallyDrop<T> -> *const T`), same-mutability
+    // raw-pointer identity casts on unsized-tail ADTs (`NonNull<RcInner<str>> <-> *const
+    // RcInner<str>`), `#[repr(C)]` offset-0 field-0 prefix-struct pointer casts
+    // (`*const/*mut LeafNode<K, V> <-> *const/*mut InternalNode<K, V>`), same-ADT peeled-field
+    // wrapper casts (`*mut RcInner<MaybeUninit<T>> -> *const RcInner<T>`), as well as thin
+    // slice-to-element / slice-to-slice-peeled / slice-to-fixed-array / array-to-element pointer
+    // casts (`*const [T] -> *const T`, `*mut [MaybeUninit<T>] <-> *mut [T]`, `*const [T] ->
+    // *const [T; N]`, `*mut [MaybeUninit<T>; N] -> *const T` for non-byte sized `T`), perform no
+    // byte reinterpretation; every `String`/`&str` inside `T` keeps its identical wire
     // representation. `&str -> &[u8]`, `*const str -> *mut str`, `*const String -> *const Vec<u8>`,
     // and any mismatched/unsized/byte-reinterpreting cast still fail closed.
     if matches!(kind, CastKind::PtrToPtr | CastKind::Transmute) {
@@ -4661,9 +4741,27 @@ fn cast_requires_bytes(types: &TypeTable, kind: CastKind, from: TypeId, to: Type
                 let fp_peeled = types.peeled(fp);
                 let tp_peeled = types.peeled(tp);
                 if fp_peeled == tp_peeled
-                    && !has_direct_str_pointee(types, from)
-                    && !has_direct_str_pointee(types, to)
                     && is_owned_string(types, fp) == is_owned_string(types, tp)
+                {
+                    let non_str_pointee =
+                        !has_direct_str_pointee(types, from) && !has_direct_str_pointee(types, to);
+                    let same_mut_raw_adt_tail = !value::is_str(types, fp_peeled)
+                        && matches!(
+                            types.get(fp_peeled).map(|d| &d.kind),
+                            Some(TypeKind::Adt { .. })
+                        )
+                        && value::is_raw(types, from)
+                        && value::is_raw(types, to)
+                        && !value::is_mutable_ptr(types, from)
+                        && !value::is_mutable_ptr(types, to);
+                    if non_str_pointee || same_mut_raw_adt_tail {
+                        return false;
+                    }
+                }
+                if value::is_raw(types, from)
+                    && value::is_raw(types, to)
+                    && (is_repr_c_prefix_struct_ptr_cast(types, fp_peeled, tp_peeled)
+                        || is_same_adt_peeled_fields_ptr_cast(types, fp_peeled, tp_peeled))
                 {
                     return false;
                 }
@@ -4671,9 +4769,44 @@ fn cast_requires_bytes(types: &TypeTable, kind: CastKind, from: TypeId, to: Type
                     let elem_peeled = types.peeled(*elem);
                     if !types.byte_element(elem_peeled)
                         && types.get(elem_peeled).is_some_and(|d| d.layout.is_sized())
-                        && (fp_peeled == tp_peeled
+                    {
+                        if fp_peeled == tp_peeled
                             || (elem_peeled == tp_peeled
-                                && is_owned_string(types, *elem) == is_owned_string(types, tp)))
+                                && is_owned_string(types, *elem) == is_owned_string(types, tp))
+                        {
+                            return false;
+                        }
+                        if let Some(TypeKind::Slice(to_elem)) =
+                            types.get(tp_peeled).map(|d| &d.kind)
+                        {
+                            if elem_peeled == types.peeled(*to_elem)
+                                && is_owned_string(types, *elem) == is_owned_string(types, *to_elem)
+                            {
+                                return false;
+                            }
+                        }
+                        if let Some(TypeKind::Array {
+                            element: to_elem, ..
+                        }) = types.get(tp_peeled).map(|d| &d.kind)
+                        {
+                            if !types.crosses_transparent_union(*elem)
+                                && !types.crosses_transparent_union(*to_elem)
+                                && elem_peeled == types.peeled(*to_elem)
+                                && is_owned_string(types, *elem) == is_owned_string(types, *to_elem)
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                if let Some(TypeKind::Array { element: elem, .. }) =
+                    types.get(fp_peeled).map(|d| &d.kind)
+                {
+                    let elem_peeled = types.peeled(*elem);
+                    if !types.byte_element(elem_peeled)
+                        && types.get(elem_peeled).is_some_and(|d| d.layout.is_sized())
+                        && elem_peeled == tp_peeled
+                        && is_owned_string(types, *elem) == is_owned_string(types, tp)
                     {
                         return false;
                     }
@@ -4682,22 +4815,65 @@ fn cast_requires_bytes(types: &TypeTable, kind: CastKind, from: TypeId, to: Type
         }
     }
     // Same-peeled non-pointer by-value transmutes (`MaybeUninit<T> -> T`, `ManuallyDrop<T> -> T`,
-    // `T -> T`) lower as a pure JS identity in `unsize.rs::try_transmute` without byte
-    // reinterpretation. Pointer casts (including transparent-union pointer wrappers) are handled
-    // exclusively by the pointer branch above and continue to fail closed on transparent unions.
+    // `T -> T`), matching-length array element wrapper transmutes (`[MaybeUninit<T>; N] <->
+    // [T; N]`, used by `core::array::IntoIter` / `Box::new([...])`), and 1-element array
+    // wrap/unwrap (`[MaybeUninit<T>; 1] <-> T`) lower as pure JS identity / slot wrap in
+    // `unsize.rs::try_transmute` without byte reinterpretation. Pointer casts (including
+    // transparent-union pointer wrappers) are handled exclusively by the pointer branch above and
+    // continue to fail closed on transparent unions.
     if matches!(kind, CastKind::Transmute)
         && value::pointee_of(types, from).is_none()
         && value::pointee_of(types, to).is_none()
     {
         let fp = types.peeled(from);
         let tp = types.peeled(to);
-        if fp == tp
-            && !value::is_str(types, fp)
-            && !has_direct_str_pointee(types, from)
-            && !has_direct_str_pointee(types, to)
-            && is_owned_string(types, from) == is_owned_string(types, to)
-        {
+        let elem_repr_agrees = |a: TypeId, b: TypeId| -> bool {
+            let ap = types.peeled(a);
+            let bp = types.peeled(b);
+            ap == bp
+                && !value::is_str(types, ap)
+                && !has_direct_str_pointee(types, a)
+                && !has_direct_str_pointee(types, b)
+                && is_owned_string(types, a) == is_owned_string(types, b)
+        };
+        if elem_repr_agrees(from, to) {
             return false;
+        }
+        match (
+            types.get(fp).map(|d| &d.kind),
+            types.get(tp).map(|d| &d.kind),
+        ) {
+            (
+                Some(TypeKind::Array {
+                    element: fe,
+                    length: fl,
+                }),
+                Some(TypeKind::Array {
+                    element: te,
+                    length: tl,
+                }),
+            ) if fl == tl && elem_repr_agrees(*fe, *te) => {
+                return false;
+            }
+            (
+                Some(TypeKind::Array {
+                    element: fe,
+                    length: 1,
+                }),
+                _,
+            ) if elem_repr_agrees(*fe, to) => {
+                return false;
+            }
+            (
+                _,
+                Some(TypeKind::Array {
+                    element: te,
+                    length: 1,
+                }),
+            ) if elem_repr_agrees(from, *te) => {
+                return false;
+            }
+            _ => {}
         }
     }
     let same_str_kind = (value::is_const_str_ptr(types, from)
@@ -5136,9 +5312,15 @@ fn check_erased_alloc_or_meta_ptr_cast(
     let fp = value::pointee_of(types, from)?;
     let fp_peeled = types.peeled(fp);
     let fp_sized = types.get(fp_peeled).is_some_and(|d| d.layout.is_sized());
-    let fp_ok = fp_sized || is_sized_or_dyn_tailed(types, fp_peeled);
+    let fp_unsized_adt = !value::is_str(types, fp_peeled)
+        && matches!(
+            types.get(fp_peeled).map(|d| &d.kind),
+            Some(TypeKind::Adt { .. })
+        )
+        && types.unsized_tail(fp_peeled).is_some();
+    let fp_ok = fp_sized || is_sized_or_dyn_tailed(types, fp_peeled) || fp_unsized_adt;
     if !fp_ok
-        || has_direct_str_pointee(types, from)
+        || value::is_str(types, fp_peeled)
         || ty_contains_encode_utf16(types, interns, from)
         || ty_contains_str_chars_outside_encode_utf16(types, interns, from)
     {
@@ -5300,6 +5482,11 @@ fn check_erased_alloc_or_meta_ptr_cast(
 /// pointer (`*const/*mut ()`) solely for pointer-identity comparison (`core::ptr::addr_eq` /
 /// `ptr::eq` / `ptr_guaranteed_cmp`) or null/sentinel checks without ever dereferencing, escaping,
 /// or casting back to a non-ZST pointer.
+/// Recognizes safe pointer-to-ZST-unit casts (`*const/*mut dyn Trait -> *const/*mut ()` for
+/// pointer-address comparisons or ZST `Any::downcast_ref::<()>()` reborrows, and non-`str`
+/// `*const/*mut T -> *const/*mut ()` used strictly for pointer-identity comparisons such as
+/// `Rc::ptr_eq` / `core::ptr::eq`), failing closed on any cast back to a non-ZST pointer, raw
+/// escape, or non-unit dereference.
 fn is_dyn_addr_eq_unit_cast(
     func: &Func,
     interns: &Interns,
@@ -5312,9 +5499,17 @@ fn is_dyn_addr_eq_unit_cast(
     if !matches!(kind, CastKind::PtrToPtr | CastKind::Transmute)
         || types.crosses_transparent_union(from)
         || types.crosses_transparent_union(to)
-        || extract_dyn_principal(types, from).is_none()
     {
         return false;
+    }
+    let is_dyn_src = extract_dyn_principal(types, from).is_some();
+    if !is_dyn_src {
+        let Some(fp) = value::pointee_of(types, from) else {
+            return false;
+        };
+        if value::is_str(types, types.peeled(fp)) {
+            return false;
+        }
     }
     let Some(TypeKind::RawPointer { pointee: tp, .. }) =
         types.get(types.peeled(to)).map(|d| &d.kind)
@@ -5408,6 +5603,26 @@ fn is_dyn_addr_eq_unit_cast(
                             return false;
                         }
                     }
+                    // Safe `Any::downcast_ref::<()>()` / `downcast_mut::<()>()` reborrow or ZST
+                    // read through `*const/*mut ()` from a `dyn Trait` pointer: `()` has 0 bytes
+                    // and carries no string representation.
+                    OpKind::BorrowView {
+                        root: Root::Value(src),
+                        path,
+                        ..
+                    } if is_dyn_src
+                        && *src == v
+                        && path.as_slice() == [Proj::Deref]
+                        && op.result.is_some_and(|r| {
+                            value::pointee_of(types, func.values[r].ty)
+                                .is_some_and(|pt| types.is_zst(types.peeled(pt)))
+                        }) => {}
+                    OpKind::Deref(src)
+                        if is_dyn_src
+                            && *src == v
+                            && op
+                                .result
+                                .is_none_or(|r| types.is_zst(types.peeled(func.values[r].ty))) => {}
                     OpKind::Binary {
                         op:
                             BinaryOp::Eq
@@ -5428,10 +5643,585 @@ fn is_dyn_addr_eq_unit_cast(
     true
 }
 
+/// Cold, non-loop, strictly read-only `&str -> &[u8]` (`str::as_bytes`) used exclusively for
+/// slice length checks and immutable byte reads (`slice::get(i)` / `&bytes[i]` -> `u8`), never
+/// escaping, mutating, subslicing, or comparing pointer addresses. Under `HostUtf16`, lowering
+/// emits `__rt.bstr_utf8_bytes(s)` (exact UTF-8 byte sequence for all Unicode strings), preserving
+/// exact Rust semantics while keeping cold conditional checks (e.g. `name.as_bytes().get(4)`) from
+/// forcing hot `HostUtf16` callers/callees into `Bytes`.
+fn is_cold_readonly_str_as_bytes_index(
+    func: &Func,
+    interns: &Interns,
+    cast_res: ValueId,
+    call_hotness: CallHotness,
+) -> bool {
+    if call_hotness != CallHotness::Cold {
+        return false;
+    }
+    let types = &interns.types;
+    #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+    enum Kind {
+        Slice,
+        ElemPtr,
+        OptElem,
+    }
+    let mut worklist = vec![(cast_res, Kind::Slice)];
+    let mut seen = BTreeSet::from([(cast_res, Kind::Slice)]);
+    let mut saw_byte_read = false;
+    while let Some((v, kind)) = worklist.pop() {
+        if seen.len() > 32 {
+            return false;
+        }
+        for block in func.blocks.iter() {
+            match &block.term {
+                RTerm::Return(Some(u)) | RTerm::Throw(Some(u)) if *u == v => return false,
+                RTerm::Switch { scrut, .. } if *scrut == v => return false,
+                _ => {}
+            }
+            let mut bad_edge = false;
+            block.term.for_each_target(|t| {
+                for (ai, &arg) in t.args.iter().enumerate() {
+                    if arg == v {
+                        if let Some(&param) = func.blocks[t.block].params.get(ai) {
+                            if seen.insert((param, kind)) {
+                                worklist.push((param, kind));
+                            }
+                        } else {
+                            bad_edge = true;
+                        }
+                    }
+                }
+            });
+            if bad_edge {
+                return false;
+            }
+            for op in block.all_ops() {
+                let mut uses_v = false;
+                op.kind.for_each_use(|u| {
+                    if u == v {
+                        uses_v = true;
+                    }
+                });
+                if !uses_v {
+                    continue;
+                }
+                match (&op.kind, kind) {
+                    (
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        },
+                        _,
+                    ) => {}
+                    (OpKind::Copy(src) | OpKind::Move(src), _) if *src == v => {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        if seen.insert((res, kind)) {
+                            worklist.push((res, kind));
+                        }
+                    }
+                    (
+                        OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: src,
+                            ..
+                        },
+                        _,
+                    ) if *src == v => {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        if seen.insert((res, kind)) {
+                            worklist.push((res, kind));
+                        }
+                    }
+                    (
+                        OpKind::Unary {
+                            op: UnaryOp::PtrMetadata,
+                            v: src,
+                            ..
+                        },
+                        Kind::Slice,
+                    ) if *src == v => {}
+                    (OpKind::Intrinsic { name, args, .. }, Kind::Slice)
+                        if matches!(interns.str(*name), Some("ptr_metadata"))
+                            && args.as_slice() == [v] => {}
+                    (
+                        OpKind::Cast {
+                            kind:
+                                CastKind::PointerCoercion | CastKind::PtrToPtr | CastKind::Transmute,
+                            v: src,
+                            to: cto,
+                            ..
+                        },
+                        Kind::Slice,
+                    ) if *src == v && !types.crosses_transparent_union(*cto) => {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        let to_peeled = types.peeled(*cto);
+                        let next_kind = match types.get(to_peeled).map(|d| &d.kind) {
+                            Some(TypeKind::RawPointer {
+                                pointee,
+                                mutable: false,
+                            }) => match types.get(types.peeled(*pointee)).map(|d| &d.kind) {
+                                Some(TypeKind::Slice(el)) if value::is_u8(types, *el) => {
+                                    Some(Kind::Slice)
+                                }
+                                _ if value::is_u8(types, *pointee) => Some(Kind::ElemPtr),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        let Some(nk) = next_kind else {
+                            return false;
+                        };
+                        if seen.insert((res, nk)) {
+                            worklist.push((res, nk));
+                        }
+                    }
+                    (
+                        OpKind::BorrowView {
+                            root: Root::Value(src),
+                            path,
+                            mutable: false,
+                        },
+                        Kind::Slice,
+                    ) if *src == v
+                        && matches!(
+                            path.as_slice(),
+                            [Proj::Deref, Proj::Index(_) | Proj::ConstantIndex { .. }]
+                        ) =>
+                    {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        if seen.insert((res, Kind::ElemPtr)) {
+                            worklist.push((res, Kind::ElemPtr));
+                        }
+                    }
+                    (
+                        OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l,
+                            ..
+                        },
+                        Kind::ElemPtr,
+                    ) if *l == v => {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        if seen.insert((res, Kind::ElemPtr)) {
+                            worklist.push((res, Kind::ElemPtr));
+                        }
+                    }
+                    (
+                        OpKind::BorrowView {
+                            root: Root::Value(src),
+                            path,
+                            mutable: false,
+                        },
+                        Kind::ElemPtr,
+                    ) if *src == v && path.as_slice() == [Proj::Deref] => {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        if seen.insert((res, Kind::ElemPtr)) {
+                            worklist.push((res, Kind::ElemPtr));
+                        }
+                    }
+                    (OpKind::Deref(src), Kind::ElemPtr) if *src == v => {
+                        saw_byte_read = true;
+                    }
+                    (
+                        OpKind::Aggregate {
+                            ty,
+                            active_field: None,
+                            fields,
+                            ..
+                        },
+                        Kind::ElemPtr,
+                    ) if fields.as_slice() == [v]
+                        && matches!(
+                            types.get(types.peeled(*ty)).map(|d| &d.kind),
+                            Some(TypeKind::Adt {
+                                kind: AdtKind::Enum { .. },
+                                ..
+                            })
+                        ) =>
+                    {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        if seen.insert((res, Kind::OptElem)) {
+                            worklist.push((res, Kind::OptElem));
+                        }
+                    }
+                    (OpKind::Discriminant(src), Kind::OptElem) if *src == v => {}
+                    (OpKind::Field { base, .. }, Kind::OptElem) if *base == v => {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        if seen.insert((res, Kind::ElemPtr)) {
+                            worklist.push((res, Kind::ElemPtr));
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+    saw_byte_read
+}
+
+/// Non-loop `*mut [u8] -> *mut str` cast (such as `char::encode_utf8` inlined into
+/// `str::starts_with(char)`) whose result is never mutated or escaped and is consumed solely by
+/// read-only reborrow/coercion to `&str` (lowered via `__rt.fstr_out(slice)` under `HostUtf16`).
+/// Returns `true` when `v` (`*mut [u8]`) is locally proven to originate from a small fixed-size
+/// stack byte array `[u8; N]` (`N <= 8`, such as `char::encode_utf8`'s `[u8; 4]` buffer).
+fn mut_u8_slice_originates_from_small_local_array(
+    func: &Func,
+    types: &TypeTable,
+    mut cur: ValueId,
+) -> bool {
+    let is_small_u8_arr = |ty: TypeId| -> bool {
+        let p = types.peeled(ty);
+        let target = value::pointee_of(types, p).map_or(p, |pt| types.peeled(pt));
+        matches!(
+            types.get(target).map(|d| &d.kind),
+            Some(TypeKind::Array { element, length })
+                if *length <= 8 && value::is_u8(types, *element)
+        )
+    };
+    for _ in 0..12 {
+        if func.ty(cur).is_some_and(is_small_u8_arr) {
+            return true;
+        }
+        let def = func
+            .blocks
+            .iter()
+            .find_map(|b| b.all_ops().find(|op| op.result == Some(cur)));
+        let Some(op) = def else {
+            break;
+        };
+        match &op.kind {
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind:
+                    CastKind::Subtype
+                    | CastKind::PointerCoercion
+                    | CastKind::PtrToPtr
+                    | CastKind::Transmute,
+                v: src,
+                ..
+            } => cur = *src,
+            OpKind::BorrowView { root, .. } | OpKind::RawView { root, .. } => match root {
+                Root::Cell(c) => {
+                    return func.cells.get(*c).is_some_and(|cd| is_small_u8_arr(cd.ty));
+                }
+                Root::Value(src) => cur = *src,
+            },
+            OpKind::SliceView { ptr, .. } => cur = *ptr,
+            _ => break,
+        }
+    }
+    false
+}
+
+/// `*mut [u8] -> *mut str` cast (such as `char::encode_utf8` inlined into `str::starts_with(char)`)
+/// whose result is never mutated or escaped and is consumed solely by read-only reborrow/coercion
+/// to `&str` (lowered via `__rt.fstr_out(slice)` under `HostUtf16`). Allowed unconditionally
+/// outside loops (`Cold | ColdUnconditional`), and inside loops strictly when the `*mut [u8]`
+/// source originates from a small local `[u8; N]` (`N <= 8`) buffer.
+fn is_cold_readonly_mut_bytes_to_str_cast(
+    func: &Func,
+    interns: &Interns,
+    kind: CastKind,
+    from: TypeId,
+    to: TypeId,
+    (cast_src, cast_res): (ValueId, ValueId),
+    call_hotness: CallHotness,
+) -> bool {
+    let types = &interns.types;
+    let hotness_ok = matches!(
+        call_hotness,
+        CallHotness::Cold | CallHotness::ColdUnconditional
+    ) || mut_u8_slice_originates_from_small_local_array(func, types, cast_src);
+    if !hotness_ok || !matches!(kind, CastKind::PtrToPtr | CastKind::Transmute) {
+        return false;
+    }
+    if types.crosses_transparent_union(from) || types.crosses_transparent_union(to) {
+        return false;
+    }
+    let from_is_mut_u8_slice = matches!(
+        types.get(types.peeled(from)).map(|d| &d.kind),
+        Some(TypeKind::RawPointer {
+            pointee,
+            mutable: true,
+        }) if matches!(
+            types.get(types.peeled(*pointee)).map(|d| &d.kind),
+            Some(TypeKind::Slice(el)) if value::is_u8(types, *el)
+        )
+    );
+    let to_is_mut_str = matches!(
+        types.get(types.peeled(to)).map(|d| &d.kind),
+        Some(TypeKind::RawPointer {
+            pointee,
+            mutable: true,
+        }) if value::is_str(types, *pointee)
+    );
+    if !from_is_mut_u8_slice || !to_is_mut_str {
+        return false;
+    }
+    let mut worklist = vec![cast_res];
+    let mut seen = BTreeSet::from([cast_res]);
+    let mut saw_const_str_reborrow = false;
+    while let Some(v) = worklist.pop() {
+        if seen.len() > 16 {
+            return false;
+        }
+        for block in func.blocks.iter() {
+            match &block.term {
+                RTerm::Return(Some(u)) | RTerm::Throw(Some(u)) if *u == v => return false,
+                RTerm::Switch { scrut, .. } if *scrut == v => return false,
+                _ => {}
+            }
+            let mut bad_edge = false;
+            block.term.for_each_target(|t| {
+                for (ai, &arg) in t.args.iter().enumerate() {
+                    if arg == v {
+                        if let Some(&param) = func.blocks[t.block].params.get(ai) {
+                            if seen.insert(param) {
+                                worklist.push(param);
+                            }
+                        } else {
+                            bad_edge = true;
+                        }
+                    }
+                }
+            });
+            if bad_edge {
+                return false;
+            }
+            for op in block.all_ops() {
+                let mut uses_v = false;
+                op.kind.for_each_use(|u| {
+                    if u == v {
+                        uses_v = true;
+                    }
+                });
+                if !uses_v {
+                    continue;
+                }
+                match &op.kind {
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    OpKind::Copy(src) | OpKind::Move(src) if *src == v => {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        if seen.insert(res) {
+                            worklist.push(res);
+                        }
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: src,
+                        ..
+                    } if *src == v => {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        if seen.insert(res) {
+                            worklist.push(res);
+                        }
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(src),
+                        path,
+                        mutable: false,
+                    } if *src == v
+                        && path.as_slice() == [Proj::Deref]
+                        && op.result.is_some_and(|r| {
+                            is_unpeeled_const_str_ref(types, func.values[r].ty)
+                        }) =>
+                    {
+                        saw_const_str_reborrow = true;
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::Transmute,
+                        v: src,
+                        to: cto,
+                        ..
+                    } if *src == v && is_unpeeled_const_str_ref(types, *cto) => {
+                        saw_const_str_reborrow = true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+    saw_const_str_reborrow
+}
+
+/// Exempts `*const RcInner<str> -> *mut RcInner<str>` (identical non-`str` unsized-tail ADT
+/// pointee, e.g. `NonNull::as_ptr` inside `alloc::rc::Rc::drop_slow` / `Weak::drop`) when every
+/// transitive use of `cast_res` stays strictly within `drop_in_place` / `OpKind::Drop`, layout
+/// queries (`size_of_val` / `align_of_val` / `min_align_of_val` / `PtrMetadata`), deallocation
+/// casts (`check_erased_alloc_or_meta_ptr_cast`), or non-tail header field projections (never
+/// reading or mutating the unsized `str` tail).
+fn is_dealloc_or_drop_unsized_tail_adt_ptr_cast(
+    func: &Func,
+    interns: &Interns,
+    kind: CastKind,
+    from: TypeId,
+    to: TypeId,
+    cast_res: ValueId,
+) -> bool {
+    if !matches!(kind, CastKind::PtrToPtr | CastKind::Transmute) {
+        return false;
+    }
+    let types = &interns.types;
+    if types.crosses_transparent_union(from)
+        || types.crosses_transparent_union(to)
+        || !value::is_raw(types, from)
+        || !value::is_raw(types, to)
+    {
+        return false;
+    }
+    let (Some(fp), Some(tp)) = (value::pointee_of(types, from), value::pointee_of(types, to))
+    else {
+        return false;
+    };
+    let fp_peeled = types.peeled(fp);
+    if fp_peeled != types.peeled(tp) || value::is_str(types, fp_peeled) {
+        return false;
+    }
+    let Some(tail_info) = types.unsized_tail(fp_peeled) else {
+        return false;
+    };
+    if !matches!(
+        types.get(fp_peeled).map(|d| &d.kind),
+        Some(TypeKind::Adt { .. })
+    ) {
+        return false;
+    }
+    let tail_field_idx = tail_info.field.as_u32();
+
+    let mut worklist = vec![cast_res];
+    let mut seen = BTreeSet::from([cast_res]);
+    while let Some(v) = worklist.pop() {
+        if seen.len() > 24 {
+            return false;
+        }
+        for block in func.blocks.iter() {
+            match &block.term {
+                RTerm::Return(Some(u)) | RTerm::Throw(Some(u)) if *u == v => return false,
+                RTerm::Switch { scrut, .. } if *scrut == v => return false,
+                _ => {}
+            }
+            let mut bad_edge = false;
+            block.term.for_each_target(|t| {
+                for (ai, &arg) in t.args.iter().enumerate() {
+                    if arg == v {
+                        if let Some(&param) = func.blocks[t.block].params.get(ai) {
+                            if seen.insert(param) {
+                                worklist.push(param);
+                            }
+                        } else {
+                            bad_edge = true;
+                        }
+                    }
+                }
+            });
+            if bad_edge {
+                return false;
+            }
+            for op in block.all_ops() {
+                let mut uses_v = false;
+                op.kind.for_each_use(|u| {
+                    if u == v {
+                        uses_v = true;
+                    }
+                });
+                if !uses_v {
+                    continue;
+                }
+                match &op.kind {
+                    OpKind::Drop { .. } => {}
+                    OpKind::Copy(src) | OpKind::Move(src) if *src == v => {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        if seen.insert(res) {
+                            worklist.push(res);
+                        }
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: src,
+                        ..
+                    } if *src == v => {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        if seen.insert(res) {
+                            worklist.push(res);
+                        }
+                    }
+                    OpKind::Unary {
+                        op: UnaryOp::PtrMetadata,
+                        v: src,
+                        ..
+                    } if *src == v => {}
+                    OpKind::Intrinsic { name, args, .. }
+                        if args.as_slice() == [v]
+                            && matches!(
+                                interns.str(*name),
+                                Some("size_of_val" | "align_of_val" | "min_align_of_val")
+                            ) => {}
+                    OpKind::Cast {
+                        kind: ckind,
+                        v: src,
+                        from: cfrom,
+                        to: cto,
+                    } if *src == v
+                        && op.result.is_some_and(|r| {
+                            is_erased_alloc_or_meta_ptr_cast(func, interns, *ckind, *cfrom, *cto, r)
+                        }) => {}
+                    OpKind::BorrowView {
+                        root: Root::Value(src),
+                        path,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(src),
+                        path,
+                        ..
+                    } if *src == v
+                        && matches!(
+                            path.as_slice(),
+                            [Proj::Deref, Proj::Field { field, ty }, ..]
+                                if *field != tail_field_idx && !ty_carries_js_str(types, *ty)
+                        ) => {}
+                    _ => return false,
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Classifies a `CastKind::PtrToPtr` downcast from `*const/*mut dyn Trait` to a concrete sized
 /// non-byte, non-`str`, non-`dyn` raw pointer `*const/*mut Concrete` (e.g. `Any::downcast_ref`),
-/// returning `Some((from_principal, peeled_concrete))` so `FuncScanner` couples `(principal,
-/// concrete)` rather than unconditionally forcing `Bytes`.
+/// as well as matching-ADT unsized-tail `dyn` downcasts (`*mut RcInner<dyn Any> -> *mut
+/// RcInner<Concrete>` in `mires_rc_downcast_unchecked`), returning `Some((from_principal,
+/// peeled_concrete))` so `FuncScanner` couples `(principal, concrete)` rather than unconditionally
+/// forcing `Bytes`.
 fn classify_dyn_downcast_ptr_cast(
     types: &TypeTable,
     interns: &Interns,
@@ -5450,40 +6240,89 @@ fn classify_dyn_downcast_ptr_cast(
     else {
         return None;
     };
-    let Some(TypeKind::Dynamic { principal, .. }) = types.get(types.peeled(*fp)).map(|d| &d.kind)
-    else {
-        return None;
-    };
     let Some(TypeKind::RawPointer { pointee: tp, .. }) =
         types.get(types.peeled(to)).map(|d| &d.kind)
     else {
         return None;
     };
+    let is_valid_concrete_target = |target_ty: TypeId| -> Option<TypeId> {
+        let peeled = types.peeled(target_ty);
+        let desc = types.get(peeled)?;
+        if !desc.layout.is_sized()
+            || matches!(
+                &desc.kind,
+                TypeKind::Dynamic { .. }
+                    | TypeKind::Never
+                    | TypeKind::Integer {
+                        width: crate::jir::types::IntWidth::W8,
+                        ..
+                    }
+                    | TypeKind::Adt {
+                        kind: AdtKind::Opaque,
+                        ..
+                    }
+            )
+            || matches!(&desc.kind, TypeKind::Tuple(elems) if elems.is_empty())
+            || types.byte_element(peeled)
+            || value::is_str(types, peeled)
+            || ty_contains_encode_utf16(types, interns, target_ty)
+            || ty_contains_str_chars_outside_encode_utf16(types, interns, target_ty)
+        {
+            return None;
+        }
+        Some(peeled)
+    };
+    let fp_peeled = types.peeled(*fp);
     let tp_peeled = types.peeled(*tp);
-    let tp_desc = types.get(tp_peeled)?;
-    if !tp_desc.layout.is_sized()
-        || matches!(
-            &tp_desc.kind,
-            TypeKind::Dynamic { .. }
-                | TypeKind::Never
-                | TypeKind::Integer {
-                    width: crate::jir::types::IntWidth::W8,
-                    ..
-                }
-                | TypeKind::Adt {
-                    kind: AdtKind::Opaque,
-                    ..
-                }
-        )
-        || matches!(&tp_desc.kind, TypeKind::Tuple(elems) if elems.is_empty())
-        || types.byte_element(tp_peeled)
-        || has_direct_str_pointee(types, to)
-        || ty_contains_encode_utf16(types, interns, to)
-        || ty_contains_str_chars_outside_encode_utf16(types, interns, to)
+    if let Some(TypeKind::Dynamic { principal, .. }) = types.get(fp_peeled).map(|d| &d.kind) {
+        if has_direct_str_pointee(types, to) {
+            return None;
+        }
+        return is_valid_concrete_target(*tp).map(|concrete| (*principal, concrete));
+    }
+    // Unsized-tail ADT `dyn` downcast: `*const/*mut Outer<dyn Trait> -> *const/*mut Outer<T>`
+    // (same struct `DefinitionId` with identical prefix fields, unsized tail `dyn Trait` -> `T`).
+    let tail = types.unsized_tail(fp_peeled)?;
+    let Some(TypeKind::Dynamic { principal, .. }) =
+        types.get(types.peeled(tail.ty)).map(|d| &d.kind)
+    else {
+        return None;
+    };
+    let (
+        Some(TypeKind::Adt {
+            def: def_a,
+            kind: AdtKind::Struct { fields: fa, .. },
+            ..
+        }),
+        Some(TypeKind::Adt {
+            def: def_b,
+            kind: AdtKind::Struct { fields: fb, .. },
+            ..
+        }),
+    ) = (
+        types.get(fp_peeled).map(|d| &d.kind),
+        types.get(tp_peeled).map(|d| &d.kind),
+    )
+    else {
+        return None;
+    };
+    if def_a != def_b || fa.len() != fb.len() || fa.is_empty() {
+        return None;
+    }
+    let last_idx = fa.len() - 1;
+    if !fa
+        .iter()
+        .take(last_idx)
+        .zip(fb.iter().take(last_idx))
+        .all(|(a, b)| a.key == b.key && types.peeled(a.ty) == types.peeled(b.ty))
     {
         return None;
     }
-    Some((*principal, tp_peeled))
+    let tail_concrete = fb.iter().last()?.ty;
+    if has_direct_str_pointee(types, to) {
+        return None;
+    }
+    is_valid_concrete_target(tail_concrete).map(|concrete| (*principal, concrete))
 }
 
 fn is_erased_alloc_or_meta_ptr_cast(
@@ -7177,7 +8016,11 @@ fn is_host_safe_intrinsic(
     match iname {
         "needs_drop" | "size_of" | "align_of" | "min_align_of" | "align_of_val"
         | "min_align_of_val" => true,
-        "size_of_val" => args.len() == 1 && !has_direct_str_pointee(types, func.values[args[0]].ty),
+        "size_of_val" => {
+            args.len() == 1
+                && !value::pointee_of(types, func.values[args[0]].ty)
+                    .is_some_and(|p| value::is_str(types, types.peeled(p)))
+        }
         "copy_nonoverlapping" | "copy" => {
             if args.len() != 3 {
                 return false;
@@ -7302,7 +8145,15 @@ pub(crate) fn func_locally_requires_bytes(func: &Func, interns: &Interns) -> boo
     let matched_encode_chars = collect_matched_encode_utf16_chars(func, interns);
     let roundtrip_erased_ptr_casts = collect_roundtrip_erased_ptr_casts(func, interns);
     let pure_str_subslice_casts = collect_pure_str_subslice_casts(func, interns);
-    for block in &func.blocks {
+    let looping_blocks = crate::opt::cfg::Cfg::of(func).looping_blocks();
+    for (bi, block) in func.blocks.iter_enumerated() {
+        let block_hotness = if looping_blocks.get(bi.0 as usize).copied().unwrap_or(false) {
+            CallHotness::UnconditionalInLoop
+        } else if bi == RBlockId(0) {
+            CallHotness::ColdUnconditional
+        } else {
+            CallHotness::Cold
+        };
         for op in block.all_ops() {
             match &op.kind {
                 OpKind::Cast {
@@ -7319,9 +8170,15 @@ pub(crate) fn func_locally_requires_bytes(func: &Func, interns: &Interns) -> boo
                     if matches!(kind, CastKind::Transmute | CastKind::PtrToPtr)
                         && is_unpeeled_const_str_ref(types, *from)
                         && is_unpeeled_const_u8_slice_ref(types, *to)
-                        && op
-                            .result
-                            .is_some_and(|r| is_single_use_str_is_empty_cast(func, interns, r, *v))
+                        && op.result.is_some_and(|r| {
+                            is_single_use_str_is_empty_cast(func, interns, r, *v)
+                                || is_cold_readonly_str_as_bytes_index(
+                                    func,
+                                    interns,
+                                    r,
+                                    block_hotness,
+                                )
+                        })
                     {
                         continue;
                     }
@@ -7329,6 +8186,18 @@ pub(crate) fn func_locally_requires_bytes(func: &Func, interns: &Interns) -> boo
                         is_thin_ptr_null_check_cast(func, interns, *kind, *from, *to, r)
                             || is_erased_alloc_or_meta_ptr_cast(func, interns, *kind, *from, *to, r)
                             || is_dyn_addr_eq_unit_cast(func, interns, *kind, *from, *to, r)
+                            || is_dealloc_or_drop_unsized_tail_adt_ptr_cast(
+                                func, interns, *kind, *from, *to, r,
+                            )
+                            || is_cold_readonly_mut_bytes_to_str_cast(
+                                func,
+                                interns,
+                                *kind,
+                                *from,
+                                *to,
+                                (*v, r),
+                                block_hotness,
+                            )
                     }) || is_dangling_int_to_thin_ptr_cast(func, interns, *kind, *v, *from, *to)
                         || is_fresh_alloc_byte_ptr_cast(func, interns, *kind, *v, *from, *to)
                         || classify_dyn_downcast_ptr_cast(types, interns, *kind, *from, *to)
@@ -8594,6 +9463,33 @@ impl FuncScanCx<'_> {
                     && op.result.is_some_and(|r| {
                         is_single_use_str_is_empty_cast(self.func, self.interns, r, *v)
                     });
+                let is_cold_readonly_as_bytes = is_str_to_u8_slice_cast
+                    && !is_core_ascii_cast
+                    && !is_str_empty_cast
+                    && op.result.is_some_and(|r| {
+                        is_cold_readonly_str_as_bytes_index(
+                            self.func,
+                            self.interns,
+                            r,
+                            call_hotness,
+                        )
+                    });
+                let is_cold_mut_bytes_to_str = !is_elided_join_sep
+                    && !is_div_const_panic_cast
+                    && !is_core_ascii_cast
+                    && !is_str_empty_cast
+                    && !is_cold_readonly_as_bytes
+                    && op.result.is_some_and(|r| {
+                        is_cold_readonly_mut_bytes_to_str_cast(
+                            self.func,
+                            self.interns,
+                            *kind,
+                            *from,
+                            *to,
+                            (*v, r),
+                            call_hotness,
+                        )
+                    });
                 let is_pure_str_subslice_cast = op
                     .result
                     .is_some_and(|r| self.pure_str_subslice_casts.contains(&r));
@@ -8601,10 +9497,20 @@ impl FuncScanCx<'_> {
                     && !is_div_const_panic_cast
                     && !is_core_ascii_cast
                     && !is_str_empty_cast
+                    && !is_cold_readonly_as_bytes
+                    && !is_cold_mut_bytes_to_str
                     && !is_pure_str_subslice_cast
                     && (op.result.is_some_and(|r| {
                         self.roundtrip_erased_ptr_casts.contains(&r)
                             || is_thin_ptr_null_check_cast(
+                                self.func,
+                                self.interns,
+                                *kind,
+                                *from,
+                                *to,
+                                r,
+                            )
+                            || is_dealloc_or_drop_unsized_tail_adt_ptr_cast(
                                 self.func,
                                 self.interns,
                                 *kind,
@@ -8651,7 +9557,11 @@ impl FuncScanCx<'_> {
                         *from,
                         *to,
                     ));
-                if is_str_empty_cast || is_pure_str_subslice_cast {
+                if is_str_empty_cast
+                    || is_cold_readonly_as_bytes
+                    || is_cold_mut_bytes_to_str
+                    || is_pure_str_subslice_cast
+                {
                     scan.str_presence.mark_real();
                 } else if !is_elided_join_sep
                     && !is_div_const_panic_cast
@@ -26249,5 +27159,1341 @@ mod tests {
             ),
             "str-returning hash-named callee must fail closed (requires Pass result)"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies array transmutes, slice-to-array, RcInner<str>/<dyn Any>, ZST downcast, and cold readonly as_bytes/mut-str exemptions with fail-closed negatives"
+    )]
+    fn wave9b_batch3_cast_and_cold_str_exemptions_and_fail_closed_negatives() {
+        use mires_object::jir::types::{
+            AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldIdx, FieldKey, HeapAllocator,
+            IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, StructCandidate,
+            StructMeta, TransparentField, TypeDescriptor, TypeKind, VariantDescriptor,
+            WireEnumRepr,
+        };
+        use std::num::NonZeroU64;
+
+        let nz1 = NonZeroU64::new(1).unwrap();
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let mut interns = Interns::default();
+        let s_with = interns.intern_str("WithStr");
+        let s_mu = interns.intern_str("MaybeUninit");
+        let s_rc_inner = interns.intern_str("RcInner");
+        let s_string = interns.intern_str("String");
+        let s_vec = interns.intern_str("Vec");
+        let s_opt = interns.intern_str("Option");
+        let s_some = interns.intern_str("Some");
+        let s_none = interns.intern_str("None");
+        let s_strong = interns.intern_str("strong");
+        let s_value = interns.intern_str("value");
+        let s_ptr_meta = interns.intern_str("ptr_metadata");
+
+        let with_def = DefinitionId {
+            crate_id: 9,
+            local_hash: 0x101,
+        };
+        let mu_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 0x102,
+        };
+        let rc_inner_def = DefinitionId {
+            crate_id: 3,
+            local_hash: 0x103,
+        };
+        let any_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 0x104,
+        };
+        let str_def = DefinitionId {
+            crate_id: 3,
+            local_hash: 0x105,
+        };
+        let vec_def = DefinitionId {
+            crate_id: 3,
+            local_hash: 0x106,
+        };
+        let opt_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 0x107,
+        };
+
+        let t_unit = TypeId(10);
+        let t_u8 = TypeId(11);
+        let t_u32 = TypeId(12);
+        let t_str = TypeId(13);
+        let t_ref_str = TypeId(14);
+        let t_ptr_const_str = TypeId(15);
+        let t_ptr_mut_str = TypeId(16);
+        let t_slice_u8 = TypeId(17);
+        let t_ref_slice_u8 = TypeId(18);
+        let t_ptr_const_slice_u8 = TypeId(19);
+        let t_ptr_mut_slice_u8 = TypeId(20);
+        let t_ptr_const_u8 = TypeId(21);
+        let t_ref_u8 = TypeId(22);
+        let t_arr_u8_4 = TypeId(23);
+        let t_ptr_const_arr_u8_4 = TypeId(24);
+        let t_with = TypeId(25);
+        let t_mu_with = TypeId(26);
+        let t_arr_with_3 = TypeId(27);
+        let t_arr_mu_with_3 = TypeId(28);
+        let t_arr_with_2 = TypeId(29);
+        let t_arr_mu_with_1 = TypeId(30);
+        let t_slice_with = TypeId(31);
+        let t_ptr_slice_with = TypeId(32);
+        let t_ptr_arr_with_2 = TypeId(33);
+        let t_string = TypeId(34);
+        let t_vec_u8 = TypeId(35);
+        let t_arr_string_2 = TypeId(36);
+        let t_arr_vec_2 = TypeId(37);
+        let t_dyn_any = TypeId(38);
+        let t_ptr_const_dyn = TypeId(39);
+        let t_ptr_mut_unit = TypeId(40);
+        let t_ptr_const_unit = TypeId(41);
+        let t_ref_unit = TypeId(42);
+        let t_rc_inner_str = TypeId(43);
+        let t_ptr_const_rc_inner_str = TypeId(44);
+        let t_ptr_mut_rc_inner_str = TypeId(45);
+        let t_rc_inner_dyn = TypeId(46);
+        let t_rc_inner_with = TypeId(47);
+        let t_ptr_mut_rc_inner_dyn = TypeId(48);
+        let t_ptr_mut_rc_inner_with = TypeId(49);
+        let t_ptr_const_rc_inner_with = TypeId(50);
+        let t_bool = TypeId(51);
+        let t_opt_ref_u8 = TypeId(52);
+
+        interns.types.insert(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, nz1),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_bool,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, nz1),
+            js: JsFacts::plain(t_bool),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_u8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, nz1),
+            js: JsFacts::plain(t_u8),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_u32),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, nz1),
+            js: JsFacts::plain(t_str),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_slice_u8,
+            name: None,
+            kind: TypeKind::Slice(t_u8),
+            layout: LayoutFacts::unsized_layout(0, nz1),
+            js: JsFacts::plain(t_slice_u8),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_arr_u8_4,
+            name: None,
+            kind: TypeKind::Array {
+                element: t_u8,
+                length: 4,
+            },
+            layout: LayoutFacts::sized(4, nz1),
+            js: JsFacts::plain(t_arr_u8_4),
+        });
+        for (tid, pointee, mutable) in [
+            (t_ref_str, t_str, false),
+            (t_ref_slice_u8, t_slice_u8, false),
+            (t_ref_u8, t_u8, false),
+            (t_ref_unit, t_unit, false),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::Reference { pointee, mutable },
+                layout: LayoutFacts::sized(8, nz4),
+                js: JsFacts::plain(tid),
+            });
+        }
+        let mut js_with = JsFacts::plain(t_with);
+        js_with.is_indirect = true;
+        interns.types.insert(TypeDescriptor {
+            id: t_with,
+            name: Some(s_with),
+            kind: TypeKind::Adt {
+                def: with_def,
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_with,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_value),
+                        ty: t_ref_str,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: js_with,
+        });
+        let mut js_mu = JsFacts::plain(t_with);
+        js_mu.transparent = Some(TransparentField {
+            field: FieldIdx(0),
+            ty: t_with,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_mu_with,
+            name: Some(s_mu),
+            kind: TypeKind::Adt {
+                def: mu_def,
+                args: vec![t_with],
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_mu,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: t_with,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: js_mu,
+        });
+        for (tid, elem, len) in [
+            (t_arr_with_3, t_with, 3),
+            (t_arr_mu_with_3, t_mu_with, 3),
+            (t_arr_with_2, t_with, 2),
+            (t_arr_mu_with_1, t_mu_with, 1),
+        ] {
+            let mut js = JsFacts::plain(tid);
+            js.is_indirect = true;
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::Array {
+                    element: elem,
+                    length: len,
+                },
+                layout: LayoutFacts::sized(8 * len, nz4),
+                js,
+            });
+        }
+        interns.types.insert(TypeDescriptor {
+            id: t_slice_with,
+            name: None,
+            kind: TypeKind::Slice(t_with),
+            layout: LayoutFacts::unsized_layout(0, nz4),
+            js: JsFacts::plain(t_slice_with),
+        });
+        let mut js_vec = JsFacts::plain(t_vec_u8);
+        js_vec.is_indirect = true;
+        interns.types.insert(TypeDescriptor {
+            id: t_vec_u8,
+            name: Some(s_vec),
+            kind: TypeKind::Adt {
+                def: vec_def,
+                args: vec![t_u8],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, nz4),
+            js: js_vec,
+        });
+        let mut js_str_owned = JsFacts::plain(t_string);
+        js_str_owned.is_indirect = true;
+        interns.types.insert(TypeDescriptor {
+            id: t_string,
+            name: Some(s_string),
+            kind: TypeKind::Adt {
+                def: str_def,
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_string,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: t_vec_u8,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, nz4),
+            js: js_str_owned,
+        });
+        for (tid, elem) in [(t_arr_string_2, t_string), (t_arr_vec_2, t_vec_u8)] {
+            let mut js = JsFacts::plain(tid);
+            js.is_indirect = true;
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::Array {
+                    element: elem,
+                    length: 2,
+                },
+                layout: LayoutFacts::sized(24, nz4),
+                js,
+            });
+        }
+        interns.types.insert(TypeDescriptor {
+            id: t_dyn_any,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(any_def),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::unsized_layout(0, nz4),
+            js: JsFacts::plain(t_dyn_any),
+        });
+        for (tid, tail_ty, unsized_tail) in [
+            (t_rc_inner_str, t_str, true),
+            (t_rc_inner_dyn, t_dyn_any, true),
+            (t_rc_inner_with, t_with, false),
+        ] {
+            let mut js = JsFacts::plain(tid);
+            js.is_indirect = true;
+            if unsized_tail {
+                js.shape = JsShape::UnsizedTail(TransparentField {
+                    field: FieldIdx(1),
+                    ty: tail_ty,
+                });
+            }
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: Some(s_rc_inner),
+                kind: TypeKind::Adt {
+                    def: rc_inner_def,
+                    args: vec![tail_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_rc_inner,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_strong),
+                                ty: t_u32,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_value),
+                                ty: tail_ty,
+                                offset: 4,
+                            },
+                        ]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: if unsized_tail {
+                    LayoutFacts::unsized_layout(4, nz4)
+                } else {
+                    LayoutFacts::sized(12, nz4)
+                },
+                js,
+            });
+        }
+        let mut js_opt = JsFacts::plain(t_opt_ref_u8);
+        js_opt.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        interns.types.insert(TypeDescriptor {
+            id: t_opt_ref_u8,
+            name: Some(s_opt),
+            kind: TypeKind::Adt {
+                def: opt_def,
+                args: vec![t_ref_u8],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: t_ref_u8,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: js_opt,
+        });
+        for (tid, pointee, mutable) in [
+            (t_ptr_const_str, t_str, false),
+            (t_ptr_mut_str, t_str, true),
+            (t_ptr_const_slice_u8, t_slice_u8, false),
+            (t_ptr_mut_slice_u8, t_slice_u8, true),
+            (t_ptr_const_u8, t_u8, false),
+            (t_ptr_const_arr_u8_4, t_arr_u8_4, false),
+            (t_ptr_slice_with, t_slice_with, false),
+            (t_ptr_arr_with_2, t_arr_with_2, false),
+            (t_ptr_const_dyn, t_dyn_any, false),
+            (t_ptr_const_unit, t_unit, false),
+            (t_ptr_mut_unit, t_unit, true),
+            (t_ptr_const_rc_inner_str, t_rc_inner_str, false),
+            (t_ptr_mut_rc_inner_str, t_rc_inner_str, true),
+            (t_ptr_mut_rc_inner_dyn, t_rc_inner_dyn, true),
+            (t_ptr_mut_rc_inner_with, t_rc_inner_with, true),
+            (t_ptr_const_rc_inner_with, t_rc_inner_with, false),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::RawPointer { pointee, mutable },
+                layout: LayoutFacts::sized(8, nz4),
+                js: JsFacts::plain(tid),
+            });
+        }
+
+        let types = &interns.types;
+        // 1. `cast_requires_bytes`: array wrapper transmutes, 1-elem wrap/unwrap, slice-to-array,
+        //    and immutable unsized-tail ADT raw identity casts.
+        assert!(!cast_requires_bytes(
+            types,
+            CastKind::Transmute,
+            t_arr_mu_with_3,
+            t_arr_with_3
+        ));
+        assert!(!cast_requires_bytes(
+            types,
+            CastKind::Transmute,
+            t_arr_with_3,
+            t_arr_mu_with_3
+        ));
+        assert!(!cast_requires_bytes(
+            types,
+            CastKind::Transmute,
+            t_arr_mu_with_1,
+            t_with
+        ));
+        assert!(!cast_requires_bytes(
+            types,
+            CastKind::Transmute,
+            t_with,
+            t_arr_mu_with_1
+        ));
+        assert!(!cast_requires_bytes(
+            types,
+            CastKind::PtrToPtr,
+            t_ptr_slice_with,
+            t_ptr_arr_with_2
+        ));
+        assert!(!cast_requires_bytes(
+            types,
+            CastKind::Transmute,
+            t_ptr_const_rc_inner_str,
+            t_ptr_const_rc_inner_str
+        ));
+        // Fail-closed negatives:
+        assert!(cast_requires_bytes(
+            types,
+            CastKind::Transmute,
+            t_arr_with_3,
+            t_arr_with_2
+        ));
+        assert!(cast_requires_bytes(
+            types,
+            CastKind::Transmute,
+            t_arr_string_2,
+            t_arr_vec_2
+        ));
+        assert!(cast_requires_bytes(
+            types,
+            CastKind::PtrToPtr,
+            t_ptr_slice_with,
+            t_ptr_const_arr_u8_4
+        ));
+        assert!(cast_requires_bytes(
+            types,
+            CastKind::Transmute,
+            t_ptr_const_rc_inner_str,
+            t_ptr_mut_rc_inner_str
+        ));
+        assert!(cast_requires_bytes(
+            types,
+            CastKind::PtrToPtr,
+            t_ptr_const_str,
+            t_ptr_mut_str
+        ));
+
+        // 2. Unsized-tail ADT `dyn` downcast (`*mut RcInner<dyn Any> -> *mut RcInner<WithStr>`).
+        assert_eq!(
+            classify_dyn_downcast_ptr_cast(
+                types,
+                &interns,
+                CastKind::PtrToPtr,
+                t_ptr_mut_rc_inner_dyn,
+                t_ptr_mut_rc_inner_with
+            ),
+            Some((Some(any_def), t_with))
+        );
+
+        // 3. `is_dyn_addr_eq_unit_cast`: ZST `downcast_ref::<()>()` + `Rc::ptr_eq` vs fail-closed.
+        let mk_unit_cast_fn = |from_ty: TypeId, use_kind: u8| -> (Func, ValueId) {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: with_def,
+                    instantiation: u128::from(use_kind),
+                },
+                Signature {
+                    arguments: vec![from_ty, t_ptr_const_unit],
+                    result: t_unit,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p0 = b.param(from_ty, OriginId(0));
+            let p1 = b.param(t_ptr_const_unit, OriginId(0));
+            let c = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: p0,
+                    from: from_ty,
+                    to: t_ptr_const_unit,
+                },
+                t_ptr_const_unit,
+                OriginId(0),
+            );
+            match use_kind {
+                0 => {
+                    // `downcast_ref::<()>()` reborrow `&()`
+                    let _r = b.op(
+                        e,
+                        OpKind::BorrowView {
+                            root: Root::Value(c),
+                            path: vec![Proj::Deref],
+                            mutable: false,
+                        },
+                        t_ref_unit,
+                        OriginId(0),
+                    );
+                }
+                1 => {
+                    // `ptr::eq` / `Rc::ptr_eq`
+                    let _eq = b.op(
+                        e,
+                        OpKind::Binary {
+                            op: BinaryOp::Eq,
+                            l: c,
+                            r: p1,
+                            ty: t_ptr_const_unit,
+                        },
+                        t_bool,
+                        OriginId(0),
+                    );
+                }
+                _ => {
+                    // Unsound re-cast to `*const u8`
+                    let _bad = b.op(
+                        e,
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: c,
+                            from: t_ptr_const_unit,
+                            to: t_ptr_const_u8,
+                        },
+                        t_ptr_const_u8,
+                        OriginId(0),
+                    );
+                }
+            }
+            b.terminate(e, RTerm::Return(None));
+            (b.finish(), c)
+        };
+        let (fn_dyn_unit_deref, c_dyn_unit) = mk_unit_cast_fn(t_ptr_const_dyn, 0);
+        assert!(is_dyn_addr_eq_unit_cast(
+            &fn_dyn_unit_deref,
+            &interns,
+            CastKind::PtrToPtr,
+            t_ptr_const_dyn,
+            t_ptr_const_unit,
+            c_dyn_unit
+        ));
+        let (fn_rc_ptr_eq, c_rc_eq) = mk_unit_cast_fn(t_ptr_const_rc_inner_with, 1);
+        assert!(is_dyn_addr_eq_unit_cast(
+            &fn_rc_ptr_eq,
+            &interns,
+            CastKind::PtrToPtr,
+            t_ptr_const_rc_inner_with,
+            t_ptr_const_unit,
+            c_rc_eq
+        ));
+        // Fail-closed: re-casting `*const ()` to `*const u8`, casting `*const str -> *const ()`,
+        // or dereferencing non-`dyn` `*const ()` must return `false`.
+        let (fn_dyn_recast_u8, c_bad_u8) = mk_unit_cast_fn(t_ptr_const_dyn, 2);
+        assert!(!is_dyn_addr_eq_unit_cast(
+            &fn_dyn_recast_u8,
+            &interns,
+            CastKind::PtrToPtr,
+            t_ptr_const_dyn,
+            t_ptr_const_unit,
+            c_bad_u8
+        ));
+        let (fn_str_to_unit, c_str_unit) = mk_unit_cast_fn(t_ptr_const_str, 1);
+        assert!(!is_dyn_addr_eq_unit_cast(
+            &fn_str_to_unit,
+            &interns,
+            CastKind::PtrToPtr,
+            t_ptr_const_str,
+            t_ptr_const_unit,
+            c_str_unit
+        ));
+        let (fn_rc_unit_deref, c_rc_deref) = mk_unit_cast_fn(t_ptr_const_rc_inner_with, 0);
+        assert!(!is_dyn_addr_eq_unit_cast(
+            &fn_rc_unit_deref,
+            &interns,
+            CastKind::PtrToPtr,
+            t_ptr_const_rc_inner_with,
+            t_ptr_const_unit,
+            c_rc_deref
+        ));
+
+        // 4. Cold read-only `name.as_bytes().get(4)` (`is_cold_readonly_str_as_bytes_index`) and
+        //    non-loop `*mut [u8] -> *mut str` read-reborrow (`is_cold_readonly_mut_bytes_to_str_cast`).
+        let mk_as_bytes_fn = |compare_ptr: bool| -> (Func, ValueId) {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: with_def,
+                    instantiation: 20 + u128::from(compare_ptr),
+                },
+                Signature {
+                    arguments: vec![t_ref_str],
+                    result: t_u8,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let s = b.param(t_ref_str, OriginId(0));
+            let bytes = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: s,
+                    from: t_ref_str,
+                    to: t_ref_slice_u8,
+                },
+                t_ref_slice_u8,
+                OriginId(0),
+            );
+            let _len = b.op(
+                e,
+                OpKind::Intrinsic {
+                    name: s_ptr_meta,
+                    types: vec![t_slice_u8],
+                    fallback: None,
+                    args: vec![bytes],
+                    track_caller: CallerLocation::None,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            let raw_sl = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: bytes,
+                    from: t_ref_slice_u8,
+                    to: t_ptr_const_slice_u8,
+                },
+                t_ptr_const_slice_u8,
+                OriginId(0),
+            );
+            let raw_p = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: raw_sl,
+                    from: t_ptr_const_slice_u8,
+                    to: t_ptr_const_u8,
+                },
+                t_ptr_const_u8,
+                OriginId(0),
+            );
+            let idx4 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 4,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let off_p = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: raw_p,
+                    r: idx4,
+                    ty: t_ptr_const_u8,
+                },
+                t_ptr_const_u8,
+                OriginId(0),
+            );
+            if compare_ptr {
+                let _eq = b.op(
+                    e,
+                    OpKind::Binary {
+                        op: BinaryOp::Eq,
+                        l: off_p,
+                        r: raw_p,
+                        ty: t_ptr_const_u8,
+                    },
+                    t_bool,
+                    OriginId(0),
+                );
+            }
+            let r_u8 = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(off_p),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                t_ref_u8,
+                OriginId(0),
+            );
+            let opt = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: t_opt_ref_u8,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![r_u8],
+                },
+                t_opt_ref_u8,
+                OriginId(0),
+            );
+            let _discr = b.op(e, OpKind::Discriminant(opt), t_u32, OriginId(0));
+            let extracted = b.op(
+                e,
+                OpKind::Field {
+                    base: opt,
+                    variant: Some(1),
+                    field: 0,
+                },
+                t_ref_u8,
+                OriginId(0),
+            );
+            let byte_v = b.op(e, OpKind::Deref(extracted), t_u8, OriginId(0));
+            b.terminate(e, RTerm::Return(Some(byte_v)));
+            (b.finish(), bytes)
+        };
+        let (fn_as_bytes_ok, v_bytes_ok) = mk_as_bytes_fn(false);
+        assert!(is_cold_readonly_str_as_bytes_index(
+            &fn_as_bytes_ok,
+            &interns,
+            v_bytes_ok,
+            CallHotness::Cold
+        ));
+        // Fail-closed: loop or unconditional entry hotness, or pointer identity comparison!
+        assert!(!is_cold_readonly_str_as_bytes_index(
+            &fn_as_bytes_ok,
+            &interns,
+            v_bytes_ok,
+            CallHotness::ColdUnconditional
+        ));
+        assert!(!is_cold_readonly_str_as_bytes_index(
+            &fn_as_bytes_ok,
+            &interns,
+            v_bytes_ok,
+            CallHotness::UnconditionalInLoop
+        ));
+        let (fn_as_bytes_cmp, v_bytes_cmp) = mk_as_bytes_fn(true);
+        assert!(!is_cold_readonly_str_as_bytes_index(
+            &fn_as_bytes_cmp,
+            &interns,
+            v_bytes_cmp,
+            CallHotness::Cold
+        ));
+
+        let mk_mut_str_fn = |mutate: bool| -> (Func, ValueId, ValueId) {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: with_def,
+                    instantiation: 30 + u128::from(mutate),
+                },
+                Signature {
+                    arguments: vec![t_ptr_mut_slice_u8],
+                    result: t_unit,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(t_ptr_mut_slice_u8, OriginId(0));
+            let ms = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: p,
+                    from: t_ptr_mut_slice_u8,
+                    to: t_ptr_mut_str,
+                },
+                t_ptr_mut_str,
+                OriginId(0),
+            );
+            if mutate {
+                let _bad = b.op(
+                    e,
+                    OpKind::BorrowView {
+                        root: Root::Value(ms),
+                        path: vec![Proj::Deref],
+                        mutable: true,
+                    },
+                    t_ptr_mut_str,
+                    OriginId(0),
+                );
+            } else {
+                let _s = b.op(
+                    e,
+                    OpKind::BorrowView {
+                        root: Root::Value(ms),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                    t_ref_str,
+                    OriginId(0),
+                );
+            }
+            b.terminate(e, RTerm::Return(None));
+            (b.finish(), p, ms)
+        };
+        let (fn_mut_str_ok, p_u8_ok, v_ms_ok) = mk_mut_str_fn(false);
+        assert!(is_cold_readonly_mut_bytes_to_str_cast(
+            &fn_mut_str_ok,
+            &interns,
+            CastKind::PtrToPtr,
+            t_ptr_mut_slice_u8,
+            t_ptr_mut_str,
+            (p_u8_ok, v_ms_ok),
+            CallHotness::ColdUnconditional
+        ));
+        assert!(!is_cold_readonly_mut_bytes_to_str_cast(
+            &fn_mut_str_ok,
+            &interns,
+            CastKind::PtrToPtr,
+            t_ptr_mut_slice_u8,
+            t_ptr_mut_str,
+            (p_u8_ok, v_ms_ok),
+            CallHotness::UnconditionalInLoop
+        ));
+        let (fn_mut_str_bad, p_u8_bad, v_ms_bad) = mk_mut_str_fn(true);
+        assert!(!is_cold_readonly_mut_bytes_to_str_cast(
+            &fn_mut_str_bad,
+            &interns,
+            CastKind::PtrToPtr,
+            t_ptr_mut_slice_u8,
+            t_ptr_mut_str,
+            (p_u8_bad, v_ms_bad),
+            CallHotness::Cold
+        ));
+
+        // 5. Wave 9B follow-up unlocks + fail-closed negatives:
+        //    (a) `*mut [MaybeUninit<WithStr>] -> *mut [WithStr]` (array::IntoIter::partial_drop)
+        //    (b) `*mut [MaybeUninit<WithStr>; 4] -> *const WithStr` (array::try_map / vec literal)
+        //    (c) `#[repr(C)]` offset-0 field-0 prefix struct (`*const Leaf -> *mut Internal`) vs non-C negative
+        //    (d) same-ADT peeled-field wrapper (`*mut RcInner<MaybeUninit<WithStr>> -> *const RcInner<WithStr>`)
+        //    (e) dealloc-only `*mut RcInner<str> -> *mut u8`, dealloc/drop-only `*const RcInner<str> -> *mut RcInner<str>`,
+        //        and `size_of_val(*const RcInner<str>)` vs `size_of_val(&str)` negative
+        //    (f) in-loop `[u8; 4]` `char::encode_utf8` `*mut [u8] -> *mut str` read-reborrow vs `[u8; 16]` negative
+        let t_slice_mu_with = TypeId(70);
+        let t_ptr_mut_slice_mu_with = TypeId(71);
+        let t_ptr_mut_slice_with = TypeId(72);
+        let t_ptr_mut_arr_mu_with = TypeId(73);
+        let t_internal_c = TypeId(74);
+        let t_internal_rust = TypeId(75);
+        let t_ptr_const_with = TypeId(76);
+        let t_ptr_mut_internal_c = TypeId(77);
+        let t_ptr_mut_internal_rust = TypeId(78);
+        let t_rc_inner_mu_with = TypeId(79);
+        let t_ptr_mut_rc_inner_mu_with = TypeId(80);
+        let t_ptr_const_rc_inner_with_sized = TypeId(81);
+        let t_ptr_mut_u8 = TypeId(82);
+        let t_arr_u8_16 = TypeId(83);
+        let t_ptr_mut_arr_u8_4 = TypeId(84);
+        let t_ptr_mut_arr_u8_16 = TypeId(85);
+        let s_internal = interns.intern_str("InternalNode");
+        let s_data = interns.intern_str("data");
+        let s_extra = interns.intern_str("extra");
+        let internal_c_def = DefinitionId {
+            crate_id: 9,
+            local_hash: 0xAA07,
+        };
+        let internal_rust_def = DefinitionId {
+            crate_id: 9,
+            local_hash: 0xAA08,
+        };
+        let rc_inner_sized_def = DefinitionId {
+            crate_id: 3,
+            local_hash: 0xAA09,
+        };
+        interns.types.insert(TypeDescriptor {
+            id: t_slice_mu_with,
+            name: None,
+            kind: TypeKind::Slice(t_mu_with),
+            layout: LayoutFacts::unsized_layout(0, nz4),
+            js: JsFacts::plain(t_slice_mu_with),
+        });
+        for (tid, pt, mutable) in [
+            (t_ptr_mut_slice_mu_with, t_slice_mu_with, true),
+            (t_ptr_mut_slice_with, t_slice_with, true),
+            (t_ptr_mut_arr_mu_with, t_arr_mu_with_1, true),
+            (t_ptr_const_with, t_with, false),
+            (t_ptr_mut_u8, t_u8, true),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: pt,
+                    mutable,
+                },
+                layout: LayoutFacts::sized(8, nz4),
+                js: JsFacts::plain(tid),
+            });
+        }
+        for (tid, def, abi) in [
+            (t_internal_c, internal_c_def, NominalAbi::C),
+            (t_internal_rust, internal_rust_def, NominalAbi::Rust),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: Some(s_internal),
+                kind: TypeKind::Adt {
+                    def,
+                    args: vec![t_with],
+                    abi,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_internal,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_data),
+                                ty: t_with,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_extra),
+                                ty: t_u32,
+                                offset: 12,
+                            },
+                        ]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(16, nz4),
+                js: JsFacts::plain(tid),
+            });
+        }
+        for (tid, pt) in [
+            (t_ptr_mut_internal_c, t_internal_c),
+            (t_ptr_mut_internal_rust, t_internal_rust),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: pt,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts::plain(tid),
+            });
+        }
+        for (tid, val_ty) in [
+            (t_rc_inner_mu_with, t_mu_with),
+            (t_ptr_const_rc_inner_with_sized, t_with),
+        ] {
+            let adt_id = if tid == t_rc_inner_mu_with {
+                tid
+            } else {
+                TypeId(86)
+            };
+            interns.types.insert(TypeDescriptor {
+                id: adt_id,
+                name: Some(s_rc_inner),
+                kind: TypeKind::Adt {
+                    def: rc_inner_sized_def,
+                    args: vec![val_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_rc_inner,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_strong),
+                                ty: t_u32,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_value),
+                                ty: val_ty,
+                                offset: 4,
+                            },
+                        ]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(16, nz4),
+                js: JsFacts::plain(adt_id),
+            });
+        }
+        interns.types.insert(TypeDescriptor {
+            id: t_ptr_mut_rc_inner_mu_with,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_rc_inner_mu_with,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_ptr_mut_rc_inner_mu_with),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ptr_const_rc_inner_with_sized,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: TypeId(86),
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_ptr_const_rc_inner_with_sized),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_arr_u8_16,
+            name: None,
+            kind: TypeKind::Array {
+                element: t_u8,
+                length: 16,
+            },
+            layout: LayoutFacts::sized(16, nz1),
+            js: JsFacts::plain(t_arr_u8_16),
+        });
+        for (tid, pt) in [
+            (t_ptr_mut_arr_u8_4, t_arr_u8_4),
+            (t_ptr_mut_arr_u8_16, t_arr_u8_16),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: pt,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts::plain(tid),
+            });
+        }
+
+        // (a) `*mut [MaybeUninit<WithStr>] -> *mut [WithStr]` stays HostUtf16.
+        assert!(!cast_requires_bytes(
+            &interns.types,
+            CastKind::PtrToPtr,
+            t_ptr_mut_slice_mu_with,
+            t_ptr_mut_slice_with,
+        ));
+        // (b) `*mut [MaybeUninit<WithStr>; 4] -> *const WithStr` stays HostUtf16.
+        assert!(!cast_requires_bytes(
+            &interns.types,
+            CastKind::Transmute,
+            t_ptr_mut_arr_mu_with,
+            t_ptr_const_with,
+        ));
+        // (c) `#[repr(C)]` offset-0 field-0 prefix struct stays HostUtf16; non-C fails closed.
+        assert!(!cast_requires_bytes(
+            &interns.types,
+            CastKind::Transmute,
+            t_ptr_const_with,
+            t_ptr_mut_internal_c,
+        ));
+        assert!(cast_requires_bytes(
+            &interns.types,
+            CastKind::Transmute,
+            t_ptr_const_with,
+            t_ptr_mut_internal_rust,
+        ));
+        // (d) same-ADT peeled-field `*mut RcInner<MaybeUninit<WithStr>> -> *const RcInner<WithStr>`.
+        assert!(!cast_requires_bytes(
+            &interns.types,
+            CastKind::Transmute,
+            t_ptr_mut_rc_inner_mu_with,
+            t_ptr_const_rc_inner_with_sized,
+        ));
+
+        // (e) Dealloc/drop-only `*const RcInner<str> -> *mut RcInner<str>`, `*mut RcInner<str> -> *mut u8`,
+        //     and `size_of_val(*const RcInner<str>)` stay HostUtf16; mutating/escaping fails closed.
+        let s_size_of_val = interns.intern_str("size_of_val");
+        let s_dealloc = interns.intern_str("alloc$alloc$__rust_dealloc");
+        let mk_rc_str_drop_fn = |write_tail: bool| -> (Func, ValueId, ValueId) {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: with_def,
+                    instantiation: 40 + u128::from(write_tail),
+                },
+                Signature {
+                    arguments: vec![t_ptr_const_rc_inner_str],
+                    result: t_unit,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p_const = b.param(t_ptr_const_rc_inner_str, OriginId(0));
+            let p_mut = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: p_const,
+                    from: t_ptr_const_rc_inner_str,
+                    to: t_ptr_mut_rc_inner_str,
+                },
+                t_ptr_mut_rc_inner_str,
+                OriginId(0),
+            );
+            let sz = b.op(
+                e,
+                OpKind::Intrinsic {
+                    name: s_size_of_val,
+                    types: vec![t_rc_inner_str],
+                    fallback: None,
+                    args: vec![p_mut],
+                    track_caller: mires_object::jir::CallerLocation::NotTracked,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            let p_u8 = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: p_mut,
+                    from: t_ptr_mut_rc_inner_str,
+                    to: t_ptr_mut_u8,
+                },
+                t_ptr_mut_u8,
+                OriginId(0),
+            );
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: with_def,
+                            instantiation: 99,
+                        },
+                        link_name: s_dealloc,
+                    },
+                    args: vec![p_u8, sz],
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::GlobalAllocator,
+                },
+                OriginId(0),
+            );
+            if write_tail {
+                let _bad = b.op(
+                    e,
+                    OpKind::RawView {
+                        root: Root::Value(p_mut),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 1,
+                                ty: t_str,
+                            },
+                        ],
+                        mutable: true,
+                    },
+                    t_ptr_mut_str,
+                    OriginId(0),
+                );
+            }
+            b.terminate(e, RTerm::Return(None));
+            (b.finish(), p_mut, p_u8)
+        };
+        let (fn_rc_drop_ok, v_rc_mut_ok, v_rc_u8_ok) = mk_rc_str_drop_fn(false);
+        assert!(is_erased_alloc_or_meta_ptr_cast(
+            &fn_rc_drop_ok,
+            &interns,
+            CastKind::PtrToPtr,
+            t_ptr_mut_rc_inner_str,
+            t_ptr_mut_u8,
+            v_rc_u8_ok,
+        ));
+        assert!(is_dealloc_or_drop_unsized_tail_adt_ptr_cast(
+            &fn_rc_drop_ok,
+            &interns,
+            CastKind::Transmute,
+            t_ptr_const_rc_inner_str,
+            t_ptr_mut_rc_inner_str,
+            v_rc_mut_ok,
+        ));
+        assert!(is_host_safe_intrinsic(
+            &fn_rc_drop_ok,
+            &interns,
+            "size_of_val",
+            &[v_rc_mut_ok],
+            None,
+        ));
+        let (fn_rc_drop_bad, v_rc_mut_bad, _) = mk_rc_str_drop_fn(true);
+        assert!(!is_dealloc_or_drop_unsized_tail_adt_ptr_cast(
+            &fn_rc_drop_bad,
+            &interns,
+            CastKind::Transmute,
+            t_ptr_const_rc_inner_str,
+            t_ptr_mut_rc_inner_str,
+            v_rc_mut_bad,
+        ));
+        assert!(!is_host_safe_intrinsic(
+            &fn_as_bytes_ok,
+            &interns,
+            "size_of_val",
+            &[fn_as_bytes_ok.params()[0]],
+            None,
+        ));
+
+        // (f) In-loop small local `[u8; 4]` `char::encode_utf8` `*mut [u8] -> *mut str` passes,
+        //     while `[u8; 16]` (> 8 bytes) fails closed inside a loop.
+        let mk_loop_small_arr_mut_str = |big_arr: bool| -> (Func, ValueId, ValueId) {
+            let arr_ty = if big_arr { t_arr_u8_16 } else { t_arr_u8_4 };
+            let ptr_arr_ty = if big_arr {
+                t_ptr_mut_arr_u8_16
+            } else {
+                t_ptr_mut_arr_u8_4
+            };
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: with_def,
+                    instantiation: 50 + u128::from(big_arr),
+                },
+                Signature {
+                    arguments: Vec::new(),
+                    result: t_unit,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let cell = b.cell(arr_ty, false, OriginId(0));
+            b.effect(e, OpKind::CellAlloc(cell), OriginId(0));
+            let p_arr = b.op(
+                e,
+                OpKind::RawView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                ptr_arr_ty,
+                OriginId(0),
+            );
+            let p_slice = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: p_arr,
+                    from: ptr_arr_ty,
+                    to: t_ptr_mut_slice_u8,
+                },
+                t_ptr_mut_slice_u8,
+                OriginId(0),
+            );
+            let ms = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: p_slice,
+                    from: t_ptr_mut_slice_u8,
+                    to: t_ptr_mut_str,
+                },
+                t_ptr_mut_str,
+                OriginId(0),
+            );
+            let _rs = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(ms),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                t_ref_str,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(None));
+            (b.finish(), p_slice, ms)
+        };
+        let (fn_small4, p4, ms4) = mk_loop_small_arr_mut_str(false);
+        assert!(is_cold_readonly_mut_bytes_to_str_cast(
+            &fn_small4,
+            &interns,
+            CastKind::PtrToPtr,
+            t_ptr_mut_slice_u8,
+            t_ptr_mut_str,
+            (p4, ms4),
+            CallHotness::UnconditionalInLoop,
+        ));
+        let (fn_big16, p16, ms16) = mk_loop_small_arr_mut_str(true);
+        assert!(!is_cold_readonly_mut_bytes_to_str_cast(
+            &fn_big16,
+            &interns,
+            CastKind::PtrToPtr,
+            t_ptr_mut_slice_u8,
+            t_ptr_mut_str,
+            (p16, ms16),
+            CallHotness::UnconditionalInLoop,
+        ));
     }
 }

@@ -3439,12 +3439,61 @@ fn try_outline_straight_line_run(
 const COLD_PANIC_MIN_STMTS: usize = 4;
 const COLD_PANIC_MIN_BYTES: usize = 180;
 const COLD_ERR_RET_MIN_BYTES: usize = 200;
+const COLD_SHAPE_C_FAST_MAX_STMTS: usize = 2;
+const COLD_SHAPE_C_FAST_MAX_BYTES: usize = 80;
 const MAX_COLD_OUTLINE_PARAMS: usize = 6;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum ColdBranchExit {
     Throw,
     ErrorReturn,
+}
+
+#[inline]
+fn is_meta_stmt(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Loc(_) | Stmt::Comment(_))
+}
+
+fn count_non_meta_stmts(stmts: &[Stmt]) -> usize {
+    let mut total = 0usize;
+    for stmt in stmts {
+        if is_meta_stmt(stmt) {
+            continue;
+        }
+        total += 1;
+        match stmt {
+            Stmt::If(_, tb, eb) => {
+                total += count_non_meta_stmts(tb);
+                if let Some(e) = eb {
+                    total += count_non_meta_stmts(e);
+                }
+            }
+            Stmt::Block(inner) | Stmt::While(_, inner) | Stmt::LoopForever(inner) => {
+                total += count_non_meta_stmts(inner);
+            }
+            Stmt::Labeled(_, inner) => {
+                total += count_non_meta_stmts(std::slice::from_ref(inner.as_ref()));
+            }
+            Stmt::Switch(_, cases) => {
+                for c in cases {
+                    total += count_non_meta_stmts(c.body());
+                }
+            }
+            Stmt::TryCatch { body, handler, .. } => {
+                total += count_non_meta_stmts(body) + count_non_meta_stmts(handler);
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+fn non_meta_compact_bytes(stmts: &[Stmt]) -> usize {
+    stmts
+        .iter()
+        .filter(|s| !is_meta_stmt(s))
+        .map(|s| jsast::stmt_to_string_styled(s, jsast::Style::compact()).len())
+        .sum()
 }
 
 fn has_cold_outline_candidate(stmts: &[Stmt]) -> bool {
@@ -3465,6 +3514,15 @@ fn has_cold_outline_candidate(stmts: &[Stmt]) -> bool {
                     })
                 {
                     return true;
+                }
+                if let Some(e) = eb {
+                    let tb_cnt = count_non_meta_stmts(tb);
+                    let eb_cnt = count_non_meta_stmts(e);
+                    if (tb_cnt <= COLD_SHAPE_C_FAST_MAX_STMTS && eb_cnt >= COLD_PANIC_MIN_STMTS)
+                        || (eb_cnt <= COLD_SHAPE_C_FAST_MAX_STMTS && tb_cnt >= COLD_PANIC_MIN_STMTS)
+                    {
+                        return true;
+                    }
                 }
                 if has_cold_outline_candidate(tb)
                     || eb.as_ref().is_some_and(|e| has_cold_outline_candidate(e))
@@ -3499,6 +3557,18 @@ fn expr_is_outline_safe(expr: &Expr) -> bool {
         ok: bool,
     }
     impl Visit for ExprSafetyCheck {
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            if !self.ok {
+                return;
+            }
+            if let AssignTarget::Ident(id) = target {
+                if id == "arguments" || id == "this" {
+                    self.ok = false;
+                    return;
+                }
+            }
+            jsast::walk_assign_target(self, target);
+        }
         fn visit_expr(&mut self, expr: &Expr) {
             if !self.ok {
                 return;
@@ -3587,6 +3657,551 @@ fn is_fmt_helper_ident(name: &str) -> bool {
         || name.starts_with("core$fmt$")
         || name.contains("$fmt$format")
         || name.contains("$fmt$Arguments$")
+}
+
+fn is_fmt_or_error_ident(name: &str) -> bool {
+    is_fmt_helper_ident(name)
+        || name.contains("$core$fmt$")
+        || name.contains("$alloc$fmt$")
+        || name.starts_with("core$panicking$")
+        || name.starts_with("core$result$unwrap_failed")
+        || name.starts_with("core$option$expect_failed")
+        || name.starts_with("core$str$slice_error_fail")
+}
+
+/// Returns `true` when a Shape C cold arm exhibits a standard-library formatting, error-wrapper,
+/// or panic/unwrap failure indicator alongside at least one function call.
+fn is_cold_error_or_fmt_arm(stmts: &[Stmt]) -> bool {
+    struct SignalScan {
+        has_call: bool,
+        has_indicator: bool,
+    }
+    impl Visit for SignalScan {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            match expr {
+                Expr::Call(callee, _) => {
+                    self.has_call = true;
+                    match callee.as_ref() {
+                        Expr::Ident(id) if is_fmt_or_error_ident(id) => {
+                            self.has_indicator = true;
+                        }
+                        Expr::Member(_, prop) if prop.starts_with("fmt_") => {
+                            self.has_indicator = true;
+                        }
+                        _ => {}
+                    }
+                }
+                Expr::Ident(id) if is_fmt_or_error_ident(id) => {
+                    self.has_indicator = true;
+                }
+                _ if expr_is_result_err_ctor(expr) => {
+                    self.has_indicator = true;
+                }
+                _ => {}
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+    let mut scan = SignalScan {
+        has_call: false,
+        has_indicator: false,
+    };
+    scan.visit_stmts(stmts);
+    scan.has_call && scan.has_indicator
+}
+
+fn is_cold_shape_c_fast_arm(stmts: &[Stmt], ret_var: &str, exit_label: Option<&str>) -> bool {
+    let stmt_count = count_non_meta_stmts(stmts);
+    if stmt_count == 0
+        || stmt_count > COLD_SHAPE_C_FAST_MAX_STMTS
+        || non_meta_compact_bytes(stmts) > COLD_SHAPE_C_FAST_MAX_BYTES
+    {
+        return false;
+    }
+    let mut has_value_exit = false;
+    for stmt in stmts {
+        if is_meta_stmt(stmt) {
+            continue;
+        }
+        match stmt {
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs))
+                if lhs == ret_var && expr_is_outline_safe(rhs) =>
+            {
+                has_value_exit = true;
+            }
+            Stmt::Return(Some(e)) if expr_is_outline_safe(e) => {
+                has_value_exit = true;
+            }
+            Stmt::Break(Some(lbl)) if exit_label == Some(lbl.as_str()) => {}
+            _ => return false,
+        }
+    }
+    has_value_exit
+}
+
+/// Validates control-flow and lexical safety for a Shape C cold arm: permits internal labeled
+/// blocks (`a: { ... break a; }`), internal `switch` breaks, `throw`, and breaks targeting
+/// `exit_label` (which are rewritten to `return ret_var`), while rejecting loops, `return`,
+/// `continue`, `try/catch`, declarations, closures, `raw`, `this`/`arguments`, or outer breaks.
+fn cold_shape_c_arm_is_safe(stmts: &[Stmt], exit_label: Option<&str>) -> bool {
+    struct ShapeCSafety<'a> {
+        exit_label: Option<&'a str>,
+        inner_labels: HashSet<String>,
+        switch_depth: usize,
+        ok: bool,
+    }
+    impl ShapeCSafety<'_> {
+        fn scan_stmts(&mut self, stmts: &[Stmt]) {
+            for s in stmts {
+                if !self.ok {
+                    return;
+                }
+                self.scan_stmt(s);
+            }
+        }
+        fn scan_stmt(&mut self, stmt: &Stmt) {
+            if !self.ok {
+                return;
+            }
+            match stmt {
+                Stmt::Return(_)
+                | Stmt::Continue(_)
+                | Stmt::While(..)
+                | Stmt::LoopForever(_)
+                | Stmt::TryCatch { .. }
+                | Stmt::FunctionDecl { .. }
+                | Stmt::Let(..)
+                | Stmt::Lets(_)
+                | Stmt::Const(..)
+                | Stmt::Import { .. } => {
+                    self.ok = false;
+                }
+                Stmt::Break(None) => {
+                    if self.switch_depth == 0 {
+                        self.ok = false;
+                    }
+                }
+                Stmt::Break(Some(lbl)) => {
+                    if !self.inner_labels.contains(lbl) && self.exit_label != Some(lbl.as_str()) {
+                        self.ok = false;
+                    }
+                }
+                Stmt::Labeled(lbl, inner) => {
+                    if self.exit_label == Some(lbl.as_str()) || self.inner_labels.contains(lbl) {
+                        self.ok = false;
+                        return;
+                    }
+                    self.inner_labels.insert(lbl.clone());
+                    self.scan_stmt(inner);
+                    self.inner_labels.remove(lbl);
+                }
+                Stmt::Block(inner) => self.scan_stmts(inner),
+                Stmt::If(c, tb, eb) => {
+                    if !expr_is_outline_safe(c) {
+                        self.ok = false;
+                        return;
+                    }
+                    self.scan_stmts(tb);
+                    if let Some(e) = eb {
+                        self.scan_stmts(e);
+                    }
+                }
+                Stmt::Switch(disc, cases) => {
+                    if !expr_is_outline_safe(disc) {
+                        self.ok = false;
+                        return;
+                    }
+                    self.switch_depth += 1;
+                    for c in cases {
+                        for t in c.tests() {
+                            if !expr_is_outline_safe(t) {
+                                self.ok = false;
+                                return;
+                            }
+                        }
+                        self.scan_stmts(c.body());
+                    }
+                    self.switch_depth -= 1;
+                }
+                Stmt::ExprStmt(e) | Stmt::Throw(e) => {
+                    if !expr_is_outline_safe(e) {
+                        self.ok = false;
+                    }
+                }
+                Stmt::Comment(_) | Stmt::Loc(_) => {}
+            }
+        }
+    }
+    let mut check = ShapeCSafety {
+        exit_label,
+        inner_labels: HashSet::new(),
+        switch_depth: 0,
+        ok: true,
+    };
+    check.scan_stmts(stmts);
+    check.ok
+}
+
+fn stmts_read_ident(stmts: &[Stmt], target: &str) -> bool {
+    struct ReadScan<'a> {
+        target: &'a str,
+        read: bool,
+    }
+    impl Visit for ReadScan<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if !self.read && !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.read || matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            match expr {
+                Expr::Ident(id) if id == self.target => {
+                    self.read = true;
+                }
+                Expr::Assign(AssignTarget::Ident(_), rhs) => {
+                    self.visit_expr(rhs);
+                }
+                Expr::CompoundAssign(_, AssignTarget::Ident(id), rhs) => {
+                    if id == self.target {
+                        self.read = true;
+                        return;
+                    }
+                    self.visit_expr(rhs);
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    let mut scan = ReadScan {
+        target,
+        read: false,
+    };
+    scan.visit_stmts(stmts);
+    scan.read
+}
+
+/// Forward definite-assignment check for `ret_var` across `stmts` before every `break exit_label`
+/// and normal fallthrough. Returns `None` if an exit breaks to `exit_label` while `ret_var` may
+/// still be unassigned; `Some((diverges, assigned_at_fallthrough))` otherwise.
+fn ret_var_def_assigned_stmts(
+    stmts: &[Stmt],
+    ret_var: &str,
+    exit_label: Option<&str>,
+    mut assigned: bool,
+) -> Option<(bool, bool)> {
+    for stmt in stmts {
+        if is_meta_stmt(stmt) {
+            continue;
+        }
+        match stmt {
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), _)) if lhs == ret_var => {
+                assigned = true;
+            }
+            Stmt::Throw(_) => return Some((true, true)),
+            Stmt::Break(Some(lbl)) if exit_label == Some(lbl.as_str()) => {
+                if !assigned {
+                    return None;
+                }
+                return Some((true, true));
+            }
+            Stmt::Break(_) => return Some((false, assigned)),
+            Stmt::Block(inner) => {
+                let (div, out_a) =
+                    ret_var_def_assigned_stmts(inner, ret_var, exit_label, assigned)?;
+                if div {
+                    return Some((true, true));
+                }
+                assigned = out_a;
+            }
+            Stmt::Labeled(_, inner) => {
+                // An internal `break inner_lbl` may skip remaining statements in `inner`, so
+                // fallthrough only preserves `assigned` if `assigned` was already true before
+                // entering the labeled block.
+                let (div, out_a) = ret_var_def_assigned_stmts(
+                    std::slice::from_ref(inner.as_ref()),
+                    ret_var,
+                    exit_label,
+                    assigned,
+                )?;
+                if div {
+                    return Some((true, true));
+                }
+                assigned &= out_a;
+            }
+            Stmt::If(_, tb, eb) => {
+                let (t_div, t_a) = ret_var_def_assigned_stmts(tb, ret_var, exit_label, assigned)?;
+                let (e_div, e_a) = if let Some(e) = eb {
+                    ret_var_def_assigned_stmts(e, ret_var, exit_label, assigned)?
+                } else {
+                    (false, assigned)
+                };
+                if t_div && e_div {
+                    return Some((true, true));
+                }
+                assigned = match (t_div, e_div) {
+                    (true, false) => e_a,
+                    (false, true) => t_a,
+                    _ => t_a && e_a,
+                };
+            }
+            Stmt::Switch(_, cases) => {
+                for c in cases {
+                    ret_var_def_assigned_stmts(c.body(), ret_var, exit_label, assigned)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((false, assigned))
+}
+
+/// Returns `true` if `ret_var` must be passed as a parameter into the Shape C outlined helper
+/// (either read inside `cold_arm` or possibly unassigned on a non-throwing exit).
+fn ret_var_is_live_in_cold_arm(stmts: &[Stmt], ret_var: &str, exit_label: Option<&str>) -> bool {
+    if stmts_read_ident(stmts, ret_var) {
+        return true;
+    }
+    !matches!(
+        ret_var_def_assigned_stmts(stmts, ret_var, exit_label, false),
+        Some((true, _) | (false, true))
+    )
+}
+
+fn rewrite_shape_c_exits(stmts: &mut [Stmt], exit_label: &str, ret_var: &str) {
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            Stmt::Break(Some(lbl)) if lbl == exit_label => {
+                *stmt = Stmt::Return(Some(jsast::id(ret_var)));
+            }
+            Stmt::If(_, tb, eb) => {
+                rewrite_shape_c_exits(tb, exit_label, ret_var);
+                if let Some(e) = eb {
+                    rewrite_shape_c_exits(e, exit_label, ret_var);
+                }
+            }
+            Stmt::Block(inner) => rewrite_shape_c_exits(inner, exit_label, ret_var),
+            Stmt::Labeled(_, inner) => {
+                rewrite_shape_c_exits(std::slice::from_mut(inner.as_mut()), exit_label, ret_var);
+            }
+            Stmt::Switch(_, cases) => {
+                for c in cases {
+                    rewrite_shape_c_exits(c.body_mut(), exit_label, ret_var);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn stmts_target_label(stmts: &[Stmt], label: &str) -> bool {
+    struct LabelFinder<'a> {
+        label: &'a str,
+        found: bool,
+    }
+    impl Visit for LabelFinder<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.found || matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return;
+            }
+            match stmt {
+                Stmt::Break(Some(lbl)) | Stmt::Continue(Some(lbl)) if lbl == self.label => {
+                    self.found = true;
+                }
+                _ => jsast::walk_stmt(self, stmt),
+            }
+        }
+    }
+    let mut finder = LabelFinder {
+        label,
+        found: false,
+    };
+    finder.visit_stmts(stmts);
+    finder.found
+}
+
+fn try_outline_shape_c_arm(
+    cold_arm: &mut Vec<Stmt>,
+    ret_var: &str,
+    exit_label: Option<&str>,
+    ctx: &mut ColdOutlineCx<'_>,
+) -> bool {
+    if !ctx.local_names.contains(ret_var)
+        || ctx.param_set.contains(ret_var)
+        || ctx.removed_from_parent.contains(ret_var)
+    {
+        return false;
+    }
+    if count_non_meta_stmts(cold_arm) < COLD_PANIC_MIN_STMTS
+        || !estimate_stmts_bytes_reaches(cold_arm, COLD_ERR_RET_MIN_BYTES)
+        || !cold_shape_c_arm_is_safe(cold_arm, exit_label)
+        || !is_cold_error_or_fmt_arm(cold_arm)
+    {
+        return false;
+    }
+    let branch_mentions = tally_ident_mentions(cold_arm);
+    if has_live_in_scratch_global(cold_arm, &branch_mentions, ctx.local_names, ctx.spills) {
+        return false;
+    }
+    let mut written: HashSet<String> = HashSet::new();
+    let scan_res = visit_local_writes_stmts(cold_arm, |name, _, _| {
+        if ctx.local_names.contains(name) {
+            written.insert(name.to_owned());
+        }
+    });
+    if scan_res.has_raw {
+        return false;
+    }
+
+    let mut exclusive_locals: Vec<String> = Vec::new();
+    for w in &written {
+        if w == ret_var {
+            continue;
+        }
+        if ctx.param_set.contains(w)
+            || !ctx.uninit_locals.contains(w)
+            || ctx.removed_from_parent.contains(w)
+        {
+            return false;
+        }
+        let bm = branch_mentions.get(w).copied().unwrap_or(0);
+        let fm = ctx.fn_mentions.get(w).copied().unwrap_or(0);
+        if bm == 0 || bm != fm {
+            return false;
+        }
+        exclusive_locals.push(w.clone());
+    }
+    exclusive_locals.sort();
+
+    let ret_var_live_in = ret_var_is_live_in_cold_arm(cold_arm, ret_var, exit_label);
+    let mut read_params: BTreeSet<String> = BTreeSet::new();
+    for name in branch_mentions.keys() {
+        if ctx.local_names.contains(name) && name != ret_var && !written.contains(name) {
+            if ctx.removed_from_parent.contains(name) {
+                return false;
+            }
+            read_params.insert(name.clone());
+        }
+    }
+    if ret_var_live_in {
+        read_params.insert(ret_var.to_owned());
+    }
+    if read_params.len() > MAX_COLD_OUTLINE_PARAMS {
+        return false;
+    }
+
+    let helper_name = loop {
+        let candidate = JsName::new(format!("$ol_cold_{}_{}", ctx.fn_name, *ctx.cold_idx));
+        *ctx.cold_idx += 1;
+        if !ctx.hoisted_consts.contains_key(&candidate) {
+            break candidate;
+        }
+    };
+
+    let params: Vec<String> = read_params.iter().cloned().collect();
+    let args: Vec<Expr> = read_params.iter().map(|n| jsast::id(n.clone())).collect();
+
+    let mut helper_lets: Vec<(String, Option<Expr>)> =
+        exclusive_locals.iter().map(|n| (n.clone(), None)).collect();
+    if !ret_var_live_in {
+        helper_lets.push((ret_var.to_owned(), None));
+        helper_lets.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    let mut helper_body =
+        Vec::with_capacity(cold_arm.len() + usize::from(!helper_lets.is_empty()) + 1);
+    if !helper_lets.is_empty() {
+        helper_body.push(Stmt::Lets(helper_lets));
+    }
+    let mut body_stmts = cold_arm.clone();
+    if let Some(lbl) = exit_label {
+        rewrite_shape_c_exits(&mut body_stmts, lbl, ret_var);
+    }
+    let ends_in_terminator = body_stmts
+        .iter()
+        .rev()
+        .find(|s| !is_meta_stmt(s))
+        .is_some_and(|s| matches!(s, Stmt::Throw(_) | Stmt::Return(_)));
+    helper_body.extend(body_stmts);
+    if !ends_in_terminator {
+        helper_body.push(Stmt::Return(Some(jsast::id(ret_var))));
+    }
+
+    ctx.hoisted_consts.insert(
+        helper_name.clone(),
+        Expr::Arrow(params, ArrowBody::Block(helper_body)),
+    );
+    for excl in exclusive_locals {
+        ctx.removed_from_parent.insert(excl);
+    }
+    *cold_arm = vec![jsast::assign_stmt(
+        AssignTarget::ident(ret_var),
+        jsast::call(jsast::id(helper_name.as_str()), args),
+    )];
+    true
+}
+
+fn try_outline_shape_c_if(
+    tb: &mut Vec<Stmt>,
+    eb: &mut Vec<Stmt>,
+    ret_var: &str,
+    exit_label: Option<&str>,
+    ctx: &mut ColdOutlineCx<'_>,
+) -> bool {
+    if is_cold_shape_c_fast_arm(tb, ret_var, exit_label)
+        && try_outline_shape_c_arm(eb, ret_var, exit_label, ctx)
+    {
+        return true;
+    }
+    if is_cold_shape_c_fast_arm(eb, ret_var, exit_label)
+        && try_outline_shape_c_arm(tb, ret_var, exit_label, ctx)
+    {
+        return true;
+    }
+    false
+}
+
+/// Shape C cold outlining: recognizes `if (ok) { ret = fast } else { <bulky cold fmt> }` (or its
+/// flipped arms), either directly or as the final statement of a labeled block `b: { ... }`
+/// immediately followed by `return ret;`, outlining the cold formatting arm into `$ol_cold_*`.
+fn try_outline_shape_c_stmt(stmt: &mut Stmt, ret_var: &str, ctx: &mut ColdOutlineCx<'_>) -> bool {
+    match stmt {
+        Stmt::If(_, tb, Some(eb)) => try_outline_shape_c_if(tb, eb, ret_var, None, ctx),
+        Stmt::Labeled(lbl, inner) => {
+            let lbl_name = lbl.clone();
+            let Stmt::Block(inner_stmts) = inner.as_mut() else {
+                return false;
+            };
+            let Some(last_idx) = inner_stmts.iter().rposition(|s| !is_meta_stmt(s)) else {
+                return false;
+            };
+            let outlined = match &mut inner_stmts[last_idx] {
+                Stmt::If(_, tb, Some(eb)) => {
+                    try_outline_shape_c_if(tb, eb, ret_var, Some(&lbl_name), ctx)
+                }
+                _ => false,
+            };
+            if outlined {
+                let non_meta_count = inner_stmts.iter().filter(|s| !is_meta_stmt(s)).count();
+                if non_meta_count == 1 && !stmts_target_label(inner_stmts, &lbl_name) {
+                    let only_if = inner_stmts.swap_remove(last_idx);
+                    *stmt = only_if;
+                }
+            }
+            outlined
+        }
+        _ => false,
+    }
 }
 
 /// Returns `true` when `stmts` (ending in `Stmt::Return(Some(ret_expr))`) exhibits an explicit
@@ -3811,8 +4426,19 @@ fn try_outline_cold_error_return_tail(stmts: &mut Vec<Stmt>, ctx: &mut ColdOutli
 
 fn visit_blocks_for_cold_panics(stmts: &mut Vec<Stmt>, ctx: &mut ColdOutlineCx<'_>) {
     try_outline_cold_error_return_tail(stmts, ctx);
-    for stmt in stmts.iter_mut() {
-        match stmt {
+    for i in 0..stmts.len() {
+        let trailing_ret_var =
+            stmts[i + 1..]
+                .iter()
+                .find(|s| !is_meta_stmt(s))
+                .and_then(|s| match s {
+                    Stmt::Return(Some(Expr::Ident(rv))) => Some(rv.clone()),
+                    _ => None,
+                });
+        if let Some(ref ret_var) = trailing_ret_var {
+            let _ = try_outline_shape_c_stmt(&mut stmts[i], ret_var, ctx);
+        }
+        match &mut stmts[i] {
             Stmt::If(_, tb, eb) => {
                 try_outline_cold_branch(tb, ctx);
                 visit_blocks_for_cold_panics(tb, ctx);
@@ -4791,6 +5417,482 @@ mod tests {
         assert!(
             hoisted_non_err.is_empty(),
             "regular non-Err/non-fmt return branch MUST NOT outline"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "comprehensive Shape C outlining tests covering labeled block check_content shape, direct if/else, live-in ret_var, Node parity, and fail-closed negatives"
+    )]
+    fn outlines_shape_c_if_else_cold_fmt_arms_with_labeled_breaks_and_node_parity() {
+        let loc = |line: u32| jsast::loc("schema.rs", line, 1);
+
+        // 1. Positive (`check_content` exact Wave 9A shape):
+        //    `b: { if (valid_content(a, b, c)) { n = null; } else { <fmt + inner labeled a: { ... break a; ... n = { TAG: 0, _0: alloc$fmt$format(...) }; break b; } + throw> } } return n;`
+        let orig_check_content = Stmt::FunctionDecl {
+            name: "check_content".to_owned(),
+            params: vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
+            body: vec![
+                jsast::lets(vec![
+                    ("d".to_owned(), None),
+                    ("e".to_owned(), None),
+                    ("f".to_owned(), None),
+                    ("j".to_owned(), None),
+                    ("n".to_owned(), None),
+                    ("p".to_owned(), None),
+                    ("q".to_owned(), None),
+                ]),
+                loc(1),
+                Stmt::Labeled(
+                    "b".to_owned(),
+                    Box::new(Stmt::Block(vec![
+                        loc(2),
+                        Stmt::If(
+                            jsast::call(
+                                jsast::id("valid_content"),
+                                vec![jsast::id("a"), jsast::id("b"), jsast::id("c")],
+                            ),
+                            vec![
+                                loc(3),
+                                jsast::assign_stmt(AssignTarget::ident("n"), Expr::Null),
+                            ],
+                            Some(vec![
+                                loc(4),
+                                jsast::assign_stmt(
+                                    AssignTarget::ident("j"),
+                                    jsast::object_of(vec![("s", jsast::string(""))]),
+                                ),
+                                jsast::assign_stmt(
+                                    AssignTarget::ident("p"),
+                                    jsast::object_of(vec![
+                                        ("buf", jsast::id("j")),
+                                        (
+                                            "vtable",
+                                            jsast::id(
+                                                "vtable$alloc$string$String$core$fmt$Write$h01",
+                                            ),
+                                        ),
+                                    ]),
+                                ),
+                                jsast::assign_stmt(
+                                    AssignTarget::ident("q"),
+                                    jsast::call(
+                                        jsast::id("fmt_fragment"),
+                                        vec![jsast::id("c"), jsast::id("p")],
+                                    ),
+                                ),
+                                Stmt::If(
+                                    jsast::binary(
+                                        BinOp::StrictEq,
+                                        jsast::member(jsast::id("q"), "TAG"),
+                                        jsast::string("Ok"),
+                                    ),
+                                    vec![
+                                        jsast::assign_stmt(
+                                            AssignTarget::ident("f"),
+                                            jsast::member(jsast::id("j"), "s"),
+                                        ),
+                                        jsast::assign_stmt(
+                                            AssignTarget::ident("d"),
+                                            jsast::num(0.0),
+                                        ),
+                                        jsast::assign_stmt(
+                                            AssignTarget::ident("e"),
+                                            jsast::member(jsast::id("f"), "length"),
+                                        ),
+                                        Stmt::Labeled(
+                                            "a".to_owned(),
+                                            Box::new(Stmt::Block(vec![
+                                                Stmt::If(
+                                                    jsast::binary(
+                                                        BinOp::Gt,
+                                                        jsast::id("d"),
+                                                        jsast::id("e"),
+                                                    ),
+                                                    vec![Stmt::Break(Some("a".to_owned()))],
+                                                    None,
+                                                ),
+                                                Stmt::If(
+                                                    jsast::binary(
+                                                        BinOp::StrictEq,
+                                                        jsast::id("b"),
+                                                        jsast::num(-1.0),
+                                                    ),
+                                                    vec![Stmt::Break(Some("a".to_owned()))],
+                                                    None,
+                                                ),
+                                                jsast::assign_stmt(
+                                                    AssignTarget::ident("n"),
+                                                    jsast::object_of(vec![
+                                                        ("TAG", jsast::num(0.0)),
+                                                        (
+                                                            "_0",
+                                                            jsast::call(
+                                                                jsast::id(
+                                                                    "alloc$fmt$format$h805eb969878f9633",
+                                                                ),
+                                                                vec![
+                                                                    jsast::id("a"),
+                                                                    jsast::id("b"),
+                                                                    jsast::id("f"),
+                                                                ],
+                                                            ),
+                                                        ),
+                                                    ]),
+                                                ),
+                                                Stmt::Break(Some("b".to_owned())),
+                                            ])),
+                                        ),
+                                        Stmt::Throw(jsast::call(
+                                            jsast::id("core$str$slice_error_fail$h01"),
+                                            vec![jsast::id("f"), jsast::id("d"), jsast::id("e")],
+                                        )),
+                                    ],
+                                    None,
+                                ),
+                                Stmt::Throw(jsast::call(
+                                    jsast::id("core$result$unwrap_failed$h01"),
+                                    vec![jsast::string("Display error")],
+                                )),
+                            ]),
+                        ),
+                    ])),
+                ),
+                loc(20),
+                Stmt::Return(Some(jsast::id("n"))),
+            ],
+        };
+
+        let mut opt_check = orig_check_content.clone();
+        let mut hoisted_check = BTreeMap::new();
+        outline_large_switch_arms(&mut opt_check, "check_content", &mut hoisted_check);
+        assert_eq!(
+            hoisted_check.len(),
+            1,
+            "Shape C check_content cold else arm must outline into 1 helper"
+        );
+        let parent_js = jsast::stmt_to_string(&opt_check);
+        assert!(
+            parent_js.contains("n = $ol_cold_check_content_0(a, b, c)"),
+            "parent must invoke cold helper with (a, b, c) only (n is write-only):\n{parent_js}"
+        );
+        assert!(
+            !parent_js.contains("let d")
+                && !parent_js.contains("b:")
+                && parent_js.contains("let n;"),
+            "exclusive cold locals and unused outer label `b:` must be stripped from parent:\n{parent_js}"
+        );
+        let helper_js = jsast::expr_to_string(hoisted_check.values().next().unwrap());
+        assert!(
+            helper_js.contains("break a;")
+                && !helper_js.contains("break b;")
+                && helper_js.contains("return n;"),
+            "helper must keep internal `break a;` and rewrite `break b;` to `return n;`:\n{helper_js}"
+        );
+        verify_outlined(&opt_check, &hoisted_check);
+
+        // 2. Positive: direct non-labeled `if / else` (with flipped cold `then` / fast `else`)
+        //    and live-in `ret_var` (not written on every exit path -> passed as parameter).
+        let mk_bulky_fmt_prefix = |arg_var: &str| {
+            vec![
+                jsast::assign_stmt(
+                    AssignTarget::ident("t1"),
+                    jsast::call(
+                        jsast::id("prep_a_long_helper"),
+                        vec![
+                            jsast::id(arg_var),
+                            jsast::string("invalid content prefix diagnostic payload"),
+                        ],
+                    ),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("t2"),
+                    jsast::call(
+                        jsast::id("prep_b_long_helper"),
+                        vec![
+                            jsast::id("t1"),
+                            jsast::string("secondary formatting context detail"),
+                        ],
+                    ),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("t3"),
+                    jsast::call(
+                        jsast::id("alloc$fmt$format$h805eb969878f9633"),
+                        vec![
+                            jsast::id("t1"),
+                            jsast::id("t2"),
+                            jsast::id(arg_var),
+                            jsast::string("formatted diagnostic error message"),
+                        ],
+                    ),
+                ),
+            ]
+        };
+        let mut direct_cold = mk_bulky_fmt_prefix("msg");
+        direct_cold.push(Stmt::If(
+            jsast::id("flag"),
+            vec![jsast::assign_stmt(
+                AssignTarget::ident("out"),
+                Expr::New(
+                    Box::new(jsast::id("$er")),
+                    vec![ArgOrElem::Value(jsast::id("t3"))],
+                ),
+            )],
+            None,
+        ));
+        assert!(estimate_stmts_bytes_reaches(
+            &direct_cold,
+            COLD_ERR_RET_MIN_BYTES
+        ));
+        let orig_direct = Stmt::FunctionDecl {
+            name: "direct_live_in".to_owned(),
+            params: vec!["ok".to_owned(), "flag".to_owned(), "msg".to_owned()],
+            body: vec![
+                jsast::lets(vec![
+                    ("t1".to_owned(), None),
+                    ("t2".to_owned(), None),
+                    ("t3".to_owned(), None),
+                    ("out".to_owned(), Some(jsast::string("fallback"))),
+                ]),
+                Stmt::If(
+                    jsast::unary(UnOp::Not, jsast::id("ok")),
+                    direct_cold,
+                    Some(vec![jsast::assign_stmt(
+                        AssignTarget::ident("out"),
+                        Expr::Null,
+                    )]),
+                ),
+                Stmt::Return(Some(jsast::id("out"))),
+            ],
+        };
+        let mut opt_direct = orig_direct.clone();
+        let mut hoisted_direct = BTreeMap::new();
+        outline_large_switch_arms(&mut opt_direct, "direct_live_in", &mut hoisted_direct);
+        assert_eq!(
+            hoisted_direct.len(),
+            1,
+            "flipped Shape C cold then arm must outline"
+        );
+        let direct_parent_js = jsast::stmt_to_string(&opt_direct);
+        assert!(
+            direct_parent_js.contains("out = $ol_cold_direct_live_in_0(flag, msg, out)"),
+            "live-in ret_var `out` must be passed into helper to preserve fallback value:\n{direct_parent_js}"
+        );
+        verify_outlined(&opt_direct, &hoisted_direct);
+
+        // 3. Node.js parity for both `check_content` (Ok, Err, slice_error_fail throw, unwrap throw)
+        //    and `direct_live_in` (ok=true, ok=false & flag=true, ok=false & flag=false).
+        let orig_check_js = jsast::stmt_to_string(&orig_check_content)
+            .replace("function check_content", "function orig_check_content");
+        let opt_check_helper_name = hoisted_check.keys().next().unwrap().as_str();
+        let opt_check_helper_const = jsast::stmt_to_string(&jsast::const_(
+            opt_check_helper_name,
+            hoisted_check.values().next().unwrap().clone(),
+        ));
+        let orig_direct_js = jsast::stmt_to_string(&orig_direct)
+            .replace("function direct_live_in", "function orig_direct_live_in");
+        let opt_direct_helper_name = hoisted_direct.keys().next().unwrap().as_str();
+        let opt_direct_helper_const = jsast::stmt_to_string(&jsast::const_(
+            opt_direct_helper_name,
+            hoisted_direct.values().next().unwrap().clone(),
+        ));
+        let script = format!(
+            r#"
+const vtable$alloc$string$String$core$fmt$Write$h01 = {{}};
+class $er {{ constructor(v) {{ this.err = v; }} }}
+function valid_content(a, b, c) {{ return c === "ok"; }}
+function fmt_fragment(c, p) {{
+  if (c === "fmt_fail") return {{ TAG: "Err" }};
+  p.buf.s = "frag:" + c;
+  return {{ TAG: "Ok" }};
+}}
+function alloc$fmt$format$h805eb969878f9633(a, b, f) {{ return `${{a}}:${{b}}:${{f}}`; }}
+function core$str$slice_error_fail$h01(f, d, e) {{ return new Error(`slice:${{f}}:${{d}}:${{e}}`); }}
+function core$result$unwrap_failed$h01(m) {{ return new Error(`unwrap:${{m}}`); }}
+function prep_a_long_helper(m) {{ return "A(" + m + ")"; }}
+function prep_b_long_helper(m) {{ return "B(" + m + ")"; }}
+
+{orig_check_js}
+{opt_check_helper_const}
+{parent_js}
+{orig_direct_js}
+{opt_direct_helper_const}
+{direct_parent_js}
+
+for (const [a, b, c] of [
+  ["doc", 0, "ok"],
+  ["doc", 2, "bad"],
+  ["doc", -1, "bad"],
+  ["doc", 0, "fmt_fail"],
+]) {{
+  let r1 = null, e1 = null, r2 = null, e2 = null;
+  try {{ r1 = orig_check_content(a, b, c); }} catch (e) {{ e1 = e.message; }}
+  try {{ r2 = check_content(a, b, c); }} catch (e) {{ e2 = e.message; }}
+  if (JSON.stringify(r1) !== JSON.stringify(r2) || e1 !== e2) {{
+    throw new Error(`check_content mismatch: ${{JSON.stringify(r1)}}/${{e1}} vs ${{JSON.stringify(r2)}}/${{e2}}`);
+  }}
+}}
+for (const [ok, flag, msg] of [
+  [true, false, "x"],
+  [false, true, "y"],
+  [false, false, "z"],
+]) {{
+  const r1 = orig_direct_live_in(ok, flag, msg);
+  const r2 = direct_live_in(ok, flag, msg);
+  if (JSON.stringify(r1) !== JSON.stringify(r2)) {{
+    throw new Error(`direct_live_in mismatch: ${{JSON.stringify(r1)}} vs ${{JSON.stringify(r2)}}`);
+  }}
+}}
+"#
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run");
+        assert!(
+            out.status.success(),
+            "Node Shape C parity failed:\n{}\n--- JS ---\n{parent_js}\n{helper_js}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // 4. Fail-closed negative 1: cold arm mutates a non-return outer local (`side`).
+        let mut neg_mut_arm = mk_bulky_fmt_prefix("x");
+        neg_mut_arm.push(jsast::assign_stmt(
+            AssignTarget::ident("side"),
+            jsast::num(1.0),
+        ));
+        neg_mut_arm.push(jsast::assign_stmt(
+            AssignTarget::ident("n"),
+            Expr::New(
+                Box::new(jsast::id("$er")),
+                vec![ArgOrElem::Value(jsast::id("t3"))],
+            ),
+        ));
+        assert!(estimate_stmts_bytes_reaches(
+            &neg_mut_arm,
+            COLD_ERR_RET_MIN_BYTES
+        ));
+        let mut neg_outer_mut = Stmt::FunctionDecl {
+            name: "neg_outer_mut".to_owned(),
+            params: vec!["ok".to_owned(), "x".to_owned()],
+            body: vec![
+                jsast::lets(vec![
+                    ("t1".to_owned(), None),
+                    ("t2".to_owned(), None),
+                    ("t3".to_owned(), None),
+                    ("side".to_owned(), Some(jsast::num(0.0))),
+                    ("n".to_owned(), None),
+                ]),
+                Stmt::If(
+                    jsast::id("ok"),
+                    vec![jsast::assign_stmt(AssignTarget::ident("n"), Expr::Null)],
+                    Some(neg_mut_arm),
+                ),
+                Stmt::Return(Some(jsast::id("n"))),
+            ],
+        };
+        let mut hoisted_mut = BTreeMap::new();
+        outline_large_switch_arms(&mut neg_outer_mut, "neg_outer_mut", &mut hoisted_mut);
+        assert!(
+            hoisted_mut.is_empty(),
+            "Shape C arm mutating non-return outer local `side` MUST fail closed"
+        );
+
+        // 5. Fail-closed negative 2: cold arm contains `continue` targeting an outer loop.
+        let mut neg_cont_arm = mk_bulky_fmt_prefix("x");
+        neg_cont_arm.push(Stmt::If(jsast::id("x"), vec![Stmt::Continue(None)], None));
+        neg_cont_arm.push(jsast::assign_stmt(
+            AssignTarget::ident("n"),
+            Expr::New(
+                Box::new(jsast::id("$er")),
+                vec![ArgOrElem::Value(jsast::id("t3"))],
+            ),
+        ));
+        assert!(estimate_stmts_bytes_reaches(
+            &neg_cont_arm,
+            COLD_ERR_RET_MIN_BYTES
+        ));
+        let mut neg_continue = Stmt::FunctionDecl {
+            name: "neg_continue".to_owned(),
+            params: vec!["ok".to_owned(), "x".to_owned()],
+            body: vec![
+                jsast::lets(vec![
+                    ("t1".to_owned(), None),
+                    ("t2".to_owned(), None),
+                    ("t3".to_owned(), None),
+                    ("n".to_owned(), None),
+                ]),
+                Stmt::LoopForever(vec![
+                    Stmt::If(
+                        jsast::id("ok"),
+                        vec![jsast::assign_stmt(AssignTarget::ident("n"), Expr::Null)],
+                        Some(neg_cont_arm),
+                    ),
+                    Stmt::Return(Some(jsast::id("n"))),
+                ]),
+            ],
+        };
+        let mut hoisted_cont = BTreeMap::new();
+        outline_large_switch_arms(&mut neg_continue, "neg_continue", &mut hoisted_cont);
+        assert!(
+            hoisted_cont.is_empty(),
+            "Shape C arm containing outer-loop `continue` MUST fail closed"
+        );
+
+        // 6. Fail-closed negative 3: cold arm breaks to an outer label different from `b:`.
+        let mut neg_outer_arm = mk_bulky_fmt_prefix("x");
+        neg_outer_arm.push(Stmt::If(
+            jsast::id("x"),
+            vec![Stmt::Break(Some("outer".to_owned()))],
+            None,
+        ));
+        neg_outer_arm.push(jsast::assign_stmt(
+            AssignTarget::ident("n"),
+            Expr::New(
+                Box::new(jsast::id("$er")),
+                vec![ArgOrElem::Value(jsast::id("t3"))],
+            ),
+        ));
+        neg_outer_arm.push(Stmt::Break(Some("b".to_owned())));
+        assert!(estimate_stmts_bytes_reaches(
+            &neg_outer_arm,
+            COLD_ERR_RET_MIN_BYTES
+        ));
+        let mut neg_outer_break = Stmt::FunctionDecl {
+            name: "neg_outer_break".to_owned(),
+            params: vec!["ok".to_owned(), "x".to_owned()],
+            body: vec![
+                jsast::lets(vec![
+                    ("t1".to_owned(), None),
+                    ("t2".to_owned(), None),
+                    ("t3".to_owned(), None),
+                    ("n".to_owned(), None),
+                ]),
+                Stmt::Labeled(
+                    "outer".to_owned(),
+                    Box::new(Stmt::Block(vec![
+                        Stmt::Labeled(
+                            "b".to_owned(),
+                            Box::new(Stmt::Block(vec![Stmt::If(
+                                jsast::id("ok"),
+                                vec![jsast::assign_stmt(AssignTarget::ident("n"), Expr::Null)],
+                                Some(neg_outer_arm),
+                            )])),
+                        ),
+                        Stmt::Return(Some(jsast::id("n"))),
+                    ])),
+                ),
+                Stmt::Return(Some(Expr::Undefined)),
+            ],
+        };
+        let mut hoisted_outer = BTreeMap::new();
+        outline_large_switch_arms(&mut neg_outer_break, "neg_outer_break", &mut hoisted_outer);
+        assert!(
+            hoisted_outer.is_empty(),
+            "Shape C arm breaking to outer label `outer` MUST fail closed"
         );
     }
 }

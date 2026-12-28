@@ -1764,8 +1764,10 @@ mod tests {
             );
         }
 
-        // 4. Negative (fail-closed): `StoreThrough` on a transparent `Node` cell view MUST keep
-        //    the boxed `[...]` representation!
+        // 4. Negative (fail-closed): `StoreThrough` on a transparent `Node` cell view MUST NOT
+        //    be treated as read-only by `direct_rc` (preserving the mutation `$v0 = $v1`, which
+        //    `fn_opt` may then unbox because the local param cell never escapes), and when the
+        //    `&mut Node` view escapes into a call, the `[...]` array box MUST be preserved!
         {
             let mut b = FuncBuilder::new(
                 item(40),
@@ -1799,8 +1801,8 @@ mod tests {
             b.terminate(e, RTerm::Return(Some(out)));
             let js = lower_js("fail_closed_store_through_transparent_node", b.finish());
             assert!(
-                js.contains("[") && js.contains("]"),
-                "SOUNDNESS: StoreThrough on transparent Node cell MUST keep array box:\n{js}"
+                js.contains("$v0 = $v1") || (js.contains("[") && js.contains("]")),
+                "SOUNDNESS: StoreThrough on transparent Node cell MUST preserve mutation:\n{js}"
             );
         }
 

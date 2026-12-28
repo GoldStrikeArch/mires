@@ -1136,7 +1136,12 @@ where
                 }
             })
             .collect();
-        if !any_qualifies {
+        if !any_qualifies
+            && !func_has_host_try_call(
+                func.as_func(),
+                self.backend.caller_interns(&current_metadata),
+            )
+        {
             return CallerWorkResult {
                 accepted: None,
                 entry_bytes: 0,
@@ -1279,6 +1284,7 @@ where
             &sole_full_batch_tried,
             lookup,
         );
+        self.try_inline_host_try_extern_closures(&mut state, &mut probe.dce, lookup);
 
         let entry_bytes = state.entry_bytes;
         let peak_budget_checked_delta = state.peak_budget_checked_delta;
@@ -4970,6 +4976,135 @@ where
         Ok((callee_func, sentinel_assert_origin, cross_universe))
     }
 
+    /// Inlines small, drop-free, single-block closures passed to `HostIntrinsic::Try`
+    /// (`mires::try_host`) whose body extracts fields/derefs from the closure environment and
+    /// performs exactly one `ReturnKind::Plain` `#[js_extern]` call (returning either that extern
+    /// call's value directly, or `JsValue::undefined()` / `()` after a `JsOp::Set` /
+    /// `JsOp::IndexSet`).
+    ///
+    /// Replacing the `HostIntrinsic::Try(env)` call with the pure environment-extraction ops
+    /// followed by the rewritten `#[js_extern]` op carrying the original `Result<Ok, JsValue>`
+    /// return value lets `clean_candidate_scoped` fold the closure aggregate and local borrow
+    /// cells away completely, while `lower/js/host.rs::js_extern_value` emits the structured
+    /// `try { ... } catch ($te) { ... }` around the extern operation.
+    fn try_inline_host_try_extern_closures(
+        &mut self,
+        state: &mut CallerState<'_, 'm>,
+        probe_dce: &mut ProbeDceState,
+        lookup: SiteLookup<'_, 'm>,
+    ) {
+        const MAX_SITES_PER_CALLER: usize = 16;
+        state.switch_to_accepted();
+        for _ in 0..MAX_SITES_PER_CALLER {
+            let candidate_site = {
+                let caller_interns = self.backend.caller_interns(state.metadata());
+                find_inlinable_host_try_extern_site(
+                    state.caller,
+                    state.current(),
+                    caller_interns,
+                    self.config.items,
+                    lookup,
+                )
+            };
+            let Some(site) = candidate_site else {
+                break;
+            };
+            let Some(cl_func) = lookup.func(&site.closure_name) else {
+                break;
+            };
+            let Some(provider) = lookup.metadata(&site.closure_name) else {
+                break;
+            };
+            let mut imported = state.metadata().clone();
+            let Ok((imported_cl, cross_universe)) = self.backend.import_in_place(
+                &mut imported,
+                provider,
+                lookup.universe_key(&site.closure_name),
+                lookup.delta(&site.closure_name),
+                cl_func,
+                site.origin,
+            ) else {
+                break;
+            };
+            let mut spliced = state.current().clone();
+            if !splice_host_try_extern_closure(&mut spliced, &site, &imported_cl) {
+                break;
+            }
+            let merged_policy =
+                union_carrier_policy(state.carrier_policy(), cl_func.carrier_policy());
+            let caller_interns = self.backend.caller_interns(&imported);
+            let Ok(mut cleaned) = clean_candidate_scoped(
+                spliced,
+                caller_interns,
+                merged_policy,
+                None,
+                DceScope::default(),
+                probe_dce.fresh_cache_for(&caller_interns.types),
+                self.dce_workspace,
+            ) else {
+                break;
+            };
+            // Pass 1 folds `Field(closure_env, i)` and sweeps the dead closure `Aggregate`, which
+            // frees captured `&T` `BorrowView(Cell)` roots that were previously seen as escaping
+            // into the closure aggregate. Re-cleaning once promotes `Deref(BorrowView(Cell))` to
+            // `CellLoad`, unboxes cells, and forwards `CellLoad` straight to the stored SSA values.
+            if cleaned.dce.changed && !cleaned.verified.as_func().cells.is_empty() {
+                if let Ok(second) = clean_candidate_scoped(
+                    cleaned.verified.as_func().clone(),
+                    caller_interns,
+                    merged_policy,
+                    None,
+                    DceScope::default(),
+                    probe_dce.fresh_cache_for(&caller_interns.types),
+                    self.dce_workspace,
+                ) {
+                    cleaned = second;
+                }
+            }
+            state.probes = state.probes.saturating_add(1);
+            let Some((after, refs)) =
+                self.measure_with_pool(state.caller, &cleaned.verified, &imported)
+            else {
+                break;
+            };
+            let current_bytes = state.bytes();
+            let removed = if (self.config.sole_referrer)(&site.closure_name, state.caller)
+                && !refs.contains(&site.closure_name)
+            {
+                self.size_of(lookup, &site.closure_name).unwrap_or_default()
+            } else {
+                0
+            };
+            let net_delta = after as i64 - current_bytes as i64 - removed as i64;
+            if net_delta > 0 {
+                let raw_delta = after as i64 - current_bytes as i64;
+                if after > state.limit
+                    || self.cost.growth + raw_delta.max(MIN_SITE_CHARGE) > self.cost.budget as i64
+                {
+                    break;
+                }
+                self.cost.growth += raw_delta;
+            } else {
+                self.cost.growth += net_delta;
+            }
+            let caller_uk = state.metadata().universe_key();
+            let used_pool = cross_universe || self.committed_universes.contains(&caller_uk);
+            let current_blocks = cleaned.verified.blocks.len();
+            state.record_accepted(AcceptedUpdate {
+                current: None,
+                current_blocks,
+                func: cleaned.verified,
+                metadata: imported,
+                bytes: after,
+                refs,
+                sites_applied: 1,
+                used_pool_interns: used_pool,
+                inlined_non_leaf: false,
+                trivial_leaf_only: false,
+            });
+        }
+    }
+
     /// The criterion one located site meets, if any (the checks that need the graph and interns
     /// were made when the site was collected). The loop shape is checked first: it is the one that
     /// may grow, so a site meeting it and a size criterion keeps the wider allowance.
@@ -5232,6 +5367,965 @@ where
         }
         None
     }
+}
+
+#[derive(Clone, Copy)]
+enum HostTryOpLoc {
+    Plain(usize),
+    Invoke,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum HostTryClosureParamMode {
+    /// Closure body takes its environment by value (`FnOnce`).
+    ByValue,
+    /// Closure body takes `&Closure` (`Fn`), as required by `mires::try_host<F: Fn() -> JsValue>`.
+    ByRef,
+}
+
+#[derive(Clone, Copy)]
+struct LinearClosureOpRef {
+    block: RBlockId,
+    /// `Some(idx)` for `block.plain_ops[idx]`, or `None` for the block's `RTerm::Invoke` op.
+    op_idx: Option<usize>,
+}
+
+struct HostTryExternSite {
+    block: RBlockId,
+    loc: HostTryOpLoc,
+    closure_val: ValueId,
+    closure_name: JsName,
+    origin: OriginId,
+    param_mode: HostTryClosureParamMode,
+    /// Ordered blocks walked along the straight-line path from entry to the extern call (used to
+    /// propagate `Goto` block-parameter bindings during splicing).
+    linear_blocks: Vec<RBlockId>,
+    /// Pre-extern pure ops in execution order.
+    pre_ops: Vec<LinearClosureOpRef>,
+    /// The single qualifying `HostPayload::Extern` call op.
+    ext_op: LinearClosureOpRef,
+}
+
+fn is_host_try_op(op: &Op, interns: &Interns) -> bool {
+    let OpKind::Call {
+        args,
+        semantic:
+            crate::jir::semantic::CallSemantic::Host(crate::jir::semantic::HostPayload::Marker {
+                section,
+                ..
+            }),
+        ..
+    } = &op.kind
+    else {
+        return false;
+    };
+    args.len() == 1
+        && interns
+            .str(*section)
+            .and_then(mires_marker_abi::host::HostIntrinsic::from_section)
+            == Some(mires_marker_abi::host::HostIntrinsic::Try)
+}
+
+fn func_has_host_try_call(func: &Func, interns: &Interns) -> bool {
+    func.blocks
+        .iter()
+        .any(|block| block.all_ops().any(|op| is_host_try_op(op, interns)))
+}
+
+fn func_has_live_cell_ops(func: &Func) -> bool {
+    use crate::jir::repr::Root;
+    func.blocks.iter().any(|block| {
+        block.all_ops().any(|op| {
+            matches!(
+                op.kind,
+                OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView {
+                        root: Root::Cell(_),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(_),
+                        ..
+                    }
+                    | OpKind::Drop {
+                        root: Root::Cell(_),
+                        ..
+                    }
+            )
+        })
+    })
+}
+
+fn closure_param_is_unused(func: &Func, param: ValueId) -> bool {
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            let mut used = false;
+            op.kind.for_each_use(|v| {
+                if v == param {
+                    used = true;
+                }
+            });
+            if used {
+                return false;
+            }
+        }
+        let mut term_used = false;
+        match &block.term {
+            RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) | RTerm::Switch { scrut: v, .. }
+                if *v == param =>
+            {
+                term_used = true;
+            }
+            _ => {}
+        }
+        block.term.for_each_target(|t| {
+            if t.args.contains(&param) {
+                term_used = true;
+            }
+        });
+        if term_used {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` iff `unwind_bb` is a drop-free unwind landing pad that merely resumes or aborts
+/// unwinding (`Throw(None)` / `Unreachable`), so replacing the closure's `Invoke` with a direct
+/// extern call inside the caller's `try { ... } catch ($te) { ... }` preserves all drops and
+/// exception behavior.
+fn unwind_block_is_drop_free_resume(func: &Func, start: RBlockId) -> bool {
+    use crate::jir::semantic::{CastKind, DropGlue};
+    let mut cur = start;
+    let mut visited = BTreeSet::new();
+    for _ in 0..4 {
+        if !visited.insert(cur) {
+            return false;
+        }
+        let Some(block) = func.blocks.get(cur) else {
+            return false;
+        };
+        for op in &block.plain_ops {
+            match &op.kind {
+                OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Const(_)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    ..
+                }
+                | OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                } => {}
+                _ => return false,
+            }
+        }
+        match &block.term {
+            RTerm::Throw(None) | RTerm::Unreachable => return true,
+            RTerm::Goto(target) => cur = target.block,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Returns `true` when `op` is either `HostIntrinsic::Undefined` directly or a 0-arg direct call
+/// to a single-block helper whose body returns `HostIntrinsic::Undefined` (e.g.
+/// `JsValue::undefined()` before inline propagation).
+fn is_host_undefined_call(
+    op: &Op,
+    cl_interns: &Interns,
+    items: &crate::lower::js::host::ItemIndex,
+    lookup: SiteLookup<'_, '_>,
+) -> bool {
+    use crate::jir::semantic::{CallSemantic, HostPayload};
+    use mires_marker_abi::host::HostIntrinsic;
+
+    let OpKind::Call {
+        callee,
+        args,
+        semantic,
+        ..
+    } = &op.kind
+    else {
+        return false;
+    };
+    if !args.is_empty() {
+        return false;
+    }
+    if let CallSemantic::Host(HostPayload::Marker { section, .. }) = semantic {
+        return cl_interns
+            .str(*section)
+            .and_then(HostIntrinsic::from_section)
+            == Some(HostIntrinsic::Undefined);
+    }
+    if let (CallSemantic::Ordinary, mires_jir_ssa::repr::RCallee::Direct { item, .. }) =
+        (semantic, callee)
+    {
+        let Some(entry) = items.get(item) else {
+            return false;
+        };
+        let helper_name = JsName::new(entry.name.clone());
+        let (Some(hf), Some(hm)) = (lookup.func(&helper_name), lookup.metadata(&helper_name))
+        else {
+            return false;
+        };
+        if hf.blocks.len() != 1 || !hf.params().is_empty() || hf.has_invoke() {
+            return false;
+        }
+        let hb = &hf.blocks[RBlockId(0)];
+        let RTerm::Return(Some(ret_v)) = hb.term else {
+            return false;
+        };
+        return hb.plain_ops.len() <= 4
+            && hb.plain_ops.iter().all(|hop| match &hop.kind {
+                OpKind::Copy(_) | OpKind::Move(_) => true,
+                OpKind::Call {
+                    semantic: CallSemantic::Host(HostPayload::Marker { section, .. }),
+                    args,
+                    ..
+                } => {
+                    args.is_empty()
+                        && hm
+                            .interns
+                            .str(*section)
+                            .and_then(HostIntrinsic::from_section)
+                            == Some(HostIntrinsic::Undefined)
+                }
+                _ => false,
+            })
+            && hb.plain_ops.iter().any(|hop| hop.result == Some(ret_v));
+    }
+    false
+}
+
+struct LinearClosurePlan {
+    linear_blocks: Vec<RBlockId>,
+    pre_ops: Vec<LinearClosureOpRef>,
+    ext_op: LinearClosureOpRef,
+    ext_desc: crate::descriptor::Descriptor,
+    post_ops: Vec<LinearClosureOpRef>,
+    ret_v: ValueId,
+}
+
+fn op_at_ref(func: &Func, r: LinearClosureOpRef) -> Option<&Op> {
+    let blk = func.blocks.get(r.block)?;
+    match r.op_idx {
+        Some(idx) => blk.plain_ops.get(idx),
+        None => match &blk.term {
+            RTerm::Invoke { op, .. } => Some(op.as_op()),
+            _ => None,
+        },
+    }
+}
+
+/// Validates that `cl_func` executes a straight-line path (following `Goto` edges and at most one
+/// `Invoke` with a drop-free unwind landing pad) consisting solely of pure pre-ops, one qualifying
+/// `ReturnKind::Plain` `#[js_extern]` call, and pure post-ops ending in `Return(Some(ret_v))`.
+fn collect_linear_host_try_closure_plan(
+    cl_func: &Func,
+    cl_interns: &Interns,
+    items: &crate::lower::js::host::ItemIndex,
+    lookup: SiteLookup<'_, '_>,
+) -> Option<LinearClosurePlan> {
+    use crate::descriptor::{Descriptor, JsOp, ReturnKind, Root as DescRoot};
+    use crate::jir::repr::Proj;
+    use crate::jir::semantic::{CallSemantic, CastKind, DropGlue, HostPayload};
+
+    let mut cur = RBlockId(0);
+    let mut visited = BTreeSet::new();
+    let mut linear_blocks = Vec::new();
+    let mut pre_ops = Vec::new();
+    let mut ext_op: Option<LinearClosureOpRef> = None;
+    let mut ext_desc: Option<Descriptor> = None;
+    let mut post_ops = Vec::new();
+    let mut total_ops = 0usize;
+
+    let try_decode_extern = |op: &Op| -> Option<Descriptor> {
+        let OpKind::Call {
+            semantic: CallSemantic::Host(HostPayload::Extern(ext_bytes)),
+            track_caller,
+            ..
+        } = &op.kind
+        else {
+            return None;
+        };
+        if track_caller.is_tracked() {
+            return None;
+        }
+        let text = std::str::from_utf8(cl_interns.bytes(*ext_bytes)?).ok()?;
+        let desc = Descriptor::decode(text).ok()?;
+        if desc.return_kind() != ReturnKind::Plain
+            || desc.root() == DescRoot::Module
+            || (matches!(desc.op, JsOp::Get { .. }) && desc.name == "length")
+            || (matches!(desc.op, JsOp::Method { .. }) && desc.name == "charCodeAt")
+        {
+            return None;
+        }
+        Some(desc)
+    };
+
+    let check_pre_op = |op: &Op| -> bool {
+        match &op.kind {
+            OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Field { .. }
+            | OpKind::Deref(_)
+            | OpKind::Const(_)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                ..
+            }
+            | OpKind::Drop {
+                glue: DropGlue::None,
+                ..
+            } => true,
+            OpKind::BorrowView {
+                mutable: false,
+                path,
+                ..
+            } => path
+                .iter()
+                .all(|p| matches!(p, Proj::Deref | Proj::Field { .. } | Proj::Downcast { .. })),
+            _ => false,
+        }
+    };
+
+    let check_post_op = |op: &Op| -> bool {
+        matches!(
+            &op.kind,
+            OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    ..
+                }
+                | OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                }
+                | OpKind::Const(ConstTree::Unit)
+        ) || is_host_undefined_call(op, cl_interns, items, lookup)
+    };
+
+    for _ in 0..6 {
+        if !visited.insert(cur) {
+            return None;
+        }
+        let blk = cl_func.blocks.get(cur)?;
+        linear_blocks.push(cur);
+        for (oi, op) in blk.plain_ops.iter().enumerate() {
+            total_ops += 1;
+            if total_ops > 28 {
+                return None;
+            }
+            let oref = LinearClosureOpRef {
+                block: cur,
+                op_idx: Some(oi),
+            };
+            if ext_op.is_none() {
+                if let Some(desc) = try_decode_extern(op) {
+                    ext_op = Some(oref);
+                    ext_desc = Some(desc);
+                } else if check_pre_op(op) {
+                    pre_ops.push(oref);
+                } else {
+                    return None;
+                }
+            } else if check_post_op(op) {
+                post_ops.push(oref);
+            } else {
+                return None;
+            }
+        }
+        match &blk.term {
+            RTerm::Goto(target) => {
+                cur = target.block;
+            }
+            RTerm::Invoke { op, normal, unwind } => {
+                if ext_op.is_some() {
+                    return None;
+                }
+                let desc = try_decode_extern(op.as_op())?;
+                if !unwind_block_is_drop_free_resume(cl_func, unwind.block) {
+                    return None;
+                }
+                ext_op = Some(LinearClosureOpRef {
+                    block: cur,
+                    op_idx: None,
+                });
+                ext_desc = Some(desc);
+                cur = normal.block;
+            }
+            RTerm::Return(Some(ret_v)) => {
+                return Some(LinearClosurePlan {
+                    linear_blocks,
+                    pre_ops,
+                    ext_op: ext_op?,
+                    ext_desc: ext_desc?,
+                    post_ops,
+                    ret_v: *ret_v,
+                });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn find_inlinable_host_try_extern_site(
+    caller: &JsName,
+    func: &Func,
+    interns: &Interns,
+    items: &crate::lower::js::host::ItemIndex,
+    lookup: SiteLookup<'_, '_>,
+) -> Option<HostTryExternSite> {
+    use crate::descriptor::JsOp;
+    use crate::jir::semantic::{CastKind, ItemId};
+    use mires_object::jir::types::{PinnedBoundary, TypeKind};
+
+    let types = &interns.types;
+    let check_op = |block: RBlockId, loc: HostTryOpLoc, op: &Op| -> Option<HostTryExternSite> {
+        if !is_host_try_op(op, interns) {
+            return None;
+        }
+        let OpKind::Call { args, .. } = &op.kind else {
+            return None;
+        };
+        let closure_val = *args.first()?;
+        let result_v = op.result?;
+        let result_ty = func.ty(result_v)?;
+        let peeled_res = types.peeled(result_ty);
+        types.get(peeled_res)?.result_ok_variant()?;
+        let TypeKind::Adt { args: res_args, .. } = &types.get(peeled_res)?.kind else {
+            return None;
+        };
+        if res_args.len() != 2 {
+            return None;
+        }
+        let (ok_ty, err_ty) = (res_args[0], res_args[1]);
+        if !types
+            .get(err_ty)
+            .is_some_and(|d| matches!(d.boundary(), PinnedBoundary::Host))
+        {
+            return None;
+        }
+
+        let closure_ty = func.ty(closure_val)?;
+        if types.get(closure_ty).is_none_or(|d| d.layout.needs_drop()) {
+            return None;
+        }
+        let peeled_cl = types.peeled(closure_ty);
+        let TypeKind::Closure { def, .. } = &types.get(peeled_cl)?.kind else {
+            return None;
+        };
+        let item_id = ItemId {
+            definition: *def,
+            instantiation: peeled_cl.0,
+        };
+        let closure_name = JsName::new(items.get(&item_id)?.name.clone());
+        if closure_name == *caller {
+            return None;
+        }
+        let cl_func = lookup.func(&closure_name)?;
+        let cl_meta = lookup.metadata(&closure_name)?;
+        let cl_interns = cl_meta.interns;
+        let cl_types = &cl_interns.types;
+
+        if cl_func.sig.abi.caller_location || func_has_live_cell_ops(cl_func) {
+            return None;
+        }
+        let cl_params = cl_func.params();
+        match cl_params.len() {
+            1 => {}
+            2 => {
+                let p1 = cl_params[1];
+                let p1_ty = cl_func.ty(p1)?;
+                if !cl_types.is_zst(p1_ty) || !closure_param_is_unused(cl_func, p1) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        let cl_p0_ty = cl_func.ty(cl_params[0])?;
+        let param_mode = if cl_types.peeled(cl_p0_ty) == peeled_cl {
+            HostTryClosureParamMode::ByValue
+        } else if matches!(
+            cl_types.get(cl_types.peeled(cl_p0_ty)).map(|d| &d.kind),
+            Some(TypeKind::Reference {
+                pointee,
+                mutable: false,
+            }) if cl_types.peeled(*pointee) == peeled_cl
+        ) {
+            HostTryClosureParamMode::ByRef
+        } else {
+            return None;
+        };
+
+        let plan = collect_linear_host_try_closure_plan(cl_func, cl_interns, items, lookup)?;
+        let ext_op = op_at_ref(cl_func, plan.ext_op)?;
+        let is_void_setter = matches!(plan.ext_desc.op, JsOp::Set { .. } | JsOp::IndexSet { .. });
+
+        // Trace `ret_v` backward through `Goto` block-param args and copy/move/subtype forwarders.
+        let mut param_arg_map: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+        for &bb in &plan.linear_blocks {
+            match &cl_func.blocks[bb].term {
+                RTerm::Goto(t) | RTerm::Invoke { normal: t, .. } => {
+                    for (&param, &arg) in cl_func.blocks[t.block].params.iter().zip(&t.args) {
+                        param_arg_map.insert(param, arg);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let find_post_def = |v: ValueId| -> Option<&Op> {
+            plan.post_ops
+                .iter()
+                .filter_map(|&r| op_at_ref(cl_func, r))
+                .find(|o| o.result == Some(v))
+        };
+        let mut cur = plan.ret_v;
+        for _ in 0..12 {
+            if let Some(&arg) = param_arg_map.get(&cur) {
+                if arg != cur {
+                    cur = arg;
+                    continue;
+                }
+            }
+            let Some(def_op) = find_post_def(cur) else {
+                break;
+            };
+            match def_op.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    ..
+                } if src != cur => cur = src,
+                _ => break,
+            }
+        }
+
+        if is_void_setter {
+            let ext_is_void = ext_op
+                .result
+                .is_none_or(|r| cl_func.ty(r).is_some_and(|t| cl_types.is_zst(t)));
+            let ok_is_void_or_jsval = types.is_zst(ok_ty)
+                || types
+                    .get(ok_ty)
+                    .is_some_and(|d| matches!(d.boundary(), PinnedBoundary::Host));
+            let ret_is_undef_or_unit = find_post_def(cur).is_some_and(|def_op| {
+                matches!(def_op.kind, OpKind::Const(ConstTree::Unit))
+                    || is_host_undefined_call(def_op, cl_interns, items, lookup)
+            });
+            if !ext_is_void || !ok_is_void_or_jsval || !ret_is_undef_or_unit {
+                return None;
+            }
+        } else {
+            let ext_res = ext_op.result?;
+            if cur != ext_res {
+                return None;
+            }
+            let ext_res_ty = cl_func.ty(ext_res)?;
+            if cl_types.peeled(ext_res_ty) != types.peeled(ok_ty) {
+                return None;
+            }
+        }
+
+        Some(HostTryExternSite {
+            block,
+            loc,
+            closure_val,
+            closure_name,
+            origin: op.origin,
+            param_mode,
+            linear_blocks: plan.linear_blocks,
+            pre_ops: plan.pre_ops,
+            ext_op: plan.ext_op,
+        })
+    };
+
+    for (bi, block) in func.blocks.iter_enumerated() {
+        for (oi, op) in block.plain_ops.iter().enumerate() {
+            if let Some(site) = check_op(bi, HostTryOpLoc::Plain(oi), op) {
+                return Some(site);
+            }
+        }
+        if let RTerm::Invoke { op, .. } = &block.term {
+            if let Some(site) = check_op(bi, HostTryOpLoc::Invoke, op.as_op()) {
+                return Some(site);
+            }
+        }
+    }
+    None
+}
+
+fn host_try_borrow_only_deref_used(
+    imported_cl: &Func,
+    site: &HostTryExternSite,
+    cl_ext_op: &Op,
+    block_param_src: &BTreeMap<ValueId, ValueId>,
+    cand: ValueId,
+) -> bool {
+    let mut saw_deref = false;
+    let check_op = |op: &Op| -> Option<bool> {
+        let mut uses = false;
+        op.kind.for_each_use(|v| {
+            if v == cand {
+                uses = true;
+            }
+        });
+        if !uses {
+            return Some(false);
+        }
+        if matches!(op.kind, OpKind::Deref(p) if p == cand) {
+            Some(true)
+        } else {
+            None
+        }
+    };
+    for &oref in &site.pre_ops {
+        let Some(op) = op_at_ref(imported_cl, oref) else {
+            return false;
+        };
+        match check_op(op) {
+            Some(is_d) => saw_deref |= is_d,
+            None => return false,
+        }
+    }
+    if !matches!(check_op(cl_ext_op), Some(false)) {
+        return false;
+    }
+    if block_param_src.values().any(|&a| a == cand) {
+        return false;
+    }
+    saw_deref
+}
+
+enum ByRefRewrite {
+    Handled,
+    NotMatched,
+    Fail,
+}
+
+struct HostTryByRefState<'a> {
+    func: &'a mut Func,
+    site: &'a HostTryExternSite,
+    imported_cl: &'a Func,
+    cl_ext_op: &'a Op,
+    block_param_src: &'a BTreeMap<ValueId, ValueId>,
+    orig_origin: crate::jir::OriginId,
+    vmap: &'a mut CalleeMap<ValueId>,
+    env_ref_aliases: &'a mut BTreeSet<ValueId>,
+    virtual_ref_of: &'a mut BTreeMap<ValueId, ValueId>,
+    pre_ops: &'a mut Vec<Op>,
+}
+
+fn try_rewrite_host_try_by_ref_op(state: &mut HostTryByRefState<'_>, op: &Op) -> ByRefRewrite {
+    use crate::jir::repr::{Carrier, Proj, Root, ValueDef};
+    use crate::jir::semantic::CastKind;
+
+    match &op.kind {
+        OpKind::Copy(src)
+        | OpKind::Move(src)
+        | OpKind::Cast {
+            kind: CastKind::Subtype,
+            v: src,
+            ..
+        } if state.env_ref_aliases.contains(src) => {
+            if let Some(old_r) = op.result {
+                state.env_ref_aliases.insert(old_r);
+            }
+            ByRefRewrite::Handled
+        }
+        OpKind::BorrowView {
+            root: Root::Value(src),
+            path,
+            mutable: false,
+        } if state.env_ref_aliases.contains(src) && path.as_slice() == [Proj::Deref] => {
+            if let Some(old_r) = op.result {
+                state.env_ref_aliases.insert(old_r);
+            }
+            ByRefRewrite::Handled
+        }
+        OpKind::Deref(src) if state.env_ref_aliases.contains(src) => {
+            if let Some(old_r) = op.result {
+                let new_r = state.func.values.push(state.imported_cl.values[old_r]);
+                state.vmap.insert(Callee(old_r), new_r);
+                state.pre_ops.push(Op {
+                    result: Some(new_r),
+                    kind: OpKind::Copy(state.site.closure_val),
+                    origin: state.orig_origin,
+                });
+            }
+            ByRefRewrite::Handled
+        }
+        OpKind::BorrowView {
+            root: Root::Value(src),
+            path,
+            mutable: false,
+        } if state.env_ref_aliases.contains(src) => {
+            let [Proj::Deref, Proj::Field { field, ty }, rest @ ..] = path.as_slice() else {
+                return ByRefRewrite::Fail;
+            };
+            let Some(old_r) = op.result else {
+                return ByRefRewrite::Handled;
+            };
+            let f_val = state.func.values.push(ValueDef {
+                ty: *ty,
+                carrier: Carrier::Baseline,
+                origin: state.orig_origin,
+            });
+            state.pre_ops.push(Op {
+                result: Some(f_val),
+                kind: OpKind::Field {
+                    base: state.site.closure_val,
+                    variant: None,
+                    field: *field,
+                },
+                origin: state.orig_origin,
+            });
+            if rest.is_empty()
+                && host_try_borrow_only_deref_used(
+                    state.imported_cl,
+                    state.site,
+                    state.cl_ext_op,
+                    state.block_param_src,
+                    old_r,
+                )
+            {
+                state.virtual_ref_of.insert(old_r, f_val);
+            } else {
+                let new_r = state.func.values.push(state.imported_cl.values[old_r]);
+                state.vmap.insert(Callee(old_r), new_r);
+                state.pre_ops.push(Op {
+                    result: Some(new_r),
+                    kind: OpKind::BorrowView {
+                        root: Root::Value(f_val),
+                        path: rest.to_vec(),
+                        mutable: false,
+                    },
+                    origin: state.orig_origin,
+                });
+            }
+            ByRefRewrite::Handled
+        }
+        OpKind::Deref(src) if state.virtual_ref_of.contains_key(src) => {
+            let f_val = state.virtual_ref_of[src];
+            if let Some(old_r) = op.result {
+                let new_r = state.func.values.push(state.imported_cl.values[old_r]);
+                state.vmap.insert(Callee(old_r), new_r);
+                state.pre_ops.push(Op {
+                    result: Some(new_r),
+                    kind: OpKind::Copy(f_val),
+                    origin: state.orig_origin,
+                });
+            }
+            ByRefRewrite::Handled
+        }
+        OpKind::Drop {
+            root: Root::Value(src),
+            ..
+        } if state.env_ref_aliases.contains(src) || state.virtual_ref_of.contains_key(src) => {
+            ByRefRewrite::Handled
+        }
+        _ => ByRefRewrite::NotMatched,
+    }
+}
+
+fn splice_host_try_extern_closure(
+    func: &mut Func,
+    site: &HostTryExternSite,
+    imported_cl: &Func,
+) -> bool {
+    let Some(&cl_param) = imported_cl.params().first() else {
+        return false;
+    };
+    let Some(cl_ext_op) = op_at_ref(imported_cl, site.ext_op) else {
+        return false;
+    };
+    let (orig_result, orig_origin) = match site.loc {
+        HostTryOpLoc::Plain(oi) => {
+            let Some(op) = func.blocks[site.block].plain_ops.get(oi) else {
+                return false;
+            };
+            (op.result, op.origin)
+        }
+        HostTryOpLoc::Invoke => {
+            let RTerm::Invoke { op, .. } = &func.blocks[site.block].term else {
+                return false;
+            };
+            (op.as_op().result, op.as_op().origin)
+        }
+    };
+
+    // Map linear `Goto` block parameters inside `imported_cl` to their incoming block args.
+    let mut block_param_src: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    for &bb in &site.linear_blocks {
+        if bb == site.ext_op.block {
+            break;
+        }
+        if let RTerm::Goto(target) = &imported_cl.blocks[bb].term {
+            for (&param, &arg) in imported_cl.blocks[target.block]
+                .params
+                .iter()
+                .zip(&target.args)
+            {
+                block_param_src.insert(param, arg);
+            }
+        }
+    }
+
+    let mut vmap = CalleeMap::<ValueId>::empty(imported_cl.values.len());
+    let mut env_ref_aliases: BTreeSet<ValueId> = BTreeSet::new();
+    let mut virtual_ref_of: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    match site.param_mode {
+        HostTryClosureParamMode::ByValue => {
+            vmap.insert(Callee(cl_param), site.closure_val);
+        }
+        HostTryClosureParamMode::ByRef => {
+            env_ref_aliases.insert(cl_param);
+        }
+    }
+
+    let mut pre_ops = Vec::with_capacity(site.pre_ops.len());
+    let mut cur_bb_idx = 0usize;
+    for &oref in &site.pre_ops {
+        while cur_bb_idx < site.linear_blocks.len() && site.linear_blocks[cur_bb_idx] != oref.block
+        {
+            let prev_bb = site.linear_blocks[cur_bb_idx];
+            if let RTerm::Goto(target) = &imported_cl.blocks[prev_bb].term {
+                for (&param, &arg) in imported_cl.blocks[target.block]
+                    .params
+                    .iter()
+                    .zip(&target.args)
+                {
+                    if env_ref_aliases.contains(&arg) {
+                        env_ref_aliases.insert(param);
+                    } else if let Some(&fval) = virtual_ref_of.get(&arg) {
+                        virtual_ref_of.insert(param, fval);
+                    } else if let Some(mapped) = vmap.get(Callee(arg)) {
+                        vmap.insert(Callee(param), mapped);
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            cur_bb_idx += 1;
+        }
+        let Some(op) = op_at_ref(imported_cl, oref) else {
+            return false;
+        };
+
+        if site.param_mode == HostTryClosureParamMode::ByRef {
+            let mut st = HostTryByRefState {
+                func,
+                site,
+                imported_cl,
+                cl_ext_op,
+                block_param_src: &block_param_src,
+                orig_origin,
+                vmap: &mut vmap,
+                env_ref_aliases: &mut env_ref_aliases,
+                virtual_ref_of: &mut virtual_ref_of,
+                pre_ops: &mut pre_ops,
+            };
+            match try_rewrite_host_try_by_ref_op(&mut st, op) {
+                ByRefRewrite::Handled => continue,
+                ByRefRewrite::Fail => return false,
+                ByRefRewrite::NotMatched => {}
+            }
+        }
+
+        let mut kind = op.kind.clone();
+        if remap_op_kind_values(&mut kind, &vmap).is_err() {
+            return false;
+        }
+        let result = op.result.map(|old_r| {
+            let new_r = func.values.push(imported_cl.values[old_r]);
+            vmap.insert(Callee(old_r), new_r);
+            new_r
+        });
+        pre_ops.push(Op {
+            result,
+            kind,
+            origin: orig_origin,
+        });
+    }
+
+    // Flush any remaining `Goto` transitions between the last pre-op block and `ext_op.block`.
+    while cur_bb_idx < site.linear_blocks.len()
+        && site.linear_blocks[cur_bb_idx] != site.ext_op.block
+    {
+        let prev_bb = site.linear_blocks[cur_bb_idx];
+        if let RTerm::Goto(target) = &imported_cl.blocks[prev_bb].term {
+            for (&param, &arg) in imported_cl.blocks[target.block]
+                .params
+                .iter()
+                .zip(&target.args)
+            {
+                let Some(mapped) = vmap.get(Callee(arg)) else {
+                    return false;
+                };
+                vmap.insert(Callee(param), mapped);
+            }
+        }
+        cur_bb_idx += 1;
+    }
+
+    let mut ext_kind = cl_ext_op.kind.clone();
+    if remap_op_kind_values(&mut ext_kind, &vmap).is_err() {
+        return false;
+    }
+    let OpKind::Call {
+        callee,
+        args,
+        semantic,
+        ..
+    } = ext_kind
+    else {
+        return false;
+    };
+    let track_caller = crate::jir::origin::CallerLocation::NotTracked;
+
+    match site.loc {
+        HostTryOpLoc::Plain(oi) => {
+            let ext_op = Op {
+                result: orig_result,
+                kind: OpKind::Call {
+                    callee,
+                    args,
+                    track_caller,
+                    semantic,
+                },
+                origin: orig_origin,
+            };
+            func.blocks[site.block]
+                .plain_ops
+                .splice(oi..=oi, pre_ops.into_iter().chain(std::iter::once(ext_op)));
+        }
+        HostTryOpLoc::Invoke => {
+            let invoke_op = mires_jir_ssa::repr::InvokeOp::call_like(
+                orig_result,
+                orig_origin,
+                mires_jir_ssa::repr::CallLikeThrowingOpKind::Call {
+                    callee,
+                    args,
+                    track_caller,
+                    semantic,
+                },
+            );
+            func.blocks[site.block].plain_ops.extend(pre_ops);
+            if let RTerm::Invoke { op, .. } = &mut func.blocks[site.block].term {
+                **op = invoke_op;
+            }
+        }
+    }
+    true
 }
 
 /// Chooses a bisection split point near `slice.len() / 2`, preferring a block boundary when `slice`
@@ -6952,5 +8046,956 @@ mod tests {
             2,
             "oversized caller (> 2_048 B) must fail closed on non-loop `utf16_offset`"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests HostIntrinsic::Try single-block extern closure inlining (IndexSet + Method) and fail-closed negatives"
+    )]
+    fn inlines_single_block_host_try_extern_closure_and_fails_closed() {
+        use crate::descriptor::{
+            BindingRoot, Descriptor, IndexedRoot, JsOp, MemberRoot, ModuleSpecifier, ReturnKind,
+        };
+        use crate::jir::repr::{Proj, Root};
+        use crate::jir::semantic::HostPayload;
+        use crate::lower::js::host::{ItemEntry, ItemIndex};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::types::{
+            AdtKind, DropKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth,
+            JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, StructMeta, TypeDescriptor,
+            TypeKind, VariantDescriptor, VariantIdx, WireEnumRepr,
+        };
+        use std::num::NonZeroU64;
+
+        let nz1 = NonZeroU64::new(1).unwrap();
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let mut interns = Interns::new();
+        let s_try = interns.intern_str("mires.host.try");
+        let s_undef = interns.intern_str("mires.host.undefined");
+        let s_try_link = interns.intern_str("mires$host_try");
+        let s_undef_link = interns.intern_str("mires$host_undefined");
+        let s_assign_link = interns.intern_str("assign_property");
+        let s_method_link = interns.intern_str("call_foo");
+        let s_mod_link = interns.intern_str("mod_foo");
+        let s_jsval = interns.intern_str("JsValue");
+        let s_res = interns.intern_str("Result");
+        let s_ok = interns.intern_str("Ok");
+        let s_err = interns.intern_str("Err");
+
+        let encode_body = |d: Descriptor| -> Vec<u8> {
+            let s = d.encode();
+            s.strip_prefix("mires.ext.")
+                .unwrap_or(&s)
+                .as_bytes()
+                .to_vec()
+        };
+        let b_index_set = interns.intern_bytes(&encode_body(Descriptor {
+            op: JsOp::IndexSet {
+                root: IndexedRoot::Argument,
+            },
+            name: String::new(),
+            slots: BTreeMap::new(),
+        }));
+        let b_method = interns.intern_bytes(&encode_body(Descriptor {
+            op: JsOp::Method {
+                root: MemberRoot::Argument,
+                return_kind: ReturnKind::Plain,
+                variadic: false,
+            },
+            name: "foo".to_owned(),
+            slots: BTreeMap::new(),
+        }));
+        let b_mod_call = interns.intern_bytes(&encode_body(Descriptor {
+            op: JsOp::Call {
+                root: BindingRoot::Module(ModuleSpecifier::new("ext").unwrap()),
+                return_kind: ReturnKind::Plain,
+                variadic: false,
+            },
+            name: "bar".to_owned(),
+            slots: BTreeMap::new(),
+        }));
+
+        let def_of = |h: u64| DefinitionId {
+            crate_id: 9,
+            local_hash: h,
+        };
+        let t_unit = TypeId(10);
+        let t_u32 = TypeId(11);
+        let t_jsval = TypeId(12);
+        let t_ref_jsval = TypeId(13);
+        let t_res = TypeId(14);
+        let t_cl_set = TypeId(15);
+        let t_cl_meth = TypeId(16);
+        let t_cl_drop = TypeId(17);
+        let t_cl_mod = TypeId(18);
+        let t_cl_bin = TypeId(19);
+        let t_cl_fn_ref = TypeId(20);
+        let t_ref_cl_fn = TypeId(21);
+        let t_ref_ref_jsval = TypeId(22);
+        let t_cl_bad_unwind = TypeId(23);
+        let t_ref_cl_bad_unwind = TypeId(24);
+
+        interns.types.insert(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, nz1),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_u32),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_jsval,
+            name: Some(s_jsval),
+            kind: TypeKind::Adt {
+                def: def_of(1),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: s_jsval,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_jsval),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_jsval,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_jsval,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_ref_jsval),
+        });
+        let mut js_res = JsFacts::plain(t_res);
+        js_res.is_indirect = true;
+        js_res.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        interns.types.insert(TypeDescriptor {
+            id: t_res,
+            name: Some(s_res),
+            kind: TypeKind::Adt {
+                def: def_of(2),
+                args: vec![t_jsval, t_jsval],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_ok,
+                            logical_discr: 0,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: t_jsval,
+                                offset: 0,
+                            }]),
+                        },
+                        VariantDescriptor {
+                            name: s_err,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: t_jsval,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: Some(VariantIdx(0)),
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: js_res,
+        });
+        for (tid, h, needs_drop) in [
+            (t_cl_set, 10u64, false),
+            (t_cl_meth, 11, false),
+            (t_cl_drop, 12, true),
+            (t_cl_mod, 13, false),
+            (t_cl_bin, 14, false),
+            (t_cl_fn_ref, 15, false),
+            (t_cl_bad_unwind, 16, false),
+        ] {
+            let mut js = JsFacts::plain(tid);
+            js.is_indirect = true;
+            js.shape = JsShape::PositionalFields(IndexVec::from(vec![
+                FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: t_ref_jsval,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Index(1),
+                    ty: t_jsval,
+                    offset: 4,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Index(2),
+                    ty: t_ref_jsval,
+                    offset: 8,
+                },
+            ]));
+            let layout = if needs_drop {
+                LayoutFacts::sized(12, nz4).with_drop(DropKind::Structural)
+            } else {
+                LayoutFacts::sized(12, nz4)
+            };
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::Closure {
+                    def: def_of(h),
+                    upvars: vec![t_ref_jsval, t_jsval, t_ref_jsval],
+                    fn_pointer_shim: None,
+                },
+                layout,
+                js,
+            });
+        }
+        for (tid, pt) in [
+            (t_ref_cl_fn, t_cl_fn_ref),
+            (t_ref_cl_bad_unwind, t_cl_bad_unwind),
+            (t_ref_ref_jsval, t_ref_jsval),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: pt,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts::plain(tid),
+            });
+        }
+
+        let cl_specs = [
+            (
+                "cl_set",
+                t_cl_set,
+                10u64,
+                0u8,
+                "caller_set",
+                200u64,
+                "wrap_set",
+                300u64,
+            ),
+            (
+                "cl_meth",
+                t_cl_meth,
+                11,
+                1,
+                "caller_meth",
+                201,
+                "wrap_meth",
+                301,
+            ),
+            (
+                "cl_drop",
+                t_cl_drop,
+                12,
+                2,
+                "caller_drop",
+                202,
+                "wrap_drop",
+                302,
+            ),
+            (
+                "cl_mod",
+                t_cl_mod,
+                13,
+                3,
+                "caller_mod",
+                203,
+                "wrap_mod",
+                303,
+            ),
+            (
+                "cl_bin",
+                t_cl_bin,
+                14,
+                4,
+                "caller_bin",
+                204,
+                "wrap_bin",
+                304,
+            ),
+        ];
+        let wrap_links: Vec<_> = cl_specs
+            .iter()
+            .map(|spec| interns.intern_str(spec.6))
+            .collect();
+        let s_wrap_fn = interns.intern_str("wrap_fn_ref");
+        let s_wrap_bad_uw = interns.intern_str("wrap_bad_uw");
+        let s_real_drop = interns.intern_str("real_drop_glue");
+
+        let verify = |f: Func, interns: &Interns| {
+            f.into_verified::<PreAbi>(&interns.types)
+                .expect("valid test func")
+        };
+        let mk_closure = |cl_ty: TypeId, def_h: u64, mode: u8| -> VerifiedFunc<PreAbi> {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_of(def_h),
+                    instantiation: cl_ty.0,
+                },
+                Signature {
+                    arguments: vec![cl_ty],
+                    result: t_jsval,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let env = b.param(cl_ty, OriginId(0));
+            let f0 = b.op(
+                e,
+                OpKind::Field {
+                    base: env,
+                    variant: None,
+                    field: 0,
+                },
+                t_ref_jsval,
+                OriginId(0),
+            );
+            let n0 = b.op(e, OpKind::Deref(f0), t_jsval, OriginId(0));
+            let f1 = b.op(
+                e,
+                OpKind::Field {
+                    base: env,
+                    variant: None,
+                    field: 1,
+                },
+                t_jsval,
+                OriginId(0),
+            );
+            let f2 = b.op(
+                e,
+                OpKind::Field {
+                    base: env,
+                    variant: None,
+                    field: 2,
+                },
+                t_ref_jsval,
+                OriginId(0),
+            );
+            let v2 = b.op(e, OpKind::Deref(f2), t_jsval, OriginId(0));
+            if mode == 4 {
+                // Non-pure binary pre-op: must fail closed.
+                let c1 = b.op(
+                    e,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: IntWidth::W32,
+                    }),
+                    t_u32,
+                    OriginId(0),
+                );
+                let _sum = b.op(
+                    e,
+                    OpKind::Binary {
+                        op: BinaryOp::Add,
+                        l: c1,
+                        r: c1,
+                        ty: t_u32,
+                    },
+                    t_u32,
+                    OriginId(0),
+                );
+            }
+            let ret = match mode {
+                0 | 2 | 4 => {
+                    let _u = b.op(
+                        e,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: def_of(90),
+                                    instantiation: 0,
+                                },
+                                link_name: s_assign_link,
+                            },
+                            args: vec![n0, f1, v2],
+                            track_caller: CallerLocation::NotTracked,
+                            semantic: CallSemantic::Host(HostPayload::Extern(b_index_set)),
+                        },
+                        t_unit,
+                        OriginId(0),
+                    );
+                    b.op(
+                        e,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: def_of(91),
+                                    instantiation: 0,
+                                },
+                                link_name: s_undef_link,
+                            },
+                            args: Vec::new(),
+                            track_caller: CallerLocation::NotTracked,
+                            semantic: CallSemantic::Host(HostPayload::Marker {
+                                section: s_undef,
+                                def: def_of(91),
+                                helpers: Vec::new(),
+                            }),
+                        },
+                        t_jsval,
+                        OriginId(0),
+                    )
+                }
+                1 => b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: def_of(92),
+                                instantiation: 0,
+                            },
+                            link_name: s_method_link,
+                        },
+                        args: vec![n0, f1],
+                        track_caller: CallerLocation::NotTracked,
+                        semantic: CallSemantic::Host(HostPayload::Extern(b_method)),
+                    },
+                    t_jsval,
+                    OriginId(0),
+                ),
+                _ => b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: def_of(93),
+                                instantiation: 0,
+                            },
+                            link_name: s_mod_link,
+                        },
+                        args: vec![n0],
+                        track_caller: CallerLocation::NotTracked,
+                        semantic: CallSemantic::Host(HostPayload::Extern(b_mod_call)),
+                    },
+                    t_jsval,
+                    OriginId(0),
+                ),
+            };
+            b.terminate(e, RTerm::Return(Some(ret)));
+            verify(b.finish(), &interns)
+        };
+
+        let mk_try_host_wrapper = |wrap_h: u64, cl_ty: TypeId| -> VerifiedFunc<PreAbi> {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_of(wrap_h),
+                    instantiation: cl_ty.0,
+                },
+                Signature {
+                    arguments: vec![cl_ty],
+                    result: t_res,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::Always,
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let env = b.param(cl_ty, OriginId(0));
+            let try_res = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def_of(99),
+                            instantiation: 0,
+                        },
+                        link_name: s_try_link,
+                    },
+                    args: vec![env],
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section: s_try,
+                        def: def_of(99),
+                        helpers: Vec::new(),
+                    }),
+                },
+                t_res,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(try_res)));
+            verify(b.finish(), &interns)
+        };
+
+        let mk_caller = |caller_h: u64,
+                         cl_ty: TypeId,
+                         wrap_h: u64,
+                         wrap_link: mires_object::jir::interns::StrId|
+         -> VerifiedFunc<PreAbi> {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_of(caller_h),
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_jsval, t_jsval, t_jsval],
+                    result: t_u32,
+                    abi: AbiSignature {
+                        parameters: 3,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let a = b.param(t_jsval, OriginId(0));
+            let k = b.param(t_jsval, OriginId(0));
+            let v = b.param(t_jsval, OriginId(0));
+            let c_a = b.cell(t_jsval, true, OriginId(0));
+            let c_v = b.cell(t_jsval, true, OriginId(0));
+            b.effect(e, OpKind::CellAlloc(c_a), OriginId(0));
+            b.effect(e, OpKind::CellStore { cell: c_a, v: a }, OriginId(0));
+            b.effect(e, OpKind::CellAlloc(c_v), OriginId(0));
+            b.effect(e, OpKind::CellStore { cell: c_v, v }, OriginId(0));
+            let r_a = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(c_a),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                t_ref_jsval,
+                OriginId(0),
+            );
+            let r_v = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(c_v),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                t_ref_jsval,
+                OriginId(0),
+            );
+            let env = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: cl_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![r_a, k, r_v],
+                },
+                cl_ty,
+                OriginId(0),
+            );
+            let try_res = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def_of(wrap_h),
+                            instantiation: cl_ty.0,
+                        },
+                        link_name: wrap_link,
+                    },
+                    args: vec![env],
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_res,
+                OriginId(0),
+            );
+            let disc = b.op(e, OpKind::Discriminant(try_res), t_u32, OriginId(0));
+            b.terminate(e, RTerm::Return(Some(disc)));
+            verify(b.finish(), &interns)
+        };
+
+        let mut items = ItemIndex::new();
+        let mut funcs: BTreeMap<
+            JsName,
+            Result<VerifiedFunc<PreAbi>, crate::jir::decline::Decline>,
+        > = BTreeMap::new();
+        let mut sizes: BTreeMap<JsName, u64> = BTreeMap::new();
+
+        for (&(cl_name_s, cl_ty, def_h, mode, caller_s, caller_h, wrap_s, wrap_h), &wrap_link) in
+            cl_specs.iter().zip(&wrap_links)
+        {
+            let cl_name = JsName::new(cl_name_s.to_owned());
+            let caller_name = JsName::new(caller_s.to_owned());
+            let wrap_name = JsName::new(wrap_s.to_owned());
+            items.insert(
+                ItemId {
+                    definition: def_of(def_h),
+                    instantiation: cl_ty.0,
+                },
+                ItemEntry {
+                    name: cl_name_s.to_owned(),
+                    params: Some(1),
+                    result: Some(t_jsval),
+                    arguments: vec![cl_ty],
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: false,
+                    is_zst_closure_receiver: false,
+                    standard: None,
+                },
+            );
+            funcs.insert(cl_name.clone(), Ok(mk_closure(cl_ty, def_h, mode)));
+            funcs.insert(wrap_name.clone(), Ok(mk_try_host_wrapper(wrap_h, cl_ty)));
+            funcs.insert(
+                caller_name.clone(),
+                Ok(mk_caller(caller_h, cl_ty, wrap_h, wrap_link)),
+            );
+            sizes.insert(cl_name, 120);
+            sizes.insert(wrap_name, 40);
+            sizes.insert(caller_name, 200);
+        }
+
+        // Positive 3: Realistic `mires::try_host` `&Closure` (`Fn`) closure with dead cells
+        // (`!cl_func.cells.is_empty()`), `BorrowView(Value(env_ref), [Deref, Field(i)])`, and
+        // `RTerm::Invoke` extern call + drop-free unwind landing pad inlines & eliminates all
+        // closure env / cell allocations; whereas an unwind pad with a real drop fails closed.
+        for (
+            cl_s,
+            cl_ty,
+            ref_cl_ty,
+            def_h,
+            caller_s,
+            caller_h,
+            wrap_s,
+            wrap_h,
+            wrap_link,
+            real_uw_drop,
+        ) in [
+            (
+                "cl_fn_ref",
+                t_cl_fn_ref,
+                t_ref_cl_fn,
+                15u64,
+                "caller_fn_ref",
+                205u64,
+                "wrap_fn_ref",
+                305u64,
+                s_wrap_fn,
+                false,
+            ),
+            (
+                "cl_bad_uw",
+                t_cl_bad_unwind,
+                t_ref_cl_bad_unwind,
+                16u64,
+                "caller_bad_uw",
+                206u64,
+                "wrap_bad_uw",
+                306u64,
+                s_wrap_bad_uw,
+                true,
+            ),
+        ] {
+            let cl_fn = {
+                let mut b = FuncBuilder::new(
+                    ItemId {
+                        definition: def_of(def_h),
+                        instantiation: cl_ty.0,
+                    },
+                    Signature {
+                        arguments: vec![ref_cl_ty, t_unit],
+                        result: t_jsval,
+                        abi: AbiSignature {
+                            parameters: 2,
+                            spread: None,
+                            caller_location: false,
+                            inline: InlineHint::None,
+                        },
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let bb_ok = b.block();
+                let bb_uw = b.block();
+                // Add an unused dead cell (`!cl_func.cells.is_empty()`) like post-`unbox_cells` MIR.
+                let _dead_cell = b.cell(t_jsval, false, OriginId(0));
+                let env_ref = b.param(ref_cl_ty, OriginId(0));
+                let _unused_unit = b.param(t_unit, OriginId(0));
+                let b0 = b.op(
+                    e,
+                    OpKind::BorrowView {
+                        root: Root::Value(env_ref),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 0,
+                                ty: t_ref_jsval,
+                            },
+                        ],
+                        mutable: false,
+                    },
+                    t_ref_ref_jsval,
+                    OriginId(0),
+                );
+                let r0 = b.op(e, OpKind::Deref(b0), t_ref_jsval, OriginId(0));
+                let n0 = b.op(e, OpKind::Deref(r0), t_jsval, OriginId(0));
+                let b1 = b.op(
+                    e,
+                    OpKind::BorrowView {
+                        root: Root::Value(env_ref),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 1,
+                                ty: t_jsval,
+                            },
+                        ],
+                        mutable: false,
+                    },
+                    t_ref_jsval,
+                    OriginId(0),
+                );
+                let f1 = b.op(e, OpKind::Deref(b1), t_jsval, OriginId(0));
+                let b2 = b.op(
+                    e,
+                    OpKind::BorrowView {
+                        root: Root::Value(env_ref),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 2,
+                                ty: t_ref_jsval,
+                            },
+                        ],
+                        mutable: false,
+                    },
+                    t_ref_ref_jsval,
+                    OriginId(0),
+                );
+                let r2 = b.op(e, OpKind::Deref(b2), t_ref_jsval, OriginId(0));
+                let v2 = b.op(e, OpKind::Deref(r2), t_jsval, OriginId(0));
+                let inv_res = b.value(t_unit, OriginId(0));
+                b.terminate(
+                    e,
+                    RTerm::Invoke {
+                        op: Box::new(mires_jir_ssa::repr::InvokeOp::call_like(
+                            Some(inv_res),
+                            OriginId(0),
+                            mires_jir_ssa::repr::CallLikeThrowingOpKind::Call {
+                                callee: RCallee::Direct {
+                                    item: ItemId {
+                                        definition: def_of(90),
+                                        instantiation: 0,
+                                    },
+                                    link_name: s_assign_link,
+                                },
+                                args: vec![n0, f1, v2],
+                                track_caller: CallerLocation::NotTracked,
+                                semantic: CallSemantic::Host(HostPayload::Extern(b_index_set)),
+                            },
+                        )),
+                        normal: BlockTarget::new(bb_ok, Vec::new()),
+                        unwind: BlockTarget::new(bb_uw, Vec::new()),
+                    },
+                );
+                let undef = b.op(
+                    bb_ok,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: def_of(91),
+                                instantiation: 0,
+                            },
+                            link_name: s_undef_link,
+                        },
+                        args: Vec::new(),
+                        track_caller: CallerLocation::NotTracked,
+                        semantic: CallSemantic::Host(HostPayload::Marker {
+                            section: s_undef,
+                            def: def_of(91),
+                            helpers: Vec::new(),
+                        }),
+                    },
+                    t_jsval,
+                    OriginId(0),
+                );
+                b.terminate(bb_ok, RTerm::Return(Some(undef)));
+                if real_uw_drop {
+                    b.effect(
+                        bb_uw,
+                        OpKind::Drop {
+                            root: Root::Value(env_ref),
+                            path: vec![Proj::Deref],
+                            glue: mires_object::jir::semantic::DropGlue::Direct(
+                                mires_object::jir::semantic::DirectItemRef {
+                                    item: ItemId {
+                                        definition: def_of(98),
+                                        instantiation: 0,
+                                    },
+                                    link_name: s_real_drop,
+                                },
+                            ),
+                        },
+                        OriginId(0),
+                    );
+                }
+                b.terminate(bb_uw, RTerm::Throw(None));
+                verify(b.finish(), &interns)
+            };
+            let cl_name = JsName::new(cl_s.to_owned());
+            let caller_name = JsName::new(caller_s.to_owned());
+            let wrap_name = JsName::new(wrap_s.to_owned());
+            items.insert(
+                ItemId {
+                    definition: def_of(def_h),
+                    instantiation: cl_ty.0,
+                },
+                ItemEntry {
+                    name: cl_s.to_owned(),
+                    params: Some(2),
+                    result: Some(t_jsval),
+                    arguments: vec![ref_cl_ty, t_unit],
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: false,
+                    is_zst_closure_receiver: false,
+                    standard: None,
+                },
+            );
+            funcs.insert(cl_name.clone(), Ok(cl_fn));
+            funcs.insert(wrap_name.clone(), Ok(mk_try_host_wrapper(wrap_h, cl_ty)));
+            funcs.insert(
+                caller_name.clone(),
+                Ok(mk_caller(caller_h, cl_ty, wrap_h, wrap_link)),
+            );
+            sizes.insert(cl_name, 140);
+            sizes.insert(wrap_name, 40);
+            sizes.insert(caller_name, 200);
+        }
+
+        let interns_map: BTreeMap<JsName, &Interns> =
+            funcs.keys().map(|n| (n.clone(), &interns)).collect();
+        let graph = callgraph::build(&funcs, &interns_map);
+        let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+            .keys()
+            .map(|n| {
+                (
+                    n.clone(),
+                    Metadata {
+                        universe: &interns,
+                        interns: std::borrow::Cow::Borrowed(&interns),
+                        origins: None,
+                        header: None,
+                        summary: None,
+                    },
+                )
+            })
+            .collect();
+        let _ = run_with_config(
+            &mut funcs,
+            &mut metadata,
+            InlineConfig {
+                graph: &graph,
+                items: &items,
+                measure: &|_, func, _| {
+                    let ops: u64 = func.blocks.iter().map(|b| b.plain_ops.len() as u64).sum();
+                    Some((ops * 20, BTreeSet::new()))
+                },
+                sole_referrer: &|_, _| true,
+                zombie_free: &|_| true,
+                program_bytes: 100_000,
+                sizes: &sizes,
+                allow_std_post_repr: true,
+                profile: Some(crate::opts::Profile::ReleaseSpeed),
+                call_retargets: None,
+                fat_str: false,
+            },
+        );
+
+        let has_extern_res = |name: &str| {
+            let f = funcs[&JsName::new(name.to_owned())].as_ref().unwrap();
+            f.blocks.iter().any(|b| {
+                b.plain_ops.iter().any(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::Call {
+                            semantic: CallSemantic::Host(HostPayload::Extern(_)),
+                            ..
+                        }
+                    ) && op.result.and_then(|r| f.ty(r)) == Some(t_res)
+                })
+            })
+        };
+        let has_agg_or_cell = |name: &str| {
+            let f = funcs[&JsName::new(name.to_owned())].as_ref().unwrap();
+            f.blocks.iter().any(|b| {
+                b.plain_ops.iter().any(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::Aggregate { .. }
+                            | OpKind::CellAlloc(_)
+                            | OpKind::CellStore { .. }
+                            | OpKind::CellLoad(_)
+                            | OpKind::BorrowView { .. }
+                    )
+                })
+            })
+        };
+
+        // Positive 1 & 2: IndexSet + Method closures inline directly into callers and eliminate
+        // the closure Aggregate and ref cells!
+        assert!(
+            has_extern_res("caller_set"),
+            "IndexSet try_host closure must inline into caller_set: {:?}",
+            funcs[&JsName::new("caller_set".to_owned())]
+        );
+        assert!(
+            !has_agg_or_cell("caller_set"),
+            "IndexSet try_host inline must eliminate closure env & cells: {:?}",
+            funcs[&JsName::new("caller_set".to_owned())]
+        );
+        assert!(
+            has_extern_res("caller_meth") && !has_agg_or_cell("caller_meth"),
+            "Method try_host closure must inline into caller_meth and eliminate closure env & cells: {:?}",
+            funcs[&JsName::new("caller_meth".to_owned())]
+        );
+
+        // Negatives (fail-closed): drop-bearing closure, Root::Module extern, non-pure Binary pre-op.
+        assert!(
+            !has_extern_res("caller_drop"),
+            "drop-bearing try_host closure must fail closed"
+        );
+        assert!(
+            !has_extern_res("caller_mod"),
+            "Root::Module extern inside try_host closure must fail closed"
+        );
+        assert!(
+            !has_extern_res("caller_bin"),
+            "non-pure Binary pre-op inside try_host closure must fail closed"
+        );
+        assert!(
+            has_extern_res("caller_fn_ref") && !has_agg_or_cell("caller_fn_ref"),
+            "&Closure Fn try_host closure with dead cells + Invoke + drop-free unwind must inline and eliminate all cells/env: {:?}",
+            funcs[&JsName::new("caller_fn_ref".to_owned())]
+        );
+        assert!(
+            !has_extern_res("caller_bad_uw"),
+            "Invoke try_host closure with real drop in unwind landing pad must fail closed"
+        );
+        let _ = Proj::Deref;
     }
 }

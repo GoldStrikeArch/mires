@@ -58,6 +58,7 @@ use crate::plan::native_types::NativeBody;
 use crate::ptr_key::TypeTableKey;
 
 pub(crate) use param_bounds::find_counted_push_loop_len;
+pub(crate) use return_len::{adt_slice_field_of_len, adt_slice_field_of_slice};
 
 /// Whole-program bounds facts computed before per-function optimization and checked by witnesses.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -84,6 +85,10 @@ pub struct ProgramBoundsFacts {
     /// Element ADT `DefinitionId`s whose every reachable `Vec<Elem, Global>` in the closed
     /// program is monotonically non-decreasing in length and never overwritten across calls.
     pub monotone_len_vecs: BTreeSet<DefinitionId>,
+    /// Closed-world private ADT fields `(adt_def, variant_idx, field_idx)` of slice /
+    /// `Box<[T], Global>` / `Rc<[T], Global>` / `Arc<[T], Global>` / `Vec<T, Global>` type
+    /// whose every reachable construction and mutation in the program proves `len >= 1`.
+    pub nonempty_adt_slice_fields: BTreeSet<(DefinitionId, u32, u32)>,
 }
 
 /// Whole-program invariant for one arena element struct `Elem`.
@@ -226,9 +231,13 @@ pub fn analyze<F: std::borrow::Borrow<Func>>(
     }
 
     // 5. Stage 2: Interprocedural return-length, return-elem-bound, param-arena,
-    //    and equal-slice-length summaries (never fed back into Stage 1!).
+    //    equal-slice-length, and closed-world non-empty ADT slice-field summaries
+    //    (never fed back into Stage 1!).
     return_len::analyze_return_vec_lens(&program, &mut facts);
     return_len::analyze_return_vec_elem_bounds(&program, &mut facts);
+    if !program.poisoned_defs.is_all() {
+        return_len::analyze_nonempty_adt_slice_fields(&program, &mut facts);
+    }
     param_bounds::analyze_param_arena_indices(&program, &mut facts);
     param_bounds::analyze_param_slice_eq_len(&program, &mut facts);
 

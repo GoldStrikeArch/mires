@@ -2359,7 +2359,11 @@ pub(super) fn is_ta_vec_resize_receiver(interns: &Interns, recv_ty: TypeId) -> b
 
 /// Whether `elem_ty` is an element type whose `Vec::clone` / `Vec::extend_from_slice` /
 /// `[T]::to_vec` is natively intercepted by `lower/js/call/native_vec.rs::classify_fast_vec_clone_elem`
-/// (trivial-copy primitive, direct `Rc`/`Arc`, or `NullNiche` `Option<Rc/Arc>`).
+/// (trivial-copy primitive, direct `Rc`/`Arc`, transparent single-non-ZST-field struct newtypes
+/// wrapping those, or `NullNiche` `Option<Rc/Arc>` / `Option<TransparentWrapper(Rc/Arc)>`).
+///
+/// If a transparent wrapper lacks a verified `PureTransparentClone` proof in Phase C,
+/// `lower_native_vec_method_call` falls back cleanly to calling the Rust body.
 fn is_fast_clone_native_vec_elem(
     table: &crate::jir::types::TypeTable,
     interns: &Interns,
@@ -2368,7 +2372,42 @@ fn is_fast_clone_native_vec_elem(
     use mires_object::jir::types::{
         AdtKind, BoundaryKind, EnumRepr, RepresentationCandidate, SpecializedEnumRepr,
     };
-    if crate::analysis::heap::is_trivial_copy_primitive_vec_elem(table, interns, elem_ty) {
+    let peel_transparent_struct = |mut ty: TypeId| -> TypeId {
+        for _ in 0..4 {
+            let Some(desc) = table.get(ty) else {
+                break;
+            };
+            if desc.js.is_indirect
+                || desc.js.crosses_transparent_union
+                || desc.layout.is_zst()
+                || matches!(
+                    desc.candidate(),
+                    RepresentationCandidate::Rc | RepresentationCandidate::Arc
+                )
+            {
+                break;
+            }
+            if !matches!(
+                desc.kind,
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { .. },
+                    ..
+                }
+            ) {
+                break;
+            }
+            let Some(tr) = desc.js.transparent else {
+                break;
+            };
+            if tr.ty == ty {
+                break;
+            }
+            ty = tr.ty;
+        }
+        ty
+    };
+    let peeled_elem = peel_transparent_struct(elem_ty);
+    if crate::analysis::heap::is_trivial_copy_primitive_vec_elem(table, interns, peeled_elem) {
         return true;
     }
     if table.is_indirect(elem_ty) {
@@ -2383,7 +2422,7 @@ fn is_fast_clone_native_vec_elem(
                 )
             })
     };
-    if is_direct_rc_or_arc(elem_ty) {
+    if is_direct_rc_or_arc(peeled_elem) {
         return true;
     }
     let Some(desc) = table.get(elem_ty) else {
@@ -2417,7 +2456,7 @@ fn is_fast_clone_native_vec_elem(
         .fields
         .iter()
         .next()
-        .is_some_and(|f| is_direct_rc_or_arc(f.ty))
+        .is_some_and(|f| is_direct_rc_or_arc(peel_transparent_struct(f.ty)))
 }
 
 /// Whether `(op, arg_tys, ret_ty)` matches one of the 9 `Vec<T, Global>` / `[T]::to_vec` methods
@@ -4572,6 +4611,302 @@ mod cold_leaf_tests {
         assert!(
             cold_loop.iter().all(|&c| !c),
             "looping Err path must fail closed"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests multi-layer transparent Rc/Arc/Option peeling and fail-closed indirect, union, and depth-limit rejections"
+    )]
+    fn fast_clone_native_vec_elem_peels_transparent_rc_and_fails_closed() {
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::semantic::{DefinitionId, StandardOperation};
+        use mires_object::jir::types::{
+            AdtKind, EnumBoundaryKind, EnumTagLayout, FieldDescriptor, FieldIdx, FieldKey,
+            HeapAllocator, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+            PinnedBoundary, SpecializedEnumRepr, StructCandidate, StructMeta, TransparentField,
+            TypeDescriptor, VariantDescriptor, VariantIdx,
+        };
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::new();
+        let s_rc = interns.intern_str("Rc");
+        let s_node = interns.intern_str("Node");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_vec = interns.intern_str("Vec");
+        let s_union = interns.intern_str("UnionNode");
+        let s_plain = interns.intern_str("PlainNode");
+
+        let u32_ty = TypeId(1);
+        let raw_ptr_ty = TypeId(2);
+        let rc_ty = TypeId(3);
+        let node_ty = TypeId(4);
+        let opt_node_ty = TypeId(5);
+        let union_node_ty = TypeId(6);
+        let plain_node_ty = TypeId(7);
+        let slice_node_ty = TypeId(8);
+        let ref_slice_node_ty = TypeId(9);
+        let vec_node_ty = TypeId(10);
+
+        let mk_d = |id: TypeId, kind: TypeKind, size: u64, is_indirect: bool| {
+            let mut js = JsFacts::plain(id);
+            js.is_indirect = is_indirect;
+            TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: LayoutFacts::sized(size, NonZeroU64::MIN),
+                js,
+            }
+        };
+
+        let mut u32_d = mk_d(
+            u32_ty,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        );
+        u32_d.js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        interns.types.insert(u32_d);
+        interns.types.insert(mk_d(
+            raw_ptr_ty,
+            TypeKind::RawPointer {
+                pointee: u32_ty,
+                mutable: false,
+            },
+            4,
+            false,
+        ));
+        let mut rc_d = mk_d(
+            rc_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                args: vec![u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            4,
+            false,
+        );
+        rc_d.js.transparent = Some(TransparentField {
+            field: FieldIdx(0),
+            ty: raw_ptr_ty,
+        });
+        rc_d.js.peeled = raw_ptr_ty;
+        interns.types.insert(rc_d);
+
+        let mut node_d = mk_d(
+            node_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_node,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: rc_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            4,
+            false,
+        );
+        node_d.js.transparent = Some(TransparentField {
+            field: FieldIdx(0),
+            ty: rc_ty,
+        });
+        node_d.js.peeled = raw_ptr_ty;
+        interns.types.insert(node_d);
+
+        let mut opt_d = mk_d(
+            opt_node_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 3,
+                },
+                args: vec![node_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: node_ty,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: mires_object::jir::types::EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Option,
+                        ..mires_object::jir::types::EnumMeta::default()
+                    },
+                },
+            },
+            4,
+            false,
+        );
+        opt_d.js.peeled = opt_node_ty;
+        interns.types.insert(opt_d);
+        interns.types.set_specialized_enum_repr(
+            opt_node_ty,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+
+        let mut union_d = mk_d(
+            union_node_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 4,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_union,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: rc_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            4,
+            false,
+        );
+        union_d.js.transparent = Some(TransparentField {
+            field: FieldIdx(0),
+            ty: rc_ty,
+        });
+        union_d.js.crosses_transparent_union = true;
+        interns.types.insert(union_d);
+
+        // Non-transparent indirect struct MUST fail closed.
+        interns.types.insert(mk_d(
+            plain_node_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 5,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_plain,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: rc_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            4,
+            true,
+        ));
+
+        interns
+            .types
+            .insert(mk_d(slice_node_ty, TypeKind::Slice(node_ty), 0, false));
+        interns.types.insert(mk_d(
+            ref_slice_node_ty,
+            TypeKind::Reference {
+                pointee: slice_node_ty,
+                mutable: false,
+            },
+            8,
+            false,
+        ));
+        interns.types.insert(mk_d(
+            vec_node_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 6,
+                },
+                args: vec![node_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            12,
+            true,
+        ));
+
+        assert!(
+            is_fast_clone_native_vec_elem(&interns.types, &interns, node_ty),
+            "transparent struct wrapping Rc must qualify as fast-clone vec elem"
+        );
+        assert!(
+            is_fast_clone_native_vec_elem(&interns.types, &interns, opt_node_ty),
+            "NullNiche Option<Node(Rc)> must qualify as fast-clone vec elem"
+        );
+        assert!(
+            is_intercepted_native_vec_method_site(
+                &interns,
+                StandardOperation::SliceToVec,
+                &[ref_slice_node_ty],
+                Some(vec_node_ty),
+            ),
+            "<[Node]>::to_vec must be protected from post-repr Phase O inlining"
+        );
+        assert!(
+            !is_fast_clone_native_vec_elem(&interns.types, &interns, union_node_ty),
+            "transparent union wrapper must fail closed"
+        );
+        assert!(
+            !is_fast_clone_native_vec_elem(&interns.types, &interns, plain_node_ty),
+            "indirect non-transparent struct must fail closed"
         );
     }
 }

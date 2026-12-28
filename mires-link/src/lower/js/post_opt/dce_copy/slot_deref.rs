@@ -332,12 +332,14 @@ fn collect_immutable_slot_bases(
 }
 
 /// Collects local identifiers whose every write in `body` is a guaranteed non-`-0.0` JS number
-/// (finite non-`-0.0` numeric literal, bitwise/numeric op, or add/sub/cond/copy over proven-number
-/// locals), so `0 + u` soundly simplifies to `u`.
+/// (finite non-`-0.0` numeric literal, bitwise/numeric op, immutable slice `$o`/`$l`, or
+/// add/sub/cond/copy over proven-number locals), so `0 + u` soundly simplifies to `u` and
+/// `num + x` is proven disjoint from named object properties.
 fn collect_proven_number_locals(
     body: &[Stmt],
     local_names: &HashSet<String>,
     rw: &LocalRwSummary,
+    immutable_slices: &HashSet<String>,
 ) -> HashSet<String> {
     let mut proven: HashSet<String> = HashSet::new();
     for _ in 0..6 {
@@ -356,7 +358,11 @@ fn collect_proven_number_locals(
                     *decl_count.entry(name.to_owned()).or_default() += 1;
                     if local_names.contains(name) && !proven.contains(name) {
                         let rhs_ok = matches!(rhs, Expr::Ident(other) if other == name)
-                            || is_definitely_number_expr_with_locals(rhs, &proven);
+                            || is_definitely_number_expr_with_slices(
+                                rhs,
+                                &proven,
+                                immutable_slices,
+                            );
                         let entry = all_ok.entry(name.to_owned()).or_insert(true);
                         *entry &= rhs_ok;
                     }
@@ -364,7 +370,11 @@ fn collect_proven_number_locals(
                 LocalWrite::Assign(rhs) => {
                     if local_names.contains(name) && !proven.contains(name) {
                         let rhs_ok = matches!(rhs, Expr::Ident(other) if other == name)
-                            || is_definitely_number_expr_with_locals(rhs, &proven);
+                            || is_definitely_number_expr_with_slices(
+                                rhs,
+                                &proven,
+                                immutable_slices,
+                            );
                         let entry = all_ok.entry(name.to_owned()).or_insert(true);
                         *entry &= rhs_ok;
                     }
@@ -397,6 +407,47 @@ fn collect_proven_number_locals(
     proven
 }
 
+/// Collects single-declaration uninitialized `let name;` locals (excluding parameters,
+/// initialized declarations, and closure/shadowed bindings) whose initial value at function entry
+/// is guaranteed `undefined`.
+fn collect_uninit_declared_locals(
+    body: &[Stmt],
+    local_names: &HashSet<String>,
+    rw: &LocalRwSummary,
+) -> HashSet<String> {
+    let mut decl_count: HashMap<String, usize> = HashMap::new();
+    let mut uninit_decl: HashSet<String> = HashSet::new();
+    let mut init_decl: HashSet<String> = HashSet::new();
+    visit_local_writes_stmts(body, |name, kind, ctx| {
+        if !ctx.scope.is_direct() {
+            return;
+        }
+        match kind {
+            LocalWrite::LetUninit => {
+                *decl_count.entry(name.to_owned()).or_default() += 1;
+                uninit_decl.insert(name.to_owned());
+            }
+            LocalWrite::LetInit(_) | LocalWrite::ConstInit(_) => {
+                *decl_count.entry(name.to_owned()).or_default() += 1;
+                init_decl.insert(name.to_owned());
+            }
+            _ => {}
+        }
+    });
+    uninit_decl
+        .into_iter()
+        .filter(|name| {
+            local_names.contains(name)
+                && !init_decl.contains(name)
+                && decl_count.get(name).copied() == Some(1)
+                && rw
+                    .usage
+                    .get(name)
+                    .is_some_and(|u| !u.in_closure && !u.shadowed)
+        })
+        .collect()
+}
+
 fn is_definitely_number_expr_with_locals(expr: &Expr, num_locals: &HashSet<String>) -> bool {
     match expr {
         Expr::Ident(id) => num_locals.contains(id),
@@ -413,6 +464,55 @@ fn is_definitely_number_expr_with_locals(expr: &Expr, num_locals: &HashSet<Strin
             .is_some_and(|last| is_definitely_number_expr_with_locals(last, num_locals)),
         other => is_definitely_number_expr(other),
     }
+}
+
+fn is_definitely_number_expr_with_slices(
+    expr: &Expr,
+    num_locals: &HashSet<String>,
+    immutable_slices: &HashSet<String>,
+) -> bool {
+    match expr {
+        Expr::Ident(id) => num_locals.contains(id),
+        Expr::Member(obj, prop)
+            if (prop == ptr::OFF || prop == ptr::LEN)
+                && matches!(obj.as_ref(), Expr::Ident(base) if immutable_slices.contains(base)) =>
+        {
+            true
+        }
+        Expr::Binary(BinOp::Add | BinOp::Sub, l, r) => {
+            is_definitely_number_expr_with_slices(l, num_locals, immutable_slices)
+                && is_definitely_number_expr_with_slices(r, num_locals, immutable_slices)
+        }
+        Expr::Cond(_, t, e) => {
+            is_definitely_number_expr_with_slices(t, num_locals, immutable_slices)
+                && is_definitely_number_expr_with_slices(e, num_locals, immutable_slices)
+        }
+        Expr::Seq(items) => items.last().is_some_and(|last| {
+            is_definitely_number_expr_with_slices(last, num_locals, immutable_slices)
+        }),
+        other => is_definitely_number_expr(other),
+    }
+}
+
+/// True iff `ToPropertyKey(expr)` (whenever evaluation does not throw) is guaranteed to begin
+/// with an ASCII digit, `'-'`, `"NaN"`, or `"Infinity"`, and therefore cannot alias any property
+/// accepted by [`is_non_aliasing_named_prop`].
+///
+/// Covers both proven JS numbers and `proven_num + any` (in ECMAScript, adding a JS `number` on
+/// the left yields either a JS `number` or `String(num) + String(any)`).
+fn is_non_aliasing_elem_index_expr(
+    expr: &Expr,
+    num_locals: &HashSet<String>,
+    immutable_slices: &HashSet<String>,
+) -> bool {
+    if is_definitely_number_expr_with_slices(expr, num_locals, immutable_slices) {
+        return true;
+    }
+    matches!(
+        expr,
+        Expr::Binary(BinOp::Add, l, _)
+            if is_definitely_number_expr_with_slices(l, num_locals, immutable_slices)
+    )
 }
 
 /// True iff `expr` is syntactically guaranteed to evaluate to a non-`-0.0` JS number (never a
@@ -1351,22 +1451,15 @@ enum HeapEffectMode {
 }
 
 /// True iff `prop` is a non-array-index, non-special named object property whose assignment
-/// (`obj.prop = rhs`) cannot alias a numeric array/TypedArray element read `buf[num_idx]` or
-/// mutate a slot descriptor (`$b`/`$o`/`$l`).
+/// (`obj.prop = rhs` or `obj["prop"] = rhs`) cannot alias a numeric (or `num + any`) array/
+/// TypedArray element read `buf[idx]` or mutate a slot descriptor (`$b`/`$o`/`$l`).
 fn is_non_aliasing_named_prop(prop: &str) -> bool {
     if prop.is_empty()
+        || prop.starts_with("NaN")
+        || prop.starts_with("Infinity")
         || matches!(
             prop,
-            "length"
-                | "__proto__"
-                | "prototype"
-                | "constructor"
-                | "NaN"
-                | "Infinity"
-                | "-Infinity"
-                | ptr::BUF
-                | ptr::OFF
-                | ptr::LEN
+            "length" | "__proto__" | "prototype" | "constructor" | ptr::BUF | ptr::OFF | ptr::LEN
         )
     {
         return false;
@@ -1395,6 +1488,13 @@ fn expr_has_heap_write_for_mode(expr: &Expr, mode: HeapEffectMode) -> bool {
                 Expr::Assign(AssignTarget::Member { object, prop }, rhs)
                 | Expr::CompoundAssign(_, AssignTarget::Member { object, prop }, rhs)
                     if is_non_aliasing_named_prop(prop.as_str()) =>
+                {
+                    self.visit_expr(object)?;
+                    self.visit_expr(rhs)
+                }
+                Expr::Assign(AssignTarget::Index(object, key), rhs)
+                | Expr::CompoundAssign(_, AssignTarget::Index(object, key), rhs)
+                    if matches!(key.as_ref(), Expr::Str(prop) if is_non_aliasing_named_prop(prop)) =>
                 {
                     self.visit_expr(object)?;
                     self.visit_expr(rhs)
@@ -1435,6 +1535,13 @@ fn stmts_have_heap_write_for_mode(stmts: &[Stmt], mode: HeapEffectMode) -> bool 
                 Expr::Assign(AssignTarget::Member { object, prop }, rhs)
                 | Expr::CompoundAssign(_, AssignTarget::Member { object, prop }, rhs)
                     if is_non_aliasing_named_prop(prop.as_str()) =>
+                {
+                    self.visit_expr(object)?;
+                    self.visit_expr(rhs)
+                }
+                Expr::Assign(AssignTarget::Index(object, key), rhs)
+                | Expr::CompoundAssign(_, AssignTarget::Index(object, key), rhs)
+                    if matches!(key.as_ref(), Expr::Str(prop) if is_non_aliasing_named_prop(prop)) =>
                 {
                     self.visit_expr(object)?;
                     self.visit_expr(rhs)
@@ -1606,6 +1713,12 @@ fn check_stmts_heap_effect_before_deref_with(
             Stmt::Block(inner) => {
                 seen_effect =
                     check_stmts_heap_effect_before_deref_with(inner, var, seen_effect, mode)?;
+            }
+            Stmt::Labeled(_, inner) if matches!(inner.as_ref(), Stmt::Block(_)) => {
+                if let Stmt::Block(inner_b) = inner.as_ref() {
+                    seen_effect =
+                        check_stmts_heap_effect_before_deref_with(inner_b, var, seen_effect, mode)?;
+                }
             }
             Stmt::Return(Some(expr)) | Stmt::Throw(expr) => {
                 if seen_effect {
@@ -2118,7 +2231,7 @@ fn exits_inside_range_kill_var(
     frames: &[ExitFrame<'_>],
     nested_loop_depth: u32,
 ) -> bool {
-    for stmt in stmts {
+    for (idx, stmt) in stmts.iter().enumerate() {
         match stmt {
             Stmt::FunctionDecl { .. }
             | Stmt::ExprStmt(_)
@@ -2167,6 +2280,24 @@ fn exits_inside_range_kill_var(
                     return false;
                 }
             }
+            Stmt::Labeled(lbl, inner) if matches!(inner.as_ref(), Stmt::Block(_)) => {
+                if let Stmt::Block(inner_b) = inner.as_ref() {
+                    let mut child_frames: Vec<ExitFrame<'_>> = Vec::with_capacity(frames.len() + 2);
+                    child_frames.extend_from_slice(frames);
+                    if idx + 1 < stmts.len() {
+                        child_frames.push(ExitFrame::Seq {
+                            tail: &stmts[idx + 1..],
+                        });
+                    }
+                    child_frames.push(ExitFrame::LabeledBlock {
+                        label: lbl.as_str(),
+                    });
+                    if !exits_inside_range_kill_var(inner_b, var, &child_frames, nested_loop_depth)
+                    {
+                        return false;
+                    }
+                }
+            }
             Stmt::While(_, inner) | Stmt::LoopForever(inner) => {
                 if !exits_inside_range_kill_var(inner, var, frames, nested_loop_depth + 1) {
                     return false;
@@ -2188,11 +2319,18 @@ fn is_var_dead_after_stmts(after: &[Stmt], var: &str, frames: &[ExitFrame<'_>]) 
 
 struct SlotFuseCtx<'a> {
     local_names: &'a HashSet<String>,
+    immutable_slices: &'a HashSet<String>,
     rw: LocalRwSummary,
+    uninit_locals: HashSet<String>,
     has_try: bool,
     string_off_locals: HashSet<String>,
     hoisted_aliases: HashMap<String, (String, &'static str)>,
     proven_non_null_bases: HashSet<String>,
+    /// Maps a single-write uninitialized buffer alias `m` (assigned exclusively inside a guarded
+    /// LICM `if (cond) { m = base.$b; ... }` that cannot carry a stale value from a prior outer
+    /// loop iteration for a different `base`) to `base`: any non-throwing `m[idx]` read proves
+    /// `m !== undefined`, which proves `m = base.$b` executed and therefore `base` is non-nullish.
+    guarded_buf_proves_base_non_null: HashMap<String, String>,
     immutable_slot_bases: HashSet<String>,
     zero_off_bases: HashSet<String>,
     proven_num_locals: HashSet<String>,
@@ -2415,6 +2553,11 @@ fn walk_slot_fuse_blocks_mut(
     let mut changed = fuse_local_slot_offset_derefs_in_block(stmts, ctx, frames, self_loop);
     let mut added_local_aliases: Vec<(String, Option<(String, &'static str)>)> = Vec::new();
     let mut added_non_null_bases: Vec<String> = Vec::new();
+    let mut added_guarded_buf_proofs: Vec<(String, Option<String>)> = Vec::new();
+    let in_loop = self_loop.is_some()
+        || frames
+            .iter()
+            .any(|f| matches!(f, ExitFrame::Loop { .. } | ExitFrame::Unknown));
     let len = stmts.len();
     for i in 0..len {
         // Record block-scoped hoisted aliases `T = b.$b; U = b.$o;` valid over `stmts[i + 1..]`
@@ -2469,6 +2612,72 @@ fn walk_slot_fuse_blocks_mut(
                                 .hoisted_aliases
                                 .insert(lhs.to_owned(), (base.clone(), tag));
                             added_local_aliases.push((lhs.to_owned(), prev));
+                        }
+                    }
+                }
+            } else if let Stmt::If(_, then_b, None) = &stmts[i] {
+                // Guarded LICM hoisting (`if (guard) { m = base.$b; n = base.$o; }`): when `m` is
+                // a single-write uninitialized `let m;` local and cannot carry a value from a
+                // prior outer-loop iteration for a different `base` (`!in_loop || base.writes == 0`),
+                // any subsequent non-throwing `m[idx]` read proves `m !== undefined`, which proves
+                // `m = base.$b` executed and therefore `base` is non-nullish.
+                let mut guarded_base: Option<&str> = None;
+                let mut buf_lhs: Vec<&str> = Vec::new();
+                let mut all_slot_loads = true;
+                for s in then_b {
+                    if matches!(s, Stmt::Loc(_) | Stmt::Comment(_)) {
+                        continue;
+                    }
+                    let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs)) = s else {
+                        all_slot_loads = false;
+                        break;
+                    };
+                    let Expr::Member(obj, prop) = rhs.as_ref() else {
+                        all_slot_loads = false;
+                        break;
+                    };
+                    let Expr::Ident(base) = obj.as_ref() else {
+                        all_slot_loads = false;
+                        break;
+                    };
+                    if lhs == base || (prop != ptr::BUF && prop != ptr::OFF) {
+                        all_slot_loads = false;
+                        break;
+                    }
+                    if let Some(prev_base) = guarded_base {
+                        if prev_base != base {
+                            all_slot_loads = false;
+                            break;
+                        }
+                    } else {
+                        guarded_base = Some(base.as_str());
+                    }
+                    if prop == ptr::BUF {
+                        buf_lhs.push(lhs.as_str());
+                    }
+                }
+                if all_slot_loads {
+                    if let Some(base) = guarded_base {
+                        let base_usage = ctx.rw.usage.get(base);
+                        let base_ok = base_usage.is_none_or(|bu| !bu.in_closure && !bu.shadowed);
+                        let base_writes = base_usage.map_or(0, |bu| bu.writes);
+                        let tail = &stmts[i + 1..];
+                        if base_ok && (!in_loop || base_writes == 0) {
+                            for m in buf_lhs {
+                                let m_ok = ctx.uninit_locals.contains(m)
+                                    && ctx.rw.usage.get(m).is_some_and(|u| {
+                                        u.writes == 1 && !u.in_closure && !u.shadowed
+                                    });
+                                if m_ok {
+                                    let watch = HashSet::from([base.to_owned(), m.to_owned()]);
+                                    if !stmts_write_any(tail, &watch) {
+                                        let prev = ctx
+                                            .guarded_buf_proves_base_non_null
+                                            .insert(m.to_owned(), base.to_owned());
+                                        added_guarded_buf_proofs.push((m.to_owned(), prev));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2572,6 +2781,16 @@ fn walk_slot_fuse_blocks_mut(
             _ => {}
         }
     }
+    for (k, prev) in added_guarded_buf_proofs.into_iter().rev() {
+        match prev {
+            Some(old) => {
+                ctx.guarded_buf_proves_base_non_null.insert(k, old);
+            }
+            None => {
+                ctx.guarded_buf_proves_base_non_null.remove(&k);
+            }
+        }
+    }
     for b in added_non_null_bases.into_iter().rev() {
         ctx.proven_non_null_bases.remove(&b);
     }
@@ -2622,19 +2841,24 @@ pub(in super::super) fn fuse_local_slot_offset_derefs_with_slices(
             break;
         }
         let has_try = body_has_try_catch(body);
+        let uninit_locals = collect_uninit_declared_locals(body, local_names, &rw);
         let string_off_locals = collect_string_off_slot_locals(body);
         let hoisted_aliases =
             collect_immutable_hoisted_slot_aliases(body, local_names, &rw, immutable_slices);
         let (immutable_slot_bases, zero_off_bases) =
             collect_immutable_slot_bases(body, local_names, &rw);
-        let proven_num_locals = collect_proven_number_locals(body, local_names, &rw);
+        let proven_num_locals =
+            collect_proven_number_locals(body, local_names, &rw, immutable_slices);
         let mut ctx = SlotFuseCtx {
             local_names,
+            immutable_slices,
             rw,
+            uninit_locals,
             has_try,
             string_off_locals,
             hoisted_aliases,
             proven_non_null_bases: HashSet::new(),
+            guarded_buf_proves_base_non_null: HashMap::new(),
             immutable_slot_bases,
             zero_off_bases,
             proven_num_locals,
@@ -3315,7 +3539,7 @@ fn scalar_replace_non_escaping_slot_locals(
         collect_immutable_hoisted_slot_aliases(body, local_names, &rw, immutable_slices);
     let (immutable_slot_bases, zero_off_bases) =
         collect_immutable_slot_bases(body, local_names, &rw);
-    let proven_num_locals = collect_proven_number_locals(body, local_names, &rw);
+    let proven_num_locals = collect_proven_number_locals(body, local_names, &rw, immutable_slices);
     let body_writes_slot_prop = stmts_write_slot_prop(body);
 
     let mut infos: BTreeMap<String, ScalarSlotInfo> = BTreeMap::new();
@@ -4567,9 +4791,10 @@ fn slot_rhs_matches_elem_load(
     };
     if let Some((b2, o2)) = match_plain_2field_slot(slot_rhs) {
         if b2 == buf && idx_matches(o2) {
-            return Some(is_definitely_number_expr_with_locals(
+            return Some(is_non_aliasing_elem_index_expr(
                 eff_idx,
                 &ctx.proven_num_locals,
+                ctx.immutable_slices,
             ));
         }
         return None;
@@ -4596,9 +4821,20 @@ fn slot_rhs_matches_elem_load(
     if base_id == h || base_id == t || ctx.string_off_locals.contains(base_id) {
         return None;
     }
+    let guarded_buf_proves_non_null = matches!(
+        b2,
+        Expr::Ident(m_id)
+            if !killed_aliases.contains(m_id)
+                && !killed_aliases.contains(base_id)
+                && ctx
+                    .guarded_buf_proves_base_non_null
+                    .get(m_id)
+                    .is_some_and(|b| b == base_id)
+    );
     let base_non_null_known = ctx.immutable_slot_bases.contains(base_id)
         || block_non_null.contains(base_id)
-        || (ctx.proven_non_null_bases.contains(base_id) && !killed_aliases.contains(base_id));
+        || (ctx.proven_non_null_bases.contains(base_id) && !killed_aliases.contains(base_id))
+        || guarded_buf_proves_non_null;
     let buf_direct = matches!(b2, Expr::Member(o, p) if p == ptr::BUF && o.as_ref() == base);
     if let Expr::Binary(BinOp::Add, add_l, add_r) = eff_idx {
         let base_off = if add_r.as_ref() == delta {
@@ -4643,6 +4879,773 @@ fn slot_rhs_matches_elem_load(
     None
 }
 
+/// Flow-sensitive scanner for guarded nullable slot uses (`if (h !== sentinel) { ... h.$b[h.$o] ... }`)
+/// across one or more statements following a cross-branch nullable slot assignment.
+///
+/// Tracks per-path `overwritten` / `maybe_overwritten` so a self-overwrite `h = h.$b[h.$o]` inside
+/// a non-null arm cleanly stops slot-use scanning on that arm while failing closed if `h` is
+/// subsequently used across a partial-overwrite join.
+struct GuardedNullableSlotUseScan<'a> {
+    var: &'a str,
+    sentinel: NullishSentinel,
+    null_checks: usize,
+    deref_reads: usize,
+    any_overwrite: bool,
+    bad: bool,
+}
+
+impl GuardedNullableSlotUseScan<'_> {
+    fn scan_expr(&mut self, expr: &Expr, non_null: bool) {
+        if self.bad {
+            return;
+        }
+        match expr {
+            Expr::Arrow(..) => {
+                if expr_mentions_ident(expr, self.var) {
+                    self.bad = true;
+                }
+            }
+            Expr::Raw(..) => {
+                self.bad = true;
+            }
+            Expr::Index(obj, idx) if is_slot_deref_parts(obj, idx, self.var) => {
+                if non_null {
+                    self.deref_reads += 1;
+                } else {
+                    self.bad = true;
+                }
+            }
+            Expr::Assign(AssignTarget::Index(obj, idx), _)
+            | Expr::CompoundAssign(_, AssignTarget::Index(obj, idx), _)
+                if is_slot_deref_parts(obj, idx, self.var) =>
+            {
+                self.bad = true;
+            }
+            Expr::Assign(AssignTarget::Ident(id), _)
+            | Expr::CompoundAssign(_, AssignTarget::Ident(id), _)
+                if id == self.var =>
+            {
+                self.bad = true;
+            }
+            Expr::Ident(id) if id == self.var => {
+                self.bad = true;
+            }
+            Expr::Assign(target, rhs) | Expr::CompoundAssign(_, target, rhs) => {
+                match target {
+                    AssignTarget::Ident(_) => {}
+                    AssignTarget::Member { object, .. } => self.scan_expr(object, non_null),
+                    AssignTarget::Index(object, key) => {
+                        self.scan_expr(object, non_null);
+                        self.scan_expr(key, non_null);
+                    }
+                }
+                self.scan_expr(rhs, non_null);
+            }
+            Expr::Member(obj, _) | Expr::Unary(_, obj) => self.scan_expr(obj, non_null),
+            Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+                self.scan_expr(a, non_null);
+                self.scan_expr(b, non_null);
+            }
+            Expr::Cond(c, t, e) => {
+                self.scan_expr(c, non_null);
+                self.scan_expr(t, non_null);
+                self.scan_expr(e, non_null);
+            }
+            Expr::Call(callee, args) | Expr::New(callee, args) => {
+                self.scan_expr(callee, non_null);
+                for a in args {
+                    self.scan_expr(a.expr(), non_null);
+                }
+            }
+            Expr::Array(elems) => {
+                for e in elems {
+                    self.scan_expr(e.expr(), non_null);
+                }
+            }
+            Expr::Object(entries) => {
+                for (_, v) in entries {
+                    self.scan_expr(v, non_null);
+                }
+            }
+            Expr::Seq(items) => {
+                for it in items {
+                    self.scan_expr(it, non_null);
+                }
+            }
+            Expr::Num(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::Bool(_)
+            | Expr::Null
+            | Expr::Undefined
+            | Expr::Ident(_) => {}
+        }
+    }
+
+    fn scan_stmt(
+        &mut self,
+        stmt: &Stmt,
+        non_null: bool,
+        overwritten: &mut bool,
+        maybe_overwritten: &mut bool,
+    ) {
+        if self.bad || *overwritten {
+            return;
+        }
+        if *maybe_overwritten {
+            if let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs)) = stmt {
+                if lhs == self.var && !expr_mentions_ident(rhs, self.var) {
+                    *overwritten = true;
+                    *maybe_overwritten = false;
+                    return;
+                }
+            }
+            if stmts_mention_ident(std::slice::from_ref(stmt), self.var) {
+                self.bad = true;
+            }
+            return;
+        }
+        match stmt {
+            Stmt::Loc(_)
+            | Stmt::Comment(_)
+            | Stmt::FunctionDecl { .. }
+            | Stmt::Let(_, None)
+            | Stmt::Return(None)
+            | Stmt::Break(_)
+            | Stmt::Continue(_) => {}
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs)) if lhs == self.var => {
+                self.scan_expr(rhs, non_null);
+                *overwritten = true;
+                self.any_overwrite = true;
+            }
+            Stmt::If(cond, tb, eb) => {
+                let (t_nn, e_nn) =
+                    if let Some((cmp_id, cmp_sent, is_eq)) = match_ident_nullish_cmp(cond) {
+                        if cmp_id == self.var {
+                            if cmp_sent != self.sentinel {
+                                self.bad = true;
+                                return;
+                            }
+                            self.null_checks += 1;
+                            if !is_eq {
+                                (true, false)
+                            } else {
+                                (false, true)
+                            }
+                        } else {
+                            (non_null, non_null)
+                        }
+                    } else {
+                        if expr_mentions_ident(cond, self.var) {
+                            self.bad = true;
+                            return;
+                        }
+                        (non_null, non_null)
+                    };
+                let (mut t_ov, mut t_maybe) = (false, false);
+                self.scan_stmts(tb, t_nn, &mut t_ov, &mut t_maybe);
+                let (mut e_ov, mut e_maybe) = (false, false);
+                if let Some(eb_stmts) = eb {
+                    self.scan_stmts(eb_stmts, e_nn, &mut e_ov, &mut e_maybe);
+                }
+                if t_ov && e_ov {
+                    *overwritten = true;
+                } else if t_ov || e_ov || t_maybe || e_maybe {
+                    *maybe_overwritten = true;
+                }
+            }
+            Stmt::Block(inner) => {
+                self.scan_stmts(inner, non_null, overwritten, maybe_overwritten);
+            }
+            Stmt::Labeled(_, inner) if matches!(inner.as_ref(), Stmt::Block(_)) => {
+                if let Stmt::Block(inner_b) = inner.as_ref() {
+                    let (mut b_ov, mut b_maybe) = (false, false);
+                    self.scan_stmts(inner_b, non_null, &mut b_ov, &mut b_maybe);
+                    if b_ov || b_maybe {
+                        *maybe_overwritten = true;
+                    }
+                }
+            }
+            Stmt::ExprStmt(e)
+            | Stmt::Let(_, Some(e))
+            | Stmt::Const(_, e)
+            | Stmt::Return(Some(e))
+            | Stmt::Throw(e) => {
+                if let Stmt::Let(n, _) | Stmt::Const(n, _) = stmt {
+                    if n == self.var {
+                        self.bad = true;
+                        return;
+                    }
+                }
+                self.scan_expr(e, non_null);
+            }
+            Stmt::Lets(decls) => {
+                for (n, init) in decls {
+                    if n == self.var {
+                        self.bad = true;
+                        return;
+                    }
+                    if let Some(e) = init {
+                        self.scan_expr(e, non_null);
+                    }
+                }
+            }
+            other => {
+                if stmts_mention_ident(std::slice::from_ref(other), self.var) {
+                    self.bad = true;
+                }
+            }
+        }
+    }
+
+    fn scan_stmts(
+        &mut self,
+        stmts: &[Stmt],
+        non_null: bool,
+        overwritten: &mut bool,
+        maybe_overwritten: &mut bool,
+    ) {
+        for stmt in stmts {
+            if self.bad || *overwritten {
+                return;
+            }
+            self.scan_stmt(stmt, non_null, overwritten, maybe_overwritten);
+        }
+    }
+}
+
+/// Companion rewriter mirroring [`GuardedNullableSlotUseScan`]: replaces every guarded
+/// `var.$b[var.$o]` read with `var` (stopping along paths after `var` is overwritten) and drops
+/// newly trivial `var = var;` self-assignments.
+fn rewrite_guarded_nullable_slot_stmts(
+    stmts: &mut Vec<Stmt>,
+    var: &str,
+    sentinel: NullishSentinel,
+    non_null: bool,
+    overwritten: &mut bool,
+    maybe_overwritten: &mut bool,
+) -> usize {
+    fn rewrite_expr(expr: &mut Expr, var: &str) -> usize {
+        struct Rw<'a> {
+            var: &'a str,
+            count: usize,
+        }
+        impl VisitMut for Rw<'_> {
+            fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+                if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                    jsast::walk_stmt_mut(self, stmt);
+                }
+            }
+            fn visit_expr_mut(&mut self, expr: &mut Expr) {
+                if matches!(expr, Expr::Arrow(..)) {
+                    return;
+                }
+                if let Expr::Index(obj, idx) = expr {
+                    if is_slot_deref_parts(obj, idx, self.var) {
+                        *expr = Expr::Ident(self.var.to_owned());
+                        self.count += 1;
+                        return;
+                    }
+                }
+                jsast::walk_expr_mut(self, expr);
+            }
+        }
+        let mut rw = Rw { var, count: 0 };
+        rw.visit_expr_mut(expr);
+        rw.count
+    }
+
+    let mut rewrote = 0usize;
+    let old = std::mem::take(stmts);
+    stmts.reserve(old.len());
+    for mut stmt in old {
+        if *overwritten {
+            stmts.push(stmt);
+            continue;
+        }
+        if *maybe_overwritten {
+            if let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs)) = &stmt {
+                if lhs == var && !expr_mentions_ident(rhs, var) {
+                    *overwritten = true;
+                    *maybe_overwritten = false;
+                }
+            }
+            stmts.push(stmt);
+            continue;
+        }
+        let mut drop_stmt = false;
+        match &mut stmt {
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs)) if lhs == var => {
+                if non_null {
+                    rewrote += rewrite_expr(rhs, var);
+                }
+                if matches!(rhs.as_ref(), Expr::Ident(id) if id == var) {
+                    drop_stmt = true;
+                }
+                *overwritten = true;
+            }
+            Stmt::If(cond, tb, eb) => {
+                let (t_nn, e_nn) =
+                    if let Some((cmp_id, cmp_sent, is_eq)) = match_ident_nullish_cmp(cond) {
+                        if cmp_id == var && cmp_sent == sentinel {
+                            if !is_eq {
+                                (true, false)
+                            } else {
+                                (false, true)
+                            }
+                        } else {
+                            (non_null, non_null)
+                        }
+                    } else {
+                        (non_null, non_null)
+                    };
+                let (mut t_ov, mut t_maybe) = (false, false);
+                rewrote += rewrite_guarded_nullable_slot_stmts(
+                    tb,
+                    var,
+                    sentinel,
+                    t_nn,
+                    &mut t_ov,
+                    &mut t_maybe,
+                );
+                let (mut e_ov, mut e_maybe) = (false, false);
+                if let Some(eb_stmts) = eb {
+                    rewrote += rewrite_guarded_nullable_slot_stmts(
+                        eb_stmts,
+                        var,
+                        sentinel,
+                        e_nn,
+                        &mut e_ov,
+                        &mut e_maybe,
+                    );
+                }
+                if t_ov && e_ov {
+                    *overwritten = true;
+                } else if t_ov || e_ov || t_maybe || e_maybe {
+                    *maybe_overwritten = true;
+                }
+            }
+            Stmt::Block(inner) => {
+                rewrote += rewrite_guarded_nullable_slot_stmts(
+                    inner,
+                    var,
+                    sentinel,
+                    non_null,
+                    overwritten,
+                    maybe_overwritten,
+                );
+            }
+            Stmt::Labeled(_, inner) if matches!(inner.as_ref(), Stmt::Block(_)) => {
+                if let Stmt::Block(inner_b) = inner.as_mut() {
+                    let (mut b_ov, mut b_maybe) = (false, false);
+                    rewrote += rewrite_guarded_nullable_slot_stmts(
+                        inner_b,
+                        var,
+                        sentinel,
+                        non_null,
+                        &mut b_ov,
+                        &mut b_maybe,
+                    );
+                    if b_ov || b_maybe {
+                        *maybe_overwritten = true;
+                    }
+                }
+            }
+            Stmt::ExprStmt(e)
+            | Stmt::Let(_, Some(e))
+            | Stmt::Const(_, e)
+            | Stmt::Return(Some(e))
+            | Stmt::Throw(e) => {
+                if non_null {
+                    rewrote += rewrite_expr(e, var);
+                }
+            }
+            Stmt::Lets(decls) if non_null => {
+                for (_, init) in decls {
+                    if let Some(e) = init {
+                        rewrote += rewrite_expr(e, var);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !drop_stmt {
+            stmts.push(stmt);
+        }
+    }
+    rewrote
+}
+
+struct CrossBranchElidePlan {
+    slot_in_else: bool,
+    wrap_idx: usize,
+    t: String,
+    h: String,
+    sentinel: NullishSentinel,
+    last_use_idx: usize,
+    expected_derefs: usize,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches cross-branch nullable elem slot definition and verifies guarded subsequent uses against block alias state"
+)]
+fn match_cross_branch_nullable_elem_slot(
+    block: &[Stmt],
+    idx: usize,
+    ctx: &SlotFuseCtx<'_>,
+    frames: &[ExitFrame<'_>],
+    self_loop: Option<SelfLoopInfo<'_>>,
+    mutated_vars: &HashSet<String>,
+    block_aliases: &HashMap<String, (String, &'static str)>,
+    block_non_null: &HashSet<String>,
+    killed_aliases: &HashSet<String>,
+) -> Option<CrossBranchElidePlan> {
+    let Stmt::If(outer_cond, then_b, Some(else_b)) = &block[idx] else {
+        return None;
+    };
+    let try_orientation = |null_arm: &[Stmt],
+                           slot_arm: &[Stmt],
+                           slot_in_else: bool|
+     -> Option<CrossBranchElidePlan> {
+        let (h_null, null_rhs) = match_single_ident_assign(null_arm)?;
+        let sentinel = if matches!(null_rhs, Expr::Null) {
+            NullishSentinel::Null
+        } else if matches!(null_rhs, Expr::Undefined) {
+            NullishSentinel::Undefined
+        } else {
+            return None;
+        };
+        if mutated_vars.contains(h_null)
+            || !ctx.local_names.contains(h_null)
+            || !ctx
+                .rw
+                .usage
+                .get(h_null)
+                .is_some_and(|u| !u.in_closure && !u.shadowed)
+        {
+            return None;
+        }
+        let wrap_idx = prev_non_meta_idx(slot_arm, slot_arm.len())?;
+        let load_idx = prev_non_meta_idx(slot_arm, wrap_idx)?;
+        let (t, buf, idx_expr) = match &slot_arm[load_idx] {
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(t), rhs)) => {
+                let Expr::Index(buf, idx_expr) = rhs.as_ref() else {
+                    return None;
+                };
+                (t.as_str(), buf.as_ref(), idx_expr.as_ref())
+            }
+            _ => return None,
+        };
+        if mutated_vars.contains(t)
+            || !ctx.local_names.contains(t)
+            || !ctx
+                .rw
+                .usage
+                .get(t)
+                .is_some_and(|u| !u.in_closure && !u.shadowed)
+            || expr_has_side_effect(buf)
+            || expr_has_side_effect(idx_expr)
+            || expr_mentions_ident(buf, t)
+            || expr_mentions_ident(idx_expr, t)
+            || expr_mentions_ident(buf, h_null)
+            || expr_mentions_ident(idx_expr, h_null)
+        {
+            return None;
+        }
+        let (h_wrap, wrap_sentinel, slot_rhs) = match_nullable_slot_assign(&slot_arm[wrap_idx], t)?;
+        if h_wrap != h_null || wrap_sentinel != sentinel {
+            return None;
+        }
+        let mut arm_aliases = block_aliases.clone();
+        let mut arm_non_null = block_non_null.clone();
+        let mut arm_killed = killed_aliases.clone();
+        for s in &slot_arm[..load_idx] {
+            advance_block_slot_alias_state(
+                s,
+                ctx,
+                &mut arm_aliases,
+                &mut arm_non_null,
+                &mut arm_killed,
+            );
+        }
+        let prev_idx_def =
+            prev_non_meta_idx(slot_arm, load_idx).and_then(|prev| match &slot_arm[prev] {
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(k), rhs))
+                    if !expr_has_side_effect(rhs) =>
+                {
+                    Some((k.as_str(), rhs.as_ref()))
+                }
+                Stmt::Let(k, Some(rhs)) | Stmt::Const(k, rhs) if !expr_has_side_effect(rhs) => {
+                    Some((k.as_str(), rhs))
+                }
+                _ => None,
+            });
+        let is_numeric_elem_idx = slot_rhs_matches_elem_load(
+            slot_rhs,
+            buf,
+            idx_expr,
+            prev_idx_def,
+            t,
+            h_null,
+            ctx,
+            &arm_aliases,
+            &arm_non_null,
+            &arm_killed,
+        )?;
+
+        let mut scan = GuardedNullableSlotUseScan {
+            var: h_null,
+            sentinel,
+            null_checks: 0,
+            deref_reads: 0,
+            any_overwrite: false,
+            bad: false,
+        };
+        let mut overwritten = false;
+        let mut maybe_overwritten = false;
+        let mut last_use_idx: Option<usize> = None;
+        for (j, stmt) in block.iter().enumerate().skip(idx + 1) {
+            if overwritten {
+                break;
+            }
+            let prev_checks = scan.null_checks;
+            let prev_derefs = scan.deref_reads;
+            scan.scan_stmt(stmt, false, &mut overwritten, &mut maybe_overwritten);
+            if scan.bad {
+                return None;
+            }
+            if scan.null_checks > prev_checks || scan.deref_reads > prev_derefs {
+                last_use_idx = Some(j);
+            }
+        }
+        let last_use_idx = last_use_idx?;
+        if scan.deref_reads == 0 {
+            return None;
+        }
+        let heap_mode = if is_numeric_elem_idx {
+            HeapEffectMode::NumericElemLoadOnly
+        } else {
+            HeapEffectMode::AllHeapWrites
+        };
+        if check_stmts_heap_effect_before_deref_with(
+            &block[idx + 1..=last_use_idx],
+            h_null,
+            false,
+            heap_mode,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let wrap_reads = usize::from(t == h_null);
+        let total_h_reads_here = wrap_reads + scan.null_checks + scan.deref_reads * 2;
+        let dead_after = if !scan.any_overwrite
+            && !expr_mentions_ident(outer_cond, h_null)
+            && !stmts_mention_ident(&slot_arm[..load_idx], h_null)
+            && ctx
+                .rw
+                .usage
+                .get(h_null)
+                .is_some_and(|u| u.reads == total_h_reads_here)
+        {
+            true
+        } else if !ctx.has_try {
+            let mut cur_frames: Vec<ExitFrame<'_>> = Vec::with_capacity(frames.len() + 1);
+            cur_frames.extend_from_slice(frames);
+            if let Some(lp) = self_loop {
+                cur_frames.push(ExitFrame::Loop {
+                    label: lp.label,
+                    header_prefix: &block[..idx],
+                    while_cond: lp.while_cond,
+                });
+            }
+            let mut exit_frames = cur_frames.clone();
+            if last_use_idx + 1 < block.len() {
+                exit_frames.push(ExitFrame::Seq {
+                    tail: &block[last_use_idx + 1..],
+                });
+            }
+            exits_inside_range_kill_var(&block[idx + 1..=last_use_idx], h_null, &exit_frames, 0)
+                && is_var_dead_after_stmts(&block[last_use_idx + 1..], h_null, &cur_frames)
+        } else {
+            false
+        };
+        if !dead_after {
+            return None;
+        }
+        Some(CrossBranchElidePlan {
+            slot_in_else,
+            wrap_idx,
+            t: t.to_owned(),
+            h: h_null.to_owned(),
+            sentinel,
+            last_use_idx,
+            expected_derefs: scan.deref_reads,
+        })
+    };
+    try_orientation(then_b, else_b, true).or_else(|| try_orientation(else_b, then_b, false))
+}
+
+struct StraightLineElidePlan {
+    assign_idx: usize,
+    if_idx: usize,
+    t: String,
+    h: String,
+    cmp_is_eq: bool,
+    expected_derefs: usize,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches straight-line nullable elem slot definition and verifies single-if consumer against block alias state"
+)]
+fn match_straight_line_nullable_elem_slot(
+    block: &[Stmt],
+    idx: usize,
+    ctx: &SlotFuseCtx<'_>,
+    frames: &[ExitFrame<'_>],
+    self_loop: Option<SelfLoopInfo<'_>>,
+    mutated_vars: &HashSet<String>,
+    block_aliases: &HashMap<String, (String, &'static str)>,
+    block_non_null: &HashSet<String>,
+    killed_aliases: &HashSet<String>,
+) -> Option<StraightLineElidePlan> {
+    if idx + 2 >= block.len() {
+        return None;
+    }
+    let (t, buf, idx_expr) = match &block[idx] {
+        Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(t), rhs)) => {
+            if let Expr::Index(buf, idx_expr) = rhs.as_ref() {
+                (t.as_str(), buf.as_ref(), idx_expr.as_ref())
+            } else {
+                return None;
+            }
+        }
+        Stmt::Let(t, Some(Expr::Index(buf, idx_expr)))
+        | Stmt::Const(t, Expr::Index(buf, idx_expr)) => {
+            (t.as_str(), buf.as_ref(), idx_expr.as_ref())
+        }
+        _ => return None,
+    };
+    if mutated_vars.contains(t)
+        || !ctx.local_names.contains(t)
+        || !ctx
+            .rw
+            .usage
+            .get(t)
+            .is_some_and(|u| !u.in_closure && !u.shadowed)
+        || expr_has_side_effect(buf)
+        || expr_has_side_effect(idx_expr)
+        || expr_mentions_ident(buf, t)
+        || expr_mentions_ident(idx_expr, t)
+    {
+        return None;
+    }
+    let assign_idx = next_non_meta_idx(block, idx + 1)?;
+    let if_idx = next_non_meta_idx(block, assign_idx + 1)?;
+    let (h, sentinel, slot_rhs) = match_nullable_slot_assign(&block[assign_idx], t)?;
+    if mutated_vars.contains(h)
+        || !ctx.local_names.contains(h)
+        || !ctx
+            .rw
+            .usage
+            .get(h)
+            .is_some_and(|u| !u.in_closure && !u.shadowed)
+        || expr_mentions_ident(buf, h)
+        || expr_mentions_ident(idx_expr, h)
+    {
+        return None;
+    }
+    let prev_idx_def = prev_non_meta_idx(block, idx).and_then(|prev| match &block[prev] {
+        Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(k), rhs)) if !expr_has_side_effect(rhs) => {
+            Some((k.as_str(), rhs.as_ref()))
+        }
+        Stmt::Let(k, Some(rhs)) | Stmt::Const(k, rhs) if !expr_has_side_effect(rhs) => {
+            Some((k.as_str(), rhs))
+        }
+        _ => None,
+    });
+    let is_numeric_elem_idx = slot_rhs_matches_elem_load(
+        slot_rhs,
+        buf,
+        idx_expr,
+        prev_idx_def,
+        t,
+        h,
+        ctx,
+        block_aliases,
+        block_non_null,
+        killed_aliases,
+    )?;
+    let Stmt::If(if_cond, then_b, else_b) = &block[if_idx] else {
+        return None;
+    };
+    let (cmp_h, cmp_sentinel, cmp_is_eq) = match_ident_nullish_cmp(if_cond)?;
+    if cmp_h != h || cmp_sentinel != sentinel {
+        return None;
+    }
+    let (non_null_arm, null_arm) = if !cmp_is_eq {
+        (then_b.as_slice(), else_b.as_deref())
+    } else {
+        let eb = else_b.as_deref()?;
+        (eb, Some(then_b.as_slice()))
+    };
+    if null_arm.is_some_and(|na| stmts_mention_ident(na, h)) {
+        return None;
+    }
+    let mut scan = SlotUseScan::default();
+    for stmt in non_null_arm {
+        scan.scan_stmt(stmt, h);
+    }
+    if scan.escaped || scan.ident_writes > 0 || scan.deref_writes > 0 || scan.deref_reads == 0 {
+        return None;
+    }
+    let heap_mode = if is_numeric_elem_idx {
+        HeapEffectMode::NumericElemLoadOnly
+    } else {
+        HeapEffectMode::AllHeapWrites
+    };
+    if check_stmts_heap_effect_before_deref_with(non_null_arm, h, false, heap_mode).is_err() {
+        return None;
+    }
+    let t_set: HashSet<String> = HashSet::from([t.to_owned()]);
+    if check_stmts_deps_write_before_deref(non_null_arm, h, &t_set, false).is_err() {
+        return None;
+    }
+    let total_h_reads_here = usize::from(h == t) + 1 + scan.total_ident_reads();
+    let dead_after = if ctx
+        .rw
+        .usage
+        .get(h)
+        .is_some_and(|u| u.reads == total_h_reads_here)
+    {
+        true
+    } else if !ctx.has_try {
+        let mut cur_frames: Vec<ExitFrame<'_>> = Vec::with_capacity(frames.len() + 1);
+        cur_frames.extend_from_slice(frames);
+        if let Some(lp) = self_loop {
+            cur_frames.push(ExitFrame::Loop {
+                label: lp.label,
+                header_prefix: &block[..assign_idx],
+                while_cond: lp.while_cond,
+            });
+        }
+        exits_inside_range_kill_var(&block[if_idx..=if_idx], h, &cur_frames, 0)
+            && is_var_dead_after_stmts(&block[if_idx + 1..], h, &cur_frames)
+    } else {
+        false
+    };
+    dead_after.then(|| StraightLineElidePlan {
+        assign_idx,
+        if_idx,
+        t: t.to_owned(),
+        h: h.to_owned(),
+        cmp_is_eq,
+        expected_derefs: scan.deref_reads,
+    })
+}
+
 /// Eliminates dead ephemeral nullable `{ $b, $o }` slot allocations immediately wrapping an
 /// already-loaded element:
 /// ```js
@@ -4655,6 +5658,9 @@ fn slot_rhs_matches_elem_load(
 /// t = buf[idx];
 /// if (t !== null) { ... t ... }
 /// ```
+/// Also handles cross-branch definitions `if (cond) { h = null; } else { ...; t = buf[idx];
+/// if (t === null) { h = null; } else { h = ...; } }` followed by guarded `if (h !== null)`
+/// read-only derefs.
 /// Fails closed if `h` escapes, is mutated (`h.$b[h.$o] = ...`), is live after the `if`, or any
 /// aliasing heap effect / write to `t` precedes a `h.$b[h.$o]` read.
 fn elide_dead_nullable_elem_slot_in_block(
@@ -4663,7 +5669,7 @@ fn elide_dead_nullable_elem_slot_in_block(
     frames: &[ExitFrame<'_>],
     self_loop: Option<SelfLoopInfo<'_>>,
 ) -> bool {
-    if block.len() < 3 {
+    if block.len() < 2 {
         return false;
     }
     let mut changed = false;
@@ -4672,181 +5678,97 @@ fn elide_dead_nullable_elem_slot_in_block(
     let mut block_non_null: HashSet<String> = HashSet::new();
     let mut killed_aliases: HashSet<String> = HashSet::new();
     let mut idx = 0usize;
-    while idx + 2 < block.len() {
-        let elided: Option<(usize, usize, String, String, bool, usize)> = (|| {
-            let (t, buf, idx_expr) = match &block[idx] {
-                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(t), rhs)) => {
-                    if let Expr::Index(buf, idx_expr) = rhs.as_ref() {
-                        (t.as_str(), buf.as_ref(), idx_expr.as_ref())
-                    } else {
-                        return None;
-                    }
+    while idx + 1 < block.len() {
+        if let Some(plan) = match_cross_branch_nullable_elem_slot(
+            block,
+            idx,
+            ctx,
+            frames,
+            self_loop,
+            &mutated_vars,
+            &block_aliases,
+            &block_non_null,
+            &killed_aliases,
+        ) {
+            if let Stmt::If(_, then_b, Some(else_b)) = &mut block[idx] {
+                let slot_arm = if plan.slot_in_else { else_b } else { then_b };
+                if plan.t == plan.h {
+                    slot_arm.remove(plan.wrap_idx);
+                } else {
+                    slot_arm[plan.wrap_idx] = jsast::assign_stmt(
+                        AssignTarget::ident(&plan.h),
+                        Expr::Ident(plan.t.clone()),
+                    );
                 }
-                Stmt::Let(t, Some(Expr::Index(buf, idx_expr)))
-                | Stmt::Const(t, Expr::Index(buf, idx_expr)) => {
-                    (t.as_str(), buf.as_ref(), idx_expr.as_ref())
-                }
-                _ => return None,
-            };
-            if mutated_vars.contains(t)
-                || !ctx.local_names.contains(t)
-                || !ctx
-                    .rw
-                    .usage
-                    .get(t)
-                    .is_some_and(|u| !u.in_closure && !u.shadowed)
-                || expr_has_side_effect(buf)
-                || expr_has_side_effect(idx_expr)
-                || expr_mentions_ident(buf, t)
-                || expr_mentions_ident(idx_expr, t)
-            {
-                return None;
             }
-            let assign_idx = next_non_meta_idx(block, idx + 1)?;
-            let if_idx = next_non_meta_idx(block, assign_idx + 1)?;
-            let (h, sentinel, slot_rhs) = match_nullable_slot_assign(&block[assign_idx], t)?;
-            if h == t
-                || mutated_vars.contains(h)
-                || !ctx.local_names.contains(h)
-                || !ctx
-                    .rw
-                    .usage
-                    .get(h)
-                    .is_some_and(|u| !u.in_closure && !u.shadowed)
-                || expr_mentions_ident(buf, h)
-                || expr_mentions_ident(idx_expr, h)
-            {
-                return None;
-            }
-            let prev_idx_def = prev_non_meta_idx(block, idx).and_then(|prev| match &block[prev] {
-                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(k), rhs))
-                    if !expr_has_side_effect(rhs) =>
-                {
-                    Some((k.as_str(), rhs.as_ref()))
-                }
-                Stmt::Let(k, Some(rhs)) | Stmt::Const(k, rhs) if !expr_has_side_effect(rhs) => {
-                    Some((k.as_str(), rhs))
-                }
-                _ => None,
-            });
-            let is_numeric_elem_idx = slot_rhs_matches_elem_load(
-                slot_rhs,
-                buf,
-                idx_expr,
-                prev_idx_def,
-                t,
-                h,
+            let tail_len = plan.last_use_idx - idx;
+            let mut slice_vec: Vec<Stmt> = block.drain(idx + 1..=plan.last_use_idx).collect();
+            debug_assert_eq!(slice_vec.len(), tail_len);
+            let mut ov = false;
+            let mut maybe_ov = false;
+            let rewrote = rewrite_guarded_nullable_slot_stmts(
+                &mut slice_vec,
+                &plan.h,
+                plan.sentinel,
+                false,
+                &mut ov,
+                &mut maybe_ov,
+            );
+            debug_assert_eq!(rewrote, plan.expected_derefs);
+            block.splice(idx + 1..idx + 1, slice_vec);
+            mutated_vars.insert(plan.h);
+            mutated_vars.insert(plan.t);
+            changed = true;
+            advance_block_slot_alias_state(
+                &block[idx],
                 ctx,
-                &block_aliases,
-                &block_non_null,
-                &killed_aliases,
-            )?;
-            let Stmt::If(if_cond, then_b, else_b) = &block[if_idx] else {
-                return None;
-            };
-            let (cmp_h, cmp_sentinel, cmp_is_eq) = match_ident_nullish_cmp(if_cond)?;
-            if cmp_h != h || cmp_sentinel != sentinel {
-                return None;
-            }
-            let (non_null_arm, null_arm) = if !cmp_is_eq {
-                (then_b.as_slice(), else_b.as_deref())
-            } else {
-                let eb = else_b.as_deref()?;
-                (eb, Some(then_b.as_slice()))
-            };
-            if null_arm.is_some_and(|na| stmts_mention_ident(na, h)) {
-                return None;
-            }
-            let mut scan = SlotUseScan::default();
-            for stmt in non_null_arm {
-                scan.scan_stmt(stmt, h);
-            }
-            if scan.escaped
-                || scan.ident_writes > 0
-                || scan.deref_writes > 0
-                || scan.deref_reads == 0
-            {
-                return None;
-            }
-            let heap_mode = if is_numeric_elem_idx {
-                HeapEffectMode::NumericElemLoadOnly
-            } else {
-                HeapEffectMode::AllHeapWrites
-            };
-            if check_stmts_heap_effect_before_deref_with(non_null_arm, h, false, heap_mode).is_err()
-            {
-                return None;
-            }
-            let t_set: HashSet<String> = HashSet::from([t.to_owned()]);
-            if check_stmts_deps_write_before_deref(non_null_arm, h, &t_set, false).is_err() {
-                return None;
-            }
-            let total_h_reads_here = 1 + scan.total_ident_reads();
-            let dead_after = if ctx
-                .rw
-                .usage
-                .get(h)
-                .is_some_and(|u| u.reads == total_h_reads_here)
-            {
-                true
-            } else if !ctx.has_try {
-                let mut cur_frames: Vec<ExitFrame<'_>> = Vec::with_capacity(frames.len() + 1);
-                cur_frames.extend_from_slice(frames);
-                if let Some(lp) = self_loop {
-                    cur_frames.push(ExitFrame::Loop {
-                        label: lp.label,
-                        header_prefix: &block[..assign_idx],
-                        while_cond: lp.while_cond,
-                    });
-                }
-                exits_inside_range_kill_var(&block[if_idx..=if_idx], h, &cur_frames, 0)
-                    && is_var_dead_after_stmts(&block[if_idx + 1..], h, &cur_frames)
-            } else {
-                false
-            };
-            if !dead_after {
-                return None;
-            }
-            Some((
-                assign_idx,
-                if_idx,
-                t.to_owned(),
-                h.to_owned(),
-                cmp_is_eq,
-                scan.deref_reads,
-            ))
-        })();
-
-        if let Some((assign_idx, if_idx, t_owned, h_owned, cmp_is_eq, expected_derefs)) = elided {
-            let sentinel = match &block[if_idx] {
+                &mut block_aliases,
+                &mut block_non_null,
+                &mut killed_aliases,
+            );
+            idx += 1;
+            continue;
+        }
+        if let Some(plan) = match_straight_line_nullable_elem_slot(
+            block,
+            idx,
+            ctx,
+            frames,
+            self_loop,
+            &mutated_vars,
+            &block_aliases,
+            &block_non_null,
+            &killed_aliases,
+        ) {
+            let sentinel = match &block[plan.if_idx] {
                 Stmt::If(cond, _, _) => match_ident_nullish_cmp(cond).map(|(_, s, _)| s),
                 _ => None,
             }
             .expect("checked match_ident_nullish_cmp above");
-            if let Stmt::If(if_cond_mut, then_mut, else_mut) = &mut block[if_idx] {
-                let rewrote = if !cmp_is_eq {
-                    rewrite_slot_derefs_to_ident_target_stmts(then_mut, &h_owned, &t_owned)
+            if let Stmt::If(if_cond_mut, then_mut, else_mut) = &mut block[plan.if_idx] {
+                let rewrote = if !plan.cmp_is_eq {
+                    rewrite_slot_derefs_to_ident_target_stmts(then_mut, &plan.h, &plan.t)
                 } else {
                     rewrite_slot_derefs_to_ident_target_stmts(
                         else_mut.as_mut().expect("checked Some above"),
-                        &h_owned,
-                        &t_owned,
+                        &plan.h,
+                        &plan.t,
                     )
                 };
-                debug_assert_eq!(rewrote, expected_derefs);
+                debug_assert_eq!(rewrote, plan.expected_derefs);
                 *if_cond_mut = jsast::binary(
-                    if cmp_is_eq {
+                    if plan.cmp_is_eq {
                         BinOp::StrictEq
                     } else {
                         BinOp::StrictNe
                     },
-                    Expr::Ident(t_owned.clone()),
+                    Expr::Ident(plan.t.clone()),
                     sentinel.to_expr(),
                 );
             }
-            block.remove(assign_idx);
-            mutated_vars.insert(h_owned);
-            mutated_vars.insert(t_owned);
+            block.remove(plan.assign_idx);
+            mutated_vars.insert(plan.h);
+            mutated_vars.insert(plan.t);
             changed = true;
         }
         advance_block_slot_alias_state(
@@ -7955,6 +8877,635 @@ for (const [buf, off, pos, end] of [
         assert!(
             neg_clobber_buf_js.contains("$b:"),
             "`t = t[k]` overwriting buf MUST fail closed:\n{neg_clobber_buf_js}"
+        );
+    }
+
+    #[test]
+    fn elides_nullable_slot_under_guarded_licm_and_fails_closed_across_outer_loop() {
+        let mk_fn = |name: &str, params: &[&str], body: Vec<Stmt>| Stmt::FunctionDecl {
+            name: name.to_owned(),
+            params: params.iter().map(|s| (*s).to_owned()).collect(),
+            body,
+        };
+        let run_fuse_decl = |decl: &mut Stmt| -> bool {
+            let Stmt::FunctionDecl { params, body, .. } = decl else {
+                panic!("expected FunctionDecl");
+            };
+            let (locals, _) = collect_fn_locals(params, body);
+            fuse_local_slot_offset_derefs(body, &locals)
+        };
+        // 1. Positive: exact post-LICM `fuse::try_fold` shape with guarded `if (f.pos !== o)
+        //    { m = i.$b; n = i.$o; }` where `m` is an uninitialized `let m;` with a single write
+        //    outside any enclosing loop.
+        let orig_fuse = mk_fn(
+            "fuse_guarded_licm",
+            &["h", "sn"],
+            vec![
+                jsast::lets(vec![
+                    ("f".to_owned(), None),
+                    ("o".to_owned(), None),
+                    ("i".to_owned(), None),
+                    ("m".to_owned(), None),
+                    ("n".to_owned(), None),
+                    ("d".to_owned(), None),
+                    ("l".to_owned(), None),
+                    ("x".to_owned(), None),
+                    ("g".to_owned(), None),
+                    ("w".to_owned(), None),
+                    ("t".to_owned(), None),
+                    ("j".to_owned(), None),
+                ]),
+                Stmt::Labeled(
+                    "a".to_owned(),
+                    Box::new(Stmt::Block(vec![
+                        jsast::assign_stmt(
+                            AssignTarget::ident("f"),
+                            jsast::member(jsast::id("h"), "iter"),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("o"),
+                            jsast::member(jsast::id("f"), "end"),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("i"),
+                            jsast::member(jsast::id("f"), "ptr"),
+                        ),
+                        Stmt::If(
+                            jsast::binary(
+                                BinOp::StrictNe,
+                                jsast::member(jsast::id("f"), "pos"),
+                                jsast::id("o"),
+                            ),
+                            vec![
+                                jsast::assign_stmt(
+                                    AssignTarget::ident("m"),
+                                    jsast::member(jsast::id("i"), ptr::BUF),
+                                ),
+                                jsast::assign_stmt(
+                                    AssignTarget::ident("n"),
+                                    jsast::member(jsast::id("i"), ptr::OFF),
+                                ),
+                            ],
+                            None,
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("d"),
+                            jsast::member(jsast::id("f"), "pos"),
+                        ),
+                        Stmt::LoopForever(vec![
+                            jsast::assign_stmt(AssignTarget::ident("l"), jsast::id("d")),
+                            Stmt::If(
+                                jsast::binary(BinOp::StrictEq, jsast::id("d"), jsast::id("o")),
+                                vec![Stmt::Break(None)],
+                                None,
+                            ),
+                            jsast::assign_stmt(
+                                AssignTarget::ident("d"),
+                                jsast::binary(
+                                    BinOp::UShr,
+                                    jsast::binary(BinOp::Add, jsast::id("d"), jsast::num(1.0)),
+                                    jsast::num(0.0),
+                                ),
+                            ),
+                            jsast::assign_stmt(
+                                AssignTarget::ident("x"),
+                                jsast::index(
+                                    jsast::id("m"),
+                                    jsast::binary(BinOp::Add, jsast::id("n"), jsast::id("l")),
+                                ),
+                            ),
+                            Stmt::If(
+                                jsast::binary(BinOp::StrictEq, jsast::id("x"), Expr::Null),
+                                vec![jsast::assign_stmt(AssignTarget::ident("g"), Expr::Null)],
+                                Some(vec![jsast::assign_stmt(
+                                    AssignTarget::ident("g"),
+                                    jsast::cond(
+                                        jsast::binary(
+                                            BinOp::StrictEq,
+                                            jsast::id("l"),
+                                            jsast::num(0.0),
+                                        ),
+                                        jsast::id("i"),
+                                        jsast::object_of(vec![
+                                            (ptr::BUF, jsast::id("m")),
+                                            (
+                                                ptr::OFF,
+                                                jsast::binary(
+                                                    BinOp::Add,
+                                                    jsast::id("n"),
+                                                    jsast::id("l"),
+                                                ),
+                                            ),
+                                        ]),
+                                    ),
+                                )]),
+                            ),
+                            Stmt::If(
+                                jsast::binary(BinOp::StrictNe, jsast::id("g"), Expr::Null),
+                                vec![
+                                    jsast::assign_stmt(
+                                        AssignTarget::member(jsast::id("f"), "pos"),
+                                        jsast::id("d"),
+                                    ),
+                                    jsast::assign_stmt(AssignTarget::ident("w"), slot_deref("g")),
+                                    jsast::assign_stmt(
+                                        AssignTarget::ident("t"),
+                                        jsast::index(jsast::id("w"), jsast::string("dom")),
+                                    ),
+                                    Stmt::If(
+                                        jsast::binary(
+                                            BinOp::StrictNe,
+                                            jsast::id("t"),
+                                            jsast::id("sn"),
+                                        ),
+                                        vec![
+                                            jsast::assign_stmt(
+                                                AssignTarget::ident("j"),
+                                                jsast::id("t"),
+                                            ),
+                                            jsast::assign_stmt(
+                                                AssignTarget::member(jsast::id("f"), "pos"),
+                                                jsast::id("d"),
+                                            ),
+                                            Stmt::Break(Some("a".to_owned())),
+                                        ],
+                                        None,
+                                    ),
+                                ],
+                                None,
+                            ),
+                        ]),
+                        jsast::assign_stmt(
+                            AssignTarget::member(jsast::id("f"), "pos"),
+                            jsast::id("d"),
+                        ),
+                        jsast::assign_stmt(AssignTarget::ident("j"), jsast::id("sn")),
+                    ])),
+                ),
+                Stmt::Return(Some(jsast::id("j"))),
+            ],
+        );
+        let mut opt_fuse = orig_fuse.clone();
+        assert!(
+            run_fuse_decl(&mut opt_fuse),
+            "guarded LICM nullable slot must elide"
+        );
+        let opt_fuse_js = jsast::stmt_to_string(&opt_fuse);
+        assert!(
+            !opt_fuse_js.contains("$b:")
+                && !opt_fuse_js.contains("g.$b")
+                && opt_fuse_js.contains("if (x !== null)"),
+            "expected guarded LICM slot `g` to be fully elided:\n{opt_fuse_js}"
+        );
+
+        // Node.js execution parity for `fuse_guarded_licm` (including null ptr when empty and
+        // throwing TypeError identically when non-empty with null ptr).
+        let orig_fuse_js = jsast::stmt_to_string(&orig_fuse).replace(
+            "function fuse_guarded_licm",
+            "function orig_fuse_guarded_licm",
+        );
+        let script = format!(
+            r#"
+{orig_fuse_js}
+{opt_fuse_js}
+const SN = {{ sent: 1 }};
+for (const [ptr, pos, end] of [
+  [null, 0, 0],
+  [{{ $b: [{{ dom: "d0" }}], $o: 0 }}, 0, 1],
+  [{{ $b: [null, {{ dom: SN }}, {{ dom: "d2" }}, {{ dom: "d3" }}], $o: 0 }}, 0, 4],
+  [{{ $b: [null, {{ dom: SN }}, null], $o: 0 }}, 0, 3],
+  [{{ $b: [{{ dom: "pad" }}, null, {{ dom: SN }}, {{ dom: "d3" }}], $o: 1 }}, 0, 3],
+]) {{
+  const h1 = {{ iter: {{ pos, end, ptr }} }};
+  const h2 = {{ iter: {{ pos, end, ptr }} }};
+  const r1 = orig_fuse_guarded_licm(h1, SN);
+  const r2 = fuse_guarded_licm(h2, SN);
+  if (r1 !== r2 || h1.iter.pos !== h2.iter.pos) {{
+    throw new Error(`mismatch: r=${{r1}}/${{r2}} pos=${{h1.iter.pos}}/${{h2.iter.pos}}`);
+  }}
+}}
+for (const fn of [orig_fuse_guarded_licm, fuse_guarded_licm]) {{
+  let threw = false;
+  try {{ fn({{ iter: {{ pos: 0, end: 1, ptr: null }} }}, SN); }} catch (e) {{ threw = e instanceof TypeError; }}
+  if (!threw) throw new Error("expected TypeError on non-empty null ptr");
+}}
+"#
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run");
+        assert!(
+            out.status.success(),
+            "Node parity failed for guarded LICM nullable slot:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn guarded_licm_nullable_slot_fails_closed_on_outer_loop_or_param() {
+        let mk_fn = |name: &str, params: &[&str], body: Vec<Stmt>| Stmt::FunctionDecl {
+            name: name.to_owned(),
+            params: params.iter().map(|s| (*s).to_owned()).collect(),
+            body,
+        };
+        let run_fuse_decl = |decl: &mut Stmt| -> bool {
+            let Stmt::FunctionDecl { params, body, .. } = decl else {
+                panic!("expected FunctionDecl");
+            };
+            let (locals, _) = collect_fn_locals(params, body);
+            fuse_local_slot_offset_derefs(body, &locals)
+        };
+
+        // 1. Fail-closed negative: outer loop mutates `i = get_i(k)` with `if (k === 0) { m = i.$b;
+        //    n = i.$o; }`: iter-1 can reuse iter-0's `m` while `i` is `undefined` (so `l === 0 ? i`
+        //    would throw on `i.$b` in original!). MUST NOT elide!
+        let mut outer_loop_neg = mk_fn(
+            "outer_loop_stale_m_neg",
+            &["get_i"],
+            vec![
+                jsast::lets(vec![
+                    ("k".to_owned(), Some(jsast::num(0.0))),
+                    ("i".to_owned(), None),
+                    ("m".to_owned(), None),
+                    ("n".to_owned(), None),
+                    ("x".to_owned(), None),
+                    ("g".to_owned(), None),
+                    ("w".to_owned(), None),
+                    ("l".to_owned(), Some(jsast::num(0.0))),
+                ]),
+                Stmt::While(
+                    jsast::binary(BinOp::Lt, jsast::id("k"), jsast::num(2.0)),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::ident("i"),
+                            jsast::call(jsast::id("get_i"), vec![jsast::id("k")]),
+                        ),
+                        Stmt::If(
+                            jsast::binary(BinOp::StrictEq, jsast::id("k"), jsast::num(0.0)),
+                            vec![
+                                jsast::assign_stmt(
+                                    AssignTarget::ident("m"),
+                                    jsast::member(jsast::id("i"), ptr::BUF),
+                                ),
+                                jsast::assign_stmt(
+                                    AssignTarget::ident("n"),
+                                    jsast::member(jsast::id("i"), ptr::OFF),
+                                ),
+                            ],
+                            None,
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("x"),
+                            jsast::index(
+                                jsast::id("m"),
+                                jsast::binary(BinOp::Add, jsast::id("n"), jsast::id("l")),
+                            ),
+                        ),
+                        Stmt::If(
+                            jsast::binary(BinOp::StrictEq, jsast::id("x"), Expr::Null),
+                            vec![jsast::assign_stmt(AssignTarget::ident("g"), Expr::Null)],
+                            Some(vec![jsast::assign_stmt(
+                                AssignTarget::ident("g"),
+                                jsast::cond(
+                                    jsast::binary(BinOp::StrictEq, jsast::id("l"), jsast::num(0.0)),
+                                    jsast::id("i"),
+                                    jsast::object_of(vec![
+                                        (ptr::BUF, jsast::id("m")),
+                                        (
+                                            ptr::OFF,
+                                            jsast::binary(
+                                                BinOp::Add,
+                                                jsast::id("n"),
+                                                jsast::id("l"),
+                                            ),
+                                        ),
+                                    ]),
+                                ),
+                            )]),
+                        ),
+                        Stmt::If(
+                            jsast::binary(BinOp::StrictNe, jsast::id("g"), Expr::Null),
+                            vec![jsast::assign_stmt(
+                                AssignTarget::ident("w"),
+                                slot_deref("g"),
+                            )],
+                            None,
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("k"),
+                            jsast::binary(BinOp::Add, jsast::id("k"), jsast::num(1.0)),
+                        ),
+                    ],
+                ),
+                Stmt::Return(Some(jsast::id("w"))),
+            ],
+        );
+        let outer_loop_orig_js = jsast::stmt_to_string(&outer_loop_neg);
+        run_fuse_decl(&mut outer_loop_neg);
+        let outer_loop_after_js = jsast::stmt_to_string(&outer_loop_neg);
+        assert!(
+            outer_loop_after_js.contains("$b:") && outer_loop_after_js == outer_loop_orig_js,
+            "outer-loop stale `m` with reassigned `i` MUST fail closed:\n{outer_loop_after_js}"
+        );
+
+        // 3. Fail-closed negative: `m` is a parameter (may already be non-undefined before guarded
+        //    `if`), so `m[n + l]` does NOT prove `i` is non-null!
+        let mut param_m_neg = mk_fn(
+            "param_m_neg",
+            &["cond", "i", "m", "n", "l"],
+            vec![
+                jsast::lets(vec![
+                    ("x".to_owned(), None),
+                    ("g".to_owned(), None),
+                    ("w".to_owned(), None),
+                ]),
+                Stmt::If(
+                    jsast::id("cond"),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::ident("m"),
+                            jsast::member(jsast::id("i"), ptr::BUF),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("n"),
+                            jsast::member(jsast::id("i"), ptr::OFF),
+                        ),
+                    ],
+                    None,
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("x"),
+                    jsast::index(
+                        jsast::id("m"),
+                        jsast::binary(BinOp::Add, jsast::id("n"), jsast::id("l")),
+                    ),
+                ),
+                Stmt::If(
+                    jsast::binary(BinOp::StrictEq, jsast::id("x"), Expr::Null),
+                    vec![jsast::assign_stmt(AssignTarget::ident("g"), Expr::Null)],
+                    Some(vec![jsast::assign_stmt(
+                        AssignTarget::ident("g"),
+                        jsast::cond(
+                            jsast::binary(BinOp::StrictEq, jsast::id("l"), jsast::num(0.0)),
+                            jsast::id("i"),
+                            jsast::object_of(vec![
+                                (ptr::BUF, jsast::id("m")),
+                                (
+                                    ptr::OFF,
+                                    jsast::binary(BinOp::Add, jsast::id("n"), jsast::id("l")),
+                                ),
+                            ]),
+                        ),
+                    )]),
+                ),
+                Stmt::If(
+                    jsast::binary(BinOp::StrictNe, jsast::id("g"), Expr::Null),
+                    vec![jsast::assign_stmt(
+                        AssignTarget::ident("w"),
+                        slot_deref("g"),
+                    )],
+                    None,
+                ),
+                Stmt::Return(Some(jsast::id("w"))),
+            ],
+        );
+        run_fuse_decl(&mut param_m_neg);
+        let param_m_js = jsast::stmt_to_string(&param_m_neg);
+        assert!(
+            param_m_js.contains("$b:"),
+            "parameter `m` (not uninit local) MUST fail closed:\n{param_m_js}"
+        );
+    }
+
+    #[test]
+    fn elides_cross_branch_nullable_elem_slot_and_fails_closed() {
+        let mk_fn = |name: &str, params: &[&str], body: Vec<Stmt>| Stmt::FunctionDecl {
+            name: name.to_owned(),
+            params: params.iter().map(|s| (*s).to_owned()).collect(),
+            body,
+        };
+        let mk_cross_branch = |name: &str,
+                               between_stmt: Option<Stmt>,
+                               second_arm_tail: Option<Stmt>,
+                               after_a_stmt: Option<Stmt>| {
+            let mut a_body = vec![
+                Stmt::If(
+                    jsast::binary(BinOp::StrictEq, jsast::id("z"), jsast::num(1.0)),
+                    vec![Stmt::If(
+                        jsast::binary(BinOp::StrictNe, jsast::id("e"), Expr::Null),
+                        vec![
+                            jsast::assign_stmt(AssignTarget::ident("e"), slot_deref("e")),
+                            jsast::assign_stmt(
+                                AssignTarget::ident("e"),
+                                jsast::index(jsast::id("e"), jsast::string("original")),
+                            ),
+                            Stmt::If(
+                                jsast::binary(BinOp::StrictNe, jsast::id("e"), Expr::Null),
+                                vec![
+                                    jsast::assign_stmt(AssignTarget::ident("res"), jsast::id("e")),
+                                    Stmt::Break(Some("a".to_owned())),
+                                ],
+                                None,
+                            ),
+                        ],
+                        None,
+                    )],
+                    None,
+                ),
+                jsast::assign_stmt(AssignTarget::ident("res"), jsast::num(-1.0)),
+            ];
+            if let Some(extra) = second_arm_tail {
+                a_body.push(extra);
+            }
+            let mut body = vec![
+                jsast::lets(vec![
+                    ("q".to_owned(), None),
+                    ("m".to_owned(), None),
+                    ("e".to_owned(), None),
+                    ("g".to_owned(), None),
+                    ("res".to_owned(), None),
+                ]),
+                jsast::assign_stmt(
+                    AssignTarget::ident("q"),
+                    jsast::member(jsast::id("c"), ptr::BUF),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("m"),
+                    jsast::member(jsast::id("c"), ptr::OFF),
+                ),
+                Stmt::If(
+                    jsast::binary(BinOp::StrictEq, jsast::id("z"), jsast::num(0.0)),
+                    vec![jsast::assign_stmt(AssignTarget::ident("e"), Expr::Null)],
+                    Some(vec![
+                        Stmt::If(
+                            jsast::unary(
+                                UnOp::Not,
+                                jsast::binary(BinOp::Lt, jsast::id("h"), jsast::id("y")),
+                            ),
+                            vec![Stmt::Throw(jsast::string("oob"))],
+                            None,
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("e"),
+                            jsast::index(
+                                jsast::id("q"),
+                                jsast::binary(BinOp::Add, jsast::id("m"), jsast::id("h")),
+                            ),
+                        ),
+                        Stmt::If(
+                            jsast::binary(BinOp::StrictEq, jsast::id("e"), Expr::Null),
+                            vec![jsast::assign_stmt(AssignTarget::ident("e"), Expr::Null)],
+                            Some(vec![jsast::assign_stmt(
+                                AssignTarget::ident("e"),
+                                jsast::object_of(vec![
+                                    (ptr::BUF, jsast::id("q")),
+                                    (
+                                        ptr::OFF,
+                                        jsast::binary(BinOp::Add, jsast::id("m"), jsast::id("h")),
+                                    ),
+                                ]),
+                            )]),
+                        ),
+                    ]),
+                ),
+                Stmt::If(
+                    jsast::binary(BinOp::StrictNe, jsast::id("e"), Expr::Null),
+                    vec![
+                        jsast::assign_stmt(AssignTarget::ident("g"), slot_deref("e")),
+                        jsast::assign_stmt(
+                            AssignTarget::index(jsast::id("g"), jsast::string("matched")),
+                            Expr::Bool(true),
+                        ),
+                    ],
+                    None,
+                ),
+            ];
+            if let Some(mid) = between_stmt {
+                body.push(mid);
+            }
+            body.push(Stmt::Labeled("a".to_owned(), Box::new(Stmt::Block(a_body))));
+            if let Some(after) = after_a_stmt {
+                body.push(after);
+            }
+            body.push(Stmt::Return(Some(jsast::id("res"))));
+            mk_fn(name, &["c", "z", "h", "y"], body)
+        };
+
+        let slices = HashSet::from(["c".to_owned()]);
+        let run_with_slices = |decl: &mut Stmt| -> bool {
+            let Stmt::FunctionDecl { params, body, .. } = decl else {
+                panic!("expected FunctionDecl");
+            };
+            let (local_names, _) = collect_fn_locals(params, body);
+            fuse_local_slot_offset_derefs_with_slices(body, &local_names, &slices)
+        };
+
+        // 1. Positive: exact `construct_new_children` cross-branch pattern elides `{ $b: q, $o: m + h }`.
+        let orig = mk_cross_branch("cross_branch_pos", None, None, None);
+        let mut opt = orig.clone();
+        assert!(
+            run_with_slices(&mut opt),
+            "cross-branch nullable elem slot must elide"
+        );
+        let opt_js = jsast::stmt_to_string(&opt);
+        assert!(
+            !opt_js.contains("$b:") && !opt_js.contains("e.$b"),
+            "expected cross-branch slot allocation to be fully eliminated:\n{opt_js}"
+        );
+
+        // 2. Fail-closed negative: `e` is read after a partial overwrite (`return e` after `a:`).
+        let mut neg_live = mk_cross_branch(
+            "neg_live_after",
+            None,
+            None,
+            Some(jsast::assign_stmt(
+                AssignTarget::ident("res"),
+                jsast::id("e"),
+            )),
+        );
+        run_with_slices(&mut neg_live);
+        let neg_live_js = jsast::stmt_to_string(&neg_live);
+        assert!(
+            neg_live_js.contains("$b:"),
+            "reading `e` after partial overwrite MUST fail closed:\n{neg_live_js}"
+        );
+
+        // 3. Fail-closed negative: intervening array element write `q[m + h] = null` between derefs.
+        let mut neg_write = mk_cross_branch(
+            "neg_elem_write",
+            Some(jsast::assign_stmt(
+                AssignTarget::index(
+                    jsast::id("q"),
+                    jsast::binary(BinOp::Add, jsast::id("m"), jsast::id("h")),
+                ),
+                Expr::Null,
+            )),
+            None,
+            None,
+        );
+        run_with_slices(&mut neg_write);
+        let neg_write_js = jsast::stmt_to_string(&neg_write);
+        assert!(
+            neg_write_js.contains("$b:"),
+            "intervening `q[m + h] = null` write before second deref MUST fail closed:\n{neg_write_js}"
+        );
+
+        // 4. Fail-closed negative: `NaN`-prefixed named prop write `g["NaNfoo"] = true` (could
+        //    alias `NaN + "foo"`!).
+        let mut neg_nan_prop = mk_cross_branch(
+            "neg_nan_prop",
+            Some(jsast::assign_stmt(
+                AssignTarget::index(jsast::id("q"), jsast::string("NaNfoo")),
+                Expr::Bool(true),
+            )),
+            None,
+            None,
+        );
+        run_with_slices(&mut neg_nan_prop);
+        let neg_nan_js = jsast::stmt_to_string(&neg_nan_prop);
+        assert!(
+            neg_nan_js.contains("$b:"),
+            "`NaN`-prefixed string prop write MUST fail closed:\n{neg_nan_js}"
+        );
+
+        // 5. Node.js execution parity across all branches + adversarial string `h`.
+        let orig_js = jsast::stmt_to_string(&orig).replace(
+            "function cross_branch_pos",
+            "function orig_cross_branch_pos",
+        );
+        let script = format!(
+            r#"
+{orig_js}
+{opt_js}
+for (const [z, h, arr, off] of [
+  [0, 0, [{{ matched: false, original: 7 }}], 0],
+  [1, 0, [null], 0],
+  [1, 0, [{{ matched: false, original: null }}], 0],
+  [1, 1, [null, {{ matched: false, original: 42 }}], 0],
+  [1, 0, [{{ matched: false, original: 1 }}, {{ matched: false, original: 99 }}], 1],
+  [2, 0, [{{ matched: false, original: 55 }}], 0],
+]) {{
+  const b1 = arr.map(v => v ? {{ ...v }} : null);
+  const b2 = arr.map(v => v ? {{ ...v }} : null);
+  const r1 = orig_cross_branch_pos({{ $b: b1, $o: off }}, z, h, arr.length);
+  const r2 = cross_branch_pos({{ $b: b2, $o: off }}, z, h, arr.length);
+  if (r1 !== r2 || JSON.stringify(b1) !== JSON.stringify(b2)) {{
+    throw new Error(`cross-branch mismatch: r=${{r1}}/${{r2}} b1=${{JSON.stringify(b1)}} b2=${{JSON.stringify(b2)}}`);
+  }}
+}}
+"#
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run");
+        assert!(
+            out.status.success(),
+            "Node parity failed for cross-branch nullable elem slot:\n{}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }

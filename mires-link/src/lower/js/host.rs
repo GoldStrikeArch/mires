@@ -577,19 +577,129 @@ fn value_is_used_in_func(func: &mires_jir_ssa::repr::Func, target: ValueId) -> b
     false
 }
 
+/// Whether `target` is consumed exclusively by `OpKind::Discriminant` (following
+/// `Copy`/`Move`/`Cast(Subtype)` and ignoring no-op drops), never reading either `Ok` or `Err`
+/// payload, escaping, or taking references/pointers to the `Result`.
+fn result_used_only_for_discriminant(func: &mires_jir_ssa::repr::Func, target: ValueId) -> bool {
+    let mut stack = vec![target];
+    let mut seen = BTreeSet::from([target]);
+    let mut saw_discriminant = false;
+    while let Some(cur) = stack.pop() {
+        for block in &func.blocks {
+            let mut term_uses_cur = false;
+            block.term.for_each_use(|v| {
+                if v == cur {
+                    term_uses_cur = true;
+                }
+            });
+            if term_uses_cur {
+                return false;
+            }
+            for op in block.all_ops() {
+                let mut op_uses_cur = false;
+                op.kind.for_each_use(|v| {
+                    if v == cur {
+                        op_uses_cur = true;
+                    }
+                });
+                if !op_uses_cur {
+                    continue;
+                }
+                match &op.kind {
+                    OpKind::Copy(u)
+                    | OpKind::Move(u)
+                    | OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: u,
+                        ..
+                    } if *u == cur => {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        if seen.insert(res) {
+                            stack.push(res);
+                        }
+                    }
+                    OpKind::Drop {
+                        glue: mires_object::jir::semantic::DropGlue::None,
+                        ..
+                    } => {}
+                    OpKind::Discriminant(u) if *u == cur => {
+                        saw_discriminant = true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+    saw_discriminant
+}
+
+/// Canonical cache key for a pure constant enum object `{ TAG: ..., _0: void 0 }` hoisted into
+/// `hoisted_consts`, returning `None` if the expression is not a pure constant object literal.
+fn hoisted_try_const_key(expr: &Expr) -> Option<String> {
+    let Expr::Object(entries) = expr else {
+        return None;
+    };
+    let mut key = String::new();
+    for (k, v) in entries {
+        key.push_str(k.as_str());
+        key.push('=');
+        match v {
+            Expr::Str(s) => {
+                key.push_str("s:");
+                key.push_str(s);
+            }
+            Expr::Num(n) if n.is_finite() => {
+                key.push_str(&format!("n:{:016x}", n.to_bits()));
+            }
+            Expr::Bool(b) => {
+                key.push_str(if *b { "b:1" } else { "b:0" });
+            }
+            Expr::Null => key.push_str("null"),
+            Expr::Undefined => key.push_str("undef"),
+            _ => return None,
+        }
+        key.push(';');
+    }
+    Some(key)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum HostTryOkMode {
+    /// Store `body_expr`'s value as the `Ok` payload when `Ok` has a non-ZST payload field.
+    Value,
+    /// Evaluate `body_expr` for side effects only and produce `Ok(void 0)` (used for
+    /// `try_host(|| { setter(...); JsValue::undefined() })` inlined from `JsOp::Set`/`IndexSet`).
+    Void,
+}
+
 /// Emits a structured JS `try { ... } catch ($te) { ... }` matching `__rt.host_try(f, drop)`
 /// bit-for-bit without allocating a throwaway `() => ...` arrow or calling `__rt.host_try`.
 ///
 /// Because `catch ($te)` only stores `Err($te)` and cannot throw, emitting `drop_stmt` right
 /// after the `TryCatch` preserves `__rt.host_try`'s `finally { drop(); }` behavior on both normal
 /// completion and caught throws. When `op.result` is unused, omits constructing the `Ok`/`Err`
-/// objects completely.
+/// objects completely; when `op.result` is consumed solely by `OpKind::Discriminant` (e.g.
+/// `.is_ok()` / `.is_err()`) and both payloads are drop-free, hoists immutable `$ht$h...`
+/// sentinel objects so neither path allocates on the heap.
 fn emit_inline_host_try(
     cx: &mut JsCx<'_>,
     op: &Op,
     setup: &mut Vec<jsast::Stmt>,
     body_expr: Expr,
     drop_stmt: Option<jsast::Stmt>,
+) -> Res<Option<super::call::Lowered>> {
+    emit_inline_host_try_with_mode(cx, op, setup, body_expr, drop_stmt, HostTryOkMode::Value)
+}
+
+fn emit_inline_host_try_with_mode(
+    cx: &mut JsCx<'_>,
+    op: &Op,
+    setup: &mut Vec<jsast::Stmt>,
+    body_expr: Expr,
+    drop_stmt: Option<jsast::Stmt>,
+    ok_mode: HostTryOkMode,
 ) -> Res<Option<super::call::Lowered>> {
     let result_unused = match op.result {
         None => true,
@@ -650,6 +760,70 @@ fn emit_inline_host_try(
             })
         };
 
+    let payloads_drop_free = variants[ok_idx as usize]
+        .fields
+        .iter()
+        .chain(variants[err_idx as usize].fields.iter())
+        .all(|f| cx.table.get(f.ty).is_some_and(|d| !d.layout.needs_drop()));
+    if cx.opts.is_optimized()
+        && !cx.plans.items.is_empty()
+        && !is_niche
+        && !is_fieldless_repr
+        && payloads_drop_free
+        && result_used_only_for_discriminant(cx.func, result)
+    {
+        let undef_fields = |cx: &JsCx<'_>, idx: u32| -> Res<Vec<(String, Expr)>> {
+            match variants[idx as usize].fields.first() {
+                Some(field) if !matches!(field.key, FieldKey::Transparent) => {
+                    Ok(vec![(field_key_of(cx.interns, field)?, jsast::undefined())])
+                }
+                _ => Ok(Vec::new()),
+            }
+        };
+        let ok_const_fields = undef_fields(cx, ok_idx)?;
+        let err_const_fields = undef_fields(cx, err_idx)?;
+        if let (Some(ok_const), Some(err_const)) = (
+            value::enum_value(cx.table, cx.interns, peeled, ok_idx, ok_const_fields),
+            value::enum_value(cx.table, cx.interns, peeled, err_idx, err_const_fields),
+        ) {
+            if let (Some(ok_key), Some(err_key)) = (
+                hoisted_try_const_key(&ok_const),
+                hoisted_try_const_key(&err_const),
+            ) {
+                let ok_name = super::constant::hoisted_name("$ht", &ok_key);
+                let err_name = super::constant::hoisted_name("$ht", &err_key);
+                cx.state
+                    .hoisted_consts
+                    .entry(mires_object::item::JsName::new(ok_name.clone()))
+                    .or_insert(ok_const);
+                cx.state
+                    .hoisted_consts
+                    .entry(mires_object::item::JsName::new(err_name.clone()))
+                    .or_insert(err_const);
+                let res_tmp = cx.alloc_temp();
+                let mut stmts = std::mem::take(setup);
+                stmts.push(jsast::Stmt::TryCatch {
+                    body: vec![
+                        jsast::expr_stmt(body_expr),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident(&res_tmp),
+                            jsast::id(ok_name),
+                        ),
+                    ],
+                    binding: "$te".to_owned(),
+                    handler: vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident(&res_tmp),
+                        jsast::id(err_name),
+                    )],
+                });
+                if let Some(drop_stmt) = drop_stmt {
+                    stmts.push(drop_stmt);
+                }
+                return Ok(Some(super::call::Lowered::Value(stmts, jsast::id(res_tmp))));
+            }
+        }
+    }
+
     let catch_binding = "$te".to_owned();
     let err_fields = match variants[err_idx as usize].fields.first() {
         Some(field) if !matches!(field.key, FieldKey::Transparent) || is_niche => {
@@ -668,11 +842,12 @@ fn emit_inline_host_try(
     };
 
     let ok_field = variants[ok_idx as usize].fields.first();
-    let ok_takes_value = ok_field.is_some_and(|field| {
-        !is_fieldless_repr
-            && !cx.table.is_zst(field.ty)
-            && (!matches!(field.key, FieldKey::Transparent) || is_niche)
-    });
+    let ok_takes_value = ok_mode == HostTryOkMode::Value
+        && ok_field.is_some_and(|field| {
+            !is_fieldless_repr
+                && !cx.table.is_zst(field.ty)
+                && (!matches!(field.key, FieldKey::Transparent) || is_niche)
+        });
     let res_tmp = cx.alloc_temp();
     let try_body = if ok_takes_value {
         let field = ok_field.expect("checked is_some");
@@ -7054,11 +7229,78 @@ fn js_extern_value(
             std::mem::take(setup),
             nullable_with_guarantee(cx, result_ty, value, guarantee)?,
         )),
-        ReturnKind::Plain => Ok(super::call::Lowered::Value(
-            std::mem::take(setup),
-            boundary_value_with_guarantee(cx, result_ty, value, guarantee)?,
-        )),
+        ReturnKind::Plain => {
+            // Rewritten by `opt/inline` from `try_host(|| extern_call(...))`: a `ReturnKind::Plain`
+            // `#[js_extern]` whose result type is `Result<Ok, JsValue>`. Void setters
+            // (`Set` / `IndexSet`) evaluate for side effects and yield `Ok(void 0)`; value-returning
+            // externs convert their result into `Ok(val)`.
+            if let Some(ok_ty) = result_value_ty(cx, result_ty)
+                .filter(|_| fallible_error_is_host_value(cx, result_ty))
+            {
+                return lower_inlined_try_host_extern_plain(
+                    cx,
+                    op,
+                    setup,
+                    value,
+                    TryExternPlainSpec {
+                        ok_ty,
+                        is_void_setter: matches!(
+                            descriptor.op,
+                            JsOp::Set { .. } | JsOp::IndexSet { .. }
+                        ),
+                        guarantee,
+                        allow_try_stmt,
+                    },
+                );
+            }
+            Ok(super::call::Lowered::Value(
+                std::mem::take(setup),
+                boundary_value_with_guarantee(cx, result_ty, value, guarantee)?,
+            ))
+        }
     }
+}
+
+struct TryExternPlainSpec {
+    ok_ty: TypeId,
+    is_void_setter: bool,
+    guarantee: StrGuarantee,
+    allow_try_stmt: bool,
+}
+
+fn lower_inlined_try_host_extern_plain(
+    cx: &mut JsCx<'_>,
+    op: &Op,
+    setup: &mut Vec<jsast::Stmt>,
+    value: Expr,
+    spec: TryExternPlainSpec,
+) -> Res<super::call::Lowered> {
+    let (ok_mode, body_expr) = if spec.is_void_setter {
+        (HostTryOkMode::Void, value)
+    } else {
+        (
+            HostTryOkMode::Value,
+            boundary_value_with_guarantee(cx, spec.ok_ty, value, spec.guarantee)?,
+        )
+    };
+    if spec.allow_try_stmt && cx.opts.is_optimized() {
+        if let Some(inlined) =
+            emit_inline_host_try_with_mode(cx, op, setup, body_expr.clone(), None, ok_mode)?
+        {
+            return Ok(inlined);
+        }
+    }
+    let thunk_body = match ok_mode {
+        HostTryOkMode::Void => jsast::seq(vec![body_expr, jsast::undefined()]),
+        HostTryOkMode::Value => body_expr,
+    };
+    Ok(super::call::Lowered::Value(
+        std::mem::take(setup),
+        jsast::rt_call(
+            ShimHelper::HostTry.js_name(),
+            vec![jsast::arrow(Vec::new(), thunk_body)],
+        ),
+    ))
 }
 
 /// What a `#[js_extern]` path is rooted at when it is not rooted at an argument: the module's
@@ -17640,5 +17882,382 @@ console.log("FAST_AST_MARKERS_OK");
         );
         assert!(!intercepts(&cx_dev, &ops[0]));
         let _ = JsName::new("check".to_owned());
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests discriminant-only $ht sentinel hoisting, inlined ReturnKind::Plain Result<JsValue, JsValue> lowering, fail-closed negatives, and Node execution"
+    )]
+    fn inline_host_try_hoists_discriminant_only_sentinels_and_lowers_inlined_plain_extern_result() {
+        use crate::descriptor::{Descriptor, IndexedRoot, JsOp, MemberRoot, ReturnKind};
+        use crate::item::JsName;
+        use crate::opts::{OptimizerConfig, Opts};
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, RCallee, RTerm};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, DefinitionId, InlineHint, ItemId, Signature,
+        };
+        use mires_object::jir::types::{
+            AdtKind, DropKind, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, JsFacts,
+            JsShape, LayoutFacts, NominalAbi, PinnedBoundary, StructMeta, TypeDescriptor, TypeKind,
+            VariantDescriptor, WireEnumRepr,
+        };
+        use std::num::NonZeroU64;
+
+        const NO_ORIGIN: OriginId = OriginId(0);
+        let nz1 = NonZeroU64::new(1).unwrap();
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let mut interns = Interns::new();
+        let s_jsval = interns.intern_str("JsValue");
+        let s_drop_val = interns.intern_str("DropVal");
+        let s_res = interns.intern_str("Result");
+        let s_ok = interns.intern_str("Ok");
+        let s_err = interns.intern_str("Err");
+        let s_assign_link = interns.intern_str("assign_property");
+        let s_method_link = interns.intern_str("call_foo");
+
+        let d_index_set = Descriptor {
+            op: JsOp::IndexSet {
+                root: IndexedRoot::Argument,
+            },
+            name: String::new(),
+            slots: BTreeMap::new(),
+        }
+        .encode();
+        let b_index_set = interns.intern_bytes(
+            d_index_set
+                .strip_prefix("mires.ext.")
+                .unwrap_or(&d_index_set)
+                .as_bytes(),
+        );
+        let d_method = Descriptor {
+            op: JsOp::Method {
+                root: MemberRoot::Argument,
+                return_kind: ReturnKind::Plain,
+                variadic: false,
+            },
+            name: "foo".to_owned(),
+            slots: BTreeMap::new(),
+        }
+        .encode();
+        let b_method = interns.intern_bytes(
+            d_method
+                .strip_prefix("mires.ext.")
+                .unwrap_or(&d_method)
+                .as_bytes(),
+        );
+
+        let t_u32 = TypeId(10);
+        let t_jsval = TypeId(11);
+        let t_drop_val = TypeId(12);
+        let t_res_js = TypeId(13);
+        let t_res_drop = TypeId(14);
+        let t_unit = TypeId(15);
+
+        let def_of = |h: u64| DefinitionId {
+            crate_id: 9,
+            local_hash: h,
+        };
+        let item_of = |h: u64| ItemId {
+            definition: def_of(h),
+            instantiation: 0,
+        };
+
+        interns.types.insert(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, nz1),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_u32),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_jsval,
+            name: Some(s_jsval),
+            kind: TypeKind::Adt {
+                def: def_of(1),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: s_jsval,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_jsval),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_drop_val,
+            name: Some(s_drop_val),
+            kind: TypeKind::Adt {
+                def: def_of(2),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: s_drop_val,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Structural),
+            js: JsFacts::plain(t_drop_val),
+        });
+        for (tid, ok_ty) in [(t_res_js, t_jsval), (t_res_drop, t_drop_val)] {
+            let mut js = JsFacts::plain(tid);
+            js.is_indirect = true;
+            js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: Some(s_res),
+                kind: TypeKind::Adt {
+                    def: def_of(3),
+                    args: vec![ok_ty, t_jsval],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: s_ok,
+                                logical_discr: 0,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: ok_ty,
+                                    offset: 0,
+                                }]),
+                            },
+                            VariantDescriptor {
+                                name: s_err,
+                                logical_discr: 1,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: t_jsval,
+                                    offset: 0,
+                                }]),
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::None,
+                        result_ok_variant: Some(mires_object::jir::types::VariantIdx(0)),
+                        tag_key: None,
+                        meta: mires_object::jir::types::EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(8, nz4),
+                js,
+            });
+        }
+
+        let mut items = ItemIndex::new();
+        items.insert(
+            item_of(100),
+            ItemEntry {
+                name: "dummy".to_owned(),
+                params: Some(0),
+                result: Some(t_unit),
+                arguments: Vec::new(),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let plans = crate::lower::WholeProgramPlans {
+            items: &items,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let opt_opts = Opts::default().with_optimizer(OptimizerConfig::on());
+        let summary = empty_summary();
+
+        let lower_case = |res_ty: TypeId,
+                          ext_bytes: mires_object::jir::interns::BytesId,
+                          ext_link: mires_object::jir::interns::StrId,
+                          is_method: bool,
+                          disc_only: bool|
+         -> (String, String, BTreeMap<JsName, String>) {
+            let args_tys = if is_method {
+                vec![t_jsval, t_jsval]
+            } else {
+                vec![t_jsval, t_jsval, t_jsval]
+            };
+            let ret_ty = if disc_only { t_u32 } else { res_ty };
+            let mut b = FuncBuilder::new(
+                item_of(200),
+                Signature {
+                    arguments: args_tys.clone(),
+                    result: ret_ty,
+                    abi: AbiSignature {
+                        parameters: args_tys.len() as u16,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p0 = b.param(t_jsval, NO_ORIGIN);
+            let p1 = b.param(t_jsval, NO_ORIGIN);
+            let call_args = if is_method {
+                vec![p0, p1]
+            } else {
+                let p2 = b.param(t_jsval, NO_ORIGIN);
+                vec![p0, p1, p2]
+            };
+            let call_res = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_of(201),
+                        link_name: ext_link,
+                    },
+                    args: call_args,
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Host(HostPayload::Extern(ext_bytes)),
+                },
+                res_ty,
+                NO_ORIGIN,
+            );
+            if disc_only {
+                let disc = b.op(e, OpKind::Discriminant(call_res), t_u32, NO_ORIGIN);
+                b.terminate(e, RTerm::Return(Some(disc)));
+            } else {
+                b.terminate(e, RTerm::Return(Some(call_res)));
+            }
+            let func = b.finish();
+            let mut plan = Plan::default();
+            plan.names.insert(p0, "obj".to_owned());
+            plan.names.insert(p1, "arg1".to_owned());
+            if !is_method {
+                plan.names.insert(func.params()[2], "arg2".to_owned());
+            }
+            plan.names.insert(call_res, "res".to_owned());
+            let mut cx = JsCx::for_test(
+                &func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opt_opts,
+                &summary,
+                crate::lower::js::TestLowerConfig {
+                    plans: &plans,
+                    ..crate::lower::js::TestLowerConfig::default()
+                },
+            );
+            let op = &func.blocks[e].plain_ops[0];
+            let crate::lower::js::call::Lowered::Value(stmts, expr) =
+                lower_call_lowered(&mut cx, op).expect("lower host extern try")
+            else {
+                panic!("expected Lowered::Value");
+            };
+            let stmts_js = stmts
+                .iter()
+                .map(jsast::stmt_to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let val_js = jsast::expr_to_string(&expr);
+            let hoisted = cx
+                .take_hoisted_consts()
+                .into_iter()
+                .map(|(k, v)| (k, jsast::expr_to_string(&v)))
+                .collect();
+            (stmts_js, val_js, hoisted)
+        };
+
+        // Positive 1: Discriminant-only IndexSet `Result<JsValue, JsValue>` hoists `$ht$h...` Ok/Err
+        // sentinels with ZERO inline object allocations in `try`/`catch`.
+        let (stmts_disc, val_disc, hoisted_disc) =
+            lower_case(t_res_js, b_index_set, s_assign_link, false, true);
+        assert_eq!(
+            hoisted_disc.len(),
+            2,
+            "expected hoisted Ok & Err $ht consts"
+        );
+        assert!(
+            stmts_disc.contains("try {")
+                && stmts_disc.contains("obj[arg1] = arg2;")
+                && stmts_disc.contains("$ht$h")
+                && !stmts_disc.contains("TAG:"),
+            "discriminant-only try must assign hoisted $ht sentinels without inline object allocs:\n{stmts_disc}"
+        );
+
+        // Positive 2: Returning IndexSet `Result<JsValue, JsValue>` (payload observable) MUST NOT
+        // hoist `$ht$h...` and MUST produce `Ok(void 0)` (not `Ok(arg2)`!) + `Err($te)`.
+        let (stmts_ret, val_ret, hoisted_ret) =
+            lower_case(t_res_js, b_index_set, s_assign_link, false, false);
+        assert!(hoisted_ret.is_empty());
+        assert!(
+            stmts_ret.contains("obj[arg1] = arg2;")
+                && stmts_ret.contains("{ TAG: \"Ok\", _0: undefined }")
+                && stmts_ret.contains("{ TAG: \"Err\", _0: $te }"),
+            "payload-observable IndexSet must yield Ok(undefined) / Err($te):\n{stmts_ret}"
+        );
+
+        // Positive 3: Returning value-producing Method `Result<JsValue, JsValue>` captures `obj.foo(arg1)`.
+        let (stmts_meth, _val_meth, hoisted_meth) =
+            lower_case(t_res_js, b_method, s_method_link, true, false);
+        assert!(hoisted_meth.is_empty());
+        assert!(
+            stmts_meth.contains("{ TAG: \"Ok\", _0: obj.foo(arg1) }")
+                && stmts_meth.contains("{ TAG: \"Err\", _0: $te }"),
+            "value-returning Method must wrap obj.foo(arg1) in Ok:\n{stmts_meth}"
+        );
+
+        // Negative (fail-closed): discriminant-only with drop-bearing `Ok` payload MUST NOT hoist.
+        let (stmts_drop, _val_drop, hoisted_drop) =
+            lower_case(t_res_drop, b_index_set, s_assign_link, false, true);
+        assert!(
+            hoisted_drop.is_empty() && stmts_drop.contains("TAG: \"Ok\""),
+            "drop-bearing Ok payload must fail closed and not hoist $ht sentinels:\n{stmts_drop}"
+        );
+
+        // Node execution check: verify normal & throwing paths for both hoisted & payload-observable forms.
+        let mut const_decls = String::new();
+        for (k, v) in &hoisted_disc {
+            const_decls.push_str(&format!("const {k} = {v};\n"));
+        }
+        let script = format!(
+            "{const_decls}\n\
+             function assign_is_ok(obj, arg1, arg2) {{\n\
+               let {val_disc};\n\
+               {stmts_disc}\n\
+               return {val_disc}.TAG === 'Ok';\n\
+             }}\n\
+             function assign_res(obj, arg1, arg2) {{\n\
+               let {val_ret};\n\
+               {stmts_ret}\n\
+               return {val_ret};\n\
+             }}\n\
+             const o = {{}};\n\
+             if (assign_is_ok(o, 'k', 99) !== true || o.k !== 99) throw new Error('ok path failed');\n\
+             const okRes = assign_res(o, 'm', 123);\n\
+             if (okRes.TAG !== 'Ok' || okRes._0 !== undefined || o.m !== 123) throw new Error('ok payload wrong');\n\
+             const ro = Object.defineProperty({{}}, 'bad', {{ set() {{ throw new TypeError('readonly'); }} }});\n\
+             if (assign_is_ok(ro, 'bad', 1) !== false) throw new Error('err is_ok failed');\n\
+             const errRes = assign_res(ro, 'bad', 1);\n\
+             if (errRes.TAG !== 'Err' || !(errRes._0 instanceof TypeError)) throw new Error('err payload wrong');\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node execution");
+        assert!(
+            out.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

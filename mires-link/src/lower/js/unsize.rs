@@ -158,45 +158,284 @@ impl JsCx<'_> {
         )
     }
 
+    /// Constant-hoists an immutable, drop-free ZST fat pointer `{ $p: data, $m: vtable }` into a
+    /// module-level `$zf$h...` constant when no address/identity observation can distinguish
+    /// instances (`!zst_field_needs_addr && !raw_alloc_reachable && !raw_byte_derefs`).
+    fn hoist_zst_dyn_fat_ptr(
+        &mut self,
+        key_tag: &str,
+        data: Expr,
+        vtable: String,
+        discarded_value: Option<Expr>,
+    ) -> Expr {
+        let const_name = super::constant::hoisted_name("$zf", &format!("{key_tag}:{vtable}"));
+        self.state
+            .hoisted_consts
+            .entry(mires_object::item::JsName::new(const_name.clone()))
+            .or_insert_with(|| mires_jsast::ptr::fat_dyn(data, jsast::id(vtable)));
+        match discarded_value {
+            Some(val) if super::ast_util::expr_has_side_effect(&val) => {
+                jsast::seq(vec![val, jsast::id(const_name)])
+            }
+            _ => jsast::id(const_name),
+        }
+    }
+
+    /// Whether `expr` is a pure constant ZST pointer representation (`void 0`, a finite numeric
+    /// dangling alignment address, or the `{ $b: [void 0], $o: 0 }` slot literal) safe to embed
+    /// in a module-level constant, returning its canonical hash key tag and cloned initializer.
+    fn const_zst_ptr_key(expr: &Expr) -> Option<(&'static str, String)> {
+        match expr {
+            Expr::Undefined => Some(("undef", String::new())),
+            Expr::Num(n) if n.is_finite() => Some(("num", format!("{:016x}", n.to_bits()))),
+            Expr::Object(entries) if entries.len() == 2 => {
+                let mut is_undef_buf = false;
+                let mut is_zero_off = false;
+                for (k, v) in entries {
+                    if k == mires_jsast::ptr::BUF {
+                        if let Expr::Array(items) = v {
+                            if matches!(
+                                items.as_slice(),
+                                [jsast::ArgOrElem::Value(Expr::Undefined)]
+                            ) {
+                                is_undef_buf = true;
+                            }
+                        }
+                    } else if k == mires_jsast::ptr::OFF
+                        && matches!(v, Expr::Num(n) if *n == 0.0 && n.is_sign_positive())
+                    {
+                        is_zero_off = true;
+                    }
+                }
+                (is_undef_buf && is_zero_off).then(|| ("slot", String::new()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `rc_cell_ops` records any pointer-identity operation (`Rc::ptr_eq` / `same_alloc`)
+    /// on `ty` (`Rc<T>` / `Arc<T>`). Hoisting a ZST `rcfree` fat pointer to a shared module
+    /// constant would collapse distinct `Rc::new(zst)` allocations to the same reference, so we
+    /// must fail closed whenever `ty` participates in `Rc::ptr_eq` / `same_alloc`.
+    fn rcfree_ty_has_identity_op(&self, ty: TypeId) -> bool {
+        let Some(rc_cell_ops) = self.plans.repr.rc_cell_ops else {
+            return false;
+        };
+        let table = self.table;
+        for entry in self.plans.items.values() {
+            let Some(inline) = rc_cell_ops.get(entry.name.as_str()) else {
+                continue;
+            };
+            if !matches!(
+                inline.op,
+                mires_object::jir::semantic::StandardOperation::RcPtrEq
+                    | mires_object::jir::semantic::StandardOperation::RcSameAlloc
+            ) {
+                continue;
+            }
+            if entry
+                .arguments
+                .iter()
+                .any(|&arg| arg == ty || value::pointee_of(table, arg) == Some(ty))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Lowers `CoerceUnsized` between committed zero-refcount `rcfree` handles
-    /// (`Rc<Concrete> -> Rc<dyn Trait>` / `Arc<Concrete> -> Arc<dyn Trait>`).
+    /// (`Rc<Concrete> -> Rc<dyn Trait>`, `Rc<[T; N]> -> Rc<[T]>`, and `Arc` equivalents), and
+    /// constant-hoists safe drop-free ZST unsized fat pointers (`rcfree` `Rc<dyn Trait>`,
+    /// `Box<dyn Trait, Global>`, and immutable `&dyn Trait`) into module-level `$zf$h...` constants.
     ///
     /// Because an `rcfree` `Rc<Concrete>` already stores `&Concrete` directly (the bare JS object
-    /// for indirect `Concrete`, or `{ $b: [v], $o: 0 }` for direct/ZST `Concrete`), wrapping it
-    /// with `vtable` produces `{ $p: inner, $m: vtable }` (bit-identical to `&dyn Trait`).
+    /// for indirect `Concrete` — including non-empty `[T; N]` backing arrays — or `{ $b: [v], $o: 0 }`
+    /// for direct/ZST `Concrete`), wrapping it with `vtable` produces `{ $p: inner, $m: vtable }`
+    /// (bit-identical to `&dyn Trait`) and wrapping a non-ZST `[T; N]` with `0, N` produces
+    /// `{ $b: inner, $o: 0, $l: N }` (bit-identical to `&[T]`).
     pub fn try_coerce_rcfree_unsized(
         &mut self,
         value: Expr,
         from_ty: TypeId,
         to_ty: TypeId,
     ) -> Option<Res<Expr>> {
-        if !self.is_rcfree_committed_rc(from_ty) || !self.is_rcfree_committed_rc(to_ty) {
+        let table = self.table;
+        if self.is_rcfree_committed_rc(from_ty) && self.is_rcfree_committed_rc(to_ty) {
+            let from_parts =
+                crate::analysis::heap::native_rc::global_rc_or_arc_parts(table, from_ty)?;
+            let to_parts = crate::analysis::heap::native_rc::global_rc_or_arc_parts(table, to_ty)?;
+            match value::kind(table, table.peeled(to_parts.pointee_ty))? {
+                TypeKind::Dynamic { principal, .. } => {
+                    let vtable = match self.vtable_name(from_parts.pointee_ty, *principal) {
+                        Ok(name) => name,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    // Soundness for hoisting drop-free ZST `rcfree` `Rc<dyn Trait>` / `Arc<dyn Trait>`:
+                    // - `plan::rc_cell` disqualifies `rcfree` on `strong_count`, `get_mut`, `make_mut`,
+                    //   `try_unwrap`, `into_raw`, or `downgrade`, and `rcfree_ty_has_identity_op` rejects
+                    //   `Rc::ptr_eq` / `same_alloc` on either `from_ty` or `to_ty`.
+                    // - `!zst_field_needs_addr(from_parts.pointee_ty)` proves neither `&Zst` nor any `dyn`
+                    //   unref of `principal` observes ZST pointer identity (including `ptr::eq` /
+                    //   `ptr_to_int`), and `!raw_alloc_reachable && !raw_byte_derefs` prevents raw escapes.
+                    // - Note: ZST structs/closures/unit have `table.is_indirect(pointee) == true` in JIR-S,
+                    //   so we gate only on the outer handle (`!table.is_indirect(from_ty/to_ty)`) plus
+                    //   `table.is_zst(from_parts.pointee_ty)` and drop-freeness.
+                    if self.opts.is_optimized()
+                        && !self.plans.items.is_empty()
+                        && !table.is_indirect(from_ty)
+                        && !table.is_indirect(to_ty)
+                        && table.is_zst(from_parts.pointee_ty)
+                        && table
+                            .get(from_parts.pointee_ty)
+                            .is_some_and(|d| !d.layout.needs_drop())
+                        && principal.is_some()
+                        && !self.rcfree_ty_has_identity_op(from_ty)
+                        && !self.rcfree_ty_has_identity_op(to_ty)
+                        && !self
+                            .heap()
+                            .zst_field_needs_addr(table, from_parts.pointee_ty)
+                        && !self.heap().raw_alloc_reachable()
+                        && !self.plans.byte_views.raw_byte_derefs()
+                    {
+                        let slot = mires_jsast::ptr::slot(
+                            jsast::array(vec![jsast::undefined()]),
+                            jsast::num(0.0),
+                        );
+                        return Some(Ok(self.hoist_zst_dyn_fat_ptr(
+                            "rcfree_zst",
+                            slot,
+                            vtable,
+                            Some(value),
+                        )));
+                    }
+                    let inner = if table.is_indirect(from_ty) {
+                        jsast::member(value, "ptr")
+                    } else {
+                        value
+                    };
+                    let fat = mires_jsast::ptr::fat_dyn(inner, jsast::id(vtable));
+                    let out = if table.is_indirect(to_ty) {
+                        jsast::object_of(vec![("ptr", fat)])
+                    } else {
+                        fat
+                    };
+                    return Some(Ok(out));
+                }
+                TypeKind::Slice(slice_elem) => {
+                    let Some(TypeKind::Array { element, length }) =
+                        value::kind(table, table.peeled(from_parts.pointee_ty))
+                    else {
+                        return None;
+                    };
+                    if *length == 0
+                        || table.peeled(*element) != table.peeled(*slice_elem)
+                        || table.is_zst(*element)
+                        || table.is_zst(from_parts.pointee_ty)
+                        || !table.is_indirect(table.peeled(from_parts.pointee_ty))
+                        || self.rcfree_ty_has_identity_op(from_ty)
+                        || self.rcfree_ty_has_identity_op(to_ty)
+                        || self.soa_layout(*element).is_some()
+                        || (self.utf16_str_enabled()
+                            && crate::analysis::utf16_str::is_u16_ty(table, *slice_elem))
+                    {
+                        return None;
+                    }
+                    let inner = if table.is_indirect(from_ty) {
+                        jsast::member(value, "ptr")
+                    } else {
+                        value
+                    };
+                    let fat = mires_jsast::ptr::fat_slice(
+                        inner,
+                        jsast::num(0.0),
+                        jsast::num(*length as f64),
+                    );
+                    let out = if table.is_indirect(to_ty) {
+                        jsast::object_of(vec![("ptr", fat)])
+                    } else {
+                        fat
+                    };
+                    return Some(Ok(out));
+                }
+                _ => return None,
+            }
+        }
+
+        // Hoist immutable `&Zst -> &dyn Trait` and drop-free `Box<Zst, Global> -> Box<dyn Trait,
+        // Global>` when the concrete ZST address is never observed and the lowered pointer data is
+        // already a pure constant ZST carrier (`void 0`, dangling alignment integer, or
+        // `{ $b: [void 0], $o: 0 }`). Both share dangling ZST addresses in Rust.
+        if !self.opts.is_optimized()
+            || self.plans.items.is_empty()
+            || table.is_indirect(from_ty)
+            || table.is_indirect(to_ty)
+            || self.heap().raw_alloc_reachable()
+            || self.plans.byte_views.raw_byte_derefs()
+        {
             return None;
         }
-        let table = self.table;
-        let from_parts = crate::analysis::heap::native_rc::global_rc_or_arc_parts(table, from_ty)?;
-        let to_parts = crate::analysis::heap::native_rc::global_rc_or_arc_parts(table, to_ty)?;
-        let TypeKind::Dynamic { principal, .. } =
-            value::kind(table, table.peeled(to_parts.pointee_ty))?
+        let (kind_prefix, src_pointee, dst_pointee) =
+            match (value::kind(table, from_ty), value::kind(table, to_ty)) {
+                (
+                    Some(TypeKind::Reference {
+                        pointee: src,
+                        mutable: false,
+                    }),
+                    Some(TypeKind::Reference {
+                        pointee: dst,
+                        mutable: false,
+                    }),
+                ) => ("ref_zst", *src, *dst),
+                _ => {
+                    let from_desc = table.get(from_ty)?;
+                    let to_desc = table.get(to_ty)?;
+                    if from_desc.candidate() != RepresentationCandidate::Box
+                        || to_desc.candidate() != RepresentationCandidate::Box
+                        || from_desc.allocator()
+                            != mires_object::jir::types::AllocatorIdentity::Global
+                        || to_desc.allocator()
+                            != mires_object::jir::types::AllocatorIdentity::Global
+                    {
+                        return None;
+                    }
+                    let (
+                        TypeKind::Adt {
+                            args: from_args, ..
+                        },
+                        TypeKind::Adt { args: to_args, .. },
+                    ) = (&from_desc.kind, &to_desc.kind)
+                    else {
+                        return None;
+                    };
+                    let (&src, &dst) = (from_args.first()?, to_args.first()?);
+                    if table.get(src).is_none_or(|d| d.layout.needs_drop()) {
+                        return None;
+                    }
+                    ("box_zst", src, dst)
+                }
+            };
+        if !table.is_zst(src_pointee) || self.heap().zst_field_needs_addr(table, src_pointee) {
+            return None;
+        }
+        let TypeKind::Dynamic {
+            principal: Some(principal),
+            ..
+        } = value::kind(table, table.peeled(dst_pointee))?
         else {
             return None;
         };
-        let vtable = match self.vtable_name(from_parts.pointee_ty, *principal) {
+        let (data_kind, data_suffix) = Self::const_zst_ptr_key(&value)?;
+        let vtable = match self.vtable_name(src_pointee, Some(*principal)) {
             Ok(name) => name,
             Err(e) => return Some(Err(e)),
         };
-        let inner = if table.is_indirect(from_ty) {
-            jsast::member(value, "ptr")
+        let key_tag = if data_suffix.is_empty() {
+            format!("{kind_prefix}:{data_kind}")
         } else {
-            value
+            format!("{kind_prefix}:{data_kind}:{data_suffix}")
         };
-        let fat = mires_jsast::ptr::fat_dyn(inner, jsast::id(vtable));
-        let out = if table.is_indirect(to_ty) {
-            jsast::object_of(vec![("ptr", fat)])
-        } else {
-            fat
-        };
-        Some(Ok(out))
+        Some(Ok(self.hoist_zst_dyn_fat_ptr(&key_tag, value, vtable, None)))
     }
 
     /// Whether `from_ty` and `to_ty` form a matching `NativeRc` (`Rc<A> -> Rc<B>` / `Arc<A> ->
@@ -5324,5 +5563,472 @@ mod type_id_tests {
             vec![jsast::null(), jsast::num(8), jsast::num(4)],
         ));
         assert!(!ind_on.contains("$r"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests rcfree/Box/ref ZST dyn fat-pointer constant hoisting, fail-closed negatives, and Node execution"
+    )]
+    fn zst_dyn_fat_ptr_hoists_rcfree_box_and_ref_and_fails_closed() {
+        use crate::analysis::heap::{HeapPlan, RawAllocReach, TrackedSet};
+        use crate::item::JsName;
+        use crate::lower::js::host::{ItemEntry, ItemIndex};
+        use crate::lower::js::unsize::VtableIndex;
+        use crate::lower::js::JsCx;
+        use crate::lower::WholeProgramPlans;
+        use crate::opts::{OptimizerConfig, Opts};
+        use crate::plan::rc_cell::{RcCellInlineOp, RcPayloadKind};
+        use mires_jir_ssa::repr::{FuncBuilder, RTerm};
+        use mires_jsast::jsast::Expr;
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::ItemSummary;
+        use mires_object::jir::semantic::{AbiSignature, ItemId, Signature, StandardOperation};
+        use mires_object::jir::types::{
+            AdtKind, DropKind, HeapAllocator, LayoutFacts, NominalAbi, PinnedBoundary,
+            StructCandidate, StructMeta, TypeDescriptor,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::num::NonZeroU64;
+
+        let nz1 = NonZeroU64::new(1).unwrap();
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let mut interns = Interns::default();
+        let s_rc = interns.intern_str("Rc");
+        let s_box = interns.intern_str("Box");
+
+        let fn_trait_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 0xF001,
+        };
+        let clos_def = DefinitionId {
+            crate_id: 9,
+            local_hash: 0xF002,
+        };
+        let drop_clos_def = DefinitionId {
+            crate_id: 9,
+            local_hash: 0xF003,
+        };
+        let rc_def = DefinitionId {
+            crate_id: 3,
+            local_hash: 0xF004,
+        };
+        let box_def = DefinitionId {
+            crate_id: 3,
+            local_hash: 0xF005,
+        };
+
+        let t_unit = TypeId(10);
+        let t_zst_clos = TypeId(11);
+        let t_drop_zst_clos = TypeId(12);
+        let t_dyn_fn = TypeId(13);
+        let t_dyn_opaque = TypeId(14);
+        let t_rc_zst = TypeId(15);
+        let t_rc_drop_zst = TypeId(16);
+        let t_rc_dyn = TypeId(17);
+        let t_rc_opaque = TypeId(18);
+        let t_box_zst = TypeId(19);
+        let t_box_drop_zst = TypeId(20);
+        let t_box_dyn = TypeId(21);
+        let t_ref_zst = TypeId(22);
+        let t_ref_dyn = TypeId(23);
+
+        interns.types.insert(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, nz1),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_zst_clos,
+            name: None,
+            kind: TypeKind::Closure {
+                def: clos_def,
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts::sized(0, nz1),
+            js: {
+                let mut js = JsFacts::plain(t_zst_clos);
+                js.is_indirect = true;
+                js
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_drop_zst_clos,
+            name: None,
+            kind: TypeKind::Closure {
+                def: drop_clos_def,
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts::sized(0, nz1).with_drop(DropKind::Structural),
+            js: {
+                let mut js = JsFacts::plain(t_drop_zst_clos);
+                js.is_indirect = true;
+                js
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_dyn_fn,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(fn_trait_def),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::unsized_layout(0, nz4),
+            js: JsFacts::plain(t_dyn_fn),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_dyn_opaque,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: None,
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::unsized_layout(0, nz4),
+            js: JsFacts::plain(t_dyn_opaque),
+        });
+        for (tid, inner, is_dyn) in [
+            (t_rc_zst, t_zst_clos, false),
+            (t_rc_drop_zst, t_drop_zst_clos, false),
+            (t_rc_dyn, t_dyn_fn, true),
+            (t_rc_opaque, t_dyn_opaque, true),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: Some(s_rc),
+                kind: TypeKind::Adt {
+                    def: rc_def,
+                    args: vec![inner],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_rc,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Rc(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(if is_dyn { 8 } else { 4 }, nz4),
+                js: JsFacts::plain(tid),
+            });
+        }
+        for (tid, inner, is_dyn) in [
+            (t_box_zst, t_zst_clos, false),
+            (t_box_drop_zst, t_drop_zst_clos, false),
+            (t_box_dyn, t_dyn_fn, true),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: Some(s_box),
+                kind: TypeKind::Adt {
+                    def: box_def,
+                    args: vec![inner],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_box,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Box(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(if is_dyn { 8 } else { 4 }, nz4),
+                js: JsFacts::plain(tid),
+            });
+        }
+        for (tid, pointee, size) in [(t_ref_zst, t_zst_clos, 4), (t_ref_dyn, t_dyn_fn, 8)] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(size, nz4),
+                js: JsFacts::plain(tid),
+            });
+        }
+
+        let mut vtables = VtableIndex::new();
+        vtables.insert((t_zst_clos, Some(fn_trait_def)), "vt_zst_fn".to_owned());
+        vtables.insert((t_zst_clos, None), "vt_zst_opaque".to_owned());
+        vtables.insert(
+            (t_drop_zst_clos, Some(fn_trait_def)),
+            "vt_drop_zst_fn".to_owned(),
+        );
+
+        let mut items = ItemIndex::new();
+        let mut rc_cell_ops = BTreeMap::new();
+        for (idx, (name, rc_ty, is_dyn)) in [
+            ("rc_zst_new", t_rc_zst, false),
+            ("rc_drop_zst_new", t_rc_drop_zst, false),
+            ("rc_dyn_clone", t_rc_dyn, true),
+            ("rc_opaque_clone", t_rc_opaque, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = ItemId {
+                definition: rc_def,
+                instantiation: idx as u128 + 1,
+            };
+            let op_kind = if is_dyn {
+                StandardOperation::RcClone
+            } else {
+                StandardOperation::RcNew
+            };
+            items.insert(
+                id,
+                ItemEntry {
+                    name: name.to_owned(),
+                    params: Some(1),
+                    arguments: if is_dyn { vec![rc_ty] } else { vec![t_unit] },
+                    result: Some(rc_ty),
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: false,
+                    is_zst_closure_receiver: false,
+                    standard: Some(op_kind),
+                },
+            );
+            rc_cell_ops.insert(
+                JsName::new(name.to_owned()),
+                RcCellInlineOp {
+                    op: op_kind,
+                    payload_indirect: false,
+                    payload_zst: !is_dyn,
+                    rc_payload: Some(RcPayloadKind::Sized {
+                        indirect: false,
+                        zst: !is_dyn,
+                    }),
+                    rc_direct: true,
+                    guard_direct: false,
+                    lock_ok_repr: None,
+                },
+            );
+        }
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: clos_def,
+                instantiation: 1,
+            },
+            Signature {
+                arguments: Vec::new(),
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let func = b.finish();
+        let opts = Opts::default().with_optimizer(OptimizerConfig::on());
+        let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
+        let summary = ItemSummary::synthetic_available(JsName::new("test".to_owned()), None);
+
+        let run_coerce = |heap: &HeapPlan,
+                          val: Expr,
+                          from_ty: TypeId,
+                          to_ty: TypeId|
+         -> (Option<String>, BTreeMap<JsName, String>) {
+            let mut plans = WholeProgramPlans {
+                vtables: &vtables,
+                items: &items,
+                heap,
+                ..WholeProgramPlans::default()
+            };
+            plans.repr.rc_cell_ops = Some(&rc_cell_ops);
+            let mut cx = JsCx::for_test(
+                &func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts,
+                &summary,
+                crate::lower::js::TestLowerConfig {
+                    plans: &plans,
+                    ..crate::lower::js::TestLowerConfig::default()
+                },
+            );
+            let out = cx
+                .try_coerce_rcfree_unsized(val, from_ty, to_ty)
+                .map(|r| jsast::expr_to_string(&r.unwrap()));
+            let hoisted = cx
+                .take_hoisted_consts()
+                .into_iter()
+                .map(|(k, v)| (k, jsast::expr_to_string(&v)))
+                .collect();
+            (out, hoisted)
+        };
+
+        let clean_heap = HeapPlan::default()
+            .with_observed_zst_fields(TrackedSet::Exact(BTreeSet::new()))
+            .with_raw_alloc_reach(RawAllocReach::None);
+
+        // Positive 1: `rcfree` `Rc<Zst> -> Rc<dyn Fn>` hoists `$zf$h...` and drops pure slot alloc.
+        let pure_slot =
+            mires_jsast::ptr::slot(jsast::array(vec![jsast::undefined()]), jsast::num(0.0));
+        let (rc_out, rc_hoisted) = run_coerce(&clean_heap, pure_slot.clone(), t_rc_zst, t_rc_dyn);
+        let rc_js = rc_out.expect("rcfree ZST coercion handled");
+        assert!(
+            rc_js.starts_with("$zf$h"),
+            "expected hoisted $zf const for rcfree ZST Rc<dyn Fn>, got: {rc_js}"
+        );
+        assert_eq!(rc_hoisted.len(), 1);
+        let (hoist_name, hoist_init) = rc_hoisted.iter().next().unwrap();
+        assert_eq!(hoist_name.as_str(), rc_js.as_str());
+        assert_eq!(
+            hoist_init,
+            "{ $p: { $b: [undefined], $o: 0 }, $m: vt_zst_fn }"
+        );
+
+        // Side-effectful `rcfree` operand preserves effect before returning hoisted `$zf$h...`.
+        let (rc_fx_out, _) = run_coerce(
+            &clean_heap,
+            jsast::call(jsast::id("mk_zst"), Vec::new()),
+            t_rc_zst,
+            t_rc_dyn,
+        );
+        assert_eq!(
+            rc_fx_out.as_deref(),
+            Some(format!("mk_zst(), {rc_js}").as_str())
+        );
+
+        // Positive 2: `Box<Zst, Global> -> Box<dyn Fn, Global>` with dangling `1` hoists `$zf$h...`.
+        let (box_out, box_hoisted) = run_coerce(&clean_heap, jsast::num(1.0), t_box_zst, t_box_dyn);
+        let box_js = box_out.expect("Box<Zst> coercion handled");
+        assert!(box_js.starts_with("$zf$h"));
+        assert_eq!(
+            box_hoisted.values().next().map(String::as_str),
+            Some("{ $p: 1, $m: vt_zst_fn }")
+        );
+
+        // Positive 3: `&Zst -> &dyn Fn` with `void 0` hoists `$zf$h...`.
+        let (ref_out, ref_hoisted) =
+            run_coerce(&clean_heap, jsast::undefined(), t_ref_zst, t_ref_dyn);
+        let ref_js = ref_out.expect("&Zst coercion handled");
+        assert!(ref_js.starts_with("$zf$h"));
+        assert_eq!(
+            ref_hoisted.values().next().map(String::as_str),
+            Some("{ $p: undefined, $m: vt_zst_fn }")
+        );
+
+        // Node execution check: hoisted fat pointer dispatches vtable method identically across calls.
+        let script = format!(
+            "const vt_zst_fn = [() => {{}}, 0, 1, (_self, x) => x + 1];\n\
+             const {hoist_name} = {hoist_init};\n\
+             function get_fn() {{ return {rc_js}; }}\n\
+             const a = get_fn(), b = get_fn();\n\
+             if (a !== b) throw new Error('expected shared hoisted fat pointer');\n\
+             if (a.$m[3](a.$p, 41) !== 42) throw new Error('bad vtable dispatch');\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node execution");
+        assert!(
+            out.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Negative 1 (fail-closed): observed ZST address (`zst_field_needs_addr == true`) forbids hoisting.
+        let obs_heap = HeapPlan::default().with_observed_zst_fields(TrackedSet::All);
+        let (obs_rc, obs_hoisted) = run_coerce(&obs_heap, pure_slot.clone(), t_rc_zst, t_rc_dyn);
+        assert!(
+            !obs_rc.unwrap().starts_with("$zf$h") && obs_hoisted.is_empty(),
+            "observed ZST must fail closed and not hoist"
+        );
+        let (obs_box, obs_box_hoisted) =
+            run_coerce(&obs_heap, jsast::num(1.0), t_box_zst, t_box_dyn);
+        assert!(obs_box.is_none() && obs_box_hoisted.is_empty());
+
+        // Negative 2 (fail-closed): ZST with `needs_drop()` must NOT hoist.
+        let (drop_rc, drop_hoisted) =
+            run_coerce(&clean_heap, pure_slot.clone(), t_rc_drop_zst, t_rc_dyn);
+        assert!(
+            !drop_rc.unwrap().starts_with("$zf$h") && drop_hoisted.is_empty(),
+            "drop-bearing ZST rcfree Rc<dyn Fn> must fail closed"
+        );
+        let (drop_box, drop_box_hoisted) =
+            run_coerce(&clean_heap, jsast::num(1.0), t_box_drop_zst, t_box_dyn);
+        assert!(drop_box.is_none() && drop_box_hoisted.is_empty());
+
+        // Negative 3 (fail-closed): `raw_alloc_reachable` or principal-less `dyn` must NOT hoist.
+        let raw_heap = HeapPlan::default().with_raw_alloc_reach(RawAllocReach::General);
+        let (raw_rc, raw_hoisted) = run_coerce(&raw_heap, pure_slot.clone(), t_rc_zst, t_rc_dyn);
+        assert!(!raw_rc.unwrap().starts_with("$zf$h") && raw_hoisted.is_empty());
+        let (opaque_rc, opaque_hoisted) =
+            run_coerce(&clean_heap, pure_slot.clone(), t_rc_zst, t_rc_opaque);
+        assert!(!opaque_rc.unwrap().starts_with("$zf$h") && opaque_hoisted.is_empty());
+
+        // Negative 4 (fail-closed): `Rc::ptr_eq` on `Rc<dyn Fn>` in `rc_cell_ops` must prevent
+        // hoisting `rcfree` `Rc<Zst> -> Rc<dyn Fn>` (so distinct `Rc::new(Zst)` keep distinct slots),
+        // while `Box<Zst> -> Box<dyn Fn>` still hoists safely.
+        let mut items_with_ptr_eq = items.clone();
+        let mut rc_cell_ops_with_ptr_eq = rc_cell_ops.clone();
+        items_with_ptr_eq.insert(
+            ItemId {
+                definition: rc_def,
+                instantiation: 99,
+            },
+            ItemEntry {
+                name: "rc_dyn_ptr_eq".to_owned(),
+                params: Some(2),
+                arguments: vec![t_rc_dyn, t_rc_dyn],
+                result: None,
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: Some(StandardOperation::RcPtrEq),
+            },
+        );
+        rc_cell_ops_with_ptr_eq.insert(
+            JsName::new("rc_dyn_ptr_eq".to_owned()),
+            RcCellInlineOp {
+                op: StandardOperation::RcPtrEq,
+                payload_indirect: true,
+                payload_zst: false,
+                rc_payload: None,
+                rc_direct: true,
+                guard_direct: false,
+                lock_ok_repr: None,
+            },
+        );
+        let mut plans_ptr_eq = WholeProgramPlans {
+            vtables: &vtables,
+            items: &items_with_ptr_eq,
+            heap: &clean_heap,
+            ..WholeProgramPlans::default()
+        };
+        plans_ptr_eq.repr.rc_cell_ops = Some(&rc_cell_ops_with_ptr_eq);
+        let mut cx_ptr_eq = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans_ptr_eq,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let ptr_eq_rc = cx_ptr_eq
+            .try_coerce_rcfree_unsized(pure_slot, t_rc_zst, t_rc_dyn)
+            .map(|r| jsast::expr_to_string(&r.unwrap()))
+            .unwrap();
+        assert!(
+            !ptr_eq_rc.starts_with("$zf$h") && cx_ptr_eq.take_hoisted_consts().is_empty(),
+            "Rc::ptr_eq on Rc<dyn Fn> must fail closed and not hoist, got: {ptr_eq_rc}"
+        );
     }
 }

@@ -8350,3 +8350,1067 @@ fn gvn_cses_pure_sinf64_cosf64_across_dominating_blocks() {
         "sinf64(y) on distinct operand must NOT CSE with sinf64(x)"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tests clean load diamonds, clobbered fail-closed diamonds, and flipped pure arithmetic diamonds"
+)]
+fn gvn_diamond_cfg_cse_deduplicates_pure_and_load_diamonds_and_fails_closed_on_writes() {
+    use crate::jir::repr::{BlockTarget, Proj, Root, SwitchCase};
+    use crate::jir::InlineHint;
+
+    let (interns, _ids) = build_freeze_shared_test_interns();
+    let table = &interns.types;
+    let u32_ty = _ids.u32_ty;
+    let bool_ty = _ids.bool_ty;
+    let ref_u32 = _ids.ref_u32;
+    let mut_ref_u32 = _ids.mut_ref_u32;
+
+    // 1. Positive A + Negative A: triple `if (o === 0) { *p0 } else { *p1 }` load diamonds.
+    //    Without an intervening write, diamonds 2 & 3 CSE to diamond 1's merge phi `y1`.
+    //    With an intervening `StoreThrough`, diamond 2 MUST NOT CSE with diamond 1.
+    let run_load_diamonds =
+        |insert_store_between: bool| -> (Func, ValueId, ValueId, ValueId, RBlockId) {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 9801 + u64::from(insert_store_between),
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 4,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                    arguments: vec![u32_ty, ref_u32, ref_u32, mut_ref_u32],
+                    result: u32_ty,
+                },
+            );
+            let o = b.param(u32_ty, O);
+            let p0 = b.param(ref_u32, O);
+            let p1 = b.param(ref_u32, O);
+            let mp = b.param(mut_ref_u32, O);
+
+            let a1 = b.block();
+            let b1 = b.block();
+            let join1 = b.block();
+            let y1 = b.block_param(join1, u32_ty, O);
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: o,
+                    scrut_ty: u32_ty,
+                    cases: vec![SwitchCase::bare(0, a1)],
+                    default: BlockTarget::bare(b1),
+                },
+            );
+            let d1a = b.op(a1, OpKind::Deref(p0), u32_ty, O);
+            b.terminate(a1, RTerm::Goto(BlockTarget::new(join1, vec![d1a])));
+            let d1b = b.op(b1, OpKind::Deref(p1), u32_ty, O);
+            b.terminate(b1, RTerm::Goto(BlockTarget::new(join1, vec![d1b])));
+
+            if insert_store_between {
+                let c9 = b.op(
+                    join1,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 9,
+                        width: IntWidth::W32,
+                    }),
+                    u32_ty,
+                    O,
+                );
+                b.effect(join1, OpKind::StoreThrough { ptr: mp, v: c9 }, O);
+            }
+
+            let a2 = b.block();
+            let b2 = b.block();
+            let join2 = b.block();
+            let y2 = b.block_param(join2, u32_ty, O);
+            b.terminate(
+                join1,
+                RTerm::Switch {
+                    scrut: o,
+                    scrut_ty: u32_ty,
+                    cases: vec![SwitchCase::bare(0, a2)],
+                    default: BlockTarget::bare(b2),
+                },
+            );
+            let d2a = b.op(a2, OpKind::Deref(p0), u32_ty, O);
+            b.terminate(a2, RTerm::Goto(BlockTarget::new(join2, vec![d2a])));
+            let d2b = b.op(b2, OpKind::Deref(p1), u32_ty, O);
+            b.terminate(b2, RTerm::Goto(BlockTarget::new(join2, vec![d2b])));
+
+            let a3 = b.block();
+            let b3 = b.block();
+            let join3 = b.block();
+            let y3 = b.block_param(join3, u32_ty, O);
+            b.terminate(
+                join2,
+                RTerm::Switch {
+                    scrut: o,
+                    scrut_ty: u32_ty,
+                    cases: vec![SwitchCase::bare(0, a3)],
+                    default: BlockTarget::bare(b3),
+                },
+            );
+            let d3a = b.op(a3, OpKind::Deref(p0), u32_ty, O);
+            b.terminate(a3, RTerm::Goto(BlockTarget::new(join3, vec![d3a])));
+            let d3b = b.op(b3, OpKind::Deref(p1), u32_ty, O);
+            b.terminate(b3, RTerm::Goto(BlockTarget::new(join3, vec![d3b])));
+
+            let s12 = b.op(
+                join3,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: y1,
+                    r: y2,
+                    ty: u32_ty,
+                },
+                u32_ty,
+                O,
+            );
+            let s123 = b.op(
+                join3,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: s12,
+                    r: y3,
+                    ty: u32_ty,
+                },
+                u32_ty,
+                O,
+            );
+            b.terminate(join3, RTerm::Return(Some(s123)));
+
+            let mut func = b.finish();
+            func.verify(table).expect("pre-GVN verifies");
+            let mut w = Vec::new();
+            run_with_interns_and_effects(&mut func, table, Some(&interns), None, &mut w);
+            func.verify(table).expect("post-GVN verifies");
+            (func, y1, y2, y3, join3)
+        };
+
+    let (clean_func, y1, y2, y3, join3) = run_load_diamonds(false);
+    let clean_adds: Vec<(ValueId, ValueId)> = clean_func.blocks[join3]
+        .plain_ops
+        .iter()
+        .filter_map(|op| match op.kind {
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l,
+                r,
+                ..
+            } => Some((l, r)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(clean_adds.len(), 2);
+    assert_eq!(
+        clean_adds[0],
+        (y1, y1),
+        "second clean diamond phi y2 must CSE to first diamond phi y1"
+    );
+    assert_eq!(
+        clean_adds[1].1, y1,
+        "third clean diamond phi y3 must CSE to first diamond phi y1"
+    );
+    let _ = (y2, y3);
+
+    let (clobbered_func, cy1, cy2, _cy3, cjoin3) = run_load_diamonds(true);
+    let clobbered_adds: Vec<(ValueId, ValueId)> = clobbered_func.blocks[cjoin3]
+        .plain_ops
+        .iter()
+        .filter_map(|op| match op.kind {
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l,
+                r,
+                ..
+            } => Some((l, r)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        clobbered_adds[0],
+        (cy1, cy2),
+        "intervening StoreThrough MUST prevent memory-reading diamond 2 from CSE'ing with diamond 1"
+    );
+    assert_eq!(
+        clobbered_adds[1].1, cy2,
+        "diamond 3 after the store still CSEs with post-store diamond 2"
+    );
+
+    // 2. Positive B: pure arithmetic diamond survives StoreThrough and matches flipped `!b` switch.
+    let mut pb = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 9803,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 3,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![bool_ty, u32_ty, mut_ref_u32],
+            result: u32_ty,
+        },
+    );
+    let cond = pb.param(bool_ty, O);
+    let x = pb.param(u32_ty, O);
+    let mp = pb.param(mut_ref_u32, O);
+    let t1 = pb.block();
+    let e1 = pb.block();
+    let j1 = pb.block();
+    let p_v1 = pb.block_param(j1, u32_ty, O);
+    pb.terminate(
+        FuncBuilder::ENTRY,
+        RTerm::Switch {
+            scrut: cond,
+            scrut_ty: bool_ty,
+            cases: vec![SwitchCase::bare(1, t1)],
+            default: BlockTarget::bare(e1),
+        },
+    );
+    let c1 = pb.op(
+        t1,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W32,
+        }),
+        u32_ty,
+        O,
+    );
+    let x1 = pb.op(
+        t1,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: x,
+            r: c1,
+            ty: u32_ty,
+        },
+        u32_ty,
+        O,
+    );
+    pb.terminate(t1, RTerm::Goto(BlockTarget::new(j1, vec![x1])));
+    let c2 = pb.op(
+        e1,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 2,
+            width: IntWidth::W32,
+        }),
+        u32_ty,
+        O,
+    );
+    let x2 = pb.op(
+        e1,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: x,
+            r: c2,
+            ty: u32_ty,
+        },
+        u32_ty,
+        O,
+    );
+    pb.terminate(e1, RTerm::Goto(BlockTarget::new(j1, vec![x2])));
+    // Intervening StoreThrough does NOT clobber pure (non-memory-reading) diamonds.
+    pb.effect(j1, OpKind::StoreThrough { ptr: mp, v: p_v1 }, O);
+    let not_cond = pb.op(
+        j1,
+        OpKind::Unary {
+            op: UnaryOp::Not,
+            v: cond,
+            ty: bool_ty,
+        },
+        bool_ty,
+        O,
+    );
+    let t2 = pb.block();
+    let e2 = pb.block();
+    let j2 = pb.block();
+    let p_v2 = pb.block_param(j2, u32_ty, O);
+    pb.terminate(
+        j1,
+        RTerm::Switch {
+            scrut: not_cond,
+            scrut_ty: bool_ty,
+            cases: vec![SwitchCase::bare(1, t2)],
+            default: BlockTarget::bare(e2),
+        },
+    );
+    let c2b = pb.op(
+        t2,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 2,
+            width: IntWidth::W32,
+        }),
+        u32_ty,
+        O,
+    );
+    let x2b = pb.op(
+        t2,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: x,
+            r: c2b,
+            ty: u32_ty,
+        },
+        u32_ty,
+        O,
+    );
+    pb.terminate(t2, RTerm::Goto(BlockTarget::new(j2, vec![x2b])));
+    let c1b = pb.op(
+        e2,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W32,
+        }),
+        u32_ty,
+        O,
+    );
+    let x1b = pb.op(
+        e2,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: x,
+            r: c1b,
+            ty: u32_ty,
+        },
+        u32_ty,
+        O,
+    );
+    pb.terminate(e2, RTerm::Goto(BlockTarget::new(j2, vec![x1b])));
+    let sum_pure = pb.op(
+        j2,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: p_v1,
+            r: p_v2,
+            ty: u32_ty,
+        },
+        u32_ty,
+        O,
+    );
+    pb.terminate(j2, RTerm::Return(Some(sum_pure)));
+    let mut pfunc = pb.finish();
+    pfunc.verify(table).expect("pure diamond pre-GVN verifies");
+    let mut pw = Vec::new();
+    run_with_interns_and_effects(&mut pfunc, table, Some(&interns), None, &mut pw);
+    pfunc.verify(table).expect("pure diamond post-GVN verifies");
+    let sum_op = pfunc.blocks[j2]
+        .plain_ops
+        .iter()
+        .find(|op| op.result == Some(sum_pure))
+        .expect("sum_pure");
+    assert_eq!(
+        sum_op.kind,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: p_v1,
+            r: p_v1,
+            ty: u32_ty,
+        },
+        "flipped pure `!cond` diamond must survive StoreThrough and CSE to p_v1"
+    );
+    let _ = (Proj::Deref, Root::Value(p_v1));
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tests Freeze shared NativeMap Probe + SlotReadRef CSE alongside mutable and non-Freeze negatives"
+)]
+fn gvn_native_map_freeze_shared_probe_and_slot_read_ref_cse_and_fail_closed() {
+    use crate::jir::repr::{BlockTarget, Carrier, CarrierPolicy, SwitchCase};
+    use crate::jir::semantic::StandardOperation;
+    use crate::jir::InlineHint;
+    use mires_jir_ssa::repr::{
+        NativeMapAction, NativeMapKey, NativeMapMeta, NativeMapOp, NativeMapStorage,
+    };
+
+    let (mut interns, ids) = build_freeze_shared_test_interns();
+    let u32_ty = ids.u32_ty;
+    let bool_ty = ids.bool_ty;
+    let ref_u32 = ids.ref_u32;
+    let mut_ref_u32 = ids.mut_ref_u32;
+    let opaque_callee = ids.opaque_callee;
+
+    let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+    let str_ty = TypeId(700);
+    let ref_str = TypeId(701);
+    let owned_string_ty = TypeId(702);
+    let ref_owned_string = TypeId(703);
+    let freeze_map_ty = TypeId(704);
+    let ref_freeze_map = TypeId(705);
+    let mut_ref_freeze_map = TypeId(706);
+    let non_freeze_map_ty = TypeId(707);
+    let ref_non_freeze_map = TypeId(708);
+    let slot_ty = TypeId(709);
+
+    let s_string = interns.intern_str("String");
+    let s_fmap = interns.intern_str("FreezeMap");
+    let s_nfmap = interns.intern_str("NonFreezeMap");
+    let s_as_str = interns.intern_str("as_str");
+    interns.intern_type(TypeDescriptor {
+        id: str_ty,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+        js: JsFacts {
+            is_freeze: true,
+            ..JsFacts::plain(str_ty)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: str_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, align4),
+        js: JsFacts {
+            is_freeze: true,
+            ..JsFacts::plain(ref_str)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: owned_string_ty,
+        name: Some(s_string),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 7020,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_string,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(12, align4),
+        js: JsFacts {
+            is_indirect: true,
+            is_freeze: true,
+            ..JsFacts::plain(owned_string_ty)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ref_owned_string,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: owned_string_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            is_freeze: true,
+            ..JsFacts::plain(ref_owned_string)
+        },
+    });
+    for (ty_id, name_id, is_freeze, hash) in [
+        (freeze_map_ty, s_fmap, true, 7040),
+        (non_freeze_map_ty, s_nfmap, false, 7070),
+    ] {
+        interns.intern_type(TypeDescriptor {
+            id: ty_id,
+            name: Some(name_id),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: name_id,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, align4),
+            js: JsFacts {
+                is_indirect: true,
+                is_freeze,
+                ..JsFacts::plain(ty_id)
+            },
+        });
+    }
+    for (id, pointee, mutable) in [
+        (ref_freeze_map, freeze_map_ty, false),
+        (mut_ref_freeze_map, freeze_map_ty, true),
+        (ref_non_freeze_map, non_freeze_map_ty, false),
+    ] {
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference { pointee, mutable },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                is_freeze: true,
+                ..JsFacts::plain(id)
+            },
+        });
+    }
+    interns.intern_type(TypeDescriptor {
+        id: slot_ty,
+        name: None,
+        kind: TypeKind::Opaque,
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts::plain(slot_ty),
+    });
+
+    let table = &interns.types;
+    let policies = CarrierPolicy::BASELINE.with(Carrier::NativeMap);
+    let meta = |map_ty: TypeId| NativeMapMeta {
+        map_ty,
+        key_ty: owned_string_ty,
+        storage: NativeMapStorage::JsMap {
+            val_ty: u32_ty,
+            unboxed_values: false,
+            preserve_key: false,
+            is_btree_str: false,
+        },
+        checks_hash_capacity: false,
+    };
+
+    // Helper building:
+    //   s1 = Probe(map, OwnedString(k))
+    //   hit1 = SlotIsHit(s1)
+    //   if hit1 { r1 = SlotReadRef(map, s1, read_mut); opaque_call(); } else { StoreThrough(mp, 0); }
+    //   merge:
+    //     k_str = NativeStrAsStr(k)
+    //     s2 = Probe(map, StrRef(k_str))
+    //     r2 = SlotReadRef(map, s2, read_mut)
+    let run_case = |map_ref_ty: TypeId,
+                    map_ty: TypeId,
+                    read_mut: bool|
+     -> (Func, ValueId, ValueId, ValueId, ValueId, RBlockId) {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 9810 + map_ref_ty.0 as u64 + u64::from(read_mut) * 100,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![map_ref_ty, ref_owned_string, mut_ref_u32],
+                result: u32_ty,
+            },
+        );
+        let map = b.param(map_ref_ty, O);
+        let key_s = b.param(ref_owned_string, O);
+        let mp = b.param(mut_ref_u32, O);
+        let m = meta(map_ty);
+        let ref_ty = if read_mut { mut_ref_u32 } else { ref_u32 };
+
+        let s1 = b.op_with_carrier(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: m,
+                action: NativeMapAction::Probe {
+                    map,
+                    key: NativeMapKey::OwnedString {
+                        val: key_s,
+                        preserve_orig: None,
+                    },
+                },
+            })),
+            slot_ty,
+            Carrier::NativeMap,
+            O,
+        );
+        let hit1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: m,
+                action: NativeMapAction::SlotIsHit { slot: s1 },
+            })),
+            bool_ty,
+            O,
+        );
+        let r1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: m,
+                action: NativeMapAction::SlotReadRef {
+                    map,
+                    slot: s1,
+                    mutable: read_mut,
+                },
+            })),
+            ref_ty,
+            O,
+        );
+        let bb_hit = b.block();
+        let bb_miss = b.block();
+        let bb_merge = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: hit1,
+                scrut_ty: bool_ty,
+                cases: vec![SwitchCase::bare(1, bb_hit)],
+                default: BlockTarget::bare(bb_miss),
+            },
+        );
+        b.effect(
+            bb_hit,
+            OpKind::Call {
+                callee: opaque_callee,
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        b.terminate(bb_hit, RTerm::Goto(BlockTarget::bare(bb_merge)));
+        let zero = b.op(
+            bb_miss,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            u32_ty,
+            O,
+        );
+        b.effect(bb_miss, OpKind::StoreThrough { ptr: mp, v: zero }, O);
+        b.terminate(bb_miss, RTerm::Goto(BlockTarget::bare(bb_merge)));
+
+        let k_str = b.op(
+            bb_merge,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 7777,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_as_str,
+                },
+                args: vec![key_s],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeStrAsStr),
+            },
+            ref_str,
+            O,
+        );
+        let s2 = b.op_with_carrier(
+            bb_merge,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: m,
+                action: NativeMapAction::Probe {
+                    map,
+                    key: NativeMapKey::StrRef { val: k_str },
+                },
+            })),
+            slot_ty,
+            Carrier::NativeMap,
+            O,
+        );
+        let r2 = b.op(
+            bb_merge,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: m,
+                action: NativeMapAction::SlotReadRef {
+                    map,
+                    slot: s2,
+                    mutable: read_mut,
+                },
+            })),
+            ref_ty,
+            O,
+        );
+        let v1 = b.op(bb_merge, OpKind::Deref(r1), u32_ty, O);
+        let v2 = b.op(bb_merge, OpKind::Deref(r2), u32_ty, O);
+        let total = b.op(
+            bb_merge,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: v1,
+                r: v2,
+                ty: u32_ty,
+            },
+            u32_ty,
+            O,
+        );
+        b.terminate(bb_merge, RTerm::Return(Some(total)));
+        let mut func = b.finish();
+        func.verify_carriers(table, policies)
+            .expect("pre-GVN verifies");
+        let mut w = Vec::new();
+        run_with_interns_and_effects(&mut func, table, Some(&interns), None, &mut w);
+        func.verify_carriers(table, policies)
+            .expect("post-GVN verifies");
+        (func, s1, s2, r1, r2, bb_merge)
+    };
+
+    // 1. Positive: `&FreezeMap` + `&String` / `StrRef(NativeStrAsStr)` CSEs BOTH Probe & immutable
+    //    SlotReadRef across an intervening merge containing an opaque call and StoreThrough!
+    let (pos_f, s1, _s2, r1, _r2, bb_merge) = run_case(ref_freeze_map, freeze_map_ty, false);
+    let r2_op = pos_f.blocks[bb_merge]
+        .plain_ops
+        .iter()
+        .find(|op| {
+            matches!(
+                &op.kind,
+                OpKind::NativeMap(nm) if matches!(nm.action, NativeMapAction::SlotReadRef { .. })
+            )
+        })
+        .expect("r2 op");
+    if let OpKind::NativeMap(nm) = &r2_op.kind {
+        if let NativeMapAction::SlotReadRef { slot, .. } = nm.action {
+            assert_eq!(
+                slot, s1,
+                "StrRef(NativeStrAsStr(k)) Probe on &FreezeMap must CSE to OwnedString(k) Probe s1"
+            );
+        }
+    }
+    let add_op = pos_f.blocks[bb_merge]
+        .plain_ops
+        .iter()
+        .find(|op| {
+            matches!(
+                op.kind,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    ..
+                }
+            )
+        })
+        .expect("add_op");
+    let v1_val = pos_f.blocks[bb_merge]
+        .plain_ops
+        .iter()
+        .find(|op| matches!(op.kind, OpKind::Deref(p) if p == r1))
+        .and_then(|op| op.result)
+        .expect("v1");
+    assert_eq!(
+        add_op.kind,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: v1_val,
+            r: v1_val,
+            ty: u32_ty,
+        },
+        "immutable SlotReadRef + Deref on &FreezeMap must CSE across merge/call/StoreThrough"
+    );
+
+    // 2. Negative A: `&mut FreezeMap` MUST NOT CSE Probe across a merge with opaque call / store.
+    let (mut_f, ms1, ms2, _, _, m_merge) = run_case(mut_ref_freeze_map, freeze_map_ty, false);
+    let mut_r2_slot = mut_f.blocks[m_merge]
+        .plain_ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::NativeMap(nm) => match nm.action {
+                NativeMapAction::SlotReadRef { slot, .. } => Some(slot),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("mut_r2_slot");
+    assert_eq!(
+        mut_r2_slot, ms2,
+        "&mut map Probe MUST NOT survive merge/opaque call to CSE with {ms1:?}"
+    );
+
+    // 3. Negative B: `&NonFreezeMap` MUST NOT CSE Probe across a merge with opaque call.
+    let (nf_f, nfs1, nfs2, _, _, nf_merge) = run_case(ref_non_freeze_map, non_freeze_map_ty, false);
+    let nf_r2_slot = nf_f.blocks[nf_merge]
+        .plain_ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::NativeMap(nm) => match nm.action {
+                NativeMapAction::SlotReadRef { slot, .. } => Some(slot),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("nf_r2_slot");
+    assert_eq!(
+        nf_r2_slot, nfs2,
+        "&NonFreezeMap Probe MUST NOT survive merge/opaque call to CSE with {nfs1:?}"
+    );
+
+    // 4. Negative C: mutable `SlotReadRef { mutable: true }` MUST NEVER CSE even on same slot!
+    let (mut_slot_f, _, _, mr1, mr2, ms_merge) = run_case(ref_freeze_map, freeze_map_ty, true);
+    let deref_ptrs: Vec<ValueId> = mut_slot_f.blocks[ms_merge]
+        .plain_ops
+        .iter()
+        .filter_map(|op| match op.kind {
+            OpKind::Deref(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        deref_ptrs,
+        vec![mr1, mr2],
+        "mutable SlotReadRef must NEVER CSE with another SlotReadRef"
+    );
+}
+
+#[test]
+fn wave9c_diamond_cse_expands_live_outer_field_and_deref_and_fails_closed() {
+    use crate::jir::repr::{BlockTarget, SwitchCase};
+    use crate::jir::InlineHint;
+
+    // Build indirect struct types `Inner { val: u32 }` (reusing `freeze_struct` / `ref_freeze`)
+    // and `Outer { inner: &Inner, alt: u32 }`:
+    // Diamond 1 computes `inner = Field(outer, 0); res = Field(Deref(inner), 0)` inside arm A;
+    // then `join1` loads `outer_inner = Field(outer, 0)` outside Diamond 2;
+    // Diamond 2 computes `res2 = Field(Deref(outer_inner), 0)` inside arm A.
+    // Without an intervening write, `try_expand_live_outer_diamond_load` expands `outer_inner` ->
+    // `Field(outer, 0)` so Diamond 2 CSEs to `y1`; with a `StoreThrough` in `join1` (even if
+    // `outer_inner` was loaded BEFORE the store!), Diamond 2 MUST fail closed and NOT CSE.
+    let (mut interns, ids) = build_freeze_shared_test_interns();
+    let u32_ty = ids.u32_ty;
+    let inner_ty = ids.freeze_struct;
+    let ref_inner = ids.ref_freeze;
+    let mut_ref_u32 = ids.mut_ref_u32;
+    let outer_ty = TypeId(390);
+    let align8 = std::num::NonZeroU64::new(8).expect("non-zero");
+    let f_inner = interns.intern_str("inner");
+    let f_alt = interns.intern_str("alt");
+    let outer_name = interns.intern_str("Outer");
+    let mut outer_js = base_js(outer_ty);
+    outer_js.is_indirect = true;
+    outer_js.needs_clone = true;
+    interns.intern_type(TypeDescriptor {
+        id: outer_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 9921,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: outer_name,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(f_inner),
+                        ty: ref_inner,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(f_alt),
+                        ty: u32_ty,
+                        offset: 8,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(16, align8),
+        js: outer_js,
+    });
+    let table = &interns.types;
+    assert!(table.is_indirect(inner_ty));
+    assert!(table.is_indirect(outer_ty));
+
+    let run_case = |store_after_outer_load: bool| -> (Func, ValueId, ValueId, RBlockId) {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 9930 + u64::from(store_after_outer_load),
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![u32_ty, outer_ty, mut_ref_u32],
+                result: u32_ty,
+            },
+        );
+        let tag = b.param(u32_ty, O);
+        let outer = b.param(outer_ty, O);
+        let mp = b.param(mut_ref_u32, O);
+
+        // Diamond 1: if (tag == 0) { (*outer.inner).val } else { outer.alt }
+        let a1 = b.block();
+        let b1 = b.block();
+        let join1 = b.block();
+        let y1 = b.block_param(join1, u32_ty, O);
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: tag,
+                scrut_ty: u32_ty,
+                cases: vec![SwitchCase::bare(0, a1)],
+                default: BlockTarget::bare(b1),
+            },
+        );
+        let inner1 = b.op(
+            a1,
+            OpKind::Field {
+                base: outer,
+                variant: None,
+                field: 0,
+            },
+            ref_inner,
+            O,
+        );
+        let deref1 = b.op(a1, OpKind::Deref(inner1), inner_ty, O);
+        let val1 = b.op(
+            a1,
+            OpKind::Field {
+                base: deref1,
+                variant: None,
+                field: 0,
+            },
+            u32_ty,
+            O,
+        );
+        b.terminate(a1, RTerm::Goto(BlockTarget::new(join1, vec![val1])));
+        let alt1 = b.op(
+            b1,
+            OpKind::Field {
+                base: outer,
+                variant: None,
+                field: 1,
+            },
+            u32_ty,
+            O,
+        );
+        b.terminate(b1, RTerm::Goto(BlockTarget::new(join1, vec![alt1])));
+
+        // Outer load in `join1` (just like `g = f["schema"]` between diamonds in `place_nodes`):
+        let outer_inner = b.op(
+            join1,
+            OpKind::Field {
+                base: outer,
+                variant: None,
+                field: 0,
+            },
+            ref_inner,
+            O,
+        );
+        if store_after_outer_load {
+            let c7 = b.op(
+                join1,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 7,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                O,
+            );
+            b.effect(join1, OpKind::StoreThrough { ptr: mp, v: c7 }, O);
+        }
+
+        // Diamond 2: if (tag == 0) { (*outer_inner).val } else { outer.alt }
+        let a2 = b.block();
+        let b2 = b.block();
+        let join2 = b.block();
+        let y2 = b.block_param(join2, u32_ty, O);
+        b.terminate(
+            join1,
+            RTerm::Switch {
+                scrut: tag,
+                scrut_ty: u32_ty,
+                cases: vec![SwitchCase::bare(0, a2)],
+                default: BlockTarget::bare(b2),
+            },
+        );
+        let deref2 = b.op(a2, OpKind::Deref(outer_inner), inner_ty, O);
+        let val2 = b.op(
+            a2,
+            OpKind::Field {
+                base: deref2,
+                variant: None,
+                field: 0,
+            },
+            u32_ty,
+            O,
+        );
+        b.terminate(a2, RTerm::Goto(BlockTarget::new(join2, vec![val2])));
+        let alt2 = b.op(
+            b2,
+            OpKind::Field {
+                base: outer,
+                variant: None,
+                field: 1,
+            },
+            u32_ty,
+            O,
+        );
+        b.terminate(b2, RTerm::Goto(BlockTarget::new(join2, vec![alt2])));
+
+        let sum = b.op(
+            join2,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: y1,
+                r: y2,
+                ty: u32_ty,
+            },
+            u32_ty,
+            O,
+        );
+        b.terminate(join2, RTerm::Return(Some(sum)));
+
+        let mut func = b.finish();
+        func.verify(table).expect("pre-GVN verifies");
+        let mut w = Vec::new();
+        run_with_interns_and_effects(&mut func, table, Some(&interns), None, &mut w);
+        func.verify(table).expect("post-GVN verifies");
+        (func, y1, y2, join2)
+    };
+
+    // 1. Positive: clean outer `outer_inner = outer.inner` expands so Diamond 2 CSEs to `y1`.
+    let (clean_f, y1, _, join2) = run_case(false);
+    assert_eq!(
+        clean_f.blocks[join2].plain_ops[0].kind,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: y1,
+            r: y1,
+            ty: u32_ty,
+        },
+        "outer-loaded live field inside Diamond 2 must normalize to match Diamond 1"
+    );
+
+    // 2. Negative (fail closed): intervening `StoreThrough` clears `loads` and `diamond_loads`.
+    let (dirty_f, dy1, dy2, djoin2) = run_case(true);
+    assert_eq!(
+        dirty_f.blocks[djoin2].plain_ops[0].kind,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: dy1,
+            r: dy2,
+            ty: u32_ty,
+        },
+        "StoreThrough between diamonds must invalidate outer-load expansion and diamond CSE"
+    );
+}

@@ -54,6 +54,7 @@ use self::audit::{
     audit_const_tree, func_calls_zeroed_alloc, ActivePlanView, AuditDisqualifications, CallEffects,
     CellFnPtrIndex, CellVtableIndex, RcCellAuditCx, RcCellAuditor, RcCellTypeMemo, ReachabilityCx,
 };
+pub(crate) use self::audit::{func_returns_never, live_blocks_with_const_switches};
 use self::discover::{
     discover_candidates, dyn_ty_is_noop_drop, payload_is_drop_free_with_dyn,
     rc_ty_from_committed_std_op, Discovery,

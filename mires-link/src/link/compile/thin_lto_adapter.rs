@@ -971,11 +971,13 @@ fn is_safe_host_box_intrinsic(name: &str) -> bool {
     )
 }
 
-fn is_safe_host_box_sysroot_runtime(name: &str) -> bool {
+fn is_safe_host_box_sysroot_runtime(name: &str, track_panic_unwind: bool) -> bool {
+    if name == "js_panic_error" {
+        return !track_panic_unwind;
+    }
     matches!(
         name,
         "js_abort"
-            | "js_panic_error"
             | "_cap_overflow"
             | "js_unwind_depth"
             | "js_set_unwind_depth"
@@ -1105,10 +1107,19 @@ fn is_safe_host_box_standard_op(op: crate::jir::semantic::StandardOperation) -> 
             | S::TypeIdEq
             | S::TypeIdPartialEq
             | S::TypeIdPartialNe
+            | S::PanicHasCustomHook
+            | S::RcFromVec
+            | S::RcFromSliceCopy
+            | S::RcFromBox
+            | S::RcFromStr
+            | S::RcFromString
     )
 }
 
-fn is_safe_native_body_rt_helper(prop: &str) -> bool {
+fn is_safe_native_body_rt_helper(prop: &str, track_panic_unwind: bool) -> bool {
+    if prop == "js_panic_error" {
+        return !track_panic_unwind;
+    }
     if prop.starts_with("box_")
         || prop.starts_with("cb_")
         || prop.starts_with("host_")
@@ -1132,8 +1143,7 @@ fn is_safe_native_body_rt_helper(prop: &str) -> bool {
         || prop.starts_with("cell_")
         || matches!(
             prop,
-            "js_panic_error"
-                | "js_abort"
+            "js_abort"
                 | "_cap_overflow"
                 | "_set_prop"
                 | "shallow_clone"
@@ -1146,6 +1156,24 @@ fn is_safe_native_body_rt_helper(prop: &str) -> bool {
                 | "map_keys"
                 | "map_values"
         )
+}
+
+/// Non-callable JS built-in bindings and compiler-synthesized module-scope immutable sentinel
+/// symbols (`arguments`, `$sn` SentinelNone, `$er` ErrBox tag, `$se` SentinelResult, plus
+/// collision-suffixed `$sn$N`/`$er$N`/`$se$N`) safe to reference as values inside a `NativeBody`
+/// when not shadowed by a `LinkItem` in `table` (still rejected if invoked as callees in
+/// `Expr::Call`).
+fn is_safe_native_body_value_ident(id: &str, table: &BTreeMap<JsName, LinkItem>) -> bool {
+    if id == "arguments" {
+        return true;
+    }
+    let is_sentinel = matches!(id, "$sn" | "$se" | "$er")
+        || id
+            .strip_prefix("$sn$")
+            .or_else(|| id.strip_prefix("$se$"))
+            .or_else(|| id.strip_prefix("$er$"))
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+    is_sentinel && !table.contains_key(id)
 }
 
 fn is_js_builtin_ident(id: &str) -> bool {
@@ -1231,6 +1259,7 @@ fn is_safe_native_body_method(prop: &str) -> bool {
 fn scan_native_body_host_box(
     body: &crate::plan::native_types::NativeBody,
     table: &BTreeMap<JsName, LinkItem>,
+    track_panic_unwind: bool,
 ) -> (HostBoxEffects, BTreeSet<JsName>) {
     use mires_jsast::jsast::{visit_bindings, walk_expr, walk_stmt, Expr, Stmt, Visit};
 
@@ -1244,6 +1273,7 @@ fn scan_native_body_host_box(
     struct Scanner<'a> {
         locals: &'a HashSet<String>,
         table: &'a BTreeMap<JsName, LinkItem>,
+        track_panic_unwind: bool,
         eff: HostBoxEffects,
         edges: BTreeSet<JsName>,
     }
@@ -1286,7 +1316,7 @@ fn scan_native_body_host_box(
                                             && r == "__rt"
                                 );
                             if is_rt {
-                                is_safe_native_body_rt_helper(prop)
+                                is_safe_native_body_rt_helper(prop, self.track_panic_unwind)
                             } else {
                                 self.visit_expr(base);
                                 is_safe_native_body_method(prop)
@@ -1314,6 +1344,7 @@ fn scan_native_body_host_box(
                 Expr::Ident(id) => {
                     if !self.locals.contains(id)
                         && !is_js_builtin_ident(id)
+                        && !is_safe_native_body_value_ident(id, self.table)
                         && !self.table.get(id.as_str()).is_some_and(|it| {
                             matches!(
                                 it.kind,
@@ -1335,6 +1366,7 @@ fn scan_native_body_host_box(
     let mut scanner = Scanner {
         locals: &locals,
         table,
+        track_panic_unwind,
         eff: HostBoxEffects::NONE,
         edges: BTreeSet::new(),
     };
@@ -1344,26 +1376,243 @@ fn scan_native_body_host_box(
     (scanner.eff, scanner.edges)
 }
 
+/// Returns `true` iff `root_ty` cannot carry any user ADT (which could implement `Debug`/
+/// `Display`/`Drop`), user callback, `FnDef`, trait object (`&dyn Debug`), function pointer
+/// (`fmt::Arguments`), raw pointer, `HostBox`, or opaque JS handle.
+fn is_callback_free_panic_param_ty(
+    types: &crate::jir::types::TypeTable,
+    root_ty: crate::jir::semantic::TypeId,
+    std_idx: &crate::analysis::std_index::StdCrateIndex,
+) -> bool {
+    use crate::jir::types::{AdtKind, BoundaryKind, TypeKind};
+
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root_ty];
+    while let Some(ty) = stack.pop() {
+        if !visited.insert(ty) {
+            continue;
+        }
+        let Some(desc) = types.get(ty) else {
+            return false;
+        };
+        if matches!(
+            desc.boundary_kind(),
+            BoundaryKind::HostAny
+                | BoundaryKind::JsObject
+                | BoundaryKind::Opaque
+                | BoundaryKind::JsFn
+                | BoundaryKind::Promise
+                | BoundaryKind::TypedPromise
+                | BoundaryKind::HostBox
+                | BoundaryKind::DisposableCallback
+                | BoundaryKind::JsCallback
+        ) {
+            return false;
+        }
+        if let Some(inner) = desc.js.transparent {
+            stack.push(inner.ty);
+        }
+        match &desc.kind {
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never => {}
+            TypeKind::Reference { pointee, .. }
+            | TypeKind::Array {
+                element: pointee, ..
+            }
+            | TypeKind::Slice(pointee)
+            | TypeKind::Pattern(pointee) => stack.push(*pointee),
+            TypeKind::Tuple(elems) => stack.extend(elems.iter().copied()),
+            TypeKind::Adt {
+                def, args, kind, ..
+            } => {
+                // Only authenticated `core` ADTs (e.g. `BorrowError`, `AssertKind`, `Option<&str>`)
+                // are permitted; user ADTs may carry custom `Debug`/`Display`/`Drop` impls.
+                if !std_idx.auth_core.contains(&def.crate_id) {
+                    return false;
+                }
+                stack.extend(args.iter().copied());
+                match kind {
+                    AdtKind::Struct { fields, .. } => {
+                        stack.extend(fields.iter().map(|f| f.ty));
+                    }
+                    AdtKind::Enum { variants, .. } => {
+                        for v in variants {
+                            stack.extend(v.fields.iter().map(|f| f.ty));
+                        }
+                    }
+                    AdtKind::Union { .. } | AdtKind::Opaque => return false,
+                }
+            }
+            TypeKind::RawPointer { .. }
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => return false,
+        }
+    }
+    true
+}
+
+/// Returns `true` iff `item` is an authenticated, abort-only diverging (`-> !`) panic helper
+/// that cannot invoke any user callback, custom panic hook, custom allocator, user `Debug`/`Display`
+/// formatter, or `HostBox` operation before aborting under `panic = "abort"`.
+fn is_authenticated_abort_only_panic_item(
+    item: &LinkItem,
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
+    std_idx: &crate::analysis::std_index::StdCrateIndex,
+) -> bool {
+    use crate::jir::repr::{OpKind, RCallee};
+    use crate::jir::semantic::{BodySemantic, DropGlue};
+    use crate::jir::types::TypeKind;
+
+    if item.kind != mires_object::object::ItemKind::Fn {
+        return false;
+    }
+    let (Some(body_ref), Some(interns)) = (item.jir.body_ref(), item.jir.interns()) else {
+        return false;
+    };
+    let Some(sig) = body_ref.fn_signature() else {
+        return false;
+    };
+    let returns_never = matches!(
+        interns
+            .types
+            .get(interns.types.peeled(sig.result))
+            .map(|d| &d.kind),
+        Some(TypeKind::Never)
+    );
+    if !returns_never {
+        return false;
+    }
+    // Even for authenticated stdlib items, if SSA is present verify it never touches `Host` ops,
+    // indirect/virtual calls, user-crate direct calls, or user-crate drop glues.
+    if let Some(Ok(vf)) = funcs.get(&item.name) {
+        let has_unsafe_op = vf.blocks.iter().any(|block| {
+            block.all_ops().any(|op| match &op.kind {
+                OpKind::Host { .. } => true,
+                OpKind::Call {
+                    callee, semantic, ..
+                } => {
+                    if semantic.host_payload().is_some() {
+                        return true;
+                    }
+                    match callee {
+                        RCallee::Nop => false,
+                        RCallee::Runtime { sysroot: true, .. } => false,
+                        RCallee::Runtime { sysroot: false, .. }
+                        | RCallee::Indirect { .. }
+                        | RCallee::Virtual { .. } => true,
+                        RCallee::Direct {
+                            item: c_item,
+                            link_name,
+                        } => {
+                            if std_idx.auth_core.contains(&c_item.definition.crate_id) {
+                                false
+                            } else {
+                                interns.str(*link_name).is_none_or(|sym| {
+                                    table.get(sym).is_none_or(|it| {
+                                        it.jir.semantic() != Some(BodySemantic::PanicImpl)
+                                    })
+                                })
+                            }
+                        }
+                        RCallee::Foreign { symbol, .. } => interns.str(*symbol).is_none_or(|sym| {
+                            table
+                                .get(sym)
+                                .is_none_or(|it| it.jir.semantic() != Some(BodySemantic::PanicImpl))
+                        }),
+                    }
+                }
+                OpKind::Drop { glue, .. } => match glue {
+                    DropGlue::None => false,
+                    DropGlue::Direct(d) => !std_idx.auth_core.contains(&d.item.definition.crate_id),
+                    DropGlue::Dynamic => true,
+                },
+                _ => false,
+            })
+        });
+        if has_unsafe_op {
+            return false;
+        }
+    }
+    if body_ref.semantic() == Some(BodySemantic::PanicImpl) {
+        // Evicted/synthesized `PanicImpl` with no refs (or only `__rt` / `js_abort`).
+        return !funcs.contains_key(&item.name)
+            && item
+                .refs
+                .iter()
+                .all(|r| matches!(r.as_str(), "__rt" | "js_abort"));
+    }
+    let crate_id = body_ref.item().definition.crate_id;
+    if !std_idx.auth_core.contains(&crate_id)
+        || !sig
+            .arguments
+            .iter()
+            .all(|&arg_ty| is_callback_free_panic_param_ty(&interns.types, arg_ty, std_idx))
+    {
+        return false;
+    }
+    // When SSA was evicted, also verify every referenced function belongs to authenticated `core`,
+    // `PanicImpl`, or abort-only sysroot runtime helpers (blocks evicted zero-arg `core` generics
+    // calling a user trait impl).
+    if !funcs.contains_key(&item.name) {
+        let has_non_core_fn_ref = item.refs.iter().any(|r| {
+            if matches!(r.as_str(), "__rt" | "js_abort" | "js_panic_error") {
+                return false;
+            }
+            match table.get(r) {
+                Some(it) if it.kind != mires_object::object::ItemKind::Fn => false,
+                Some(it) => it.jir.body_ref().is_none_or(|b| {
+                    !std_idx.auth_core.contains(&b.item().definition.crate_id)
+                        && b.semantic() != Some(BodySemantic::PanicImpl)
+                }),
+                None => true,
+            }
+        });
+        if has_non_core_fn_ref {
+            return false;
+        }
+    }
+    true
+}
+
 /// Computes interprocedural `HostBox`-reentrancy summaries (`SharedSafe` / `MutSafe`) over all
 /// offered functions, `repr.bodies`, `repr.rc_cell_ops`, `noop_drop_glues`, and `identity_marshals`.
 ///
 /// Strictly fail-closed: any opaque host call, `js!{}` block, `BoxMut`/`BoxTake`/`BoxDrop`/
 /// `box_replace`, virtual call, indirect fn-pointer call, custom allocator, or unresolved callee
-/// sets `may_mut_or_opaque = true`.
+/// sets `may_mut_or_opaque = true`. Under `panic = "abort"` (`!track_panic_unwind`) with no custom
+/// panic hook and no custom allocator, authenticated abort-only diverging (`-> !`) panic helpers
+/// cannot mutate `HostBox` before terminating and are treated as `HostBoxEffects::NONE`; under
+/// `panic = "unwind"` (`track_panic_unwind == true`), unwinding panic paths fail closed.
 #[expect(
     clippy::too_many_lines,
+    clippy::too_many_arguments,
     reason = "exhaustive fail-closed OpKind/HostIntrinsic/RCallee transfer plus reverse-BFS fixpoint"
 )]
 fn compute_thin_lto_host_box_effects(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
+    live: &BTreeSet<JsName>,
     effects: Option<&EffectsSummaries>,
     repr: &ReprOutcome,
     noop_drop_glues: &BTreeSet<JsName>,
     identity_marshals: &BTreeSet<JsName>,
+    track_panic_unwind: bool,
 ) -> BTreeMap<JsName, HostBoxEffects> {
     use crate::jir::repr::{OpKind, RCallee};
-    use crate::jir::semantic::{BodySemantic, CallSemantic, DropGlue, HostPayload, ItemId, TypeId};
+    use crate::jir::semantic::{
+        BodySemantic, CallSemantic, DropGlue, HostPayload, ItemId, StandardOperation, TypeId,
+    };
     use crate::jir::types::TypeKind;
     use mires_marker_abi::host::{HostIntrinsic, HOST_PREFIX, MAP_PREFIX};
 
@@ -1373,6 +1622,44 @@ fn compute_thin_lto_host_box_effects(
             mires_object::item::AllocatorProvider::Custom
                 | mires_object::item::AllocatorProvider::Conflict
         )
+    });
+    let has_custom_panic_hook = if live.is_empty() {
+        table.values().any(|item| {
+            item.jir.semantic() == Some(BodySemantic::Standard(StandardOperation::PanicHookInstall))
+        })
+    } else {
+        live.iter().any(|name| {
+            table.get(name).is_some_and(|item| {
+                item.jir.semantic()
+                    == Some(BodySemantic::Standard(StandardOperation::PanicHookInstall))
+            })
+        })
+    };
+    let abort_only_panics_safe =
+        !track_panic_unwind && !has_custom_panic_hook && !has_custom_allocator;
+    let std_idx = abort_only_panics_safe.then(|| {
+        let mut idx = crate::analysis::std_index::StdCrateIndex::discover(table);
+        for item in table.values() {
+            if let Some(body_ref) = item.jir.body_ref() {
+                if matches!(
+                    body_ref.semantic(),
+                    Some(BodySemantic::Standard(
+                        StandardOperation::RefCellNew
+                            | StandardOperation::RefCellBorrow
+                            | StandardOperation::RefCellBorrowMut
+                            | StandardOperation::RefCellRefDeref
+                            | StandardOperation::RefCellRefMutDeref
+                            | StandardOperation::RefCellRefMutDerefMut
+                            | StandardOperation::RefCellIntoInner
+                            | StandardOperation::RefCellGetMut
+                            | StandardOperation::RefCellReplace
+                    ))
+                ) {
+                    idx.auth_core.insert(body_ref.item().definition.crate_id);
+                }
+            }
+        }
+        idx
     });
 
     let mut by_item: BTreeMap<ItemId, Vec<JsName>> = BTreeMap::new();
@@ -1402,11 +1689,20 @@ fn compute_thin_lto_host_box_effects(
             .entry(name.clone())
             .or_insert(HostBoxEffects::NONE);
     }
+    if let Some(std_idx) = &std_idx {
+        for (name, item) in table {
+            if !local_eff.contains_key(name)
+                && is_authenticated_abort_only_panic_item(item, table, funcs, std_idx)
+            {
+                local_eff.insert(name.clone(), HostBoxEffects::NONE);
+            }
+        }
+    }
     for (name, body) in &repr.bodies {
         if local_eff.contains_key(name) {
             continue;
         }
-        let (eff, body_edges) = scan_native_body_host_box(body, table);
+        let (eff, body_edges) = scan_native_body_host_box(body, table, track_panic_unwind);
         local_eff.insert(name.clone(), eff);
         if !body_edges.is_empty() {
             edges.insert(name.clone(), body_edges);
@@ -1456,10 +1752,20 @@ fn compute_thin_lto_host_box_effects(
         };
         let types = &interns.types;
         let func = vf.as_func();
+        let live_blocks = crate::plan::rc_cell::live_blocks_with_const_switches(
+            func,
+            table,
+            interns,
+            crate::plan::rc_cell::func_returns_never(func, types),
+            !has_custom_panic_hook,
+        );
         let mut eff = HostBoxEffects::NONE;
         let mut fn_edges: BTreeSet<JsName> = BTreeSet::new();
 
-        'blocks: for block in &func.blocks {
+        'blocks: for (bi, block) in func.blocks.iter().enumerate() {
+            if !live_blocks[bi] {
+                continue;
+            }
             for op in block.all_ops() {
                 if eff.may_mut_or_opaque {
                     break 'blocks;
@@ -1695,16 +2001,36 @@ fn compute_thin_lto_host_box_effects(
                                 member,
                                 sysroot: true,
                             } => {
-                                if !interns
-                                    .str(*member)
-                                    .is_some_and(is_safe_host_box_sysroot_runtime)
+                                if !interns.str(*member).is_some_and(|m| {
+                                    is_safe_host_box_sysroot_runtime(m, track_panic_unwind)
+                                }) {
+                                    eff = HostBoxEffects::OPAQUE;
+                                }
+                            }
+                            RCallee::Foreign { symbol, .. } => {
+                                let sym = interns.str(*symbol);
+                                if !has_custom_allocator
+                                    && sym.is_some_and(|s| {
+                                        crate::analysis::ptr_world::is_raw_alloc_shim_name(s)
+                                            || s.contains("__rust_no_alloc_shim_is_unstable")
+                                            || s.contains("__rust_alloc_error_handler")
+                                    })
                                 {
+                                    // Default allocator / OOM shim under global allocator.
+                                } else if let Some(s) = sym {
+                                    if table.get(s).is_some_and(|it| {
+                                        it.kind == mires_object::object::ItemKind::Fn
+                                    }) {
+                                        fn_edges.insert(JsName::new(s.to_owned()));
+                                    } else {
+                                        eff = HostBoxEffects::OPAQUE;
+                                    }
+                                } else {
                                     eff = HostBoxEffects::OPAQUE;
                                 }
                             }
                             RCallee::Indirect { .. }
                             | RCallee::Virtual { .. }
-                            | RCallee::Foreign { .. }
                             | RCallee::Runtime { sysroot: false, .. } => {
                                 eff = HostBoxEffects::OPAQUE;
                             }
@@ -1799,6 +2125,7 @@ fn build_thin_lto_readonly_callees(
     default_heap: &HeapPlan,
     str_region: &InstalledStrRegion,
     opts: &Opts,
+    track_panic_unwind: bool,
 ) -> Option<Arc<BTreeSet<JsName>>> {
     use crate::lower::js::host_box::HostBoxStreamlineKey;
 
@@ -1838,10 +2165,12 @@ fn build_thin_lto_readonly_callees(
         let host_box_eff = compute_thin_lto_host_box_effects(
             table,
             funcs,
+            live,
             Some(effects),
             repr,
             &noop_drop_glues,
             &identity_marshals,
+            track_panic_unwind,
         );
 
         for name in &noop_drop_glues {
@@ -2655,6 +2984,7 @@ impl<'a> ThinLtoBatchCx<'a> {
                 self.env.heap,
                 self.str_region,
                 opts,
+                self.env.track_panic_unwind,
             );
             let vtable_pics = (whole_program_b1
                 && matches!(
@@ -4266,10 +4596,12 @@ mod host_box_reentrancy_tests {
         let eff = compute_thin_lto_host_box_effects(
             &table,
             &funcs,
+            &BTreeSet::new(),
             None,
             &repr,
             &noop_glues,
             &BTreeSet::new(),
+            false,
         );
         assert_eq!(eff.get("fn_mutates_refcell"), Some(&HostBoxEffects::NONE));
         assert_eq!(
@@ -4300,5 +4632,1215 @@ mod host_box_reentrancy_tests {
         assert!(!filtered.contains("dead_clone"));
         assert!(!HostBoxStreamlineKey::MutSafe.contains(&filtered, "dead_clone"));
         assert!(!HostBoxStreamlineKey::NoopDropGlue.contains(&filtered, "dead_clone"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "comprehensive abort vs unwind, custom panic hook, spoofed core, dyn Debug, and user diverging panic matrix"
+    )]
+    fn host_box_diverging_panic_callees_abort_vs_unwind_and_fail_closed() {
+        const UNIT: TypeId = TypeId(1);
+        const NEVER: TypeId = TypeId(2);
+        const BOOL: TypeId = TypeId(3);
+        const U32: TypeId = TypeId(4);
+        const STR_TY: TypeId = TypeId(5);
+        const STR_REF: TypeId = TypeId(6);
+        const DYN_DEBUG: TypeId = TypeId(7);
+        const DYN_DEBUG_REF: TypeId = TypeId(8);
+        const CL_SAFE: TypeId = TypeId(9);
+        const FN_PTR: TypeId = TypeId(10);
+        const USER_ADT: TypeId = TypeId(11);
+        const USER_ADT_REF: TypeId = TypeId(12);
+
+        const AUTH_CORE_CRATE: u64 = 77;
+        const SPOOF_CORE_CRATE: u64 = 88;
+        const USER_CRATE: u64 = 1;
+
+        let mk_crate_def = |crate_id: u64, h: u64| DefinitionId {
+            crate_id,
+            local_hash: h,
+        };
+        let mk_crate_item = |crate_id: u64, h: u64| ItemId {
+            definition: mk_crate_def(crate_id, h),
+            instantiation: u128::from(h),
+        };
+
+        let mut interns = Interns::new();
+        interns.intern_type(mk_ty(1, TypeKind::Tuple(Vec::new())));
+        interns.intern_type(mk_ty(2, TypeKind::Never));
+        interns.intern_type(mk_ty(3, TypeKind::Bool));
+        interns.intern_type(mk_ty(
+            4,
+            TypeKind::Integer {
+                signed: false,
+                width: crate::jir::types::IntWidth::W32,
+            },
+        ));
+        interns.intern_type(mk_ty(5, TypeKind::Str));
+        interns.intern_type(mk_ty(
+            6,
+            TypeKind::Reference {
+                pointee: STR_TY,
+                mutable: false,
+            },
+        ));
+        interns.intern_type(mk_ty(
+            7,
+            TypeKind::Dynamic {
+                principal: Some(mk_crate_def(AUTH_CORE_CRATE, 700)),
+                auto: Vec::new(),
+            },
+        ));
+        interns.intern_type(mk_ty(
+            8,
+            TypeKind::Reference {
+                pointee: DYN_DEBUG,
+                mutable: false,
+            },
+        ));
+        interns.intern_type(mk_ty(
+            9,
+            TypeKind::Closure {
+                def: mk_crate_def(USER_CRATE, 90),
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+        ));
+        let fn_sig_id = interns.intern_sig(crate::jir::types::SigDescriptor {
+            inputs: Vec::new(),
+            output: UNIT,
+            abi: crate::jir::types::SigAbi::Rust,
+            track_caller: false,
+            unwind: false,
+        });
+        interns.intern_type(mk_ty(10, TypeKind::FnPtr { sig: fn_sig_id }));
+        let s_user_adt = interns.intern_str("UserDebugType");
+        interns.intern_type(mk_ty(
+            11,
+            TypeKind::Adt {
+                def: mk_crate_def(USER_CRATE, 711),
+                args: Vec::new(),
+                abi: crate::jir::types::NominalAbi::Rust,
+                boundary: crate::jir::types::PinnedBoundary::None,
+                kind: crate::jir::types::AdtKind::Struct {
+                    name: s_user_adt,
+                    fields: Default::default(),
+                    meta: Default::default(),
+                },
+            },
+        ));
+        interns.intern_type(mk_ty(
+            12,
+            TypeKind::Reference {
+                pointee: USER_ADT,
+                mutable: false,
+            },
+        ));
+
+        let s_path = interns.intern_str("test::item");
+        let s_boxref = interns.intern_str("mires.host.boxref");
+        let s_boxmut = interns.intern_str("mires.host.boxmut");
+        let s_marker = interns.intern_str("host_marker");
+        let s_panic_borrow = interns.intern_str("core_panic_already_mutably_borrowed");
+        let s_spoof_panic = interns.intern_str("spoof_core_panic");
+        let s_unwrap_failed = interns.intern_str("core_unwrap_failed");
+        let s_assert_failed_user = interns.intern_str("core_assert_failed_user_adt");
+        let s_core_zero_arg_user = interns.intern_str("core_zero_arg_calls_user_trait");
+        let s_evicted_panic_impl = interns.intern_str("evicted_panic_impl");
+        let s_rust_begin_unwind = interns.intern_str("rust_begin_unwind");
+        let s_has_hook = interns.intern_str("std_has_custom_hook");
+        let s_js_abort = interns.intern_str("js_abort");
+        let s_js_panic_error = interns.intern_str("js_panic_error");
+        let s_user_diverge_mut = interns.intern_str("user_diverge_mutates_host_box");
+        let interns = Arc::new(interns);
+
+        let mk_sig = |arguments: Vec<TypeId>, result: TypeId| Signature {
+            abi: AbiSignature {
+                parameters: arguments.len() as u16,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments,
+            result,
+        };
+
+        let insert_evicted_item = |table: &mut BTreeMap<JsName, LinkItem>,
+                                   name: &str,
+                                   crate_name: &str,
+                                   item_id: ItemId,
+                                   semantic: BodySemantic,
+                                   sig: Signature,
+                                   refs: Vec<&str>| {
+            let js_name = JsName::new(name.to_owned());
+            let body = Body::Function(FnBody {
+                item: item_id,
+                semantic,
+                signature: sig,
+                locals: Default::default(),
+                blocks: Default::default(),
+            });
+            table.insert(
+                js_name.clone(),
+                LinkItem {
+                    name: js_name.clone(),
+                    kind: ItemKind::Fn,
+                    js: String::new(),
+                    refs: refs
+                        .into_iter()
+                        .map(|s| JsName::new(s.to_owned()))
+                        .collect(),
+                    zombies: Vec::new(),
+                    linkage: Linkage::Internal,
+                    debug_path: name.to_owned(),
+                    crate_name: crate_name.to_owned(),
+                    map: Default::default(),
+                    dts: None,
+                    optimization: Default::default(),
+                    allocator_provider: AllocatorProvider::Default,
+                    synthesized: None,
+                    jir: LinkJir::from_decoded(
+                        ItemSummary::synthetic_available(js_name, None),
+                        body,
+                        OriginTable::empty(s_path),
+                        Arc::clone(&interns),
+                    ),
+                },
+            );
+        };
+
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        let repr = ReprOutcome::default();
+
+        // Anchor authentic `core` crate ID via a rustc-tagged `core` standard op (`StrLen`).
+        insert_evicted_item(
+            &mut table,
+            "core_str_len_anchor",
+            "core",
+            mk_crate_item(AUTH_CORE_CRATE, 1),
+            BodySemantic::Standard(StandardOperation::StrLen),
+            mk_sig(vec![STR_REF], U32),
+            vec![],
+        );
+
+        // Authenticated evicted `core` panic helper taking only `&str` -> `!`.
+        insert_evicted_item(
+            &mut table,
+            "core_panic_already_mutably_borrowed",
+            "core",
+            mk_crate_item(AUTH_CORE_CRATE, 2),
+            BodySemantic::Ordinary,
+            mk_sig(vec![STR_REF], NEVER),
+            vec!["rust_begin_unwind"],
+        );
+
+        // Spoofed `--crate-name core` (unauthenticated crate_id = 88) -> `!` MUST fail closed!
+        insert_evicted_item(
+            &mut table,
+            "spoof_core_panic",
+            "core",
+            mk_crate_item(SPOOF_CORE_CRATE, 3),
+            BodySemantic::Ordinary,
+            mk_sig(vec![STR_REF], NEVER),
+            vec![],
+        );
+
+        // Authenticated `core` `unwrap_failed(&str, &dyn Debug) -> !` (evicted) MUST fail closed
+        // because `&dyn Debug` could invoke a user `Debug::fmt` that mutates `HostBox`.
+        insert_evicted_item(
+            &mut table,
+            "core_unwrap_failed",
+            "core",
+            mk_crate_item(AUTH_CORE_CRATE, 4),
+            BodySemantic::Ordinary,
+            mk_sig(vec![STR_REF, DYN_DEBUG_REF], NEVER),
+            vec!["rust_begin_unwind"],
+        );
+
+        // Authenticated `core` `assert_failed::<UserDebugType>(&UserDebugType) -> !` (evicted)
+        // MUST fail closed because user ADTs can implement `Debug` mutating `HostBox`.
+        insert_evicted_item(
+            &mut table,
+            "core_assert_failed_user_adt",
+            "core",
+            mk_crate_item(AUTH_CORE_CRATE, 21),
+            BodySemantic::Ordinary,
+            mk_sig(vec![USER_ADT_REF], NEVER),
+            vec!["rust_begin_unwind"],
+        );
+
+        // Authenticated `core` 0-arg generic `-> !` whose SSA calls a user trait impl that mutates
+        // `HostBox` MUST fail closed.
+        let mut b = FuncBuilder::new(mk_crate_item(AUTH_CORE_CRATE, 22), mk_sig(vec![], NEVER));
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_crate_item(USER_CRATE, 16),
+                    link_name: s_user_diverge_mut,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Unreachable);
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "core_zero_arg_calls_user_trait",
+            BodySemantic::Ordinary,
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        // Evicted pure abort-only `PanicImpl` with empty refs.
+        insert_evicted_item(
+            &mut table,
+            "evicted_panic_impl",
+            "std",
+            mk_crate_item(USER_CRATE, 5),
+            BodySemantic::PanicImpl,
+            mk_sig(vec![], NEVER),
+            vec![],
+        );
+
+        // `std_has_custom_hook`: `StandardOperation::PanicHasCustomHook`.
+        let mut b = FuncBuilder::new(mk_crate_item(USER_CRATE, 6), mk_sig(vec![], BOOL));
+        let f_const = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: crate::jir::types::IntWidth::W8,
+            }),
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(f_const)));
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "std_has_custom_hook",
+            BodySemantic::Standard(StandardOperation::PanicHasCustomHook),
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        // `rust_begin_unwind` (`BodySemantic::PanicImpl` in SSA): branches on `has_custom_hook()`.
+        // When `true`, invokes an opaque `RCallee::Indirect` hook; when `false`, calls `js_abort`.
+        let mut b = FuncBuilder::new(mk_crate_item(USER_CRATE, 7), mk_sig(vec![FN_PTR], NEVER));
+        let p_hook_fn = b.param(FN_PTR, NO_ORIGIN);
+        let bb_hook = b.block();
+        let bb_abort = b.block();
+        let has_hook = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_crate_item(USER_CRATE, 6),
+                    link_name: s_has_hook,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::PanicHasCustomHook),
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: has_hook,
+                scrut_ty: BOOL,
+                cases: vec![crate::jir::repr::SwitchCase {
+                    value: 0,
+                    target: crate::jir::repr::BlockTarget {
+                        block: bb_abort,
+                        args: vec![],
+                    },
+                }],
+                default: crate::jir::repr::BlockTarget {
+                    block: bb_hook,
+                    args: vec![],
+                },
+            },
+        );
+        b.effect(
+            bb_hook,
+            OpKind::Call {
+                callee: RCallee::Indirect {
+                    function: p_hook_fn,
+                    signature: FN_PTR,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(bb_hook, RTerm::Unreachable);
+        b.effect(
+            bb_abort,
+            OpKind::Call {
+                callee: RCallee::Runtime {
+                    member: s_js_abort,
+                    sysroot: true,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(bb_abort, RTerm::Unreachable);
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "rust_begin_unwind",
+            BodySemantic::PanicImpl,
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        // Safe nested closure for `BoxRef`.
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: mk_crate_def(USER_CRATE, 90),
+                instantiation: CL_SAFE.0,
+            },
+            mk_sig(vec![], UNIT),
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "cl_pure",
+            BodySemantic::Ordinary,
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        // Caller 1: calls `core_panic_already_mutably_borrowed` -> SAFE under abort, OPAQUE under unwind/hook.
+        let mut b = FuncBuilder::new(mk_crate_item(USER_CRATE, 10), mk_sig(vec![STR_REF], UNIT));
+        let p_s = b.param(STR_REF, NO_ORIGIN);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_crate_item(AUTH_CORE_CRATE, 2),
+                    link_name: s_panic_borrow,
+                },
+                args: vec![p_s],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "fn_calls_core_panic",
+            BodySemantic::Ordinary,
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        // Caller 2: calls nested `BoxRef` + `core_panic_already_mutably_borrowed` -> SharedSafe under abort!
+        let mut b = FuncBuilder::new(mk_crate_item(USER_CRATE, 11), mk_sig(vec![STR_REF], UNIT));
+        let p_s = b.param(STR_REF, NO_ORIGIN);
+        let c0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Unit),
+            U32,
+            NO_ORIGIN,
+        );
+        let cl = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Unit),
+            CL_SAFE,
+            NO_ORIGIN,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_crate_item(USER_CRATE, 111),
+                    link_name: s_marker,
+                },
+                args: vec![c0, cl],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_boxref,
+                    def: mk_crate_def(USER_CRATE, 111),
+                    helpers: Vec::new(),
+                }),
+            },
+            NO_ORIGIN,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_crate_item(AUTH_CORE_CRATE, 2),
+                    link_name: s_panic_borrow,
+                },
+                args: vec![p_s],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "fn_nested_boxref_plus_core_panic",
+            BodySemantic::Ordinary,
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        // Caller 3: calls `rust_begin_unwind` via `RCallee::Foreign` -> SAFE under abort & no hook!
+        let mut b = FuncBuilder::new(mk_crate_item(USER_CRATE, 12), mk_sig(vec![FN_PTR], UNIT));
+        let p_fn = b.param(FN_PTR, NO_ORIGIN);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Foreign {
+                    definition: mk_crate_def(AUTH_CORE_CRATE, 405),
+                    symbol: s_rust_begin_unwind,
+                },
+                args: vec![p_fn],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "fn_calls_foreign_panic_impl",
+            BodySemantic::Ordinary,
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        // Caller 4: calls evicted empty-refs `PanicImpl`.
+        let mut b = FuncBuilder::new(mk_crate_item(USER_CRATE, 13), mk_sig(vec![], UNIT));
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_crate_item(USER_CRATE, 5),
+                    link_name: s_evicted_panic_impl,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "fn_calls_evicted_panic_impl",
+            BodySemantic::Ordinary,
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        // Caller 5 (negative): calls spoofed `--crate-name core` `-> !` fn -> MUST fail closed.
+        let mut b = FuncBuilder::new(mk_crate_item(USER_CRATE, 14), mk_sig(vec![STR_REF], UNIT));
+        let p_s = b.param(STR_REF, NO_ORIGIN);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_crate_item(SPOOF_CORE_CRATE, 3),
+                    link_name: s_spoof_panic,
+                },
+                args: vec![p_s],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "fn_calls_spoof_core_panic",
+            BodySemantic::Ordinary,
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        // Caller 6 (negative): calls `unwrap_failed(&str, &dyn Debug) -> !` -> MUST fail closed.
+        let mut b = FuncBuilder::new(
+            mk_crate_item(USER_CRATE, 15),
+            mk_sig(vec![STR_REF, DYN_DEBUG_REF], UNIT),
+        );
+        let p_s = b.param(STR_REF, NO_ORIGIN);
+        let p_d = b.param(DYN_DEBUG_REF, NO_ORIGIN);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_crate_item(AUTH_CORE_CRATE, 4),
+                    link_name: s_unwrap_failed,
+                },
+                args: vec![p_s, p_d],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "fn_calls_unwrap_failed_dyn_debug",
+            BodySemantic::Ordinary,
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        // Caller 6b (negative): calls `core::assert_failed::<UserDebugType>(&UserDebugType) -> !`.
+        let mut b = FuncBuilder::new(
+            mk_crate_item(USER_CRATE, 23),
+            mk_sig(vec![USER_ADT_REF], UNIT),
+        );
+        let p_u = b.param(USER_ADT_REF, NO_ORIGIN);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_crate_item(AUTH_CORE_CRATE, 21),
+                    link_name: s_assert_failed_user,
+                },
+                args: vec![p_u],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "fn_calls_core_assert_failed_user_adt",
+            BodySemantic::Ordinary,
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        // Caller 6c (negative): calls 0-arg `core` generic whose SSA calls user `HostBox`-mutating fn.
+        let mut b = FuncBuilder::new(mk_crate_item(USER_CRATE, 24), mk_sig(vec![], UNIT));
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_crate_item(AUTH_CORE_CRATE, 22),
+                    link_name: s_core_zero_arg_user,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "fn_calls_core_zero_arg_user_trait",
+            BodySemantic::Ordinary,
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        // Caller 7 (negative): user `-> !` function that mutates `HostBox` before aborting.
+        let mut b = FuncBuilder::new(mk_crate_item(USER_CRATE, 16), mk_sig(vec![], NEVER));
+        let c0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Unit),
+            U32,
+            NO_ORIGIN,
+        );
+        let cl = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Unit),
+            CL_SAFE,
+            NO_ORIGIN,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_crate_item(USER_CRATE, 161),
+                    link_name: s_marker,
+                },
+                args: vec![c0, cl],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_boxmut,
+                    def: mk_crate_def(USER_CRATE, 161),
+                    helpers: Vec::new(),
+                }),
+            },
+            NO_ORIGIN,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Runtime {
+                    member: s_js_abort,
+                    sysroot: true,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Unreachable);
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "user_diverge_mutates_host_box",
+            BodySemantic::Ordinary,
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        let mut b = FuncBuilder::new(mk_crate_item(USER_CRATE, 17), mk_sig(vec![], UNIT));
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_crate_item(USER_CRATE, 16),
+                    link_name: s_user_diverge_mut,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "fn_calls_user_diverge_mut",
+            BodySemantic::Ordinary,
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        // Caller 8: direct `js_panic_error` runtime call (safe only when `!track_panic_unwind`).
+        let mut b = FuncBuilder::new(mk_crate_item(USER_CRATE, 18), mk_sig(vec![], UNIT));
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Runtime {
+                    member: s_js_panic_error,
+                    sysroot: true,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "fn_calls_js_panic_error",
+            BodySemantic::Ordinary,
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        let live_no_hook: BTreeSet<JsName> = table.keys().cloned().collect();
+
+        // 1. `--panic abort` (`track_panic_unwind = false`), no custom panic hook.
+        let eff_abort = compute_thin_lto_host_box_effects(
+            &table,
+            &funcs,
+            &live_no_hook,
+            None,
+            &repr,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            false,
+        );
+        assert_eq!(
+            eff_abort.get("fn_calls_core_panic"),
+            Some(&HostBoxEffects::NONE),
+            "authenticated core diverging panic helper MUST be HostBox-safe under panic=abort"
+        );
+        assert_eq!(
+            eff_abort.get("fn_nested_boxref_plus_core_panic"),
+            Some(&HostBoxEffects {
+                may_shared_box: true,
+                may_mut_or_opaque: false,
+            }),
+            "nested BoxRef + authenticated core diverging panic MUST remain SharedSafe under panic=abort"
+        );
+        assert_eq!(
+            eff_abort.get("fn_calls_foreign_panic_impl"),
+            Some(&HostBoxEffects::NONE),
+            "RCallee::Foreign rust_begin_unwind with dead custom-hook branch MUST be HostBox-safe under panic=abort"
+        );
+        assert_eq!(
+            eff_abort.get("fn_calls_evicted_panic_impl"),
+            Some(&HostBoxEffects::NONE),
+            "evicted empty-refs PanicImpl MUST be HostBox-safe under panic=abort"
+        );
+        assert!(
+            eff_abort["fn_calls_spoof_core_panic"].may_mut_or_opaque,
+            "SOUNDNESS: unauthenticated spoofed `--crate-name core` diverging fn MUST fail closed"
+        );
+        assert!(
+            eff_abort["fn_calls_unwrap_failed_dyn_debug"].may_mut_or_opaque,
+            "SOUNDNESS: evicted core diverging fn carrying &dyn Debug MUST fail closed"
+        );
+        assert!(
+            eff_abort["fn_calls_core_assert_failed_user_adt"].may_mut_or_opaque,
+            "SOUNDNESS: core diverging fn taking user ADT (&UserDebugType) MUST fail closed"
+        );
+        assert!(
+            eff_abort["fn_calls_core_zero_arg_user_trait"].may_mut_or_opaque,
+            "SOUNDNESS: 0-arg core diverging fn whose SSA calls user HostBox-mutating fn MUST fail closed"
+        );
+        assert!(
+            eff_abort["fn_calls_user_diverge_mut"].may_mut_or_opaque,
+            "SOUNDNESS: user -> ! function mutating HostBox before abort MUST fail closed"
+        );
+
+        // 2. `--panic unwind` (`track_panic_unwind = true`): ALL panic callees MUST fail closed!
+        let eff_unwind = compute_thin_lto_host_box_effects(
+            &table,
+            &funcs,
+            &live_no_hook,
+            None,
+            &repr,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            true,
+        );
+        assert!(
+            eff_unwind["fn_calls_core_panic"].may_mut_or_opaque,
+            "SOUNDNESS: --panic unwind MUST fail closed on core diverging panic callees"
+        );
+        assert!(
+            eff_unwind["fn_nested_boxref_plus_core_panic"].may_mut_or_opaque,
+            "SOUNDNESS: --panic unwind MUST fail closed on nested BoxRef + panic callee"
+        );
+        assert!(
+            eff_unwind["fn_calls_evicted_panic_impl"].may_mut_or_opaque,
+            "SOUNDNESS: --panic unwind MUST fail closed on evicted PanicImpl"
+        );
+        assert!(
+            eff_unwind["fn_calls_js_panic_error"].may_mut_or_opaque,
+            "SOUNDNESS: --panic unwind MUST fail closed on js_panic_error"
+        );
+
+        // 3. `--panic abort` WITH a live custom panic hook (`PanicHookInstall`) -> MUST fail closed!
+        insert_evicted_item(
+            &mut table,
+            "std_set_panic_hook",
+            "std",
+            mk_crate_item(USER_CRATE, 19),
+            BodySemantic::Standard(StandardOperation::PanicHookInstall),
+            mk_sig(vec![], UNIT),
+            vec![],
+        );
+        let live_with_hook: BTreeSet<JsName> = table.keys().cloned().collect();
+        let eff_hook = compute_thin_lto_host_box_effects(
+            &table,
+            &funcs,
+            &live_with_hook,
+            None,
+            &repr,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            false,
+        );
+        assert!(
+            eff_hook["fn_calls_core_panic"].may_mut_or_opaque,
+            "SOUNDNESS: custom panic hook installed MUST fail closed on core diverging panic callees"
+        );
+        assert!(
+            eff_hook["fn_calls_foreign_panic_impl"].may_mut_or_opaque,
+            "SOUNDNESS: custom panic hook installed MUST keep panic_handler hook branch live and fail closed"
+        );
+        assert!(
+            eff_hook["fn_calls_evicted_panic_impl"].may_mut_or_opaque,
+            "SOUNDNESS: custom panic hook installed MUST fail closed on evicted PanicImpl"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests NativeBody BTreeMap::insert/remove with arguments.length/$sn/$se plus fail-closed callee and comparator negatives"
+    )]
+    fn host_box_native_body_arguments_and_sentinel_none_are_sound_and_precise() {
+        use crate::plan::native_types::NativeBody;
+        use mires_jsast::jsast::{self, ArgOrElem, BinOp, Expr, Stmt};
+
+        const UNIT: TypeId = TypeId(1);
+        const U32: TypeId = TypeId(2);
+        const CL_SAFE: TypeId = TypeId(3);
+
+        let mut interns = Interns::new();
+        interns.intern_type(mk_ty(1, TypeKind::Tuple(Vec::new())));
+        interns.intern_type(mk_ty(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: crate::jir::types::IntWidth::W32,
+            },
+        ));
+        interns.intern_type(mk_ty(
+            3,
+            TypeKind::Closure {
+                def: mk_def(90),
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+        ));
+        let s_path = interns.intern_str("test::native_body");
+        let s_boxmut = interns.intern_str("mires.host.boxmut");
+        let s_marker = interns.intern_str("host_marker");
+        let s_bt_insert = interns.intern_str("native_bt_insert");
+        let s_bt_remove = interns.intern_str("native_bt_remove");
+        let s_bt_bad_call_args = interns.intern_str("native_bt_calls_arguments");
+        let s_bt_bad_call_sn = interns.intern_str("native_bt_calls_sn");
+        let s_bt_bad_cmp = interns.intern_str("native_bt_mutating_cmp");
+        let s_bt_shadowed_er = interns.intern_str("native_bt_shadowed_er");
+        let interns = Arc::new(interns);
+
+        let mk_sig = |arguments: Vec<TypeId>, result: TypeId| Signature {
+            abi: AbiSignature {
+                parameters: arguments.len() as u16,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments,
+            result,
+        };
+
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        let mut repr = ReprOutcome::default();
+
+        // Comparator helper that mutates a `HostBox`.
+        let mut b = FuncBuilder::new(mk_item(10), mk_sig(vec![], UNIT));
+        let c0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Unit),
+            U32,
+            NO_ORIGIN,
+        );
+        let cl = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Unit),
+            CL_SAFE,
+            NO_ORIGIN,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(11),
+                    link_name: s_marker,
+                },
+                args: vec![c0, cl],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_boxmut,
+                    def: mk_def(11),
+                    helpers: Vec::new(),
+                }),
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "cmp_mutates_box",
+            BodySemantic::Ordinary,
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        // User function colliding with `$er` that mutates a `HostBox`: referencing `$er` when
+        // shadowed in `table` MUST fail closed rather than treating it as an immutable sentinel.
+        let mut b = FuncBuilder::new(mk_item(12), mk_sig(vec![], UNIT));
+        let c1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Unit),
+            U32,
+            NO_ORIGIN,
+        );
+        let cl1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Unit),
+            CL_SAFE,
+            NO_ORIGIN,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(13),
+                    link_name: s_marker,
+                },
+                args: vec![c1, cl1],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_boxmut,
+                    def: mk_def(13),
+                    helpers: Vec::new(),
+                }),
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        insert_fn(
+            &mut table,
+            &mut funcs,
+            "$er",
+            BodySemantic::Ordinary,
+            s_path,
+            Arc::clone(&interns),
+            b.finish(),
+        );
+
+        // Positive 1: `NativeBody` matching `BTreeMap::insert` using `arguments.length` + `$sn`.
+        repr.bodies.insert(
+            JsName::from("native_bt_insert"),
+            NativeBody {
+                parameters: vec!["a".into(), "b".into(), "c".into()],
+                statements: vec![
+                    Stmt::Let(
+                        "d".into(),
+                        Some(Expr::Call(
+                            Box::new(Expr::Member(Box::new(jsast::id("__rt")), "bt_set".into())),
+                            vec![
+                                ArgOrElem::Value(jsast::id("a")),
+                                ArgOrElem::Value(jsast::id("b")),
+                                ArgOrElem::Value(jsast::id("c")),
+                                ArgOrElem::Value(Expr::Null),
+                            ],
+                        )),
+                    ),
+                    Stmt::If(
+                        Expr::Binary(
+                            BinOp::Gt,
+                            Box::new(Expr::Member(
+                                Box::new(jsast::id("arguments")),
+                                "length".into(),
+                            )),
+                            Box::new(Expr::Num(3.0)),
+                        ),
+                        vec![Stmt::Return(None)],
+                        None,
+                    ),
+                    Stmt::Return(Some(Expr::Cond(
+                        Box::new(Expr::Binary(
+                            BinOp::StrictEq,
+                            Box::new(jsast::id("d")),
+                            Box::new(jsast::id("undefined")),
+                        )),
+                        Box::new(jsast::id("$sn")),
+                        Box::new(jsast::id("d")),
+                    ))),
+                ],
+            },
+        );
+
+        // Positive 2: `NativeBody` matching `BTreeMap::remove` referencing `$se`.
+        repr.bodies.insert(
+            JsName::from("native_bt_remove"),
+            NativeBody {
+                parameters: vec!["a".into(), "b".into()],
+                statements: vec![
+                    Stmt::Let(
+                        "d".into(),
+                        Some(Expr::Call(
+                            Box::new(Expr::Member(Box::new(jsast::id("__rt")), "bt_del".into())),
+                            vec![
+                                ArgOrElem::Value(jsast::id("a")),
+                                ArgOrElem::Value(jsast::id("b")),
+                                ArgOrElem::Value(Expr::Null),
+                            ],
+                        )),
+                    ),
+                    Stmt::Return(Some(Expr::Cond(
+                        Box::new(Expr::Binary(
+                            BinOp::StrictEq,
+                            Box::new(jsast::id("d")),
+                            Box::new(jsast::id("undefined")),
+                        )),
+                        Box::new(jsast::id("$se")),
+                        Box::new(jsast::id("d")),
+                    ))),
+                ],
+            },
+        );
+
+        // Negative 1: `NativeBody` invoking `arguments()` as a callee MUST fail closed.
+        repr.bodies.insert(
+            JsName::from("native_bt_calls_arguments"),
+            NativeBody {
+                parameters: vec![],
+                statements: vec![Stmt::ExprStmt(Expr::Call(
+                    Box::new(jsast::id("arguments")),
+                    vec![],
+                ))],
+            },
+        );
+
+        // Negative 2: `NativeBody` invoking `$sn()` as a callee MUST fail closed.
+        repr.bodies.insert(
+            JsName::from("native_bt_calls_sn"),
+            NativeBody {
+                parameters: vec![],
+                statements: vec![Stmt::ExprStmt(Expr::Call(
+                    Box::new(jsast::id("$sn")),
+                    vec![],
+                ))],
+            },
+        );
+
+        // Negative 3: `NativeBody` passing `cmp_mutates_box` to `__rt.bt_set` MUST propagate OPAQUE.
+        repr.bodies.insert(
+            JsName::from("native_bt_mutating_cmp"),
+            NativeBody {
+                parameters: vec!["a".into(), "b".into(), "c".into()],
+                statements: vec![Stmt::Return(Some(Expr::Call(
+                    Box::new(Expr::Member(Box::new(jsast::id("__rt")), "bt_set".into())),
+                    vec![
+                        ArgOrElem::Value(jsast::id("a")),
+                        ArgOrElem::Value(jsast::id("b")),
+                        ArgOrElem::Value(jsast::id("c")),
+                        ArgOrElem::Value(jsast::id("cmp_mutates_box")),
+                    ],
+                )))],
+            },
+        );
+
+        // Negative 4: `NativeBody` referencing `$er` when `$er` is shadowed by a user `ItemKind::Fn`
+        // in `table` MUST propagate that user function's `HostBoxEffects::OPAQUE`.
+        repr.bodies.insert(
+            JsName::from("native_bt_shadowed_er"),
+            NativeBody {
+                parameters: vec![],
+                statements: vec![Stmt::Return(Some(jsast::id("$er")))],
+            },
+        );
+
+        // Wrapper callers invoking each NativeBody.
+        for (idx, (caller_name, callee_sym)) in [
+            ("caller_bt_insert", s_bt_insert),
+            ("caller_bt_remove", s_bt_remove),
+            ("caller_bt_bad_args", s_bt_bad_call_args),
+            ("caller_bt_bad_sn", s_bt_bad_call_sn),
+            ("caller_bt_bad_cmp", s_bt_bad_cmp),
+            ("caller_bt_shadowed_er", s_bt_shadowed_er),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut b = FuncBuilder::new(mk_item(20 + idx as u64), mk_sig(vec![], UNIT));
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(100 + idx as u64),
+                        link_name: callee_sym,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                NO_ORIGIN,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            insert_fn(
+                &mut table,
+                &mut funcs,
+                caller_name,
+                BodySemantic::Ordinary,
+                s_path,
+                Arc::clone(&interns),
+                b.finish(),
+            );
+        }
+
+        let live: BTreeSet<JsName> = table.keys().cloned().collect();
+        let eff = compute_thin_lto_host_box_effects(
+            &table,
+            &funcs,
+            &live,
+            None,
+            &repr,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            false,
+        );
+        assert_eq!(
+            eff.get("caller_bt_insert"),
+            Some(&HostBoxEffects::NONE),
+            "NativeBody BTreeMap::insert with arguments.length and $sn MUST be HostBox-safe"
+        );
+        assert_eq!(
+            eff.get("caller_bt_remove"),
+            Some(&HostBoxEffects::NONE),
+            "NativeBody BTreeMap::remove with $se MUST be HostBox-safe"
+        );
+        assert!(
+            eff["caller_bt_bad_args"].may_mut_or_opaque,
+            "SOUNDNESS: NativeBody invoking `arguments()` as a callee MUST fail closed"
+        );
+        assert!(
+            eff["caller_bt_bad_sn"].may_mut_or_opaque,
+            "SOUNDNESS: NativeBody invoking `$sn()` as a callee MUST fail closed"
+        );
+        assert!(
+            eff["caller_bt_bad_cmp"].may_mut_or_opaque,
+            "SOUNDNESS: NativeBody passing HostBox-mutating comparator MUST propagate OPAQUE"
+        );
+        assert!(
+            eff["caller_bt_shadowed_er"].may_mut_or_opaque,
+            "SOUNDNESS: sentinel ident shadowed by a user Fn item in table MUST fail closed"
+        );
     }
 }

@@ -109,6 +109,53 @@ pub(super) fn is_len_preserving_intrinsic(name: &str) -> bool {
 }
 
 impl Analysis {
+    fn prove_nonempty_adt_slice_field(
+        &self,
+        ctx: RangeInputs<'_>,
+        idx: ValueId,
+        len: ValueId,
+        raw_idx: Option<ValueId>,
+        raw_len: Option<ValueId>,
+    ) -> Option<(ValueId, ValueId, BoundsFact)> {
+        let af = ctx.arena_facts?;
+        if af.nonempty_adt_slice_fields.is_empty() {
+            return None;
+        }
+        let RangeInputs { func, table, .. } = ctx;
+        let witness_idx = [raw_idx, Some(idx)]
+            .into_iter()
+            .flatten()
+            .find(|&cand_idx| {
+                matches!(
+                    self.def_kind(func, self.peel_identity(func, table, cand_idx)),
+                    Some(OpKind::Const(ConstTree::Scalar { bits: 0, .. }))
+                )
+            })?;
+        let (witness_len, (adt_def, variant, field)) = [raw_len, Some(len)]
+            .into_iter()
+            .flatten()
+            .find_map(|cand_len| {
+            crate::analysis::arena::adt_slice_field_of_len(
+                func,
+                table,
+                ctx.interns,
+                &|v| self.def_kind(func, v),
+                cand_len,
+            )
+            .filter(|key| af.nonempty_adt_slice_fields.contains(key))
+            .map(|key| (cand_len, key))
+        })?;
+        Some((
+            witness_idx,
+            witness_len,
+            BoundsFact::MonotoneArena {
+                elem_def: adt_def,
+                sentinel: None,
+                source: ArenaIndexSource::NonEmptySliceField { variant, field },
+            },
+        ))
+    }
+
     /// Tries to prove the assert at `site` with condition `cond`; `deleted` names the
     /// asserts already removed, whose fact sites are no longer usable evidence.
     ///
@@ -163,6 +210,18 @@ impl Analysis {
         let raw_len = raw_cond_operands.map(|(_, rl)| rl);
 
         let (active_facts, active_ne) = self.active_facts_at(block, index, deleted);
+
+        // 0. Whole-program closed-world non-empty ADT slice / `Box<[T]>` / `Rc<[T]>` / `Vec<T>`
+        //    field fact: proves `0 < field.len()` with an independently verified witness.
+        if let Some(found) = self.prove_nonempty_adt_slice_field(
+            ctx,
+            idx,
+            len,
+            raw_cond_operands.map(|(ri, _)| ri),
+            raw_len,
+        ) {
+            return Some(found);
+        }
 
         // 1. Numeric: the intervals (refined by dominating entry facts, `!=` disequalities, and
         // earlier non-deleted asserts in this block) alone imply it.

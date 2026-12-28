@@ -12587,6 +12587,570 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
         }
     }
 
+    /// Returns the defining block of `v` when `v` is defined inside `func` (plain/invoke op or
+    /// non-entry block param), or `None` for entry function parameters (never redefined inside `func`).
+    fn value_def_block(&self, v: ValueId) -> Option<RBlockId> {
+        if self.func.params().contains(&v) {
+            return None;
+        }
+        for (bi, block) in self.func.blocks.iter().enumerate() {
+            let b_id = RBlockId(bi as u32);
+            if !self.reached.contains(&b_id) {
+                continue;
+            }
+            if bi > 0 && block.params.contains(&v) {
+                return Some(b_id);
+            }
+            if block.all_ops().any(|op| op.result == Some(v)) {
+                return Some(b_id);
+            }
+        }
+        None
+    }
+
+    /// Returns `true` iff `ty` is a non-union struct or tuple whose distinct fields occupy
+    /// disjoint storage slots.
+    fn is_non_union_product_ty(&self, ty: TypeId) -> bool {
+        if self.types.crosses_transparent_union(ty) {
+            return false;
+        }
+        matches!(
+            self.types.get(self.types.peeled(ty)).map(|d| &d.kind),
+            Some(
+                TypeKind::Tuple(_)
+                    | TypeKind::Adt {
+                        kind: AdtKind::Struct { .. },
+                        ..
+                    }
+            )
+        )
+    }
+
+    /// Returns `true` iff `ty` contains no references, raw pointers, trait objects, opaques,
+    /// closures, or active iterators by value, so a call returning `ty` cannot retain a borrow
+    /// of a local iterator across subsequent ops.
+    fn return_ty_is_borrow_free(&self, ty: TypeId) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![ty];
+        seen.insert(ty);
+        while let Some(cur) = stack.pop() {
+            if lookup_active_iter(self.types, cur, self.shared.active_iter_types).is_some() {
+                return false;
+            }
+            let Some(desc) = self.types.get(cur) else {
+                return false;
+            };
+            match &desc.kind {
+                TypeKind::Bool
+                | TypeKind::Char
+                | TypeKind::Integer { .. }
+                | TypeKind::Float(_)
+                | TypeKind::Never => {}
+                TypeKind::Tuple(_) | TypeKind::Array { .. } => {
+                    for_each_walk_child(desc, TypeWalk::ByValue, |child| {
+                        if seen.insert(child) {
+                            stack.push(child);
+                        }
+                    });
+                }
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { .. } | AdtKind::Enum { .. },
+                    ..
+                } if desc.boundary() == PinnedBoundary::None => {
+                    for_each_walk_child(desc, TypeWalk::ByValue, |child| {
+                        if seen.insert(child) {
+                            stack.push(child);
+                        }
+                    });
+                }
+                TypeKind::Adt { .. }
+                | TypeKind::Str
+                | TypeKind::Slice(_)
+                | TypeKind::Reference { .. }
+                | TypeKind::RawPointer { .. }
+                | TypeKind::FnDef { .. }
+                | TypeKind::FnPtr { .. }
+                | TypeKind::Dynamic { .. }
+                | TypeKind::Closure { .. }
+                | TypeKind::Coroutine(_)
+                | TypeKind::CoroutineClosure { .. }
+                | TypeKind::Foreign(_)
+                | TypeKind::Pattern(_)
+                | TypeKind::Opaque => return false,
+            }
+        }
+        true
+    }
+
+    /// Returns `true` iff `callee` is a recognized non-cloning native iterator operation whose
+    /// borrow of `&Iter`/`&mut Iter` cannot escape or duplicate the iterator cursor.
+    fn is_non_cloning_iter_call(&self, callee: &RCallee) -> bool {
+        let RCallee::Direct { link_name, .. } = callee else {
+            return false;
+        };
+        let Some(name) = self.interns.str(*link_name) else {
+            return false;
+        };
+        let Some(info) = self.shared.supported_map_items.get(name) else {
+            return false;
+        };
+        matches!(
+            info.op,
+            CollectionItemOp::HashAux(
+                HashAuxOp::IterNext(_) | HashAuxOp::IterSizeHint(_) | HashAuxOp::IterLen(_),
+            ) | CollectionItemOp::BTreeOrdered(
+                StandardOperation::BTreeMapIterNext
+                    | StandardOperation::BTreeMapIterNextBack
+                    | StandardOperation::BTreeMapIterSizeHint
+                    | StandardOperation::BTreeMapIterLen
+                    | StandardOperation::BTreeMapKeysNext
+                    | StandardOperation::BTreeMapKeysNextBack
+                    | StandardOperation::BTreeMapKeysSizeHint
+                    | StandardOperation::BTreeMapKeysLen
+                    | StandardOperation::BTreeMapValuesNext
+                    | StandardOperation::BTreeMapValuesNextBack
+                    | StandardOperation::BTreeMapValuesSizeHint
+                    | StandardOperation::BTreeMapValuesLen
+                    | StandardOperation::BTreeMapIntoIterNext
+                    | StandardOperation::BTreeMapIntoIterNextBack
+                    | StandardOperation::BTreeMapIntoIterSizeHint
+                    | StandardOperation::BTreeMapIntoIterLen,
+            ) | CollectionItemOp::BTreeExt(
+                BTreeExtOp::IterNext(_)
+                    | BTreeExtOp::IterNextBack(_)
+                    | BTreeExtOp::IterSizeHint(_)
+                    | BTreeExtOp::IterLen(_),
+            )
+        )
+    }
+
+    /// Returns `true` iff `block.term` uses `v` outside the `RTerm::Invoke { op, .. }` call
+    /// payload (whose operand uses are already inspected with exact op-index precision via
+    /// `u.op_uses`). Edge arguments in `normal.args` / `unwind.args` and all non-`Invoke`
+    /// terminators still return `true` (fail closed).
+    fn term_uses_outside_invoke_op(&self, b_id: RBlockId, v: ValueId) -> bool {
+        match &self.func.blocks[b_id].term {
+            RTerm::Invoke { normal, unwind, .. } => {
+                normal.args.contains(&v) || unwind.args.contains(&v)
+            }
+            RTerm::Goto(_)
+            | RTerm::Switch { .. }
+            | RTerm::Return(_)
+            | RTerm::Throw(_)
+            | RTerm::Unreachable => self.func.blocks[b_id].term.uses().contains(&v),
+        }
+    }
+
+    /// Checks whether a `BorrowView` result `bv_val` is strictly non-escaping and has zero
+    /// transitive uses reachable at or after `(b_id, op_idx)` (stopping at `bv_def_bb`).
+    fn prior_borrow_dead_before(
+        &self,
+        bv_val: ValueId,
+        b_id: RBlockId,
+        op_idx: usize,
+        stop_bb: Option<RBlockId>,
+    ) -> bool {
+        let u = self.uses();
+        let mut seen = BTreeSet::new();
+        let mut work = VecDeque::new();
+        seen.insert(bv_val);
+        work.push_back(bv_val);
+        let mut use_blocks = BTreeSet::new();
+
+        while let Some(cur) = work.pop_front() {
+            if u.term_uses.get(cur.0 as usize).is_some_and(|list| {
+                list.iter().any(|&ub| {
+                    self.reached.contains(&ub) && self.term_uses_outside_invoke_op(ub, cur)
+                })
+            }) {
+                return false;
+            }
+            for &(ub, oi, use_op) in u.op_uses.get(cur.0 as usize).into_iter().flatten() {
+                if !self.reached.contains(&ub) {
+                    continue;
+                }
+                if matches!(
+                    use_op.kind,
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+                ) {
+                    continue;
+                }
+                if ub == b_id && oi >= op_idx {
+                    return false;
+                }
+                if ub != b_id {
+                    use_blocks.insert(ub);
+                }
+                match &use_op.kind {
+                    OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        ..
+                    } => {
+                        let Some(res) = use_op.result else {
+                            return false;
+                        };
+                        if seen.insert(res) {
+                            work.push_back(res);
+                        }
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(rv),
+                        path,
+                        ..
+                    } if *rv == cur && path.first() == Some(&Proj::Deref) => {
+                        let Some(res) = use_op.result else {
+                            return false;
+                        };
+                        if seen.insert(res) {
+                            work.push_back(res);
+                        }
+                    }
+                    OpKind::Call {
+                        callee, semantic, ..
+                    } => {
+                        if semantic.is_host() {
+                            return false;
+                        }
+                        let ok = self.is_non_cloning_iter_call(callee)
+                            || use_op.result.is_none_or(|r| {
+                                self.val_ty(r)
+                                    .is_some_and(|rt| self.return_ty_is_borrow_free(rt))
+                            });
+                        if !ok {
+                            return false;
+                        }
+                    }
+                    OpKind::Discriminant(_) => {}
+                    OpKind::Const(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => return false,
+                }
+            }
+        }
+
+        if use_blocks.is_empty() {
+            return true;
+        }
+        !self.cfg_reaches_stopping_at(b_id, &use_blocks, stop_bb)
+    }
+
+    /// Returns `true` iff any block in `targets` is reachable from `start` along a non-empty path
+    /// of reachable blocks without expanding past `stop_bb` (redefinition barrier).
+    fn cfg_reaches_stopping_at(
+        &self,
+        start: RBlockId,
+        targets: &BTreeSet<RBlockId>,
+        stop_bb: Option<RBlockId>,
+    ) -> bool {
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        for succ in self.func.blocks[start].term.successors() {
+            if self.reached.contains(&succ) && visited.insert(succ) {
+                queue.push_back(succ);
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            if stop_bb == Some(cur) {
+                continue;
+            }
+            if targets.contains(&cur) {
+                return true;
+            }
+            for succ in self.func.blocks[cur].term.successors() {
+                if self.reached.contains(&succ) && visited.insert(succ) {
+                    queue.push_back(succ);
+                }
+            }
+        }
+        false
+    }
+
+    /// Proves that `val` (or its projected field `proj_field` on a non-union struct/tuple) has no
+    /// overlapping real use or live borrow reachable after `(b_id, op_idx)` before `val` is
+    /// redefined, and that `(b_id, op_idx)` cannot re-execute for the same dynamic `val`.
+    fn value_dead_after_transfer(
+        &self,
+        val: ValueId,
+        b_id: RBlockId,
+        op_idx: usize,
+        ignore_op: Option<(RBlockId, usize)>,
+        proj_field: Option<u32>,
+    ) -> bool {
+        let u = self.uses();
+        let def_bb = self.value_def_block(val);
+        let disjoint_ok = proj_field.is_some()
+            && self
+                .val_ty(val)
+                .is_some_and(|ty| self.is_non_union_product_ty(ty));
+        let mut hazard_blocks = BTreeSet::new();
+        if def_bb != Some(b_id) {
+            // If `val` was defined before `b_id` (or is a function parameter), looping back to
+            // `b_id` without passing `def_bb` would copy/deref the same `val` twice.
+            hazard_blocks.insert(b_id);
+        }
+
+        for &ub in u.term_uses.get(val.0 as usize).into_iter().flatten() {
+            if !self.reached.contains(&ub) || !self.term_uses_outside_invoke_op(ub, val) {
+                continue;
+            }
+            if ub == b_id {
+                return false;
+            }
+            hazard_blocks.insert(ub);
+        }
+        for &(ub, oi, use_op) in u.op_uses.get(val.0 as usize).into_iter().flatten() {
+            if !self.reached.contains(&ub) {
+                continue;
+            }
+            if matches!(
+                use_op.kind,
+                OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                }
+            ) {
+                continue;
+            }
+            if (ub == b_id && oi == op_idx) || ignore_op == Some((ub, oi)) {
+                continue;
+            }
+            if let Some(f0) = proj_field.filter(|_| disjoint_ok) {
+                let is_disjoint_field_use = matches!(
+                    &use_op.kind,
+                    OpKind::Field {
+                        base,
+                        variant: None,
+                        field,
+                    } if *base == val && *field != f0
+                ) || matches!(
+                    &use_op.kind,
+                    OpKind::BorrowView {
+                        root: Root::Value(rv),
+                        path,
+                        ..
+                    } if *rv == val
+                        && matches!(path.first(), Some(Proj::Field { field, .. }) if *field != f0)
+                );
+                if is_disjoint_field_use {
+                    continue;
+                }
+            }
+            if matches!(use_op.kind, OpKind::RawView { .. }) {
+                return false;
+            }
+            if matches!(
+                &use_op.kind,
+                OpKind::BorrowView {
+                    root: Root::Value(rv),
+                    ..
+                } if *rv == val
+            ) {
+                if ub == b_id && oi > op_idx {
+                    return false;
+                }
+                let Some(bv_res) = use_op.result else {
+                    return false;
+                };
+                if !self.prior_borrow_dead_before(bv_res, b_id, op_idx, def_bb) {
+                    return false;
+                }
+                if ub != b_id {
+                    hazard_blocks.insert(ub);
+                }
+            } else {
+                if ub == b_id && oi > op_idx {
+                    return false;
+                }
+                if ub != b_id {
+                    hazard_blocks.insert(ub);
+                }
+            }
+        }
+
+        if hazard_blocks.is_empty() {
+            return true;
+        }
+        !self.cfg_reaches_stopping_at(b_id, &hazard_blocks, def_bb)
+    }
+
+    /// Proves that `OpKind::Deref(bv_val)` out of `Cell(c)` (with optional pure `[Field|Downcast]`
+    /// path) is a unique move: no `RawView` touches `c`, no prior `BorrowView(Cell(c))` escapes or
+    /// remains live at/after `(b_id, op_idx)`, and no reachable path from after `(b_id, op_idx)`
+    /// reads/borrows/drops `c` (or re-executes `(b_id, op_idx)`) before overwriting `c` via
+    /// `CellStore(c, ..)` or `CellAlloc(c)`.
+    fn cell_deref_is_unique_move(
+        &self,
+        c: CellId,
+        bv_val: ValueId,
+        b_id: RBlockId,
+        op_idx: usize,
+        proj_field: Option<u32>,
+    ) -> bool {
+        let cell_ty = self.func.cells.get(c).map(|cd| cd.ty);
+        let disjoint_ok =
+            proj_field.is_some() && cell_ty.is_some_and(|ty| self.is_non_union_product_ty(ty));
+        let mut cell_hazards: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
+        let mut cell_kills: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
+        // Looping back to `(b_id, op_idx)` without overwriting `c` would re-deref the same cursor.
+        cell_hazards.entry(b_id).or_default().push(op_idx);
+
+        for (bi, block) in self.func.blocks.iter().enumerate() {
+            let cur_b = RBlockId(bi as u32);
+            if !self.reached.contains(&cur_b) {
+                continue;
+            }
+            for (oi, bop) in block.all_ops().enumerate() {
+                match &bop.kind {
+                    OpKind::RawView {
+                        root: Root::Cell(rc),
+                        ..
+                    } if *rc == c => return false,
+                    OpKind::CellStore { cell, .. } | OpKind::CellAlloc(cell) if *cell == c => {
+                        cell_kills.entry(cur_b).or_default().push(oi);
+                    }
+                    OpKind::CellLoad(lc) if *lc == c => {
+                        cell_hazards.entry(cur_b).or_default().push(oi);
+                    }
+                    OpKind::Drop {
+                        root: Root::Cell(dc),
+                        glue,
+                        ..
+                    } if *dc == c && *glue != DropGlue::None => {
+                        cell_hazards.entry(cur_b).or_default().push(oi);
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Cell(bc),
+                        path,
+                        ..
+                    } if *bc == c => {
+                        if bop.result == Some(bv_val) {
+                            continue;
+                        }
+                        if let Some(f0) = proj_field.filter(|_| disjoint_ok) {
+                            if matches!(path.first(), Some(Proj::Field { field, .. }) if *field != f0)
+                            {
+                                continue;
+                            }
+                        }
+                        let Some(other_bv) = bop.result else {
+                            return false;
+                        };
+                        if !self.prior_borrow_dead_before(other_bv, b_id, op_idx, Some(cur_b)) {
+                            return false;
+                        }
+                        cell_hazards.entry(cur_b).or_default().push(oi);
+                    }
+                    OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => {}
+                }
+            }
+        }
+
+        // 1. Scan remainder of `b_id` after `op_idx`: if a kill arrives before any hazard, done.
+        let mut killed_in_b_id = false;
+        let first_hazard_after = cell_hazards
+            .get(&b_id)
+            .and_then(|list| list.iter().copied().filter(|&oi| oi > op_idx).min());
+        let first_kill_after = cell_kills
+            .get(&b_id)
+            .and_then(|list| list.iter().copied().filter(|&oi| oi > op_idx).min());
+        match (first_hazard_after, first_kill_after) {
+            (Some(h), Some(k)) if h < k => return false,
+            (Some(_), None) => return false,
+            (_, Some(_)) => killed_in_b_id = true,
+            (None, None) => {}
+        }
+        if killed_in_b_id {
+            return true;
+        }
+
+        // 2. Kill-aware forward BFS over reachable successors of `b_id`.
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        for succ in self.func.blocks[b_id].term.successors() {
+            if self.reached.contains(&succ) && visited.insert(succ) {
+                queue.push_back(succ);
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            let first_h = cell_hazards
+                .get(&cur)
+                .and_then(|list| list.iter().copied().min());
+            let first_k = cell_kills
+                .get(&cur)
+                .and_then(|list| list.iter().copied().min());
+            match (first_h, first_k) {
+                (Some(h), Some(k)) if h < k => return false,
+                (Some(_), None) => return false,
+                (_, Some(_)) => {
+                    // `c` is overwritten before any read/borrow in `cur`: path is safe.
+                    continue;
+                }
+                (None, None) => {}
+            }
+            for succ in self.func.blocks[cur].term.successors() {
+                if self.reached.contains(&succ) && visited.insert(succ) {
+                    queue.push_back(succ);
+                }
+            }
+        }
+        true
+    }
+
     fn audit_copy_or_deref(
         &mut self,
         b_id: RBlockId,
@@ -12595,167 +13159,124 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
         src: ValueId,
         res_ty: Option<TypeId>,
     ) {
+        if self.shared.active_iter_types.is_empty() {
+            return;
+        }
+        let is_copy = matches!(op.kind, OpKind::Copy(_));
+        let src_has_iter = is_copy
+            && self.val_ty(src).is_some_and(|ty| {
+                self.memo
+                    .contains_iter_map(self.types, ty, self.shared.active_iter_types)
+            });
+        let res_has_iter = res_ty.is_some_and(|ty| {
+            self.memo
+                .contains_iter_map(self.types, ty, self.shared.active_iter_types)
+        });
+        if !src_has_iter && !res_has_iter {
+            return;
+        }
+
         // `value::clone_struct_inline` clones committed native iterators via `shallow_clone`
-        // (`Object.assign({}, v)`). Single-use `OpKind::Copy` (ignoring no-op `DropGlue::None`
-        // and mutually-exclusive CFG branches) and unique-move `OpKind::Deref` out of a
-        // non-aliased cell/value are move-equivalent transfers safe for live `{ it, n }`
-        // iterators; genuine same-path multi-use copies or aliased derefs force snapshot
-        // `{ a, i }` iterators for that specific iterator type so cursors remain independent.
-        let count_real_uses = |u: &FuncUses<'_>, v: ValueId| -> usize {
+        // (`Object.assign({}, v)`). Move-equivalent `OpKind::Copy` (where `src` and any prior
+        // non-escaping borrows are dead after `(b_id, op_idx)` before redefinition) and
+        // unique-move `OpKind::Deref` out of a non-aliased cell/value are safe for live
+        // `{ it, n }` iterators; genuine multi-use copies, loop-carried copies, or aliased
+        // derefs force snapshot `{ a, i }` iterators for that specific iterator type.
+        self.ensure_uses();
+        let count_reachable_real_uses = |u: &FuncUses<'_>, v: ValueId| -> usize {
             let op_count = u.op_uses.get(v.0 as usize).map_or(0, |list| {
                 list.iter()
-                    .filter(|(_, _, use_op)| {
-                        !matches!(
-                            use_op.kind,
-                            OpKind::Drop {
-                                glue: DropGlue::None,
-                                ..
-                            }
-                        )
+                    .filter(|(ub, _, use_op)| {
+                        self.reached.contains(ub)
+                            && !matches!(
+                                use_op.kind,
+                                OpKind::Drop {
+                                    glue: DropGlue::None,
+                                    ..
+                                }
+                            )
                     })
                     .count()
             });
-            let term_count = u.term_uses.get(v.0 as usize).map_or(0, Vec::len);
+            let term_count = u.term_uses.get(v.0 as usize).map_or(0, |list| {
+                list.iter().filter(|ub| self.reached.contains(ub)).count()
+            });
             op_count + term_count
         };
-        let cfg_reaches = |func: &Func, start: RBlockId, targets: &BTreeSet<RBlockId>| -> bool {
-            let mut visited = BTreeSet::new();
-            let mut queue = VecDeque::new();
-            for succ in func.blocks[start].term.successors() {
-                if visited.insert(succ) {
-                    queue.push_back(succ);
-                }
-            }
-            while let Some(cur) = queue.pop_front() {
-                if targets.contains(&cur) {
-                    return true;
-                }
-                for succ in func.blocks[cur].term.successors() {
-                    if visited.insert(succ) {
-                        queue.push_back(succ);
-                    }
-                }
-            }
-            false
-        };
+
         let needs_snapshot = if matches!(op.kind, OpKind::Deref(_)) {
-            self.ensure_uses();
             let u = self.uses();
             let mut root_src = src;
             for _ in 0..8 {
+                if count_reachable_real_uses(u, root_src) > 1 {
+                    break;
+                }
                 match self.def_map.get(root_src.0 as usize).copied().flatten() {
-                    Some(OpKind::Copy(inner) | OpKind::Move(inner))
-                        if count_real_uses(u, root_src) <= 1 =>
-                    {
-                        root_src = *inner;
-                    }
+                    Some(
+                        OpKind::Copy(inner)
+                        | OpKind::Move(inner)
+                        | OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: inner,
+                            ..
+                        },
+                    ) => root_src = *inner,
+                    Some(OpKind::BorrowView {
+                        root: Root::Value(inner),
+                        path,
+                        ..
+                    }) if path.as_slice() == [Proj::Deref] => root_src = *inner,
                     _ => break,
                 }
             }
-            let unique_move_deref = match self.def_map.get(root_src.0 as usize).copied().flatten() {
-                Some(OpKind::BorrowView {
-                    root: Root::Value(v),
-                    path,
-                    ..
-                }) if path.is_empty() => {
-                    count_real_uses(u, root_src) <= 1 && count_real_uses(u, *v) <= 1
-                }
-                Some(OpKind::BorrowView {
-                    root: Root::Cell(c),
-                    path,
-                    ..
-                }) if path.is_empty() => {
-                    if count_real_uses(u, root_src) > 1 {
-                        false
-                    } else {
-                        let mut cell_reads = 0usize;
-                        let mut read_after_in_same_block = false;
-                        let mut other_read_blocks = BTreeSet::new();
-                        for (bi, block) in self.func.blocks.iter().enumerate() {
-                            let cur_b = RBlockId(bi as u32);
-                            for (oi, bop) in block.all_ops().enumerate() {
-                                let is_cell_read = matches!(
-                                    &bop.kind,
-                                    OpKind::CellLoad(lc) if lc == c
-                                ) || matches!(
-                                    &bop.kind,
-                                    OpKind::BorrowView {
-                                        root: Root::Cell(bc),
-                                        ..
-                                    } | OpKind::RawView {
-                                        root: Root::Cell(bc),
-                                        ..
-                                    } if bc == c
-                                );
-                                if is_cell_read {
-                                    cell_reads += 1;
-                                    if cur_b == b_id {
-                                        if oi > op_idx {
-                                            read_after_in_same_block = true;
-                                        }
-                                    } else {
-                                        other_read_blocks.insert(cur_b);
-                                    }
-                                }
-                            }
-                        }
-                        if cell_reads <= 1 {
-                            true
-                        } else if read_after_in_same_block {
-                            false
-                        } else {
-                            // Also reject if `b_id` itself can loop back to re-execute the cell read.
-                            other_read_blocks.insert(b_id);
-                            !cfg_reaches(self.func, b_id, &other_read_blocks)
-                        }
+            let unique_move_deref = if count_reachable_real_uses(u, root_src) > 1 {
+                false
+            } else {
+                match self.def_map.get(root_src.0 as usize).copied().flatten() {
+                    Some(OpKind::BorrowView {
+                        root: Root::Value(v),
+                        path,
+                        ..
+                    }) if path
+                        .iter()
+                        .all(|p| matches!(p, Proj::Field { .. } | Proj::Downcast { .. })) =>
+                    {
+                        let bv_loc = self.func.blocks.iter().enumerate().find_map(|(bi, blk)| {
+                            let bb = RBlockId(bi as u32);
+                            blk.all_ops().enumerate().find_map(|(oi, o)| {
+                                (o.result == Some(root_src)).then_some((bb, oi))
+                            })
+                        });
+                        let proj_field = match path.first() {
+                            Some(Proj::Field { field, .. }) => Some(*field),
+                            _ => None,
+                        };
+                        self.value_dead_after_transfer(*v, b_id, op_idx, bv_loc, proj_field)
                     }
+                    Some(OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        path,
+                        ..
+                    }) if path
+                        .iter()
+                        .all(|p| matches!(p, Proj::Field { .. } | Proj::Downcast { .. })) =>
+                    {
+                        let proj_field = match path.first() {
+                            Some(Proj::Field { field, .. }) => Some(*field),
+                            _ => None,
+                        };
+                        self.cell_deref_is_unique_move(*c, root_src, b_id, op_idx, proj_field)
+                    }
+                    _ => false,
                 }
-                _ => false,
             };
             !unique_move_deref
         } else {
-            self.ensure_uses();
-            let u = self.uses();
-            if count_real_uses(u, src) <= 1 {
-                false
-            } else {
-                // Collect every block carrying a real use of `src`. If two real uses appear in the
-                // same block or any use block can reach any use block in the CFG, two dynamic uses
-                // may execute and snapshot semantics are required.
-                let mut use_blocks = BTreeSet::new();
-                let mut same_block_dup = false;
-                for &(ub, _, use_op) in u.op_uses.get(src.0 as usize).into_iter().flatten() {
-                    if matches!(
-                        use_op.kind,
-                        OpKind::Drop {
-                            glue: DropGlue::None,
-                            ..
-                        }
-                    ) {
-                        continue;
-                    }
-                    if !use_blocks.insert(ub) {
-                        same_block_dup = true;
-                        break;
-                    }
-                }
-                if !same_block_dup {
-                    for &ub in u.term_uses.get(src.0 as usize).into_iter().flatten() {
-                        if !use_blocks.insert(ub) {
-                            same_block_dup = true;
-                            break;
-                        }
-                    }
-                }
-                same_block_dup
-                    || use_blocks
-                        .iter()
-                        .any(|&ub| cfg_reaches(self.func, ub, &use_blocks))
-            }
+            !self.value_dead_after_transfer(src, b_id, op_idx, None, None)
         };
         if needs_snapshot {
-            if let Some(ty) = self.val_ty(src) {
-                if matches!(op.kind, OpKind::Copy(_)) {
+            if src_has_iter {
+                if let Some(ty) = self.val_ty(src) {
                     self.memo.collect_copied_iter_types(
                         self.types,
                         ty,
@@ -12764,13 +13285,15 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                     );
                 }
             }
-            if let Some(ty) = res_ty {
-                self.memo.collect_copied_iter_types(
-                    self.types,
-                    ty,
-                    self.shared.active_iter_types,
-                    &mut self.audit.copied_iter_types,
-                );
+            if res_has_iter {
+                if let Some(ty) = res_ty {
+                    self.memo.collect_copied_iter_types(
+                        self.types,
+                        ty,
+                        self.shared.active_iter_types,
+                        &mut self.audit.copied_iter_types,
+                    );
+                }
             }
         }
     }
@@ -19093,5 +19616,792 @@ mod w9b_tests {
             run_case(CallSemantic::Standard(StandardOperation::RcGetMut), 0),
             CalleeIdentityOutcome::Unsafe
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers move-equivalent Copy/Deref live iterator positives and loop/borrow/param fail-closed negatives"
+    )]
+    fn wave9b_copied_iter_audit_preserves_live_move_transfers_and_fails_closed() {
+        use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, RCallee};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::origin::OriginId;
+        use mires_object::jir::semantic::{AbiSignature, ItemId, Signature};
+        use mires_object::jir::types::{
+            FieldDescriptor, IntWidth, JsFacts, LayoutFacts, NominalAbi, StructMeta,
+        };
+        use mires_object::jir::CallerLocation;
+
+        let mut interns = Interns::new();
+        let align4 = std::num::NonZeroU64::new(4).unwrap();
+        let bool_ty = TypeId(1);
+        let u32_ty = TypeId(2);
+        let map_ty = TypeId(3);
+        let iter_ty = TypeId(4);
+        let ref_iter_ty = TypeId(5);
+        let adapter_ty = TypeId(6);
+        let ref_adapter_ty = TypeId(7);
+
+        let s_iter = interns.intern_str("SetIter");
+        let s_adapter = interns.intern_str("FilterAdapter");
+        let s_f0 = interns.intern_str("iter");
+        let s_f1 = interns.intern_str("pred");
+        let s_size_hint = interns.intern_str("iter_size_hint");
+        let s_next = interns.intern_str("iter_next");
+        let s_make_iter = interns.intern_str("make_iter");
+        let s_consume = interns.intern_str("consume_iter");
+
+        interns.intern_type(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: JsFacts::plain(bool_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts::plain(u32_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: map_ty,
+            name: None,
+            kind: TypeKind::Opaque,
+            layout: LayoutFacts::sized(8, align4),
+            js: JsFacts::plain(map_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: iter_ty,
+            name: Some(s_iter),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 100,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_iter,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: JsFacts::plain(iter_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_iter_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: iter_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts::plain(ref_iter_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: adapter_ty,
+            name: Some(s_adapter),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 101,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_adapter,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: iter_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_f1),
+                            ty: u32_ty,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, align4),
+            js: JsFacts::plain(adapter_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_adapter_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: adapter_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts::plain(ref_adapter_ty),
+        });
+
+        let table = BTreeMap::new();
+        let mut supported_map_items = BTreeMap::new();
+        supported_map_items.insert(
+            JsName::new("iter_next".to_owned()),
+            SupportedMapItem {
+                map_ty,
+                op: CollectionItemOp::HashAux(HashAuxOp::IterNext(HashIterFamily::SetIter)),
+                aux_ty: Some(iter_ty),
+                kind: NativeCollectionKind::StdHashSet,
+            },
+        );
+        let excluded_replaced_bodies = BTreeMap::new();
+        let active_maps = BTreeSet::from([map_ty]);
+        let active_iter_types = BTreeMap::from([(iter_ty, BTreeSet::from([map_ty]))]);
+        let audited_vtables = BTreeSet::new();
+        let virtual_audit = VirtualTraitAudit::default();
+        let fn_ptr_audit = FnPtrAudit::default();
+        let forwarding_shims = ForwardingShimIndex::default();
+        let pure_ptr_helpers = BTreeMap::new();
+        let safe_pure_cast_helpers = BTreeSet::new();
+        let safe_raw_view_helpers = BTreeSet::new();
+        let is_audited_fn = |_: &str| false;
+        let lookup_func = |_: &str| -> Option<&Func> { None };
+        let shared = SharedFuncAudit {
+            table: &table,
+            core_crate_id: None,
+            supported_map_items: &supported_map_items,
+            excluded_replaced_bodies: &excluded_replaced_bodies,
+            active_maps: &active_maps,
+            active_iter_types: &active_iter_types,
+            audited_vtables: &audited_vtables,
+            virtual_audit: &virtual_audit,
+            fn_ptr_audit: &fn_ptr_audit,
+            forwarding_shims: &forwarding_shims,
+            pure_ptr_helpers: &pure_ptr_helpers,
+            safe_pure_cast_helpers: &safe_pure_cast_helpers,
+            safe_raw_view_helpers: &safe_raw_view_helpers,
+            is_audited_fn: &is_audited_fn,
+            lookup_func: &lookup_func,
+        };
+
+        let mk_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let run_audit = |func: &Func| -> bool {
+            let mut memo = AuditTypeMemo::default();
+            let mut audit = TypeAudit::default();
+            NativeTypeAuditor::new(
+                "test_fn",
+                &shared,
+                func,
+                &interns,
+                AuditItemRole::default(),
+                &mut memo,
+                &mut audit,
+            )
+            .audit();
+            audit.copied_iter_types.contains(&iter_ty)
+        };
+
+        // 1. Positive A: `BorrowView(Value(it))` -> `size_hint(&it) -> u32` BEFORE final `Copy(it)`
+        //    (neither `it` nor borrow used after `Copy(it)`) MUST NOT mark `iter_ty` copied!
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(201),
+                Signature {
+                    abi: AbiSignature::default(),
+                    arguments: Vec::new(),
+                    result: u32_ty,
+                },
+            );
+            let it = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(301),
+                        link_name: s_make_iter,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                iter_ty,
+                OriginId(0),
+            );
+            let bv = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Value(it),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                ref_iter_ty,
+                OriginId(0),
+            );
+            let hint = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(302),
+                        link_name: s_size_hint,
+                    },
+                    args: vec![bv],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                u32_ty,
+                OriginId(0),
+            );
+            let moved = b.op(FuncBuilder::ENTRY, OpKind::Copy(it), iter_ty, OriginId(0));
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(303),
+                        link_name: s_consume,
+                    },
+                    args: vec![moved],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(hint)));
+            assert!(
+                !run_audit(&b.finish()),
+                "prior non-escaping BorrowView(size_hint) before final Copy must keep iter Live"
+            );
+        }
+
+        // 2. Positive B: loop redefining `it` each iteration with mutually-exclusive `Copy(it)`
+        //    arms MUST NOT mark `iter_ty` copied!
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(202),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![bool_ty],
+                    result: u32_ty,
+                },
+            );
+            let cond = b.param(bool_ty, OriginId(0));
+            let hdr = b.block();
+            let bb_then = b.block();
+            let bb_else = b.block();
+            let bb_latch = b.block();
+            let bb_exit = b.block();
+            b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(hdr)));
+            let it = b.op(
+                hdr,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(301),
+                        link_name: s_make_iter,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                iter_ty,
+                OriginId(0),
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: bool_ty,
+                    cases: vec![SwitchCase::bare(1, bb_then)],
+                    default: BlockTarget::bare(bb_else),
+                },
+            );
+            let c1 = b.op(bb_then, OpKind::Copy(it), iter_ty, OriginId(0));
+            b.effect(
+                bb_then,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(303),
+                        link_name: s_consume,
+                    },
+                    args: vec![c1],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                OriginId(0),
+            );
+            b.terminate(bb_then, RTerm::Goto(BlockTarget::bare(bb_latch)));
+            let c2 = b.op(bb_else, OpKind::Copy(it), iter_ty, OriginId(0));
+            b.effect(
+                bb_else,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(303),
+                        link_name: s_consume,
+                    },
+                    args: vec![c2],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                OriginId(0),
+            );
+            b.terminate(bb_else, RTerm::Goto(BlockTarget::bare(bb_latch)));
+            b.terminate(
+                bb_latch,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: bool_ty,
+                    cases: vec![SwitchCase::bare(1, hdr)],
+                    default: BlockTarget::bare(bb_exit),
+                },
+            );
+            let z = b.op(
+                bb_exit,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                OriginId(0),
+            );
+            b.terminate(bb_exit, RTerm::Return(Some(z)));
+            assert!(
+                !run_audit(&b.finish()),
+                "mutually-exclusive Copy(it) in a loop redefining `it` every iteration must stay Live"
+            );
+        }
+
+        // 3. Positive C: outer loop storing fresh `FilterAdapter { iter, pred }` into `Cell(c)`
+        //    each iteration, calling `iter_next(&cell.iter)`, then deref-moving `&cell.iter` and
+        //    reading disjoint `&cell.pred` afterwards MUST stay Live!
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(203),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![bool_ty],
+                    result: u32_ty,
+                },
+            );
+            let cond = b.param(bool_ty, OriginId(0));
+            let cell = b.cell(adapter_ty, false, OriginId(0));
+            b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), OriginId(0));
+            let hdr = b.block();
+            let exit = b.block();
+            b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(hdr)));
+            let it0 = b.op(
+                hdr,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(301),
+                        link_name: s_make_iter,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                iter_ty,
+                OriginId(0),
+            );
+            let pred0 = b.op(
+                hdr,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 7,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                OriginId(0),
+            );
+            let agg = b.op(
+                hdr,
+                OpKind::Aggregate {
+                    ty: adapter_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![it0, pred0],
+                },
+                adapter_ty,
+                OriginId(0),
+            );
+            b.effect(hdr, OpKind::CellStore { cell, v: agg }, OriginId(0));
+            let bv_next = b.op(
+                hdr,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: vec![Proj::Field {
+                        field: 0,
+                        ty: iter_ty,
+                    }],
+                    mutable: false,
+                },
+                ref_iter_ty,
+                OriginId(0),
+            );
+            b.effect(
+                hdr,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(304),
+                        link_name: s_next,
+                    },
+                    args: vec![bv_next],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                OriginId(0),
+            );
+            let bv_move = b.op(
+                hdr,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: vec![Proj::Field {
+                        field: 0,
+                        ty: iter_ty,
+                    }],
+                    mutable: false,
+                },
+                ref_iter_ty,
+                OriginId(0),
+            );
+            let moved = b.op(hdr, OpKind::Deref(bv_move), iter_ty, OriginId(0));
+            // Disjoint field `Field(1)` read after moving `Field(0)` must NOT force Snapshot.
+            let _bv_pred = b.op(
+                hdr,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: vec![Proj::Field {
+                        field: 1,
+                        ty: u32_ty,
+                    }],
+                    mutable: false,
+                },
+                ref_adapter_ty,
+                OriginId(0),
+            );
+            b.effect(
+                hdr,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(303),
+                        link_name: s_consume,
+                    },
+                    args: vec![moved],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                OriginId(0),
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: bool_ty,
+                    cases: vec![SwitchCase::bare(1, hdr)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+            let z = b.op(
+                exit,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                OriginId(0),
+            );
+            b.terminate(exit, RTerm::Return(Some(z)));
+            assert!(
+                !run_audit(&b.finish()),
+                "CellStore-killed loop + prior non-escaping iter_next + disjoint field read must stay Live"
+            );
+        }
+
+        // 4. Negative A (fail-closed): `Copy(it)` inside a loop where `it` is defined OUTSIDE the
+        //    loop MUST mark `iter_ty` copied (Snapshot)!
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(204),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![bool_ty],
+                    result: u32_ty,
+                },
+            );
+            let cond = b.param(bool_ty, OriginId(0));
+            let it = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(301),
+                        link_name: s_make_iter,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                iter_ty,
+                OriginId(0),
+            );
+            let hdr = b.block();
+            let exit = b.block();
+            b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(hdr)));
+            let c = b.op(hdr, OpKind::Copy(it), iter_ty, OriginId(0));
+            b.effect(
+                hdr,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(303),
+                        link_name: s_consume,
+                    },
+                    args: vec![c],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                OriginId(0),
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: bool_ty,
+                    cases: vec![SwitchCase::bare(1, hdr)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+            let z = b.op(
+                exit,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                OriginId(0),
+            );
+            b.terminate(exit, RTerm::Return(Some(z)));
+            assert!(
+                run_audit(&b.finish()),
+                "Copy(it) inside a loop from outer-defined `it` MUST force Snapshot"
+            );
+        }
+
+        // 5. Negative B (fail-closed): prior `BorrowView(Value(it))` used AFTER `Copy(it)` MUST
+        //    mark `iter_ty` copied (Snapshot)!
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(205),
+                Signature {
+                    abi: AbiSignature::default(),
+                    arguments: Vec::new(),
+                    result: u32_ty,
+                },
+            );
+            let it = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(301),
+                        link_name: s_make_iter,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                iter_ty,
+                OriginId(0),
+            );
+            let bv = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Value(it),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                ref_iter_ty,
+                OriginId(0),
+            );
+            let c = b.op(FuncBuilder::ENTRY, OpKind::Copy(it), iter_ty, OriginId(0));
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(303),
+                        link_name: s_consume,
+                    },
+                    args: vec![c],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                OriginId(0),
+            );
+            let hint = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(302),
+                        link_name: s_size_hint,
+                    },
+                    args: vec![bv],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                u32_ty,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(hint)));
+            assert!(
+                run_audit(&b.finish()),
+                "BorrowView used AFTER Copy(it) MUST force Snapshot"
+            );
+        }
+
+        // 6. Negative C (fail-closed): `Deref(param: &Iter)` from a caller-provided reference MUST
+        //    mark `iter_ty` copied (Snapshot)!
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(206),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ref_iter_ty],
+                    result: iter_ty,
+                },
+            );
+            let p_ref = b.param(ref_iter_ty, OriginId(0));
+            let cloned = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Deref(p_ref),
+                iter_ty,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(cloned)));
+            assert!(
+                run_audit(&b.finish()),
+                "Deref of a parameter &Iter MUST force Snapshot"
+            );
+        }
+
+        // 7. Positive (Wave 9C): `BorrowView(Cell(iter))` passed to an `RTerm::Invoke` call
+        //    (`size_hint(&iter) -> u32`, as emitted under `panic = unwind` in `HashMap::from_iter`
+        //    / `HashMap::extend`) before a unique-move `Deref(BorrowView(Cell(iter)))` in the
+        //    `normal` successor MUST keep `iter_ty` Live (`!copied_iter_types.contains`).
+        //    Fail-closed negatives: passing `bv` on `normal.args` / `unwind.args` OR calling a
+        //    borrow-returning `Invoke` MUST force Snapshot.
+        {
+            let run_invoke_case = |escape_on_edge: bool, return_ref: bool| -> bool {
+                let ret_ty = if return_ref { ref_iter_ty } else { u32_ty };
+                let mut b = FuncBuilder::new(
+                    mk_item(207),
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 0,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![],
+                        result: iter_ty,
+                    },
+                );
+                let cell = b.cell(iter_ty, false, OriginId(0));
+                let it0 = b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(301),
+                            link_name: s_make_iter,
+                        },
+                        args: vec![],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    iter_ty,
+                    OriginId(0),
+                );
+                b.effect(
+                    FuncBuilder::ENTRY,
+                    OpKind::CellStore { cell, v: it0 },
+                    OriginId(0),
+                );
+                let bv_hint = b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::BorrowView {
+                        root: Root::Cell(cell),
+                        path: vec![],
+                        mutable: false,
+                    },
+                    ref_iter_ty,
+                    OriginId(0),
+                );
+                let normal_bb = b.block();
+                let unwind_bb = b.block();
+                if escape_on_edge {
+                    let _ = b.block_param(normal_bb, ref_iter_ty, OriginId(0));
+                }
+                let normal_target = if escape_on_edge {
+                    BlockTarget::new(normal_bb, vec![bv_hint])
+                } else {
+                    BlockTarget::bare(normal_bb)
+                };
+                let _inv_res = b.invoke_op(
+                    FuncBuilder::ENTRY,
+                    crate::jir::repr::CallLikeThrowingOpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(302),
+                            link_name: s_size_hint,
+                        },
+                        args: vec![bv_hint],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    ret_ty,
+                    OriginId(0),
+                    normal_target,
+                    BlockTarget::bare(unwind_bb),
+                );
+                b.terminate(unwind_bb, RTerm::Unreachable);
+                let bv_move = b.op(
+                    normal_bb,
+                    OpKind::BorrowView {
+                        root: Root::Cell(cell),
+                        path: vec![],
+                        mutable: false,
+                    },
+                    ref_iter_ty,
+                    OriginId(0),
+                );
+                let moved = b.op(normal_bb, OpKind::Deref(bv_move), iter_ty, OriginId(0));
+                b.terminate(normal_bb, RTerm::Return(Some(moved)));
+                run_audit(&b.finish())
+            };
+
+            assert!(
+                !run_invoke_case(false, false),
+                "prior non-escaping RTerm::Invoke(size_hint) borrow before unique Cell Deref must keep iter Live"
+            );
+            assert!(
+                run_invoke_case(true, false),
+                "passing prior borrow on RTerm::Invoke normal edge MUST force Snapshot"
+            );
+            assert!(
+                run_invoke_case(false, true),
+                "prior RTerm::Invoke returning a reference MUST force Snapshot"
+            );
+        }
     }
 }

@@ -385,7 +385,12 @@ impl<'a> BoxFuncScanner<'a> {
                             root: Root::Value(r),
                             path,
                             mutable: false,
-                        } if *r == cur && path.first() == Some(&Proj::Deref) => {
+                        } if *r == cur
+                            && path.first() == Some(&Proj::Deref)
+                            && !path
+                                .iter()
+                                .any(|p| matches!(p, Proj::Index(iv) if *iv == cur)) =>
+                        {
                             saw_valid_sink = true;
                         }
                         OpKind::Deref(p) if *p == cur => {
@@ -1505,6 +1510,11 @@ impl<'a> BoxFuncScanner<'a> {
             && (*kind == CastKind::PointerExposeProvenance
                 || !self.is_dealloc_only_raw_dyn_cast(op, from_is_ref, to_pt, to_is_ref))
         {
+            if *kind == CastKind::PtrToPtr
+                && self.safe_immut_dyn_downcast_targets(op, from, to).is_some()
+            {
+                return;
+            }
             let safe_immut_downcast = *kind == CastKind::PtrToPtr
                 && matches!(
                     value::kind(table, table.peeled(from)),
@@ -1520,7 +1530,19 @@ impl<'a> BoxFuncScanner<'a> {
             if safe_immut_downcast {
                 return;
             }
-            self.record_dyn_unref(from_pt);
+            // `lower/js/ptr/cast/emit.rs` lowers raw `*const/*mut Struct<dyn Trait> -> *const/*mut T`
+            // (where `table.unsized_tail(from_pt).is_some()`, e.g. `RcInner<dyn Any> -> RcInner<T>`
+            // in `Rc::downcast` / `mires_rc_downcast_unchecked`) directly to `cast.value.$p` and
+            // never invokes `__rt.unref`. Still continue to the remaining non-`dyn_unref` checks
+            // below (e.g. weakmap tracking) rather than returning early.
+            let unsized_tail_raw_thin = !from_is_ref
+                && !to_is_ref
+                && matches!(*kind, CastKind::PtrToPtr | CastKind::Transmute)
+                && table.unsized_tail(from_pt).is_some()
+                && to_pt.is_some_and(|tp| table.unsized_tail(tp).is_none() && !table.is_zst(tp));
+            if !unsized_tail_raw_thin {
+                self.record_dyn_unref(from_pt);
+            }
         }
         let cast = CastPtrOperands {
             v,
@@ -1791,6 +1813,192 @@ impl<'a> BoxFuncScanner<'a> {
         }
     }
 
+    /// Resolves whether an immutable `RawView { mutable: false }` projection path ending in
+    /// `Proj::Deref` walks solely through safe references, global `Box`es, and field/downcast
+    /// projections (never raw pointers, indices, or transparent unions) to dereference `&dyn Trait`
+    /// or `Box<dyn Trait, Global>` (such as `struct Opaque(Box<dyn Any>); opaque.0.downcast_ref()`).
+    fn raw_view_safe_immut_dyn_deref_source(&self, root_ty: TypeId, path: &[Proj]) -> bool {
+        let table = self.env.table;
+        let Some((Proj::Deref, prefix)) = path.split_last() else {
+            return false;
+        };
+        let box_pointee = |ty: TypeId| -> Option<TypeId> {
+            let desc = table.get(ty)?;
+            if desc.candidate() != RepresentationCandidate::Box
+                || desc.allocator() != AllocatorIdentity::Global
+            {
+                return None;
+            }
+            if let TypeKind::Adt { args, .. } = &desc.kind {
+                args.first().copied()
+            } else {
+                None
+            }
+        };
+        let mut cur_ty = root_ty;
+        for proj in prefix {
+            if table.crosses_transparent_union(cur_ty) {
+                return false;
+            }
+            match proj {
+                Proj::Field { ty, .. } => cur_ty = *ty,
+                Proj::Downcast { .. } => {}
+                Proj::Deref => {
+                    let peeled = table.peeled(cur_ty);
+                    if let Some(TypeKind::Reference { pointee, .. }) = value::kind(table, peeled) {
+                        cur_ty = *pointee;
+                    } else if let Some(pt) = box_pointee(cur_ty).or_else(|| box_pointee(peeled)) {
+                        cur_ty = pt;
+                    } else {
+                        return false;
+                    }
+                }
+                Proj::Index(_) | Proj::ConstantIndex { .. } | Proj::Subslice { .. } => {
+                    return false;
+                }
+            }
+        }
+        if table.crosses_transparent_union(cur_ty) {
+            return false;
+        }
+        let peeled = table.peeled(cur_ty);
+        if let Some(TypeKind::Reference { pointee, .. }) = value::kind(table, peeled) {
+            return self.is_dyn_ty(*pointee);
+        }
+        box_pointee(cur_ty)
+            .or_else(|| box_pointee(peeled))
+            .is_some_and(|pt| self.is_dyn_ty(pt))
+    }
+
+    /// Returns `true` when every transitive use of a raw `*const/*mut dyn Trait` value `start`
+    /// stays strictly within dynamic drop (`OpKind::Drop` on `[Proj::Deref]`), layout queries
+    /// (`size_of_val` / `align_of_val` / `min_align_of_val` / `PtrMetadata`), and global-allocator
+    /// deallocation (`raw_dyn_cast_only_global_dealloc`), e.g. `Box<dyn Any>::drop` in drop glue.
+    /// None of those operations invoke `__rt.unref` on the concrete payload.
+    fn raw_dyn_ptr_only_drop_or_dealloc(&mut self, start: ValueId) -> bool {
+        let table = self.env.table;
+        let func = self.env.func;
+        let interns = self.env.interns;
+        let uses = self.ref_uses.get_or_insert_with(|| FnRefUses::build(func));
+        let mut stack = vec![start];
+        let mut seen = BTreeSet::new();
+        let mut saw_sink = false;
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            let Some(cur_uses) = uses.val_uses.get(cur.0 as usize) else {
+                return false;
+            };
+            for &site in cur_uses {
+                match site {
+                    FieldRefUse::EdgeArg(param) => stack.push(param),
+                    FieldRefUse::Return | FieldRefUse::Escape => return false,
+                    FieldRefUse::Op(uop) => match &uop.kind {
+                        OpKind::Copy(u) | OpKind::Move(u) if *u == cur => {
+                            let Some(r) = uop.result else { return false };
+                            stack.push(r);
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: u,
+                            ..
+                        } if *u == cur => {
+                            let Some(r) = uop.result else { return false };
+                            stack.push(r);
+                        }
+                        OpKind::Drop {
+                            root: Root::Value(r),
+                            path,
+                            ..
+                        } if *r == cur && (path.is_empty() || path.as_slice() == [Proj::Deref]) => {
+                            saw_sink = true;
+                        }
+                        OpKind::Unary {
+                            op: mires_object::jir::semantic::UnaryOp::PtrMetadata,
+                            v: u,
+                            ..
+                        } if *u == cur => {
+                            saw_sink = true;
+                        }
+                        OpKind::Intrinsic { name, args, .. }
+                            if args.as_slice() == [cur]
+                                && matches!(
+                                    interns.str(*name),
+                                    Some("size_of_val" | "align_of_val" | "min_align_of_val")
+                                ) =>
+                        {
+                            saw_sink = true;
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr | CastKind::Transmute,
+                            v: u,
+                            to,
+                            ..
+                        } if *u == cur => {
+                            let Some(res) = uop.result else { return false };
+                            let Some(tp) = value::pointee_of(table, *to) else {
+                                return false;
+                            };
+                            if matches!(
+                                table.get(table.peeled(tp)).map(|d| &d.kind),
+                                Some(TypeKind::Dynamic { .. })
+                            ) {
+                                if !value::is_raw(table, *to) {
+                                    return false;
+                                }
+                                stack.push(res);
+                            } else if value::is_raw(table, *to)
+                                && raw_dyn_cast_only_global_dealloc(
+                                    func,
+                                    uses,
+                                    table,
+                                    interns,
+                                    &self.val_defs,
+                                    res,
+                                )
+                            {
+                                saw_sink = true;
+                            } else {
+                                return false;
+                            }
+                        }
+                        OpKind::Const(_)
+                        | OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::BorrowView { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Cast { .. }
+                        | OpKind::Call { .. }
+                        | OpKind::Intrinsic { .. }
+                        | OpKind::Host { .. }
+                        | OpKind::Drop { .. }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_)
+                        | OpKind::VtableEq { .. } => return false,
+                    },
+                }
+            }
+        }
+        saw_sink
+    }
+
     fn check_raw_view_root_dyn(&mut self, op: &Op, root: &Root, path: &[Proj]) -> bool {
         let table = self.env.table;
         let func = self.env.func;
@@ -1799,13 +2007,7 @@ impl<'a> BoxFuncScanner<'a> {
             Root::Value(v) => func.ty(*v),
         };
         if matches!(op.kind, OpKind::RawView { mutable: false, .. })
-            && matches!(path, [Proj::Deref])
-            && root_ty.is_some_and(|rt| {
-                matches!(
-                    value::kind(table, table.peeled(rt)),
-                    Some(TypeKind::Reference { pointee, .. }) if self.is_dyn_ty(*pointee)
-                )
-            })
+            && root_ty.is_some_and(|rt| self.raw_view_safe_immut_dyn_deref_source(rt, path))
             && op.result.is_some_and(|res| {
                 func.ty(res)
                     .and_then(|t| value::pointee_of(table, t))
@@ -1813,6 +2015,14 @@ impl<'a> BoxFuncScanner<'a> {
                     && self.safe_immut_dyn_downcast_from_raw_ptr(res).is_some()
             })
         {
+            return true;
+        }
+        if op.result.is_some_and(|res| {
+            func.ty(res)
+                .and_then(|t| value::pointee_of(table, t))
+                .is_some_and(|pt| self.is_dyn_ty(pt))
+                && self.raw_dyn_ptr_only_drop_or_dealloc(res)
+        }) {
             return true;
         }
         if let Some(rt) = root_ty {
@@ -2793,6 +3003,827 @@ mod scanner_slice_view_tests {
         assert!(
             scan_case(t_mut_str, t_mut_slice_str),
             "mutable SliceView(&mut String) -> &mut [String] must stay fail-closed in _boxes WeakMap"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs Box<dyn Any> multi-step RawView, downcast_mut, and fail-closed negative fixtures"
+    )]
+    fn dyn_downcast_box_raw_view_and_mut_reborrow_avoid_dyn_unref_and_fail_closed() {
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, Proj, RTerm, Root};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::OriginId;
+        use mires_object::jir::semantic::{
+            AbiSignature, CastKind, DefinitionId, ItemId, Signature,
+        };
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, HeapAllocator, IntWidth, JsFacts, LayoutFacts,
+            NominalAbi, PinnedBoundary, StructCandidate, StructMeta, TypeDescriptor, TypeId,
+            TypeKind,
+        };
+        use std::num::NonZeroU64;
+
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let nz8 = NonZeroU64::new(8).unwrap();
+        let mut interns = Interns::default();
+        let s_props = interns.intern_str("Props");
+        let s_box = interns.intern_str("Box");
+        let s_opaque = interns.intern_str("Opaque");
+        let s_a = interns.intern_str("a");
+        let s_b = interns.intern_str("b");
+        let s_inner = interns.intern_str("0");
+
+        let any_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 0xA001,
+        };
+        let props_def = DefinitionId {
+            crate_id: 9,
+            local_hash: 0xB001,
+        };
+        let box_def = DefinitionId {
+            crate_id: 3,
+            local_hash: 0xC001,
+        };
+        let opaque_def = DefinitionId {
+            crate_id: 9,
+            local_hash: 0xD001,
+        };
+
+        let t_unit = TypeId(10);
+        let t_u32 = TypeId(11);
+        let t_props = TypeId(12);
+        let t_dyn_any = TypeId(13);
+        let t_box_dyn = TypeId(14);
+        let t_opaque = TypeId(15);
+        let t_ref_opaque = TypeId(16);
+        let t_ref_mut_dyn = TypeId(17);
+        let t_ref_dyn = TypeId(18);
+        let t_ptr_const_dyn = TypeId(19);
+        let t_ptr_mut_dyn = TypeId(20);
+        let t_ptr_const_props = TypeId(21);
+        let t_ptr_mut_props = TypeId(22);
+        let t_ref_props = TypeId(23);
+        let t_ref_mut_props = TypeId(24);
+        let t_ptr_const_box_dyn = TypeId(25);
+
+        interns.types.insert(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_u32),
+        });
+        let mut js_props = JsFacts::plain(t_props);
+        js_props.is_indirect = true;
+        interns.types.insert(TypeDescriptor {
+            id: t_props,
+            name: Some(s_props),
+            kind: TypeKind::Adt {
+                def: props_def,
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_props,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_a),
+                            ty: t_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_b),
+                            ty: t_u32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: js_props,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_dyn_any,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(any_def),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::unsized_layout(0, nz4),
+            js: JsFacts::plain(t_dyn_any),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_box_dyn,
+            name: Some(s_box),
+            kind: TypeKind::Adt {
+                def: box_def,
+                args: vec![t_dyn_any],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_box,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Box(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: JsFacts::plain(t_box_dyn),
+        });
+        let mut js_opaque = JsFacts::plain(t_opaque);
+        js_opaque.is_indirect = true;
+        interns.types.insert(TypeDescriptor {
+            id: t_opaque,
+            name: Some(s_opaque),
+            kind: TypeKind::Adt {
+                def: opaque_def,
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_opaque,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_inner),
+                        ty: t_box_dyn,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: js_opaque,
+        });
+        for (tid, pointee, mutable) in [
+            (t_ref_opaque, t_opaque, false),
+            (t_ref_dyn, t_dyn_any, false),
+            (t_ref_mut_dyn, t_dyn_any, true),
+            (t_ref_props, t_props, false),
+            (t_ref_mut_props, t_props, true),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::Reference { pointee, mutable },
+                layout: LayoutFacts::sized(if pointee == t_dyn_any { 8 } else { 4 }, nz4),
+                js: JsFacts::plain(tid),
+            });
+        }
+        for (tid, pointee, mutable) in [
+            (t_ptr_const_dyn, t_dyn_any, false),
+            (t_ptr_mut_dyn, t_dyn_any, true),
+            (t_ptr_const_props, t_props, false),
+            (t_ptr_mut_props, t_props, true),
+            (t_ptr_const_box_dyn, t_box_dyn, false),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::RawPointer { pointee, mutable },
+                layout: LayoutFacts::sized(if pointee == t_dyn_any { 8 } else { 4 }, nz8),
+                js: JsFacts::plain(tid),
+            });
+        }
+
+        fn scan_with(interns: &Interns, func: &Func) -> BoxScanAcc {
+            let mut acc = BoxScanAcc::default();
+            scan_func_for_boxes_with_tails(
+                BoxScanEnv {
+                    func,
+                    table: &interns.types,
+                    interns,
+                    is_drop_glue: false,
+                    tail_ptrs: None,
+                    pod_flat: None,
+                },
+                None,
+                &mut acc,
+            );
+            acc
+        }
+        let scan_fn = |func: &Func| scan_with(&interns, func);
+
+        // Positive 1: `&Opaque` (`Opaque(Box<dyn Any>)`) multi-step `RawView([Deref, Field(0),
+        // Deref])` -> `*const Props` -> `&Props` must NOT poison `dyn_unref_principals`.
+        let fn_box_downcast = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: opaque_def,
+                    instantiation: 1,
+                },
+                Signature {
+                    arguments: vec![t_ref_opaque],
+                    result: t_ref_props,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p_op = b.param(t_ref_opaque, OriginId(0));
+            let raw_dyn = b.op(
+                e,
+                OpKind::RawView {
+                    root: Root::Value(p_op),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: t_box_dyn,
+                        },
+                        Proj::Deref,
+                    ],
+                    mutable: false,
+                },
+                t_ptr_const_dyn,
+                OriginId(0),
+            );
+            let raw_props = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: raw_dyn,
+                    from: t_ptr_const_dyn,
+                    to: t_ptr_const_props,
+                },
+                t_ptr_const_props,
+                OriginId(0),
+            );
+            let ref_props = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(raw_props),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                t_ref_props,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(ref_props)));
+            b.finish()
+        };
+        assert!(
+            !scan_fn(&fn_box_downcast)
+                .dyn_unref_principals
+                .contains(&any_def),
+            "Box<dyn Any> multi-step RawView downcast_ref must not mark dyn_unref_principals"
+        );
+
+        // Negative 0 (fail-closed): mutable `&mut dyn Any -> *mut dyn Any -> *mut Props -> &mut Props`
+        // MUST stay fail-closed and record `dyn_unref_principals`.
+        let fn_mut_downcast = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: opaque_def,
+                    instantiation: 2,
+                },
+                Signature {
+                    arguments: vec![t_ref_mut_dyn],
+                    result: t_ref_mut_props,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p_dyn = b.param(t_ref_mut_dyn, OriginId(0));
+            let raw_dyn = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: p_dyn,
+                    from: t_ref_mut_dyn,
+                    to: t_ptr_mut_dyn,
+                },
+                t_ptr_mut_dyn,
+                OriginId(0),
+            );
+            let raw_props = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: raw_dyn,
+                    from: t_ptr_mut_dyn,
+                    to: t_ptr_mut_props,
+                },
+                t_ptr_mut_props,
+                OriginId(0),
+            );
+            let mut_ref = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(raw_props),
+                    path: vec![Proj::Deref],
+                    mutable: true,
+                },
+                t_ref_mut_props,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(mut_ref)));
+            b.finish()
+        };
+        assert!(
+            scan_fn(&fn_mut_downcast)
+                .dyn_unref_principals
+                .contains(&any_def),
+            "mutable downcast_mut must fail closed and record dyn_unref_principals"
+        );
+
+        // Negative 1 (fail-closed): direct `StoreThrough` on `*mut Props` MUST mark `dyn_unref`.
+        let fn_raw_store = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: opaque_def,
+                    instantiation: 3,
+                },
+                Signature {
+                    arguments: vec![t_ref_mut_dyn, t_props],
+                    result: t_unit,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p_dyn = b.param(t_ref_mut_dyn, OriginId(0));
+            let val = b.param(t_props, OriginId(0));
+            let raw_dyn = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: p_dyn,
+                    from: t_ref_mut_dyn,
+                    to: t_ptr_mut_dyn,
+                },
+                t_ptr_mut_dyn,
+                OriginId(0),
+            );
+            let raw_props = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: raw_dyn,
+                    from: t_ptr_mut_dyn,
+                    to: t_ptr_mut_props,
+                },
+                t_ptr_mut_props,
+                OriginId(0),
+            );
+            b.effect(
+                e,
+                OpKind::StoreThrough {
+                    ptr: raw_props,
+                    v: val,
+                },
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(None));
+            b.finish()
+        };
+        assert!(
+            scan_fn(&fn_raw_store)
+                .dyn_unref_principals
+                .contains(&any_def),
+            "direct StoreThrough on downcast *mut Props must fail closed into dyn_unref_principals"
+        );
+
+        // Negative 2 (fail-closed): `*const dyn Any -> *mut Props` const-to-mut escalation.
+        let fn_const_to_mut = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: opaque_def,
+                    instantiation: 4,
+                },
+                Signature {
+                    arguments: vec![t_ref_dyn],
+                    result: t_ref_mut_props,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p_dyn = b.param(t_ref_dyn, OriginId(0));
+            let raw_dyn = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: p_dyn,
+                    from: t_ref_dyn,
+                    to: t_ptr_const_dyn,
+                },
+                t_ptr_const_dyn,
+                OriginId(0),
+            );
+            let raw_props = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: raw_dyn,
+                    from: t_ptr_const_dyn,
+                    to: t_ptr_mut_props,
+                },
+                t_ptr_mut_props,
+                OriginId(0),
+            );
+            let mut_ref = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(raw_props),
+                    path: vec![Proj::Deref],
+                    mutable: true,
+                },
+                t_ref_mut_props,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(mut_ref)));
+            b.finish()
+        };
+        assert!(
+            scan_fn(&fn_const_to_mut)
+                .dyn_unref_principals
+                .contains(&any_def),
+            "*const dyn Any -> *mut Props escalation must fail closed into dyn_unref_principals"
+        );
+
+        // Negative 3 (fail-closed): `RawView` dereferencing through a raw `*const Box<dyn Any>`.
+        let fn_raw_box_deref = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: opaque_def,
+                    instantiation: 5,
+                },
+                Signature {
+                    arguments: vec![t_ptr_const_box_dyn],
+                    result: t_ref_props,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p_raw_box = b.param(t_ptr_const_box_dyn, OriginId(0));
+            let raw_dyn = b.op(
+                e,
+                OpKind::RawView {
+                    root: Root::Value(p_raw_box),
+                    path: vec![Proj::Deref, Proj::Deref],
+                    mutable: false,
+                },
+                t_ptr_const_dyn,
+                OriginId(0),
+            );
+            let raw_props = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: raw_dyn,
+                    from: t_ptr_const_dyn,
+                    to: t_ptr_const_props,
+                },
+                t_ptr_const_props,
+                OriginId(0),
+            );
+            let ref_props = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(raw_props),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                t_ref_props,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(ref_props)));
+            b.finish()
+        };
+        assert!(
+            scan_fn(&fn_raw_box_deref)
+                .dyn_unref_principals
+                .contains(&any_def),
+            "RawView dereferencing through raw *const Box<dyn Any> must fail closed"
+        );
+
+        // Positive 2: Raw unsized-tail struct cast `*const RcInner<dyn Any> -> *const RcInner<Props>`
+        // (as in `mires_rc_downcast_unchecked`) lowers directly to `$p` and never calls `__rt.unref`,
+        // so it must NOT record `dyn_unref_principals`.
+        let rc_inner_def = DefinitionId {
+            crate_id: 3,
+            local_hash: 0xDC05,
+        };
+        let s_rc_inner = interns.intern_str("RcInner");
+        let s_strong = interns.intern_str("strong");
+        let s_value = interns.intern_str("value");
+        let t_rc_inner_dyn = TypeId(40);
+        let t_rc_inner_props = TypeId(41);
+        let t_ptr_rc_inner_dyn = TypeId(42);
+        let t_ptr_rc_inner_props = TypeId(43);
+        let t_u8 = TypeId(44);
+        let t_ptr_mut_u8 = TypeId(45);
+        let t_usize = TypeId(46);
+        let t_ref_mut_box_dyn = TypeId(47);
+        let t_ptr_mut_dyn = TypeId(48);
+        interns.types.insert(TypeDescriptor {
+            id: t_u8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_u8),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ptr_mut_u8,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_u8,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_ptr_mut_u8),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_usize,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_usize),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_rc_inner_dyn,
+            name: Some(s_rc_inner),
+            kind: TypeKind::Adt {
+                def: rc_inner_def,
+                args: vec![t_dyn_any],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc_inner,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_strong),
+                            ty: t_usize,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_value),
+                            ty: t_dyn_any,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::unsized_layout(4, nz4),
+            js: {
+                let mut f = JsFacts::plain(t_rc_inner_dyn);
+                f.is_indirect = true;
+                f.shape = mires_object::jir::types::JsShape::UnsizedTail(
+                    mires_object::jir::types::TransparentField {
+                        field: mires_object::jir::types::FieldIdx(1),
+                        ty: t_dyn_any,
+                    },
+                );
+                f
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_rc_inner_props,
+            name: Some(s_rc_inner),
+            kind: TypeKind::Adt {
+                def: rc_inner_def,
+                args: vec![t_props],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc_inner,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_strong),
+                            ty: t_usize,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_value),
+                            ty: t_props,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, nz4),
+            js: {
+                let mut f = JsFacts::plain(t_rc_inner_props);
+                f.is_indirect = true;
+                f
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ptr_rc_inner_dyn,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_rc_inner_dyn,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: JsFacts::plain(t_ptr_rc_inner_dyn),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ptr_rc_inner_props,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_rc_inner_props,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_ptr_rc_inner_props),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_mut_box_dyn,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_box_dyn,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_ref_mut_box_dyn),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ptr_mut_dyn,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_dyn_any,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: JsFacts::plain(t_ptr_mut_dyn),
+        });
+
+        let fn_rc_downcast = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: opaque_def,
+                    instantiation: 6,
+                },
+                Signature {
+                    arguments: vec![t_ptr_rc_inner_dyn],
+                    result: t_ptr_rc_inner_props,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p_in = b.param(t_ptr_rc_inner_dyn, OriginId(0));
+            let p_out = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: p_in,
+                    from: t_ptr_rc_inner_dyn,
+                    to: t_ptr_rc_inner_props,
+                },
+                t_ptr_rc_inner_props,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(p_out)));
+            b.finish()
+        };
+        assert!(
+            !scan_with(&interns, &fn_rc_downcast)
+                .dyn_unref_principals
+                .contains(&any_def),
+            "unsized-tail raw cast *const RcInner<dyn Any> -> *const RcInner<Props> must not record dyn_unref_principals"
+        );
+
+        // Positive 3: `RawView { mutable: true }` on `&mut Box<dyn Any>` consumed solely by
+        // `OpKind::Drop` + `size_of_val` + global dealloc (`Box<dyn Any>::drop`) must NOT record
+        // `dyn_unref_principals`, whereas passing the raw ptr to a non-dealloc call MUST fail closed.
+        let s_size_of_val = interns.intern_str("size_of_val");
+        let s_dealloc = interns.intern_str("alloc$alloc$__rust_dealloc");
+        let s_escape = interns.intern_str("custom_free");
+        let mk_box_drop_fn = |custom_free: bool| -> Func {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: opaque_def,
+                    instantiation: 7 + u128::from(custom_free),
+                },
+                Signature {
+                    arguments: vec![t_ref_mut_box_dyn],
+                    result: t_u32,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let r_box = b.param(t_ref_mut_box_dyn, OriginId(0));
+            let raw_dyn = b.op(
+                e,
+                OpKind::RawView {
+                    root: Root::Value(r_box),
+                    path: vec![Proj::Deref, Proj::Deref],
+                    mutable: true,
+                },
+                t_ptr_mut_dyn,
+                OriginId(0),
+            );
+            b.effect(
+                e,
+                OpKind::Drop {
+                    root: Root::Value(raw_dyn),
+                    path: vec![Proj::Deref],
+                    glue: mires_object::jir::semantic::DropGlue::Dynamic,
+                },
+                OriginId(0),
+            );
+            let sz = b.op(
+                e,
+                OpKind::Intrinsic {
+                    name: s_size_of_val,
+                    types: vec![t_dyn_any],
+                    fallback: None,
+                    args: vec![raw_dyn],
+                    track_caller: mires_object::jir::CallerLocation::NotTracked,
+                },
+                t_usize,
+                OriginId(0),
+            );
+            let raw_u8 = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: raw_dyn,
+                    from: t_ptr_mut_dyn,
+                    to: t_ptr_mut_u8,
+                },
+                t_ptr_mut_u8,
+                OriginId(0),
+            );
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: mires_jir_ssa::repr::RCallee::Direct {
+                        item: ItemId {
+                            definition: opaque_def,
+                            instantiation: 99,
+                        },
+                        link_name: if custom_free { s_escape } else { s_dealloc },
+                    },
+                    args: vec![raw_u8, sz],
+                    track_caller: mires_object::jir::origin::CallerLocation::NotTracked,
+                    semantic: if custom_free {
+                        mires_object::jir::semantic::CallSemantic::Ordinary
+                    } else {
+                        mires_object::jir::semantic::CallSemantic::Standard(
+                            mires_object::jir::semantic::StandardOperation::TypedDeallocRaw,
+                        )
+                    },
+                },
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(sz)));
+            b.finish()
+        };
+        assert!(
+            !scan_with(&interns, &mk_box_drop_fn(false))
+                .dyn_unref_principals
+                .contains(&any_def),
+            "Box<dyn Any>::drop RawView used only by Drop + size_of_val + GlobalAllocator dealloc must not record dyn_unref"
+        );
+        assert!(
+            scan_with(&interns, &mk_box_drop_fn(true))
+                .dyn_unref_principals
+                .contains(&any_def),
+            "Box<dyn Any> RawView flowing to non-global custom_free MUST fail closed into dyn_unref_principals"
         );
     }
 }

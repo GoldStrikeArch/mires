@@ -10772,7 +10772,14 @@ fn classify_tier1_iter_next_inline_meta(
 /// (not crossing a transparent union) whose JS value is identically its single field.
 fn transparent_struct_single_field(types: &TypeTable, ty: TypeId) -> Option<(u32, TypeId)> {
     let desc = types.get(ty)?;
-    if desc.js.is_indirect || desc.js.crosses_transparent_union || desc.layout.is_zst() {
+    if desc.js.is_indirect
+        || desc.js.crosses_transparent_union
+        || desc.layout.is_zst()
+        || matches!(
+            desc.candidate(),
+            RepresentationCandidate::Rc | RepresentationCandidate::Arc
+        )
+    {
         return None;
     }
     let tr = desc.js.transparent?;
@@ -10805,7 +10812,8 @@ fn callee_is_rc_or_arc_clone(
             && matches!(
                 interns.types.get(interns.types.peeled(call.arguments[0].ty)).map(|d| &d.kind),
                 Some(TypeKind::Reference { pointee, mutable: false })
-                    if interns.types.peeled(*pointee) == interns.types.peeled(inner_ty)
+                    if *pointee == inner_ty
+                        || interns.types.peeled(*pointee) == interns.types.peeled(inner_ty)
             );
     }
     let Callee::Direct(direct) = &call.callee else {
@@ -10814,7 +10822,9 @@ fn callee_is_rc_or_arc_clone(
     let Some(sym) = interns.str(direct.link_name) else {
         return false;
     };
-    let Some(inner_desc) = interns.types.get(interns.types.peeled(inner_ty)) else {
+    // Check unpeeled `inner_ty` first: `types.peeled(Rc<T>)` may strip `Rc<T>` down to
+    // `NonNull<RcInner<T>>` / `*const RcInner<T>` whose `candidate()` is `None`.
+    let Some(inner_desc) = interns.types.get(inner_ty) else {
         return false;
     };
     if !matches!(
@@ -10827,7 +10837,8 @@ fn callee_is_rc_or_arc_clone(
         && matches!(
             interns.types.get(interns.types.peeled(call.arguments[0].ty)).map(|d| &d.kind),
             Some(TypeKind::Reference { pointee, mutable: false })
-                if interns.types.peeled(*pointee) == interns.types.peeled(inner_ty)
+                if *pointee == inner_ty
+                    || interns.types.peeled(*pointee) == interns.types.peeled(inner_ty)
         );
     if !arg_matches {
         return false;
@@ -11125,7 +11136,9 @@ fn verify_inlined_to_vec_transparent_rc_clone(
     inner_ty: TypeId,
 ) -> bool {
     let types = &interns.types;
-    let Some(inner_desc) = types.get(types.peeled(inner_ty)) else {
+    // Check unpeeled `inner_ty`: `types.peeled(Rc<T>)` may strip `Rc<T>` down to
+    // `NonNull<RcInner<T>>` / `*const RcInner<T>` whose `candidate()` is `None`.
+    let Some(inner_desc) = types.get(inner_ty) else {
         return false;
     };
     if !matches!(
@@ -11436,13 +11449,19 @@ fn verify_inlined_to_vec_transparent_rc_clone(
             Some(TypeKind::Reference { pointee, mutable: false })
                 if matches!(
                     types.get(types.peeled(*pointee)).map(|d| &d.kind),
-                    Some(TypeKind::Slice(elem)) if types.peeled(*elem) == outer_peeled
+                    Some(TypeKind::Slice(elem)) if *elem == outer_ty || types.peeled(*elem) == outer_peeled
                 )
         )
         && matches!(
-            types.get(types.peeled(body.signature.result)),
+            types
+                .get(body.signature.result)
+                .or_else(|| types.get(types.peeled(body.signature.result))),
             Some(d) if d.candidate() == RepresentationCandidate::Vec
-                && matches!(&d.kind, TypeKind::Adt { args, .. } if args.first().is_some_and(|&e| types.peeled(e) == outer_peeled))
+                && matches!(
+                    &d.kind,
+                    TypeKind::Adt { args, .. }
+                        if args.first().is_some_and(|&e| e == outer_ty || types.peeled(e) == outer_peeled)
+                )
         )
         && inner_ty != outer_ty
         && inner_peeled == outer_peeled;
@@ -11538,7 +11557,7 @@ fn collect_pure_transparent_clones(
             continue;
         }
         let (_, path) = semantic_ops::item_origin_info(item, interns);
-        if !(path.starts_with("alloc::slice::") || path.starts_with("std::slice::"))
+        if !(path.contains("alloc::slice::") || path.contains("std::slice::"))
             || !(path.contains("to_vec_global") || path.ends_with("::to_vec"))
         {
             continue;
@@ -13381,4 +13400,628 @@ pub(crate) fn eliminate_dead_random_state_calls(
         }
     }
     modified
+}
+
+#[cfg(test)]
+mod pure_transparent_peeled_rc_tests {
+    use super::*;
+    use crate::item::{AllocatorProvider, ItemKind, LinkJir, Linkage, OptimizationInfo};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::origin::{CallerLocation, OriginTable};
+    use mires_object::jir::semantic::{
+        AbiSignature, AggregateKind, BasicBlock, BlockId, Body, BodySemantic, BorrowKind, Call,
+        CallSemantic, Callee, Constant, DirectItemRef, FnBody, Local, LocalId, LocalRole, Operand,
+        OperandKind, Place, Projection, Rvalue, Signature, StandardOperation, Statement,
+        StatementKind, Terminator, Unwind,
+    };
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldIdx, FieldKey, HeapAllocator, IntWidth, JsFacts,
+        LayoutFacts, NominalAbi, PinnedBoundary, StructCandidate, StructMeta, TransparentField,
+        TypeDescriptor, TypeKind, VariantIdx,
+    };
+    use mires_object::jir::{DefinitionId, ItemId, StrId, TypeId};
+    use mires_object::object::ItemMap;
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies Path A (callee_is_rc_or_arc_clone) and Path B (verify_inlined_to_vec_transparent_rc_clone) when Rc<NodeData> peels to raw ptr"
+    )]
+    fn pure_transparent_clone_handles_peeled_rc_and_fails_closed() {
+        let mut interns = Interns::new();
+        let alloc_crate = 2u64;
+        let user_crate = 9u64;
+        let s_node_data = interns.intern_str("NodeData");
+        let s_rc = interns.intern_str("Rc");
+        let s_node = interns.intern_str("Node");
+        let s_vec = interns.intern_str("Vec");
+        let s_union_wrap = interns.intern_str("UnionWrap");
+        let p_node_clone = interns.intern_str("<user::Node as core::clone::Clone>::clone");
+        let p_rc_clone =
+            interns.intern_str("<alloc::rc::Rc<NodeData> as core::clone::Clone>::clone");
+        let p_to_vec = interns.intern_str("alloc::slice::<impl [Node2]>::to_vec::to_vec_global");
+        let p_vcap = interns.intern_str("alloc::vec::Vec::with_capacity");
+        let p_vpush = interns.intern_str("alloc::vec::Vec::push");
+
+        let unit_ty = TypeId(1);
+        let usize_ty = TypeId(2);
+        let node_data = TypeId(3);
+        let raw_rc_inner = TypeId(4);
+        let rc_ty = TypeId(5);
+        let ref_rc = TypeId(6);
+        let node_a = TypeId(7);
+        let ref_node_a = TypeId(8);
+        let node_b = TypeId(9);
+        let slice_node_b = TypeId(10);
+        let ref_slice_node_b = TypeId(11);
+        let vec_node_b = TypeId(12);
+        let mut_vec_node_b = TypeId(13);
+        let union_wrap = TypeId(14);
+        let ref_union_wrap = TypeId(15);
+
+        let mk_desc = |id: TypeId, kind: TypeKind, size: u64, is_indirect: bool| {
+            let mut js = JsFacts::plain(id);
+            js.is_indirect = is_indirect;
+            TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: LayoutFacts::sized(size, NonZeroU64::MIN),
+                js,
+            }
+        };
+        let mk_ref = |interns: &mut Interns, id: TypeId, pointee: TypeId, mutable: bool| {
+            interns.types.insert(mk_desc(
+                id,
+                TypeKind::Reference { pointee, mutable },
+                4,
+                false,
+            ));
+        };
+
+        interns
+            .types
+            .insert(mk_desc(unit_ty, TypeKind::Tuple(Vec::new()), 0, false));
+        interns.types.insert(mk_desc(
+            usize_ty,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            node_data,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: user_crate,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_node_data,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            16,
+            true,
+        ));
+        // Raw pointer that `Rc<NodeData>` peels down to in real compiled programs (`candidate() == None`).
+        interns.types.insert(mk_desc(
+            raw_rc_inner,
+            TypeKind::RawPointer {
+                pointee: node_data,
+                mutable: false,
+            },
+            4,
+            false,
+        ));
+        // `Rc<NodeData>` with `js.peeled = raw_rc_inner` (stripping `RepresentationCandidate::Rc` on `peeled()`).
+        let mut rc_desc = mk_desc(
+            rc_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 2,
+                },
+                args: vec![node_data],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: raw_rc_inner,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            4,
+            false,
+        );
+        rc_desc.js.transparent = Some(TransparentField {
+            field: FieldIdx(0),
+            ty: raw_rc_inner,
+        });
+        rc_desc.js.peeled = raw_rc_inner;
+        interns.types.insert(rc_desc);
+        mk_ref(&mut interns, ref_rc, rc_ty, false);
+
+        for (id, hash, crosses_union) in [
+            (node_a, 10u64, false),
+            (node_b, 11u64, false),
+            (union_wrap, 12u64, true),
+        ] {
+            let mut d = mk_desc(
+                id,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: user_crate,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: if crosses_union { s_union_wrap } else { s_node },
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Transparent,
+                            ty: rc_ty,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                4,
+                false,
+            );
+            d.js.transparent = Some(TransparentField {
+                field: FieldIdx(0),
+                ty: rc_ty,
+            });
+            d.js.peeled = raw_rc_inner;
+            d.js.crosses_transparent_union = crosses_union;
+            interns.types.insert(d);
+        }
+        mk_ref(&mut interns, ref_node_a, node_a, false);
+        mk_ref(&mut interns, ref_union_wrap, union_wrap, false);
+        interns
+            .types
+            .insert(mk_desc(slice_node_b, TypeKind::Slice(node_b), 0, false));
+        mk_ref(&mut interns, ref_slice_node_b, slice_node_b, false);
+        interns.types.insert(mk_desc(
+            vec_node_b,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 20,
+                },
+                args: vec![node_b],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            12,
+            true,
+        ));
+        mk_ref(&mut interns, mut_vec_node_b, vec_node_b, true);
+
+        let sym_rc_clone = interns.intern_str("rc_clone_ordinary");
+        let sym_vcap = interns.intern_str("vec_cap");
+        let sym_vpush = interns.intern_str("vec_push");
+        let r_rc_clone = DirectItemRef {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 100,
+                },
+                instantiation: 0,
+            },
+            link_name: sym_rc_clone,
+        };
+        let r_vcap = DirectItemRef {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 101,
+                },
+                instantiation: 0,
+            },
+            link_name: sym_vcap,
+        };
+        let r_vpush = DirectItemRef {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 102,
+                },
+                instantiation: 0,
+            },
+            link_name: sym_vpush,
+        };
+
+        let mk_l = |role, ty| Local { role, ty };
+        let mk_p = |l: u32, projection: Vec<Projection>, ty: TypeId| Place {
+            local: LocalId(l),
+            projection,
+            ty,
+        };
+        let mk_sig = |arguments: Vec<TypeId>, result: TypeId| Signature {
+            abi: AbiSignature {
+                parameters: arguments.len() as u16,
+                ..AbiSignature::default()
+            },
+            arguments,
+            result,
+        };
+
+        // Path A: standalone `<Node as Clone>::clone` calling `Rc::clone` with `CallSemantic::Ordinary`
+        // (exercises the unpeeled `inner_ty` lookup in `callee_is_rc_or_arc_clone`).
+        let mk_clone_body = |hash: u64, adt_hash: u64, outer: TypeId, ref_outer: TypeId| FnBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: user_crate,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            },
+            signature: mk_sig(vec![ref_outer], outer),
+            semantic: BodySemantic::Ordinary,
+            locals: IndexVec::from(vec![
+                mk_l(LocalRole::Return, outer),
+                mk_l(LocalRole::Argument, ref_outer),
+                mk_l(LocalRole::Temporary, ref_rc),
+                mk_l(LocalRole::Temporary, rc_ty),
+            ]),
+            blocks: IndexVec::from(vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: mk_p(2, vec![], ref_rc),
+                            value: Rvalue::Reference {
+                                kind: BorrowKind::Shared,
+                                place: mk_p(
+                                    1,
+                                    vec![
+                                        Projection::Deref,
+                                        Projection::Field {
+                                            field: FieldIdx(0),
+                                            ty: rc_ty,
+                                        },
+                                    ],
+                                    rc_ty,
+                                ),
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Direct(r_rc_clone),
+                        arguments: vec![Operand {
+                            kind: OperandKind::Move(mk_p(2, vec![], ref_rc)),
+                            ty: ref_rc,
+                        }],
+                        destination: mk_p(3, vec![], rc_ty),
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Continue,
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::NotTracked,
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: mk_p(0, vec![], outer),
+                            value: Rvalue::Aggregate {
+                                kind: AggregateKind::Adt {
+                                    definition: DefinitionId {
+                                        crate_id: user_crate,
+                                        local_hash: adt_hash,
+                                    },
+                                    variant: VariantIdx(0),
+                                    active_field: None,
+                                },
+                                result: outer,
+                                operands: vec![Operand {
+                                    kind: OperandKind::Move(mk_p(3, vec![], rc_ty)),
+                                    ty: rc_ty,
+                                }],
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Return,
+                },
+            ]),
+        };
+        let node_a_body = mk_clone_body(200, 10, node_a, ref_node_a);
+        let union_body = mk_clone_body(201, 12, union_wrap, ref_union_wrap);
+
+        // Path B: `to_vec_global(&[Node2]) -> Vec<Node2>` with inlined `Rc::clone`.
+        let to_vec_body = FnBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 202,
+                },
+                instantiation: 0,
+            },
+            signature: mk_sig(vec![ref_slice_node_b], vec_node_b),
+            semantic: BodySemantic::Ordinary,
+            locals: IndexVec::from(vec![
+                mk_l(LocalRole::Return, vec_node_b),
+                mk_l(LocalRole::Argument, ref_slice_node_b),
+                mk_l(LocalRole::Temporary, usize_ty),
+                mk_l(LocalRole::Temporary, mut_vec_node_b),
+                mk_l(LocalRole::Temporary, ref_rc),
+                mk_l(LocalRole::Temporary, rc_ty),
+                mk_l(LocalRole::Temporary, node_b),
+                mk_l(LocalRole::Temporary, unit_ty),
+            ]),
+            blocks: IndexVec::from(vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: mk_p(2, vec![], usize_ty),
+                            value: Rvalue::Unary {
+                                op: UnaryOp::PtrMetadata,
+                                value: Operand {
+                                    kind: OperandKind::Copy(mk_p(1, vec![], ref_slice_node_b)),
+                                    ty: ref_slice_node_b,
+                                },
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Direct(r_vcap),
+                        arguments: vec![Operand {
+                            kind: OperandKind::Copy(mk_p(2, vec![], usize_ty)),
+                            ty: usize_ty,
+                        }],
+                        destination: mk_p(0, vec![], vec_node_b),
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Continue,
+                        semantic: CallSemantic::Standard(StandardOperation::NativeVecWithCapacity),
+                        track_caller: CallerLocation::NotTracked,
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: mk_p(4, vec![], ref_rc),
+                            value: Rvalue::Reference {
+                                kind: BorrowKind::Shared,
+                                place: mk_p(
+                                    1,
+                                    vec![
+                                        Projection::Deref,
+                                        Projection::ConstantIndex {
+                                            offset: 0,
+                                            min_length: 1,
+                                            from_end: false,
+                                        },
+                                        Projection::Field {
+                                            field: FieldIdx(0),
+                                            ty: rc_ty,
+                                        },
+                                    ],
+                                    rc_ty,
+                                ),
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Direct(r_rc_clone),
+                        arguments: vec![Operand {
+                            kind: OperandKind::Move(mk_p(4, vec![], ref_rc)),
+                            ty: ref_rc,
+                        }],
+                        destination: mk_p(5, vec![], rc_ty),
+                        target: Some(BlockId(2)),
+                        unwind: Unwind::Continue,
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::NotTracked,
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![
+                        Statement {
+                            kind: StatementKind::Assign {
+                                destination: mk_p(6, vec![], node_b),
+                                value: Rvalue::Aggregate {
+                                    kind: AggregateKind::Adt {
+                                        definition: DefinitionId {
+                                            crate_id: user_crate,
+                                            local_hash: 11,
+                                        },
+                                        variant: VariantIdx(0),
+                                        active_field: None,
+                                    },
+                                    result: node_b,
+                                    operands: vec![Operand {
+                                        kind: OperandKind::Move(mk_p(5, vec![], rc_ty)),
+                                        ty: rc_ty,
+                                    }],
+                                },
+                            },
+                        },
+                        Statement {
+                            kind: StatementKind::Assign {
+                                destination: mk_p(3, vec![], mut_vec_node_b),
+                                value: Rvalue::Reference {
+                                    kind: BorrowKind::Mutable,
+                                    place: mk_p(0, vec![], vec_node_b),
+                                },
+                            },
+                        },
+                    ],
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Direct(r_vpush),
+                        arguments: vec![
+                            Operand {
+                                kind: OperandKind::Move(mk_p(3, vec![], mut_vec_node_b)),
+                                ty: mut_vec_node_b,
+                            },
+                            Operand {
+                                kind: OperandKind::Move(mk_p(6, vec![], node_b)),
+                                ty: node_b,
+                            },
+                        ],
+                        destination: mk_p(7, vec![], unit_ty),
+                        target: Some(BlockId(3)),
+                        unwind: Unwind::Continue,
+                        semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+                        track_caller: CallerLocation::NotTracked,
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ]),
+        };
+
+        let interns_arc = Arc::new(interns);
+        let mk_item = |name: &str, path_id: StrId, body: FnBody| -> LinkItem {
+            let summary = mires_object::item::ItemSummary::synthetic_available(
+                JsName::from(name),
+                Some(body.item),
+            );
+            LinkItem {
+                name: JsName::from(name),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: name.to_owned(),
+                crate_name: "test".to_owned(),
+                map: ItemMap::default(),
+                dts: None,
+                optimization: OptimizationInfo::default(),
+                allocator_provider: AllocatorProvider::Default,
+                synthesized: None,
+                jir: LinkJir::from_decoded(
+                    summary,
+                    Body::Function(body),
+                    OriginTable::empty(path_id),
+                    Arc::clone(&interns_arc),
+                ),
+            }
+        };
+        let stub_body = |id: ItemId, sig: Signature, sem: BodySemantic| FnBody {
+            item: id,
+            signature: sig,
+            semantic: sem,
+            locals: IndexVec::from(vec![mk_l(LocalRole::Return, unit_ty)]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: mk_p(0, vec![], unit_ty),
+                        value: Rvalue::Use(Operand {
+                            kind: OperandKind::Constant(Constant::ZeroSized),
+                            ty: unit_ty,
+                        }),
+                    },
+                }],
+                terminator: Terminator::Return,
+            }]),
+        };
+
+        let mut table = BTreeMap::new();
+        let mut live = BTreeSet::new();
+        for it in [
+            mk_item("node_a_clone", p_node_clone, node_a_body),
+            mk_item("union_wrap_clone", p_node_clone, union_body),
+            mk_item("node_b_to_vec_global", p_to_vec, to_vec_body),
+            mk_item(
+                "rc_clone_ordinary",
+                p_rc_clone,
+                stub_body(
+                    r_rc_clone.item,
+                    mk_sig(vec![ref_rc], rc_ty),
+                    BodySemantic::Ordinary,
+                ),
+            ),
+            mk_item(
+                "vec_cap",
+                p_vcap,
+                stub_body(
+                    r_vcap.item,
+                    mk_sig(vec![usize_ty], vec_node_b),
+                    BodySemantic::Standard(StandardOperation::NativeVecWithCapacity),
+                ),
+            ),
+            mk_item(
+                "vec_push",
+                p_vpush,
+                stub_body(
+                    r_vpush.item,
+                    mk_sig(vec![mut_vec_node_b, node_b], unit_ty),
+                    BodySemantic::Standard(StandardOperation::NativeVecPush),
+                ),
+            ),
+        ] {
+            live.insert(it.name.clone());
+            table.insert(it.name.clone(), it);
+        }
+
+        // Verify `verify_inlined_to_vec_transparent_rc_clone` directly on peeled `Rc<NodeData>`.
+        let to_vec_item = table.get("node_b_to_vec_global").unwrap();
+        assert!(
+            verify_inlined_to_vec_transparent_rc_clone(
+                to_vec_item.jir.body().and_then(Body::as_fn).unwrap(),
+                to_vec_item.jir.interns().unwrap(),
+                &table,
+                node_b,
+                rc_ty,
+            ),
+            "verify_inlined_to_vec_transparent_rc_clone must succeed when Rc<NodeData>.js.peeled is a raw pointer"
+        );
+
+        let mut out = BTreeMap::new();
+        collect_pure_transparent_clones(&table, &live, None, &mut out);
+        assert_eq!(
+            out.get("node_a_clone"),
+            Some(&MapInlineOp::PureTransparentClone {
+                outer_ty: node_a,
+                inner_ty: rc_ty,
+            }),
+            "Path A must prove Node(Rc<NodeData>) even when Rc peels to raw ptr"
+        );
+        assert_eq!(
+            out.get("node_b_to_vec_global"),
+            Some(&MapInlineOp::PureTransparentClone {
+                outer_ty: node_b,
+                inner_ty: rc_ty,
+            }),
+            "Path B must prove inlined to_vec_global for Node(Rc<NodeData>) when Rc peels to raw ptr"
+        );
+        assert!(
+            !out.contains_key("union_wrap_clone"),
+            "wrapper crossing transparent union MUST fail closed"
+        );
+    }
 }

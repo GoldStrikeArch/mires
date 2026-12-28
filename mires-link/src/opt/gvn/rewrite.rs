@@ -24,8 +24,9 @@ use crate::opt::witness::{ClosedWitness, IntBytes};
 
 use super::key::{
     canonical_scalar_bits, is_bool_ty, is_cse_result_ty, is_move_to_copy_safe,
-    is_tagged_object_enum_ty, peeled_desc, AssertKey, ExprKey, LoadKey, NativeMapKeyKey,
-    OperandKey, PlaceRoot, ProjKey, PureBinOp, PureCastKind, PureUnaryOp, RecvKey, StdReadOp,
+    is_tagged_object_enum_ty, peeled_desc, AssertKey, DiamondKey, ExprKey, LoadKey,
+    NativeMapKeyKey, OperandKey, PlaceRoot, ProjKey, PureBinOp, PureCastKind, PureUnaryOp, RecvKey,
+    StdReadOp,
 };
 use super::memory::{
     is_safe_ref_place, is_thin_indirect_borrow_ty, may_mutate_memory, normalize_place_path,
@@ -83,6 +84,8 @@ pub(super) struct PromotedVecSlice {
 pub(super) struct GvnScopeMark {
     exprs: usize,
     loads: usize,
+    diamond_exprs: usize,
+    diamond_loads: usize,
     thin_borrows: usize,
     vec_slices: usize,
     deref_alias: usize,
@@ -105,6 +108,10 @@ pub(super) struct GvnState<'a> {
     pub(super) addr_taken_cells: IndexVec<CellId, bool>,
     pub(super) exprs: ScopedMap<ExprKey, ValueId>,
     pub(super) loads: ScopedMap<LoadKey, ValueId>,
+    /// Pure (no-memory-read) 2-arm diamond merges surviving calls and stores in the dominator scope.
+    pub(super) diamond_exprs: ScopedMap<DiamondKey, ValueId>,
+    /// Memory-reading 2-arm diamond merges `(canon_param, cells_read)` invalidated on memory writes.
+    pub(super) diamond_loads: ScopedMap<DiamondKey, (ValueId, Vec<CellId>)>,
     /// Live dominating thin indirect borrows `(root, path) -> (val, is_mutable)` for prefix
     /// re-rooting of deeper `BorrowView`s (e.g. `f.f5[c].variant.field` -> `v_kind.variant.field`).
     pub(super) thin_borrows: ScopedMap<(PlaceRoot, Vec<ProjKey>), (ValueId, bool)>,
@@ -228,6 +235,8 @@ impl GvnState<'_> {
         GvnScopeMark {
             exprs: self.exprs.mark(),
             loads: self.loads.mark(),
+            diamond_exprs: self.diamond_exprs.mark(),
+            diamond_loads: self.diamond_loads.mark(),
             thin_borrows: self.thin_borrows.mark(),
             vec_slices: self.vec_slices.mark(),
             deref_alias: self.deref_alias.mark(),
@@ -241,6 +250,8 @@ impl GvnState<'_> {
     pub(super) fn rollback(&mut self, mark: GvnScopeMark) {
         self.exprs.rollback(mark.exprs);
         self.loads.rollback(mark.loads);
+        self.diamond_exprs.rollback(mark.diamond_exprs);
+        self.diamond_loads.rollback(mark.diamond_loads);
         self.thin_borrows.rollback(mark.thin_borrows);
         self.vec_slices.rollback(mark.vec_slices);
         self.deref_alias.rollback(mark.deref_alias);
@@ -252,6 +263,7 @@ impl GvnState<'_> {
 
     pub(super) fn clear_loads(&mut self) {
         self.loads.clear();
+        self.diamond_loads.clear();
         self.thin_borrows.clear();
         self.vec_slices.clear();
         self.deref_alias.clear();
@@ -290,10 +302,12 @@ impl GvnState<'_> {
             };
             let cur_def = func.values[cur];
             let src_def = func.values[*src];
-            if cur_def.carrier != Carrier::Baseline
-                || src_def.carrier != Carrier::Baseline
+            let carrier_ok = (cur_def.carrier == Carrier::Baseline
+                && src_def.carrier == Carrier::Baseline
+                && is_cse_result_ty(self.table, cur_def))
+                || (cur_def.carrier == Carrier::NativeMap && src_def.carrier == Carrier::NativeMap);
+            if !carrier_ok
                 || cur_def.ty != src_def.ty
-                || !is_cse_result_ty(self.table, cur_def)
                 || self.is_mutated(cur)
                 || self.is_mutated(*src)
             {
@@ -436,6 +450,7 @@ impl GvnState<'_> {
         }
         if let Some(invoke_op) = func.blocks[bb].invoke_op() {
             if (!self.loads.is_empty()
+                || !self.diamond_loads.is_empty()
                 || !self.deref_alias.is_empty()
                 || !self.thin_borrows.is_empty()
                 || !self.vec_slices.is_empty())
@@ -509,6 +524,7 @@ impl GvnState<'_> {
         self.update_pending_dead_stores_for_other_op(func, op, pending_dead_stores);
 
         let has_cached_loads = !self.loads.is_empty()
+            || !self.diamond_loads.is_empty()
             || !self.deref_alias.is_empty()
             || !self.thin_borrows.is_empty()
             || !self.vec_slices.is_empty();
@@ -1079,6 +1095,7 @@ impl GvnState<'_> {
                     | mires_jir_ssa::repr::NativeMapAction::Probe { .. }
                     | mires_jir_ssa::repr::NativeMapAction::SlotIsHit { .. }
                     | mires_jir_ssa::repr::NativeMapAction::SlotReadVal { .. }
+                    | mires_jir_ssa::repr::NativeMapAction::SlotReadRef { mutable: false, .. }
                     | mires_jir_ssa::repr::NativeMapAction::Tier1Field { .. }
             ),
             _ => false,
@@ -1387,9 +1404,30 @@ impl GvnState<'_> {
                 a_bool,
                 b_bool,
             },
-            K::StrRef { val } => NativeMapKeyKey::StrRef {
-                val: self.operand_key(func, val),
-            },
+            K::StrRef { val } => {
+                let vk = self.key_val(func, val);
+                if let Some(OpKind::Call {
+                    semantic:
+                        CallSemantic::Standard(
+                            StandardOperation::StringAsStr | StandardOperation::NativeStrAsStr,
+                        ),
+                    args,
+                    ..
+                }) = self.def_kind(func, vk)
+                {
+                    if let [s] = args.as_slice() {
+                        let sk = self.key_val(func, *s);
+                        if !self.is_mutated(sk) && !self.is_written(sk) {
+                            return NativeMapKeyKey::OwnedString {
+                                val: self.operand_key(func, sk),
+                            };
+                        }
+                    }
+                }
+                NativeMapKeyKey::StrRef {
+                    val: self.operand_key(func, val),
+                }
+            }
             K::OwnedString { val, .. } => NativeMapKeyKey::OwnedString {
                 val: self.operand_key(func, val),
             },
@@ -1461,6 +1499,18 @@ impl GvnState<'_> {
             }
             A::SlotReadVal { map, slot } => {
                 let key = LoadKey::NativeMapSlotReadVal {
+                    recv: recv_of(*map),
+                    slot: self.key_val(func, *slot),
+                    ty: site.res_ty,
+                };
+                self.record_or_subst_load(func, site.bb, site.idx, key, site.res);
+            }
+            A::SlotReadRef {
+                map,
+                slot,
+                mutable: false,
+            } => {
+                let key = LoadKey::NativeMapSlotReadRef {
                     recv: recv_of(*map),
                     slot: self.key_val(func, *slot),
                     ty: site.res_ty,

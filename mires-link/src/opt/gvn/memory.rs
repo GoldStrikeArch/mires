@@ -25,8 +25,8 @@ use crate::lower::semantic_ops;
 use crate::opt::dynamic_witness::{ActualSource, EmitReadSpec, GvnShadowSite, WitnessPass};
 
 use super::key::{
-    is_cse_result_ty, is_pure_str_to_bytes_cast, peeled_desc, LoadKey, OperandKey, PlaceRoot,
-    ProjKey, PureBinOp, PureCastKind, RecvKey, StdReadOp,
+    is_cse_result_ty, is_pure_str_to_bytes_cast, peeled_desc, LoadKey, NativeMapKeyKey, OperandKey,
+    PlaceRoot, ProjKey, PureBinOp, PureCastKind, RecvKey, StdReadOp,
 };
 use super::rewrite::GvnState;
 
@@ -774,6 +774,74 @@ fn recv_is_freeze_shared_read(cx: FreezeReadCx<'_>, std_op: StdReadOp, recv: &Re
     }
 }
 
+fn native_map_recv_is_freeze_shared(cx: FreezeReadCx<'_>, recv: &RecvKey) -> bool {
+    match recv {
+        RecvKey::Val(v) => {
+            let Some(pointee) = shared_ref_pointee_unpeeled(cx.table, cx.func.values[*v].ty) else {
+                return false;
+            };
+            is_freeze_shared_read_place(
+                cx.func,
+                cx.table,
+                cx.interns,
+                cx.defs,
+                cx.val_flags,
+                PlaceRoot::Value(*v),
+                &[ProjKey::Deref],
+                pointee,
+            )
+        }
+        RecvKey::Place { root, path } => {
+            let Some(target_ty) = safe_place_target_ty(cx.func, cx.table, *root, path) else {
+                return false;
+            };
+            is_freeze_shared_read_place(
+                cx.func,
+                cx.table,
+                cx.interns,
+                cx.defs,
+                cx.val_flags,
+                *root,
+                path,
+                target_ty,
+            )
+        }
+    }
+}
+
+/// Returns `true` iff a `NativeMap` lookup key is either a pure scalar SSA value or a live shared
+/// `Freeze` reference (`&str`, `&String`, `&[u8]`, `&[u16]`, `&Vec<u8>`, `&Vec<u16>`) whose
+/// pointed-to bytes cannot be mutated while the reference is live.
+fn native_map_key_is_freeze_or_scalar(cx: FreezeReadCx<'_>, key: NativeMapKeyKey) -> bool {
+    match key {
+        NativeMapKeyKey::Direct { .. } | NativeMapKeyKey::PackedPair { .. } => true,
+        NativeMapKeyKey::StrRef { val }
+        | NativeMapKeyKey::OwnedString { val }
+        | NativeMapKeyKey::U16SliceRef { val }
+        | NativeMapKeyKey::OwnedU16Vec { val }
+        | NativeMapKeyKey::U8SliceRef { val }
+        | NativeMapKeyKey::OwnedU8Vec { val } => match val {
+            OperandKey::Const { .. } => true,
+            OperandKey::Val(v) => {
+                let Some(pointee) = shared_ref_pointee_unpeeled(cx.table, cx.func.values[v].ty)
+                else {
+                    return false;
+                };
+                is_freeze_shared_read_place(
+                    cx.func,
+                    cx.table,
+                    cx.interns,
+                    cx.defs,
+                    cx.val_flags,
+                    PlaceRoot::Value(v),
+                    &[ProjKey::Deref],
+                    pointee,
+                )
+            }
+        },
+    }
+}
+
 fn thin_borrow_is_freeze_shared(
     cx: FreezeReadCx<'_>,
     root: PlaceRoot,
@@ -1401,10 +1469,12 @@ impl GvnDiscrCtx<'_> {
             };
             let cur_def = func.values[cur];
             let src_def = func.values[*src];
-            if cur_def.carrier != Carrier::Baseline
-                || src_def.carrier != Carrier::Baseline
+            let carrier_ok = (cur_def.carrier == Carrier::Baseline
+                && src_def.carrier == Carrier::Baseline
+                && is_cse_result_ty(self.table, cur_def))
+                || (cur_def.carrier == Carrier::NativeMap && src_def.carrier == Carrier::NativeMap);
+            if !carrier_ok
                 || cur_def.ty != src_def.ty
-                || !is_cse_result_ty(self.table, cur_def)
                 || (self.val_flags[cur] & FLAG_MUTATED) != 0
                 || (self.val_flags[*src] & FLAG_MUTATED) != 0
             {
@@ -1804,9 +1874,12 @@ impl GvnState<'_> {
             | LoadKey::NativeMapHas { recv, .. }
             | LoadKey::NativeMapProbe { recv, .. }
             | LoadKey::NativeMapSlotReadVal { recv, .. }
+            | LoadKey::NativeMapSlotReadRef { recv, .. }
             | LoadKey::NativeMapTier1Field { recv, .. } => !is_written_recv(recv),
             LoadKey::Discriminant { .. } => true,
         });
+        self.diamond_loads
+            .retain(|_, (_, cells)| !cells.iter().any(|&c| is_written_cell(c)));
         self.thin_borrows
             .retain(|(root, _), _| !is_written_root(*root));
         self.vec_slices.retain(|recv, _| !is_written_recv(recv));
@@ -1935,8 +2008,20 @@ impl GvnState<'_> {
                         func.values[*base].ty,
                     )
                 }),
+            LoadKey::NativeMapLen { recv, .. }
+            | LoadKey::NativeMapIsEmpty { recv, .. }
+            | LoadKey::NativeMapSlotReadVal { recv, .. }
+            | LoadKey::NativeMapSlotReadRef { recv, .. }
+            | LoadKey::NativeMapTier1Field { recv, .. } => {
+                native_map_recv_is_freeze_shared(freeze_cx, recv)
+            }
+            LoadKey::NativeMapHas { recv, key, .. } | LoadKey::NativeMapProbe { recv, key, .. } => {
+                native_map_recv_is_freeze_shared(freeze_cx, recv)
+                    && native_map_key_is_freeze_or_scalar(freeze_cx, *key)
+            }
             _ => false,
         });
+        self.diamond_loads.clear();
         self.thin_borrows.retain(|(root, path), &(_, is_mut)| {
             is_slot_immut(*root, path)
                 || (!is_mut
@@ -2075,8 +2160,20 @@ impl GvnState<'_> {
                         func.values[*base].ty,
                     )
                 }),
+            LoadKey::NativeMapLen { recv, .. }
+            | LoadKey::NativeMapIsEmpty { recv, .. }
+            | LoadKey::NativeMapSlotReadVal { recv, .. }
+            | LoadKey::NativeMapSlotReadRef { recv, .. }
+            | LoadKey::NativeMapTier1Field { recv, .. } => {
+                native_map_recv_is_freeze_shared(freeze_cx, recv)
+            }
+            LoadKey::NativeMapHas { recv, key, .. } | LoadKey::NativeMapProbe { recv, key, .. } => {
+                native_map_recv_is_freeze_shared(freeze_cx, recv)
+                    && native_map_key_is_freeze_or_scalar(freeze_cx, *key)
+            }
             _ => false,
         });
+        self.diamond_loads.clear();
         self.thin_borrows.retain(|(root, path), &(_, is_mut)| {
             is_slot_immut(*root, path)
                 || (!is_mut
@@ -2253,14 +2350,22 @@ impl GvnState<'_> {
                 op: std_op, recv, ..
             } => keep_std_read(*std_op, recv),
             LoadKey::Discriminant { base, .. } => keep_discriminant(*base),
-            LoadKey::RawPlace { .. }
-            | LoadKey::NativeMapLen { .. }
-            | LoadKey::NativeMapIsEmpty { .. }
-            | LoadKey::NativeMapHas { .. }
-            | LoadKey::NativeMapProbe { .. }
-            | LoadKey::NativeMapSlotReadVal { .. }
-            | LoadKey::NativeMapTier1Field { .. } => false,
+            LoadKey::NativeMapLen { recv, .. }
+            | LoadKey::NativeMapIsEmpty { recv, .. }
+            | LoadKey::NativeMapSlotReadVal { recv, .. }
+            | LoadKey::NativeMapSlotReadRef { recv, .. }
+            | LoadKey::NativeMapTier1Field { recv, .. } => {
+                native_map_recv_is_freeze_shared(freeze_cx, recv)
+                    || matches!(recv, RecvKey::Place { root, path } if is_disjoint(*root, path))
+            }
+            LoadKey::NativeMapHas { recv, key, .. } | LoadKey::NativeMapProbe { recv, key, .. } => {
+                (native_map_recv_is_freeze_shared(freeze_cx, recv)
+                    || matches!(recv, RecvKey::Place { root, path } if is_disjoint(*root, path)))
+                    && native_map_key_is_freeze_or_scalar(freeze_cx, *key)
+            }
+            LoadKey::RawPlace { .. } => false,
         });
+        self.diamond_loads.clear();
         self.thin_borrows.retain(|(root, path), &(_, is_mut)| {
             is_disjoint(*root, path)
                 || allow_deeper(*root, path)
@@ -2328,6 +2433,7 @@ impl GvnState<'_> {
     ) {
         let resolved = self.resolve_borrow_place(func, ptr);
         if !self.loads.is_empty()
+            || !self.diamond_loads.is_empty()
             || !self.deref_alias.is_empty()
             || !self.thin_borrows.is_empty()
             || !self.vec_slices.is_empty()
