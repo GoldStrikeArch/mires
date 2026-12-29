@@ -1715,7 +1715,7 @@ fn emit_i64_rehash_to(map_expr: Expr, val: Tier1ValKind, ncap_expr: Expr) -> Vec
         ),
         jsast::const_("$nv", emit_val_array_new(val, jsast::id("$ncap"))),
         jsast::const_(
-            "$nm",
+            "$nmask",
             jsast::binary(BinOp::Sub, jsast::id("$ncap"), jsast::num(1)),
         ),
         jsast::const_("$os", jsast::member(map_expr.clone(), "s")),
@@ -1734,7 +1734,7 @@ fn emit_i64_rehash_to(map_expr: Expr, val: Tier1ValKind, ncap_expr: Expr) -> Vec
     ));
     inner_body.push(jsast::let_(
         "$ri",
-        jsast::binary(BinOp::BitAnd, jsast::id("$rh"), jsast::id("$nm")),
+        jsast::binary(BinOp::BitAnd, jsast::id("$rh"), jsast::id("$nmask")),
     ));
     inner_body.push(jsast::while_(
         jsast::binary(
@@ -1747,7 +1747,7 @@ fn emit_i64_rehash_to(map_expr: Expr, val: Tier1ValKind, ncap_expr: Expr) -> Vec
             jsast::binary(
                 BinOp::BitAnd,
                 jsast::binary(BinOp::Add, jsast::id("$ri"), jsast::num(1)),
-                jsast::id("$nm"),
+                jsast::id("$nmask"),
             ),
         )],
     ));
@@ -1809,7 +1809,7 @@ fn emit_i64_rehash_to(map_expr: Expr, val: Tier1ValKind, ncap_expr: Expr) -> Vec
     ));
     body.push(jsast::assign_stmt(
         jsast::AssignTarget::member(map_expr.clone(), "m"),
-        jsast::id("$nm"),
+        jsast::id("$nmask"),
     ));
     body.push(jsast::assign_stmt(
         jsast::AssignTarget::member(map_expr, "tomb"),

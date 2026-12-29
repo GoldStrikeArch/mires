@@ -490,9 +490,17 @@ pub(crate) struct BoxScanAcc {
     /// `plain_box_only = false` so `__rt.box(x)` retains `_boxed` identity caching while avoiding
     /// `_track_field`/`_track_elem` over-emission.
     pub(super) has_identity_only_raw_ptrs: bool,
-    /// Indirect ADTs whose immutable `from_ref(&T)` flows strictly to `HashMap`/`HashSet` keys
-    /// (elided from `boxed` iff no other type in the program is boxed).
+    /// Indirect ADTs whose immutable `from_ref(&T)` flows strictly to `HashMap`/`HashSet` keys,
+    /// elided from `boxed` iff no conflict or in-place slot overwrite exists.
     pub(super) identity_map_key_ptrs: BoxedSet,
+    /// Indirect ADTs whose immutable `from_ref(&T)` flows strictly to `BinaryOp::Eq`/`Ne`
+    /// (`StrictEqOnly`), forced into `boxed` iff an inline slot of `T` can be overwritten in place.
+    pub(super) identity_eq_ptrs: BTreeSet<DefinitionId>,
+    /// Indirect ADTs whose inline slots may be overwritten in place (`StoreThrough`, `SetField`,
+    /// multi-store `CellStore`, mutating intrinsics/calls), disqualifying object-identity elision
+    /// (`identity_map_key_ptrs` / `identity_eq_ptrs`) so `_track_elem`/`_track_field` preserve
+    /// true slot provenance.
+    pub(super) slot_mutated: BoxedSet,
     pub(super) zst_erased_refs: BTreeMap<ZstKey, BoxedSet>,
     pub(super) zst_ptr_edges: BTreeSet<(ZstKey, ZstKey)>,
     pub(super) observed_zst_ptrs: BTreeSet<ZstKey>,
@@ -535,6 +543,8 @@ impl BoxScanAcc {
             && !self.any_opaque_dyn_unref
             && !self.has_identity_only_raw_ptrs
             && self.identity_map_key_ptrs.is_empty()
+            && self.identity_eq_ptrs.is_empty()
+            && self.slot_mutated.is_empty()
             && self.zst_erased_refs.is_empty()
             && self.zst_ptr_edges.is_empty()
             && self.observed_zst_ptrs.is_empty()
@@ -582,6 +592,9 @@ impl BoxScanAcc {
         self.has_identity_only_raw_ptrs |= other.has_identity_only_raw_ptrs;
         self.identity_map_key_ptrs
             .merge_ref(&other.identity_map_key_ptrs);
+        self.identity_eq_ptrs
+            .extend(other.identity_eq_ptrs.iter().copied());
+        self.slot_mutated.merge_ref(&other.slot_mutated);
         for (key, set) in &other.zst_erased_refs {
             self.zst_erased_refs.entry(*key).or_default().merge_ref(set);
         }
@@ -642,6 +655,8 @@ impl BoxScanAcc {
         self.has_identity_only_raw_ptrs |= other.has_identity_only_raw_ptrs;
         self.identity_map_key_ptrs
             .merge(other.identity_map_key_ptrs);
+        self.identity_eq_ptrs.extend(other.identity_eq_ptrs);
+        self.slot_mutated.merge(other.slot_mutated);
         for (key, set) in other.zst_erased_refs {
             self.zst_erased_refs.entry(key).or_default().merge(set);
         }
@@ -903,13 +918,20 @@ impl BoxScanAcc {
                             || self.boxed.boxed_non_adt_keys.iter().any(|key| {
                                 non_adt_key_may_embed(&self.adt_inline_embeds, key, t_def)
                             });
+                    let conflicts_with_slot_mutation = self.slot_mutated.all_adts_boxed
+                        || self.slot_mutated.boxed_defs.contains(&t_def)
+                        || self
+                            .slot_mutated
+                            .boxed_defs
+                            .iter()
+                            .any(|&u_def| self.adt_inline_embeds.may_embed(u_def, t_def));
                     let conflicts_with_peer = id_defs.len() > 1
                         && id_defs.iter().any(|&other| {
                             other != t_def
                                 && (self.adt_inline_embeds.may_embed(other, t_def)
                                     || self.adt_inline_embeds.may_embed(t_def, other))
                         });
-                    if conflicts_with_boxed || conflicts_with_peer {
+                    if conflicts_with_boxed || conflicts_with_slot_mutation || conflicts_with_peer {
                         self.needs_weakmap_box.insert(t_def);
                         self.boxed.boxed_defs.insert(t_def);
                     } else {
@@ -923,6 +945,23 @@ impl BoxScanAcc {
                 self.needs_weakmap_box
                     .extend(self.identity_map_key_ptrs.boxed_defs.iter().copied());
                 self.boxed.merge(self.identity_map_key_ptrs);
+            }
+        }
+
+        if !self.identity_eq_ptrs.is_empty() {
+            let eq_defs = std::mem::take(&mut self.identity_eq_ptrs);
+            for t_def in eq_defs {
+                let slot_mut = self.slot_mutated.all_adts_boxed
+                    || self.slot_mutated.boxed_defs.contains(&t_def)
+                    || self
+                        .slot_mutated
+                        .boxed_defs
+                        .iter()
+                        .any(|&u_def| self.adt_inline_embeds.may_embed(u_def, t_def));
+                if slot_mut {
+                    self.needs_weakmap_box.insert(t_def);
+                    self.boxed.boxed_defs.insert(t_def);
+                }
             }
         }
 
@@ -1134,5 +1173,24 @@ mod wave9a_map_key_tests {
             fin_rfp.boxed_defs.contains(&schema_def),
             "raw_field_projected Wrap embedding Schema MUST fail closed into boxed_defs"
         );
+
+        // 5. `slot_mutated`: unrelated `Other` slot overwrite keeps `Schema` unboxed, while
+        //    overwriting `Schema` itself or an inline-embedding `Wrap` MUST box `Schema`.
+        let mut acc_other_mut = mk_base();
+        acc_other_mut.slot_mutated.boxed_defs.insert(other_def);
+        let fin_other_mut = acc_other_mut.finalize(mk_ctx());
+        assert!(
+            !fin_other_mut.boxed_defs.contains(&schema_def),
+            "unrelated Other slot overwrite must not force map-key Schema into boxed_defs"
+        );
+        for mutated in [schema_def, wrap_def] {
+            let mut acc_mut = mk_base();
+            acc_mut.slot_mutated.boxed_defs.insert(mutated);
+            let fin_mut = acc_mut.finalize(mk_ctx());
+            assert!(
+                fin_mut.boxed_defs.contains(&schema_def),
+                "slot_mutated {mutated:?} MUST fail closed and box Schema so _track_elem preserves slot address"
+            );
+        }
     }
 }

@@ -957,4 +957,170 @@ if [ "$val_cwd_sub2" != "72" ]; then
 	exit 1
 fi
 
+echo "==> Checking HashSet::retain closure constant-edit cache invalidation (post_o_cache)"
+retain_proj="$tmp/proj-retain"
+mkdir -p "$retain_proj/src"
+cp "$root/Cargo.lock" "$retain_proj/Cargo.lock"
+cat >"$retain_proj/Cargo.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mires = { path = "$root/mires" }
+
+[package.metadata.mires]
+format = "esm"
+runtime = "inline"
+dts = false
+EOF
+
+write_retain_app() {
+	local target_val="$1"
+	cat >"$retain_proj/src/lib.rs" <<EOF
+use std::collections::HashSet;
+
+#[mires::js_export(name = "run_check")]
+pub fn run_check(_bias: u32) -> u32 {
+    let mut s: HashSet<u32> = (0..50).collect();
+    s.retain(|&x| x != ${target_val});
+    (0..50).find(|x| !s.contains(x)).unwrap_or(999)
+}
+EOF
+}
+
+for profile in release-speed release-fast; do
+	t_ret="$tmp/target-retain-$profile"
+	c_ret="$tmp/cache-retain-$profile"
+	mkdir -p "$c_ret"
+
+	write_retain_app 19
+	(
+		cd "$retain_proj"
+		MIRES_DAEMON_DISABLE=1 MIRES_CACHE_DIR="$c_ret" "$cargo_mires" build \
+			--manifest-path "$retain_proj/Cargo.toml" \
+			--profile "$profile" \
+			--mires-root "$root" \
+			--target-dir "$t_ret" \
+			--out-dir "$tmp/out-retain-$profile-v1" >/dev/null
+	)
+	val_ret1=$(run_js_check "$tmp/out-retain-$profile-v1/app.mjs")
+	if [ "$val_ret1" != "19" ]; then
+		echo "FAIL [retain $profile v1]: expected 19, got $val_ret1" >&2
+		exit 1
+	fi
+
+	write_retain_app 29
+	(
+		cd "$retain_proj"
+		MIRES_DAEMON_DISABLE=1 MIRES_CACHE_DIR="$c_ret" "$cargo_mires" build \
+			--manifest-path "$retain_proj/Cargo.toml" \
+			--profile "$profile" \
+			--mires-root "$root" \
+			--target-dir "$t_ret" \
+			--out-dir "$tmp/out-retain-$profile-v2" >/dev/null
+	)
+	val_ret2=$(run_js_check "$tmp/out-retain-$profile-v2/app.mjs")
+	if [ "$val_ret2" != "29" ]; then
+		echo "FAIL [retain $profile v2]: expected 29 after constant-only closure edit, got $val_ret2" >&2
+		exit 1
+	fi
+	echo "  PASS [retain $profile]: constant-only closure edit 19 -> 29"
+done
+
+echo "==> Checking daemon incremental HashSet<*const T> slot-overwrite invariance"
+ptrset_proj="$tmp/proj-ptrset"
+mkdir -p "$ptrset_proj/src"
+cp "$root/Cargo.lock" "$ptrset_proj/Cargo.lock"
+cat >"$ptrset_proj/Cargo.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mires = { path = "$root/mires" }
+
+[package.metadata.mires]
+format = "esm"
+runtime = "inline"
+dts = false
+EOF
+
+write_ptrset_app() {
+	local bonus="$1"
+	cat >"$ptrset_proj/src/lib.rs" <<EOF
+use std::collections::HashSet;
+
+struct Slot {
+    a: u32,
+    b: u32,
+}
+
+#[inline(never)]
+fn check_slots() -> (u32, u32, u32) {
+    let mut v = vec![Slot { a: 1, b: 2 }, Slot { a: 3, b: 4 }];
+    let mut set: HashSet<*const Slot> = HashSet::new();
+    let p0: *const Slot = &v[0];
+    set.insert(p0);
+    v[0] = Slot { a: 90, b: 7 };
+    let p0_after: *const Slot = &v[0];
+    set.insert(p0_after);
+    let same = u32::from(p0 == p0_after);
+    (set.len() as u32, same, v[0].a + v[0].b)
+}
+
+#[mires::js_export(name = "run_check")]
+pub fn run_check(bias: u32) -> u32 {
+    let (len, same, sum) = check_slots();
+    bias.wrapping_add(${bonus}).wrapping_add(len * 1000).wrapping_add(same * 100).wrapping_add(sum)
+}
+EOF
+}
+
+for profile in release-fast release-speed; do
+	t_ps="$tmp/target-ptrset-$profile"
+	write_ptrset_app 100
+	(
+		cd "$ptrset_proj"
+		MIRES_DAEMON_SOCK="$daemon_sock" "$cargo_mires" build \
+			--manifest-path "$ptrset_proj/Cargo.toml" \
+			--profile "$profile" \
+			--mires-root "$root" \
+			--target-dir "$t_ps" \
+			--out-dir "$tmp/out-ptrset-$profile-v1" >/dev/null
+	)
+	val_ps1=$(run_js_check "$tmp/out-ptrset-$profile-v1/app.mjs")
+	# 42 + 100 + 1*1000 + 1*100 + 97 = 1339
+	if [ "$val_ps1" != "1339" ]; then
+		echo "FAIL [ptrset $profile v1]: expected 1339, got $val_ps1" >&2
+		exit 1
+	fi
+
+	write_ptrset_app 196
+	(
+		cd "$ptrset_proj"
+		MIRES_DAEMON_SOCK="$daemon_sock" "$cargo_mires" build \
+			--manifest-path "$ptrset_proj/Cargo.toml" \
+			--profile "$profile" \
+			--mires-root "$root" \
+			--target-dir "$t_ps" \
+			--out-dir "$tmp/out-ptrset-$profile-v2" >/dev/null
+	)
+	val_ps2=$(run_js_check "$tmp/out-ptrset-$profile-v2/app.mjs")
+	# 42 + 196 + 1*1000 + 1*100 + 97 = 1435
+	if [ "$val_ps2" != "1435" ]; then
+		echo "FAIL [ptrset $profile v2]: expected 1435 after unrelated edit via daemon, got $val_ps2" >&2
+		exit 1
+	fi
+	echo "  PASS [ptrset $profile]: daemon incremental slot-overwrite HashSet<*const T> (1339 -> 1435)"
+done
+
 echo "==> incremental-rebuild-e2e.sh PASSED"

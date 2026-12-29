@@ -287,11 +287,24 @@ test("Hybrid B-Tree bt_range: Included/Excluded/Unbounded, double-ended, and inv
         if (okLo && okHi) expected.push(k);
       }
 
-      // Forward check
+      // Forward check (also verify `rem` size_hint contract: either -1 or exact count)
       const itF = rt.bt_range(m, lo, loKind, hi, hiKind, null);
+      assert.ok(
+        itF.rem === -1 || itF.rem === expected.length,
+        `rem=${itF.rem} expected=${expected.length} n=${n} (${loKind}:${lo}..${hiKind}:${hi})`,
+      );
+      const exactRem = itF.rem >= 0;
+      let expectedRem = itF.rem;
       const gotF = [];
-      while (rt.bt_next(itF)) gotF.push(rt._bt_r[0].k[rt._bt_r[1]]);
+      while (rt.bt_next(itF)) {
+        gotF.push(rt._bt_r[0].k[rt._bt_r[1]]);
+        if (exactRem) {
+          expectedRem--;
+          assert.equal(itF.rem, expectedRem);
+        }
+      }
       assert.deepEqual(gotF, expected, `fwd n=${n} (${loKind}:${lo}..${hiKind}:${hi})`);
+      if (exactRem) assert.equal(itF.rem, 0);
 
       // Reverse check
       const itB = rt.bt_range(m, lo, loKind, hi, hiKind, null);
@@ -338,6 +351,42 @@ test("Hybrid B-Tree bt_range: Included/Excluded/Unbounded, double-ended, and inv
   assert.throws(() => rt.bt_range(empty, 5, 1, 1, 2, null));
   assert.throws(() => rt.bt_range(empty, 5, 1, 1, 1, null));
   assert.throws(() => rt.bt_range(empty, 5, 2, 5, 2, null));
+});
+
+test("Hybrid B-Tree bt_range rem size_hint never undercounts across internal-node separators", () => {
+  const m = rt.bt_new(false);
+  for (let i = 0; i < 100; i++) rt.bt_set(m, i, i, null);
+  assert.ok(m.r.c !== null && m.r.k.length >= 3, "expected multi-separator internal root");
+  const sep0 = m.r.k[0];
+  const sep2 = m.r.k[2];
+
+  // Spanning multiple separators in the same internal node must return unknown length (-1),
+  // never the separator index span (`bi[0] - fi[0] + 1`).
+  const itSpan = rt.bt_range(m, sep0, 1, sep2, 1, null);
+  assert.equal(itSpan.rem, -1);
+  let count = 0;
+  while (rt.bt_next(itSpan)) count++;
+  assert.equal(count, sep2 - sep0 + 1);
+  assert.ok(count > 3);
+
+  // Single-element range landing on one internal separator still has exact rem === 1.
+  const itSingle = rt.bt_range(m, sep0, 1, sep0, 1, null);
+  assert.equal(itSingle.rem, 1);
+  assert.equal(rt.bt_next(itSingle), true);
+  assert.equal(rt._bt_r[0].k[rt._bt_r[1]], sep0);
+  assert.equal(itSingle.rem, 0);
+  assert.equal(rt.bt_next(itSingle), false);
+
+  // Single-leaf B-tree range still computes exact rem === bi[0] - fi[0] + 1.
+  const small = rt.bt_new(false);
+  for (let i = 0; i < 20; i++) rt.bt_set(small, i, i, null);
+  assert.equal(small.r.c, null);
+  const itLeaf = rt.bt_range(small, 4, 1, 12, 1, null);
+  assert.equal(itLeaf.rem, 9);
+  let leafCount = 0;
+  while (rt.bt_next(itLeaf)) leafCount++;
+  assert.equal(leafCount, 9);
+  assert.equal(itLeaf.rem, 0);
 });
 
 test("Hybrid B-Tree comparators: UTF-16 Rust UTF-8 order (cmp=1), BigInt, custom cmp, preserve_key", () => {

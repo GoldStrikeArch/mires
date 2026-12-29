@@ -33,14 +33,18 @@ use crate::ptr_key::TypeTableKey;
 
 use super::{
     btree_map_op_of, log_disqualify, repr_debug, resolve_retain_plan, resolve_value_clone_plan,
-    BTreeExtIterFamily, BTreeExtOp, CollectionItemOp, MapPlanEntry, NativeBody, ReprCx,
-    SupportedMapItem,
+    resolve_value_clone_plan_with_deps, BTreeExtIterFamily, BTreeExtOp, CollectionItemOp,
+    MapPlanEntry, NativeBody, ReprCx, SupportedMapItem,
 };
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TypeAudit {
     /// `Box<T>` TypeIds observed through raw pointers, unsafe `Box` provenance, or host boundaries.
     pub(super) disqualified_boxes: BTreeSet<TypeId>,
+    /// Set fail-closed when a reachable `Fn` / `Static` / `Vtable` lacks an inspectable body or
+    /// `Interns` (e.g. `SummaryOnly` / `Encoded` / unbuilt `EvictedFn`), disqualifying all `Box`
+    /// drop-glue elisions across CGUs.
+    pub(super) all_boxes_disqualified: bool,
     /// Collection TypeIds touched by any unsupported op, raw view, cast, const, unsafe store,
     /// host boundary, export signature, or unlowered/declined item (either directly or through
     /// any of a `BTreeMap`'s `Iter`/`Keys`/`Values`/`IntoIter` iterator types).
@@ -70,6 +74,7 @@ pub(crate) struct TypeAudit {
 impl TypeAudit {
     fn is_empty(&self) -> bool {
         self.disqualified_boxes.is_empty()
+            && !self.all_boxes_disqualified
             && self.disqualified_maps.is_empty()
             && self.maps_with_mut_handle.is_empty()
             && self.maps_with_get_identity.is_empty()
@@ -81,6 +86,7 @@ impl TypeAudit {
 
     fn merge(&mut self, other: Self) {
         self.disqualified_boxes.extend(other.disqualified_boxes);
+        self.all_boxes_disqualified |= other.all_boxes_disqualified;
         self.disqualified_maps.extend(other.disqualified_maps);
         self.maps_with_mut_handle.extend(other.maps_with_mut_handle);
         self.maps_with_get_identity
@@ -107,6 +113,7 @@ impl TypeAudit {
     fn merge_ref(&mut self, other: &Self) {
         self.disqualified_boxes
             .extend(other.disqualified_boxes.iter().copied());
+        self.all_boxes_disqualified |= other.all_boxes_disqualified;
         self.disqualified_maps
             .extend(other.disqualified_maps.iter().copied());
         self.maps_with_mut_handle
@@ -2162,6 +2169,24 @@ pub(super) fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
                     };
                     enqueue_link(link);
                 }
+            } else if item.kind == ItemKind::Vtable {
+                if let Some(mires_object::jir::summary::ThinSummaryKind::Vtable(tv)) =
+                    item.jir.summary().and_then(|s| s.thin()).map(|t| &t.kind)
+                {
+                    for method_name in tv.methods.iter().flatten() {
+                        if let Some(callee) = table.get(method_name) {
+                            if crate::analysis::heap::is_dead_native_hook_item(heap, callee) {
+                                enqueue_skipped_native_rc_drop_glues(
+                                    callee, live, drop_glue, &mut seen, &mut queue,
+                                );
+                                continue;
+                            }
+                        }
+                        if live.contains(method_name) && seen.insert(method_name.clone()) {
+                            queue.push_back(method_name.clone());
+                        }
+                    }
+                }
             }
             let func_reach =
                 if funcs.get(&name).is_some_and(Result::is_ok) && item.jir.interns().is_some() {
@@ -3882,7 +3907,10 @@ impl AuditReachContext<'_> {
             if self.excluded_replaced_bodies.contains_key(name) {
                 return true;
             }
-            if item.kind == crate::item::ItemKind::Fn {
+            if matches!(
+                item.kind,
+                ItemKind::Fn | ItemKind::Static | ItemKind::Vtable
+            ) {
                 auditor.out.all_unaudited = true;
                 return false;
             }
@@ -3900,6 +3928,15 @@ impl AuditReachContext<'_> {
                     collect_fn_ptrs_in_ty(types, interns, st.ty, &mut auditor.out.unaudited);
                 } else if let Some(vt) = body.as_vtable() {
                     collect_fn_ptrs_in_ty(types, interns, vt.concrete, &mut auditor.out.unaudited);
+                }
+            } else if let Some(&func) = self.ok_funcs.get(name.as_str()) {
+                for &ty in func
+                    .sig
+                    .arguments
+                    .iter()
+                    .chain(std::iter::once(&func.sig.result))
+                {
+                    collect_fn_ptrs_in_ty(types, interns, ty, &mut auditor.out.unaudited);
                 }
             }
         }
@@ -3934,11 +3971,28 @@ impl AuditReachContext<'_> {
                         collect_fn_ptrs_in_ty(types, interns, ty, &mut auditor.out.unaudited);
                     }
                 }
-                None if item.kind == crate::item::ItemKind::Fn => {
-                    auditor.out.all_unaudited = true;
-                    return false;
-                }
-                None => {}
+                None => match item.kind {
+                    ItemKind::Vtable => {
+                        if let Some(mires_object::jir::summary::ThinSummaryKind::Vtable(tv)) =
+                            item.jir.summary().and_then(|s| s.thin()).map(|t| &t.kind)
+                        {
+                            collect_fn_ptrs_in_ty(
+                                types,
+                                interns,
+                                tv.concrete,
+                                &mut auditor.out.unaudited,
+                            );
+                        } else {
+                            auditor.out.all_unaudited = true;
+                            return false;
+                        }
+                    }
+                    ItemKind::Fn | ItemKind::Static => {
+                        auditor.out.all_unaudited = true;
+                        return false;
+                    }
+                    ItemKind::Alloc | ItemKind::Const | ItemKind::Import => {}
+                },
             }
             return true;
         };
@@ -4359,6 +4413,15 @@ impl ForwardingShimIndex {
                 }
             }
             let Some(&func) = ctx.ok_funcs.get(name.as_str()) else {
+                if item.kind == ItemKind::Vtable {
+                    if let Some(mires_object::jir::summary::ThinSummaryKind::Vtable(tv)) =
+                        item.jir.summary().and_then(|s| s.thin()).map(|t| &t.kind)
+                    {
+                        for m in tv.methods.iter().flatten() {
+                            idx.open_items.insert(m.clone());
+                        }
+                    }
+                }
                 for r in &item.refs {
                     idx.open_items.insert(r.clone());
                 }
@@ -4808,9 +4871,21 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
     let mut func_work: Vec<(&JsName, &LinkItem, &Interns, &Func)> = Vec::new();
     for name in reachable {
         let Some(item) = table.get(name) else {
+            audit.disqualified_maps.extend(active_maps.iter().copied());
+            audit.all_boxes_disqualified = true;
             continue;
         };
         let Some(interns) = item.jir.interns() else {
+            if !excluded_replaced_bodies.contains_key(name)
+                && !crate::link::compile::is_weak_getrandom_fallback(item)
+                && !matches!(
+                    item.kind,
+                    ItemKind::Alloc | ItemKind::Const | ItemKind::Import
+                )
+            {
+                audit.disqualified_maps.extend(active_maps.iter().copied());
+                audit.all_boxes_disqualified = true;
+            }
             continue;
         };
         let types = &interns.types;
@@ -4818,16 +4893,16 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
         // Exported / root functions cannot change their ABI for native collections / iterators or
         // escape `Box` to host.
         if item.linkage.is_exported() || item.linkage.is_root() {
+            let mut record_ty = |ty: TypeId| {
+                memo.collect_collections(types, ty, &mut audit.disqualified_maps);
+                memo.collect_iter_maps_with_adt_args(
+                    types,
+                    ty,
+                    active_iter_types,
+                    &mut audit.disqualified_maps,
+                );
+            };
             if let Some(body) = item.jir.body_ref() {
-                let mut record_ty = |ty: TypeId| {
-                    memo.collect_collections(types, ty, &mut audit.disqualified_maps);
-                    memo.collect_iter_maps_with_adt_args(
-                        types,
-                        ty,
-                        active_iter_types,
-                        &mut audit.disqualified_maps,
-                    );
-                };
                 if let Some(sig) = body.fn_signature() {
                     for &ty in sig.arguments.iter().chain(std::iter::once(&sig.result)) {
                         record_ty(ty);
@@ -4836,6 +4911,15 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                     record_ty(static_body.ty);
                 } else if let Some(vtable) = body.as_vtable() {
                     record_ty(vtable.concrete);
+                }
+            } else if let Some(&func) = ok_funcs.get(name.as_str()) {
+                for &ty in func
+                    .sig
+                    .arguments
+                    .iter()
+                    .chain(std::iter::once(&func.sig.result))
+                {
+                    record_ty(ty);
                 }
             }
         }
@@ -5645,17 +5729,19 @@ fn refine_maps_with_get_identity_closed_world<F: std::borrow::Borrow<Func>>(
             continue;
         }
         if audited_vtable_names.contains(name) {
+            let mut hit = Vec::new();
             if let Some(Body::Vtable(vt)) = item.jir.body() {
-                let mut hit = Vec::new();
                 for &vp in &unique_vs {
                     if ty_mentions_ref_to(types, vt.concrete, vp) {
                         hit.push(vp);
                     }
                 }
-                for vp in hit {
-                    unique_vs.remove(&vp);
-                    observed.insert(vp);
-                }
+            } else {
+                hit.extend(unique_vs.iter().copied());
+            }
+            for vp in hit {
+                unique_vs.remove(&vp);
+                observed.insert(vp);
             }
             continue;
         }
@@ -5671,34 +5757,47 @@ fn refine_maps_with_get_identity_closed_world<F: std::borrow::Borrow<Func>>(
         if boundary_exposed || func_opt.is_none() {
             let mut hit = Vec::new();
             for &vp in &unique_vs {
-                let mentions = match item.jir.body() {
-                    Some(Body::Function(f)) => f
-                        .signature
-                        .arguments
-                        .iter()
-                        .chain(std::iter::once(&f.signature.result))
-                        .any(|&t| {
-                            if boundary_exposed {
-                                ty_mentions_ref_or_ptr_to(types, t, vp)
+                let mentions = if boundary_exposed && func_opt.is_some() {
+                    // Body is audited via `func_opt` right below; inspect the boundary ABI
+                    // signature across both `Decoded` and `EvictedFn`.
+                    let sig_opt = item.jir.fn_signature().or_else(|| func_opt.map(|f| &f.sig));
+                    sig_opt.is_none_or(|sig| {
+                        sig.arguments
+                            .iter()
+                            .chain(std::iter::once(&sig.result))
+                            .any(|&t| ty_mentions_ref_or_ptr_to(types, t, vp))
+                    })
+                } else {
+                    match item.jir.body() {
+                        Some(Body::Function(f)) => f
+                            .signature
+                            .arguments
+                            .iter()
+                            .chain(std::iter::once(&f.signature.result))
+                            .chain(f.locals.iter().map(|l| &l.ty))
+                            .any(|&t| {
+                                if boundary_exposed {
+                                    ty_mentions_ref_or_ptr_to(types, t, vp)
+                                } else {
+                                    ty_mentions_ref_to(types, t, vp)
+                                }
+                            }),
+                        Some(Body::Static(s)) => {
+                            if boundary_exposed || s.mutable {
+                                ty_mentions_ref_or_ptr_to(types, s.ty, vp)
                             } else {
-                                ty_mentions_ref_to(types, t, vp)
+                                ty_mentions_ref_to(types, s.ty, vp)
                             }
-                        }),
-                    Some(Body::Static(s)) => {
-                        if boundary_exposed || s.mutable {
-                            ty_mentions_ref_or_ptr_to(types, s.ty, vp)
-                        } else {
-                            ty_mentions_ref_to(types, s.ty, vp)
                         }
-                    }
-                    Some(Body::Vtable(vt)) => {
-                        if boundary_exposed {
-                            ty_mentions_ref_or_ptr_to(types, vt.concrete, vp)
-                        } else {
-                            ty_mentions_ref_to(types, vt.concrete, vp)
+                        Some(Body::Vtable(vt)) => {
+                            if boundary_exposed {
+                                ty_mentions_ref_or_ptr_to(types, vt.concrete, vp)
+                            } else {
+                                ty_mentions_ref_to(types, vt.concrete, vp)
+                            }
                         }
+                        None => true,
                     }
-                    None => true,
                 };
                 if mentions {
                     hit.push(vp);
@@ -9491,14 +9590,51 @@ impl<'a> AuditReachContext<'a> {
         memo: &mut AuditTypeMemo<'a>,
         audit: &mut TypeAudit,
     ) {
-        let Some(body) = item.jir.body() else {
-            return;
-        };
         let types = &interns.types;
         let before = if repr_debug() {
             audit.disqualified_maps.clone()
         } else {
             BTreeSet::new()
+        };
+        let Some(body) = item.jir.body() else {
+            match item.kind {
+                ItemKind::Alloc | ItemKind::Const | ItemKind::Import => return,
+                ItemKind::Fn if crate::link::compile::is_weak_getrandom_fallback(item) => return,
+                ItemKind::Vtable => {
+                    if let Some(mires_object::jir::summary::ThinSummaryKind::Vtable(tv)) =
+                        item.jir.summary().and_then(|s| s.thin()).map(|t| &t.kind)
+                    {
+                        memo.collect_collections(types, tv.concrete, &mut audit.disqualified_maps);
+                        memo.collect_iter_maps_with_adt_args(
+                            types,
+                            tv.concrete,
+                            self.active_iter_types,
+                            &mut audit.disqualified_maps,
+                        );
+                    } else {
+                        audit
+                            .disqualified_maps
+                            .extend(self.active_maps.iter().copied());
+                        audit.all_boxes_disqualified = true;
+                    }
+                }
+                ItemKind::Fn | ItemKind::Static => {
+                    // Un-decoded (`SummaryOnly` / `Encoded`), unbuilt `EvictedFn`, or non-weak
+                    // bodyless `Fn` / `Static`: fail closed across active collections and `Box`.
+                    audit
+                        .disqualified_maps
+                        .extend(self.active_maps.iter().copied());
+                    audit.all_boxes_disqualified = true;
+                }
+            }
+            log_disqualify(
+                "non-func-or-vtable",
+                name.as_str(),
+                &before,
+                audit,
+                self.active_maps,
+            );
+            return;
         };
         if let Body::Static(static_body) = body {
             if !static_body.mutable && !item.linkage.is_exported() && !item.linkage.is_root() {
@@ -16336,8 +16472,9 @@ pub(super) fn prove_map_extensions<F: std::borrow::Borrow<Func>>(
     core_crate_id: Option<u64>,
     supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
     maps: &BTreeMap<TypeId, MapPlanEntry>,
-) -> BTreeMap<TypeId, MapProofs> {
+) -> (BTreeMap<TypeId, MapProofs>, BTreeSet<JsName>) {
     let mut proofs: BTreeMap<TypeId, MapProofs> = BTreeMap::new();
+    let mut exact_body_deps: BTreeSet<JsName> = BTreeSet::new();
     let mut pure_hasher_memo: BTreeMap<(JsName, u64), bool> = BTreeMap::new();
 
     for (&map_ty, entry) in maps {
@@ -16374,7 +16511,17 @@ pub(super) fn prove_map_extensions<F: std::borrow::Borrow<Func>>(
             .iter()
             .find(|(_, info)| info.op == CollectionItemOp::Basic(MapOp::Clone))
             .and_then(|(name, _)| table.get(*name))
-            .and_then(|item| resolve_value_clone_plan(item, table, live, entry.kind, map_ty, cx));
+            .and_then(|item| {
+                resolve_value_clone_plan_with_deps(
+                    item,
+                    table,
+                    live,
+                    entry.kind,
+                    map_ty,
+                    cx,
+                    &mut exact_body_deps,
+                )
+            });
 
         let (pure_custom_hasher, newtype_key, obj_id_raw_ptr) = if matches!(
             entry.kind,
@@ -16396,12 +16543,14 @@ pub(super) fn prove_map_extensions<F: std::borrow::Borrow<Func>>(
                     table,
                     funcs,
                     live,
+                    cx.heap,
                     map_crate_id,
                     h_ty,
                     &map_items,
                     &sample_interns.types,
                     sample_interns,
                     &mut pure_hasher_memo,
+                    &mut exact_body_deps,
                 )
             });
             let newtype_key = args.first().copied().and_then(|k_ty| {
@@ -16409,12 +16558,14 @@ pub(super) fn prove_map_extensions<F: std::borrow::Borrow<Func>>(
                     table,
                     funcs,
                     live,
+                    cx.heap,
                     core_crate_id,
                     entry.kind,
                     k_ty,
                     &map_items,
                     &sample_interns.types,
                     sample_interns,
+                    &mut exact_body_deps,
                 )
             });
             let obj_id_raw_ptr = if newtype_key.is_none() {
@@ -16465,7 +16616,7 @@ pub(super) fn prove_map_extensions<F: std::borrow::Borrow<Func>>(
         }
     }
 
-    proofs
+    (proofs, exact_body_deps)
 }
 
 /// True when `ty` is deeply immutable, drop-free, sized, and contains no `UnsafeCell`, references,
@@ -16625,12 +16776,14 @@ fn prove_pure_custom_hasher<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     live: &BTreeSet<JsName>,
+    heap: &crate::analysis::heap::HeapPlan,
     map_crate_id: u64,
     hasher_ty: TypeId,
     map_items: &[(&JsName, SupportedMapItem)],
     types: &TypeTable,
     interns: &Interns,
     memo: &mut BTreeMap<(JsName, u64), bool>,
+    exact_body_deps: &mut BTreeSet<JsName>,
 ) -> bool {
     if !is_pure_immutable_hasher_ty(types, interns, hasher_ty, 0) {
         return false;
@@ -16646,8 +16799,15 @@ fn prove_pure_custom_hasher<F: std::borrow::Borrow<Func>>(
     //    across `live` so we can verify every `Hasher` / `Default` / `Clone` impl for both `S` and `H`.
     for name in live {
         let Some(item) = table.get(name) else {
-            continue;
+            return false;
         };
+        if item.kind == ItemKind::Fn
+            && !crate::analysis::heap::is_dead_native_hook_item(heap, item)
+            && !crate::link::compile::is_weak_getrandom_fallback(item)
+            && item.jir.fn_signature().is_none()
+        {
+            return false;
+        }
         let (Some(sig), Some(item_interns)) = (item.jir.fn_signature(), item.jir.interns()) else {
             continue;
         };
@@ -16912,6 +17072,12 @@ fn prove_pure_custom_hasher<F: std::borrow::Borrow<Func>>(
         }
     }
 
+    exact_body_deps.extend(visited);
+    for ((fn_name, _), &ok) in memo.iter() {
+        if ok {
+            exact_body_deps.insert(fn_name.clone());
+        }
+    }
     true
 }
 
@@ -18403,12 +18569,14 @@ fn prove_newtype_key<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     live: &BTreeSet<JsName>,
+    heap: &crate::analysis::heap::HeapPlan,
     core_crate_id: Option<u64>,
     kind: NativeCollectionKind,
     k_ty: TypeId,
     map_items: &[(&JsName, SupportedMapItem)],
     types: &TypeTable,
     interns: &Interns,
+    exact_body_deps: &mut BTreeSet<JsName>,
 ) -> Option<NewtypeKeyLayout> {
     let nt = map::classify_newtype_key_shape(types, interns, kind, k_ty)?;
     if types
@@ -18427,11 +18595,17 @@ fn prove_newtype_key<F: std::borrow::Borrow<Func>>(
     let mut verified_eq = is_core_discriminant;
     let mut verified_hash = is_core_discriminant;
     let mut verified_non_id_borrow = false;
+    let mut verified_fns: BTreeSet<JsName> = BTreeSet::new();
 
     for name in live {
-        let Some(item) = table.get(name) else {
-            continue;
-        };
+        let item = table.get(name)?;
+        if item.kind == ItemKind::Fn
+            && !crate::analysis::heap::is_dead_native_hook_item(heap, item)
+            && !crate::link::compile::is_weak_getrandom_fallback(item)
+            && item.jir.fn_signature().is_none()
+        {
+            return None;
+        }
         let (Some(sig), Some(item_interns)) = (item.jir.fn_signature(), item.jir.interns()) else {
             continue;
         };
@@ -18460,6 +18634,7 @@ fn prove_newtype_key<F: std::borrow::Borrow<Func>>(
             ) {
                 return None;
             }
+            verified_fns.insert(name.clone());
             if !is_ne {
                 verified_eq = true;
             }
@@ -18483,6 +18658,7 @@ fn prove_newtype_key<F: std::borrow::Borrow<Func>>(
             ) {
                 return None;
             }
+            verified_fns.insert(name.clone());
             verified_hash = true;
         } else if path.contains("Borrow")
             && path.ends_with("::borrow")
@@ -18503,6 +18679,7 @@ fn prove_newtype_key<F: std::borrow::Borrow<Func>>(
             ) {
                 return None;
             }
+            verified_fns.insert(name.clone());
             if !ref_pointee_eq(itypes, sig.result, nt.outer_ty) {
                 verified_non_id_borrow = true;
             }
@@ -18557,6 +18734,7 @@ fn prove_newtype_key<F: std::borrow::Borrow<Func>>(
     if needs_non_id_borrow && !verified_non_id_borrow {
         return None;
     }
+    exact_body_deps.extend(verified_fns);
     Some(nt)
 }
 
@@ -19083,7 +19261,7 @@ fn ty_mentions_pointee_anywhere(types: &TypeTable, root_ty: TypeId, pointee_ty: 
     clippy::too_many_lines,
     reason = "closed-world slot-immutability audit checks every live OpKind against pointee_ty"
 )]
-fn pointee_slots_are_immutable<F: std::borrow::Borrow<Func>>(
+pub(super) fn pointee_slots_are_immutable<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     live: &BTreeSet<JsName>,
@@ -19102,39 +19280,51 @@ fn pointee_slots_are_immutable<F: std::borrow::Borrow<Func>>(
         let Some(item) = table.get(name) else {
             return false;
         };
-        if crate::analysis::heap::is_dead_native_hook_item(heap, item) {
+        if crate::analysis::heap::is_dead_native_hook_item(heap, item)
+            || crate::link::compile::is_weak_getrandom_fallback(item)
+        {
             continue;
         }
-        if item.jir.body().and_then(Body::as_fn).is_none() {
-            continue;
+        if let Some(interns) = item.jir.interns() {
+            if interns
+                .types
+                .get(pointee_ty)
+                .is_some_and(|d| d.layout.has_own_drop())
+            {
+                return false;
+            }
+        }
+        match item.kind {
+            ItemKind::Alloc | ItemKind::Const | ItemKind::Import | ItemKind::Vtable => continue,
+            ItemKind::Static => {
+                if item.linkage.is_exported() || item.linkage.is_root() {
+                    let Some(interns) = item.jir.interns() else {
+                        return false;
+                    };
+                    let Some(st) = item.jir.body().and_then(Body::as_static) else {
+                        return false;
+                    };
+                    if st.mutable && ty_mentions_pointee_anywhere(&interns.types, st.ty, pointee_ty)
+                    {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            ItemKind::Fn => {}
         }
         let Some(interns) = item.jir.interns() else {
             return false;
         };
         let types = &interns.types;
-        if types
-            .get(pointee_ty)
-            .is_some_and(|d| d.layout.has_own_drop())
-        {
-            return false;
-        }
         if matches!(item.jir.semantic(), Some(BodySemantic::DropGlue { .. })) {
             continue;
         }
         let Some(Ok(func_entry)) = funcs.get(name) else {
-            if let Some(sig) = item.jir.fn_signature() {
-                if ty_mentions_pointee_anywhere(types, sig.result, pointee_ty)
-                    || sig
-                        .arguments
-                        .iter()
-                        .any(|&a| ty_mentions_pointee_anywhere(types, a, pointee_ty))
-                {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-            continue;
+            // Fail closed on any live function without an audited SSA `Func` body (`SummaryOnly`,
+            // `Encoded`, unbuilt `EvictedFn`, or declined): even a 0-arg function can overwrite a
+            // `&mut T` obtained from a static or `RefCell`.
+            return false;
         };
         let func = func_entry.borrow();
         let reachable = normal_reachable_blocks(func);
@@ -19594,10 +19784,11 @@ fn prove_obj_id_raw_ptr_mode<F: std::borrow::Borrow<Func>>(
     let mut direct_callers: BTreeMap<JsName, Vec<(JsName, Vec<ValueId>)>> = BTreeMap::new();
 
     for name in live {
-        let Some(item) = table.get(name) else {
-            continue;
-        };
-        if item.linkage.is_root() || extra_roots.iter().any(|r| r == name.as_str()) {
+        let item = table.get(name)?;
+        if item.linkage.is_exported()
+            || item.linkage.is_root()
+            || extra_roots.iter().any(|r| r == name.as_str())
+        {
             unsafe_target_fns.insert(name.clone());
         }
         if supported_map_items
@@ -19606,49 +19797,98 @@ fn prove_obj_id_raw_ptr_mode<F: std::borrow::Borrow<Func>>(
         {
             continue;
         }
-        if crate::analysis::heap::is_dead_native_hook_item(cx.heap, item) {
+        if crate::analysis::heap::is_dead_native_hook_item(cx.heap, item)
+            || crate::link::compile::is_weak_getrandom_fallback(item)
+        {
             continue;
         }
-        let Some(interns) = item.jir.interns() else {
-            continue;
-        };
-        if let Some(vtable) = item.jir.body().and_then(Body::as_vtable) {
-            if let Some(drop_fn) = vtable.drop_in_place.and_then(|r| interns.str(r.link_name)) {
-                unsafe_target_fns.insert(JsName::new(drop_fn.to_owned()));
-            }
-            for method in &vtable.methods {
-                if let VtableMethod::Method(r) = method {
-                    if let Some(s) = interns.str(r.link_name) {
-                        unsafe_target_fns.insert(JsName::new(s.to_owned()));
+        match item.kind {
+            ItemKind::Alloc | ItemKind::Const | ItemKind::Import => continue,
+            ItemKind::Vtable => {
+                if let (Some(vtable), Some(interns)) = (
+                    item.jir.body().and_then(Body::as_vtable),
+                    item.jir.interns(),
+                ) {
+                    if let Some(drop_fn) =
+                        vtable.drop_in_place.and_then(|r| interns.str(r.link_name))
+                    {
+                        unsafe_target_fns.insert(JsName::new(drop_fn.to_owned()));
+                    }
+                    for method in &vtable.methods {
+                        if let VtableMethod::Method(r) = method {
+                            if let Some(s) = interns.str(r.link_name) {
+                                unsafe_target_fns.insert(JsName::new(s.to_owned()));
+                            }
+                        }
+                    }
+                } else {
+                    if let Some(mires_object::jir::summary::ThinSummaryKind::Vtable(tv)) =
+                        item.jir.summary().and_then(|s| s.thin()).map(|t| &t.kind)
+                    {
+                        for m in tv.methods.iter().flatten() {
+                            unsafe_target_fns.insert(m.clone());
+                        }
+                    }
+                    for r in &item.refs {
+                        unsafe_target_fns.insert(r.clone());
+                    }
+                    if item.jir.summary().is_none() && item.refs.is_empty() {
+                        return None;
                     }
                 }
+                continue;
             }
-            continue;
-        }
-        if let Some(st) = item.jir.body().and_then(Body::as_static) {
-            let mut links = BTreeSet::new();
-            collect_const_tree_links(&st.init, interns, &mut links);
-            for link in links {
-                unsafe_target_fns.insert(JsName::new(link.to_owned()));
+            ItemKind::Static => {
+                if let (Some(st), Some(interns)) = (
+                    item.jir.body().and_then(Body::as_static),
+                    item.jir.interns(),
+                ) {
+                    let mut links = BTreeSet::new();
+                    collect_const_tree_links(&st.init, interns, &mut links);
+                    for link in links {
+                        unsafe_target_fns.insert(JsName::new(link.to_owned()));
+                    }
+                } else {
+                    for r in &item.refs {
+                        unsafe_target_fns.insert(r.clone());
+                    }
+                    if item.jir.summary().is_none() && item.refs.is_empty() {
+                        return None;
+                    }
+                }
+                continue;
             }
-            continue;
+            ItemKind::Fn => {}
         }
-        let Some(fn_body) = item.jir.body().and_then(Body::as_fn) else {
-            continue;
-        };
+        let interns = item.jir.interns()?;
         let Some(Ok(func_entry)) = funcs.get(name) else {
-            // Declined or missing caller: mark every JIR-referenced callee as unsafe so we fail
-            // closed if it calls any key-taking op or helper.
-            for block in &fn_body.blocks {
-                if let mires_object::jir::semantic::Terminator::Call(call) = &block.terminator {
-                    if let mires_object::jir::semantic::Callee::Direct(callee_ref) = &call.callee {
-                        if let Some(s) = interns.str(callee_ref.link_name) {
-                            unsafe_target_fns.insert(JsName::new(s.to_owned()));
+            // Declined, `SummaryOnly`, `Encoded`, or unbuilt `EvictedFn` caller:
+            // mark every decoded MIR direct callee + `item.refs` unsafe; when no decoded MIR is
+            // present (and not a known `DropGlue`), fail closed since we cannot inspect its calls.
+            if let Some(fn_body) = item.jir.body().and_then(Body::as_fn) {
+                for block in &fn_body.blocks {
+                    if let mires_object::jir::semantic::Terminator::Call(call) = &block.terminator {
+                        if let mires_object::jir::semantic::Callee::Direct(callee_ref) =
+                            &call.callee
+                        {
+                            if let Some(s) = interns.str(callee_ref.link_name) {
+                                unsafe_target_fns.insert(JsName::new(s.to_owned()));
+                            }
                         }
                     }
                 }
+                for r in &item.refs {
+                    unsafe_target_fns.insert(r.clone());
+                }
+                continue;
             }
-            continue;
+            if matches!(item.jir.semantic(), Some(BodySemantic::DropGlue { .. })) {
+                for r in &item.refs {
+                    unsafe_target_fns.insert(r.clone());
+                }
+                continue;
+            }
+            return None;
         };
         let func = func_entry.borrow();
         let reachable = normal_reachable_blocks(func);

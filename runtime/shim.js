@@ -6261,6 +6261,9 @@ globalThis.__rt.scale_scalar = (p, size, kind, signed) => {
   globalThis.__rt._bv_enable;
   if (typeof p === "number" || typeof p === "function") return p;
   if (p === null || p === undefined) return 0;
+  if (p.$l === 0 && (p.$b === undefined || p.$b === null)) {
+    return { $b: new (signed ? Int8Array : Uint8Array)(0), $o: 0, $l: 0 };
+  }
   if (typeof p.$b === "number") return (p.$b + (p.$s !== undefined ? p.$o : p.$o * size)) >>> 0;
   if (_has_dangling && p.$b !== null && typeof p.$b === "object" && p.$b.length === 0 && p.$pr === undefined) {
     const da = globalThis.__rt._dangling_of.get(p.$b);
@@ -17769,7 +17772,7 @@ globalThis.__rt.bt_range = (m, lo, loKind, hi, hiKind, cmp) => {
   if (globalThis.__rt._bt_cmp(fn[fn.length - 1].k[fi[fi.length - 1]], bn[bn.length - 1].k[bi[bi.length - 1]], cmp) > 0) {
     return { fn: [], fi: [], bn: [], bi: [], rem: 0 };
   }
-  return { fn: fn, fi: fi, bn: bn, bi: bi, rem: fn.length === 1 && bn.length === 1 && fn[0] === bn[0] ? bi[0] - fi[0] + 1 : -1 };
+  return { fn: fn, fi: fi, bn: bn, bi: bi, rem: fn.length === 1 && bn.length === 1 && fn[0] === bn[0] && (fn[0].c === null || fi[0] === bi[0]) ? bi[0] - fi[0] + 1 : -1 };
 };
 
 globalThis.__rt.bt_next = (it) => {

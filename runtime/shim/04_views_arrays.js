@@ -2160,6 +2160,9 @@ globalThis.__rt.scale_scalar = (p, size, kind, signed) => {
   globalThis.__rt._bv_enable;
   if (typeof p === "number" || typeof p === "function") return p;
   if (p === null || p === undefined) return 0;
+  if (p.$l === 0 && (p.$b === undefined || p.$b === null)) {
+    return { $b: new (signed ? Int8Array : Uint8Array)(0), $o: 0, $l: 0 };
+  }
   if (typeof p.$b === "number") return (p.$b + (p.$s !== undefined ? p.$o : p.$o * size)) >>> 0;
   if (_has_dangling && p.$b !== null && typeof p.$b === "object" && p.$b.length === 0 && p.$pr === undefined) {
     const da = globalThis.__rt._dangling_of.get(p.$b);

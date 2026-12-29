@@ -29,7 +29,7 @@ use mires_object::item::ItemKind;
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
     BinaryOp, Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue,
-    GlobalReference, StandardOperation, UnaryOp, VtableMethod,
+    GlobalReference, Rvalue, StandardOperation, StatementKind, UnaryOp, VtableMethod,
 };
 use mires_object::jir::summary::ThinSummaryKind;
 use mires_object::jir::types::{
@@ -531,15 +531,202 @@ fn ty_may_carry_str(table: &TypeTable, ty: TypeId) -> bool {
     false
 }
 
+/// Collects every `TypeKind::Dynamic` principal trait reachable inside `ty` (through references,
+/// raw pointers, tuples, arrays, slices, ADTs and their generic arguments, and closures).
+///
+/// Returns `false` (fail closed) on unknown `TypeId`s, opaque ADTs, or excessive nesting depth.
+fn collect_dyn_principals_in_ty(
+    types: &TypeTable,
+    ty: TypeId,
+    out: &mut BTreeSet<DefinitionId>,
+) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![ty];
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        if visited.len() > 256 {
+            return false;
+        }
+        let Some(desc) = types.get(cur) else {
+            return false;
+        };
+        if desc.js.peeled != cur {
+            stack.push(desc.js.peeled);
+        }
+        match &desc.kind {
+            TypeKind::Dynamic {
+                principal: Some(def),
+                ..
+            } => {
+                out.insert(*def);
+            }
+            TypeKind::Reference { pointee, .. }
+            | TypeKind::RawPointer { pointee, .. }
+            | TypeKind::Array {
+                element: pointee, ..
+            }
+            | TypeKind::Slice(pointee)
+            | TypeKind::Pattern(pointee) => {
+                stack.push(*pointee);
+            }
+            TypeKind::Tuple(elems) => stack.extend(elems.iter().copied()),
+            TypeKind::Adt { args, kind, .. } => {
+                stack.extend(args.iter().copied());
+                match kind {
+                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                        stack.extend(fields.iter().map(|f| f.ty));
+                    }
+                    AdtKind::Enum { variants, .. } => {
+                        for v in variants {
+                            stack.extend(v.fields.iter().map(|f| f.ty));
+                        }
+                    }
+                    AdtKind::Opaque => return false,
+                }
+            }
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                stack.extend(upvars.iter().copied());
+            }
+            TypeKind::Coroutine(coro) => {
+                stack.extend(coro.upvars.iter().copied());
+                stack.extend(coro.saved_locals.iter().map(|s| s.ty));
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn record_dyn_upcast_disqualifications(
+    types: &TypeTable,
+    from_ty: TypeId,
+    to_ty: TypeId,
+    any_principals: &BTreeSet<DefinitionId>,
+    disqualified: &mut BTreeSet<DefinitionId>,
+) {
+    let mut to_principals = BTreeSet::new();
+    if !collect_dyn_principals_in_ty(types, to_ty, &mut to_principals) {
+        disqualified.extend(any_principals.iter().copied());
+        return;
+    }
+    let mut from_principals: Option<(bool, BTreeSet<DefinitionId>)> = None;
+    for &p in &to_principals {
+        if !any_principals.contains(&p) || disqualified.contains(&p) {
+            continue;
+        }
+        let (from_ok, from_set) = from_principals.get_or_insert_with(|| {
+            let mut set = BTreeSet::new();
+            let ok = collect_dyn_principals_in_ty(types, from_ty, &mut set);
+            (ok, set)
+        });
+        // Auto-trait stripping (`&(dyn Any + Send) -> &dyn Any`) shares the exact `Any` vtable;
+        // any upcast from a distinct subtrait principal (`trait Shape: Any`, including multi-level
+        // primary supertrait chains or secondary supertraits whose own primary supertrait is `Any`,
+        // on `&dyn`, `&mut dyn`, `Box<dyn>`, `Rc<dyn>`, `Arc<dyn>`) can leave a subtrait vtable in
+        // `$m`, which would make `a.$m === vt(C as dyn Any)` falsely return `false`.
+        if !*from_ok || from_set.len() != 1 || !from_set.contains(&p) {
+            disqualified.insert(p);
+        }
+    }
+}
+
+/// Returns every authenticated `core::any::Any` principal reachable as the target of a
+/// cross-trait `CastKind::DynUpcast` (`dyn SubTrait -> dyn Any`) across `funcs` and decoded
+/// functions in `table`.
+fn collect_upcast_disqualified_any_principals<S>(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, crate::jir::decline::Decline>>,
+    part_interns: Option<&BTreeMap<JsName, Arc<Interns>>>,
+    any_principals: &BTreeSet<DefinitionId>,
+) -> BTreeSet<DefinitionId> {
+    let mut disqualified = BTreeSet::new();
+    if any_principals.is_empty() {
+        return disqualified;
+    }
+    for name in live {
+        let Some(res) = funcs.get(name) else {
+            continue;
+        };
+        let Ok(func) = res else {
+            return any_principals.clone();
+        };
+        let Some(interns) = resolve_func_interns(name, table, part_interns) else {
+            return any_principals.clone();
+        };
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                if let OpKind::Cast {
+                    kind: CastKind::DynUpcast { .. },
+                    v,
+                    to,
+                    ..
+                } = &op.kind
+                {
+                    let Some(from_ty) = func.values.get(*v).map(|d| d.ty) else {
+                        return any_principals.clone();
+                    };
+                    record_dyn_upcast_disqualifications(
+                        &interns.types,
+                        from_ty,
+                        *to,
+                        any_principals,
+                        &mut disqualified,
+                    );
+                }
+            }
+        }
+    }
+    for (name, item) in table {
+        if item.kind != ItemKind::Fn || funcs.contains_key(name) {
+            continue;
+        }
+        let Some(Body::Function(fn_body)) = item.jir.body() else {
+            continue;
+        };
+        let Some(interns) = item.jir.interns() else {
+            return any_principals.clone();
+        };
+        for block in &fn_body.blocks {
+            for stmt in &block.statements {
+                if let StatementKind::Assign {
+                    value:
+                        Rvalue::Cast {
+                            kind: CastKind::DynUpcast { .. },
+                            value,
+                            result,
+                        },
+                    ..
+                } = &stmt.kind
+                {
+                    record_dyn_upcast_disqualifications(
+                        &interns.types,
+                        value.ty,
+                        *result,
+                        any_principals,
+                        &mut disqualified,
+                    );
+                }
+            }
+        }
+    }
+    disqualified
+}
+
 /// Maps exact `(concrete_ty, core::any::Any principal)` pairs to their unique live vtable symbol
 /// name whenever it is provably unsplit by `fat_region` and uniquely inhabits `(concrete_ty, Any)`.
 ///
 /// Fails closed (omits the entry or returns empty) on any opaque vtable, duplicate vtable for the
-/// same `(concrete_ty, principal)`, `$fstr` clone, or (when `cfg.may_split_fstr_vtables` is true)
-/// `&str`-carrying concrete type or undecoded thin vtable. When `!cfg.may_split_fstr_vtables`,
-/// neither `fat_region` nor `host_str_region` can clone `dyn Any` vtables, so `&str`-carrying
-/// concrete types and single-method `ThinSummaryKind::Vtable` summaries stay eligible. Never folds
-/// missing vtables to `false` so ThinLTO partition-local subsets stay sound.
+/// same `(concrete_ty, principal)`, live subtrait vtable for the same concrete type whose primary
+/// slot-0 method equals `<C as Any>::type_id` (covers primary-supertrait `trait Shape: Any`
+/// upcasts across ThinLTO partitions and const-evaluated `ConstTree::Dyn`), `$fstr` clone, or
+/// (when `cfg.may_split_fstr_vtables` is true) `&str`-carrying concrete type or undecoded thin
+/// vtable. When `!cfg.may_split_fstr_vtables`, neither `fat_region` nor `host_str_region` can
+/// clone `dyn Any` vtables, so `&str`-carrying concrete types and single-method
+/// `ThinSummaryKind::Vtable` summaries stay eligible. Never folds missing vtables to `false` so
+/// ThinLTO partition-local subsets stay sound.
 fn collect_unique_any_vtables(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
@@ -550,21 +737,29 @@ fn collect_unique_any_vtables(
         return BTreeMap::new();
     }
     enum Slot {
-        Unique(JsName),
+        Unique { name: JsName, method0: JsName },
         Ambiguous,
     }
     let live_vts = cfg.live_vtables.unwrap_or(live);
     let mut entries: BTreeMap<(TypeId, DefinitionId), Slot> = BTreeMap::new();
-    let mut record = |key: (TypeId, DefinitionId), name: &JsName, eligible: bool| {
-        if !eligible {
+    let mut other_live_vtable_m0: BTreeMap<TypeId, BTreeSet<JsName>> = BTreeMap::new();
+    let mut poisoned_concretes: BTreeSet<TypeId> = BTreeSet::new();
+    let mut record = |key: (TypeId, DefinitionId), name: &JsName, method0: Option<JsName>| {
+        let Some(method0) = method0 else {
             entries.insert(key, Slot::Ambiguous);
             return;
-        }
+        };
         match entries.get(&key) {
             None => {
-                entries.insert(key, Slot::Unique(name.clone()));
+                entries.insert(
+                    key,
+                    Slot::Unique {
+                        name: name.clone(),
+                        method0,
+                    },
+                );
             }
-            Some(Slot::Unique(prev)) if prev == name => {}
+            Some(Slot::Unique { name: prev, .. }) if prev == name => {}
             Some(_) => {
                 entries.insert(key, Slot::Ambiguous);
             }
@@ -575,20 +770,41 @@ fn collect_unique_any_vtables(
             continue;
         }
         if let Some(vt) = item.jir.body().and_then(Body::as_vtable) {
-            let Some(def) = vt.trait_ref.filter(|d| any_principals.contains(d)) else {
-                continue;
-            };
-            let str_ok = !cfg.may_split_fstr_vtables
-                || item
-                    .jir
-                    .interns()
-                    .is_some_and(|ins| !ty_may_carry_str(&ins.types, vt.concrete));
-            let eligible = !name.as_str().ends_with("$fstr")
-                && live_vts.contains(name)
-                && vt.methods.len() == 1
-                && matches!(vt.methods[0], VtableMethod::Method(_))
-                && str_ok;
-            record((vt.concrete, def), name, eligible);
+            if let Some(def) = vt.trait_ref.filter(|d| any_principals.contains(d)) {
+                let str_ok = !cfg.may_split_fstr_vtables
+                    || item
+                        .jir
+                        .interns()
+                        .is_some_and(|ins| !ty_may_carry_str(&ins.types, vt.concrete));
+                let method0 = if !name.as_str().ends_with("$fstr")
+                    && live_vts.contains(name)
+                    && vt.methods.len() == 1
+                    && str_ok
+                {
+                    match &vt.methods[0] {
+                        VtableMethod::Method(target) => item
+                            .jir
+                            .interns()
+                            .and_then(|ins| ins.str(target.link_name))
+                            .map(|s| JsName::new(s.to_owned())),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                record((vt.concrete, def), name, method0);
+            } else if live_vts.contains(name) {
+                if let Some(VtableMethod::Method(target)) = vt.methods.first() {
+                    if let Some(m0) = item.jir.interns().and_then(|ins| ins.str(target.link_name)) {
+                        other_live_vtable_m0
+                            .entry(vt.concrete)
+                            .or_default()
+                            .insert(JsName::new(m0.to_owned()));
+                    } else {
+                        poisoned_concretes.insert(vt.concrete);
+                    }
+                }
+            }
         } else if let Some(ThinSummaryKind::Vtable(fact)) =
             item.jir.summary().and_then(|s| s.thin()).map(|t| &t.kind)
         {
@@ -598,12 +814,23 @@ fn collect_unique_any_vtables(
                 // `Any` vtable stays `Unique(name)` across ThinLTO partitions. When `fat_region`
                 // may run, fail closed to `Ambiguous` because `!ty_may_carry_str` cannot be proven
                 // without decoded types.
-                let eligible = !cfg.may_split_fstr_vtables
+                let method0 = if !cfg.may_split_fstr_vtables
                     && !name.as_str().ends_with("$fstr")
                     && live_vts.contains(name)
                     && fact.methods.len() == 1
-                    && fact.methods[0].is_some();
-                record((fact.concrete, def), name, eligible);
+                {
+                    fact.methods[0].clone()
+                } else {
+                    None
+                };
+                record((fact.concrete, def), name, method0);
+            } else if live_vts.contains(name) {
+                if let Some(Some(m0)) = fact.methods.first() {
+                    other_live_vtable_m0
+                        .entry(fact.concrete)
+                        .or_default()
+                        .insert(m0.clone());
+                }
             }
         } else {
             // Opaque vtable without decoded body or thin summary: fail closed globally.
@@ -613,8 +840,15 @@ fn collect_unique_any_vtables(
     entries
         .into_iter()
         .filter_map(|(k, v)| match v {
-            Slot::Unique(name) => Some((k, name)),
-            Slot::Ambiguous => None,
+            Slot::Unique { name, method0 }
+                if !poisoned_concretes.contains(&k.0)
+                    && !other_live_vtable_m0
+                        .get(&k.0)
+                        .is_some_and(|set| set.contains(&method0)) =>
+            {
+                Some((k, name))
+            }
+            _ => None,
         })
         .collect()
 }
@@ -1899,8 +2133,16 @@ fn fold_const_type_id_branches_impl<S: FuncStage>(
         return BTreeSet::new();
     }
     let debug = crate::env::knob_enabled(crate::env::EnvKnob::TypeIdDebug);
-    let any_principals =
+    let mut any_principals =
         authenticate_core_any_principals(table, cfg.items, part_interns.as_deref());
+    let upcast_disq = collect_upcast_disqualified_any_principals(
+        table,
+        live,
+        funcs,
+        part_interns.as_deref(),
+        &any_principals,
+    );
+    any_principals.retain(|p| !upcast_disq.contains(p));
     let any_vtables = collect_unique_any_vtables(table, live, &any_principals, cfg);
     if debug {
         eprintln!(
@@ -3790,5 +4032,488 @@ mod tests {
             touched_fat.is_empty() && fat_interns.is_empty(),
             "may_split_fstr_vtables=true MUST fail closed on &str-carrying and thin vtables"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies VtableEq fails closed on primary-supertrait subtrait upcasts (direct, Box, and ThinLTO cross-partition vtable) while keeping auto-trait-strip upcasts eligible"
+    )]
+    fn dyn_any_vtable_eq_fails_closed_on_subtrait_upcast_and_preserves_auto_trait_strip() {
+        use mires_object::jir::semantic::{Body, DirectItemRef, VtableBody, VtableMethod};
+        use mires_object::jir::summary::{ThinFlags, ThinSummary, ThinSummaryKind, ThinVtableFact};
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, NominalAbi, PinnedBoundary, StructMeta,
+        };
+
+        const CORE_CRATE: u64 = 7;
+        const USER_CRATE: u64 = 42;
+        const ANY_DEF: DefinitionId = DefinitionId {
+            crate_id: CORE_CRATE,
+            local_hash: 1,
+        };
+        const SEND_DEF: DefinitionId = DefinitionId {
+            crate_id: CORE_CRATE,
+            local_hash: 2,
+        };
+        const SHAPE_DEF: DefinitionId = DefinitionId {
+            crate_id: USER_CRATE,
+            local_hash: 3,
+        };
+        const BOOL_TY: TypeId = TypeId(1);
+        const TID_TY: TypeId = TypeId(2);
+        const DYN_ANY_TY: TypeId = TypeId(3);
+        const REF_DYN_ANY_TY: TypeId = TypeId(4);
+        const DYN_ANY_SEND_TY: TypeId = TypeId(5);
+        const REF_DYN_ANY_SEND_TY: TypeId = TypeId(6);
+        const DYN_SHAPE_TY: TypeId = TypeId(7);
+        const REF_DYN_SHAPE_TY: TypeId = TypeId(8);
+        const BOX_DYN_SHAPE_TY: TypeId = TypeId(9);
+        const BOX_DYN_ANY_TY: TypeId = TypeId(10);
+        const SQ_TY: TypeId = TypeId(11);
+        const CIRCLE_TY: TypeId = TypeId(12);
+
+        let item_id = |crate_id, h| ItemId {
+            definition: DefinitionId {
+                crate_id,
+                local_hash: h,
+            },
+            instantiation: u128::from(h),
+        };
+        let sig = |arguments: Vec<TypeId>, result| {
+            let parameters = u16::try_from(arguments.len()).unwrap();
+            Signature {
+                arguments,
+                result,
+                abi: AbiSignature {
+                    parameters,
+                    ..AbiSignature::default()
+                },
+            }
+        };
+
+        let make_interns = || {
+            let mut interns = Interns::default();
+            let s_dyn_any = interns.intern_str("dyn core::any::Any");
+            let s_dyn_any_send = interns.intern_str("dyn core::any::Any + Send");
+            let s_dyn_shape = interns.intern_str("dyn Shape");
+            let s_box = interns.intern_str("Box");
+            let s_ptr = interns.intern_str("ptr");
+            interns.intern_type(base_desc(BOOL_TY, TypeKind::Bool, 1));
+            let mut tid_desc = base_desc(TID_TY, TypeKind::Tuple(vec![]), 16);
+            tid_desc.js.is_indirect = true;
+            interns.intern_type(tid_desc);
+            for (dyn_id, ref_id, name, principal, auto) in [
+                (DYN_ANY_TY, REF_DYN_ANY_TY, s_dyn_any, ANY_DEF, Vec::new()),
+                (
+                    DYN_ANY_SEND_TY,
+                    REF_DYN_ANY_SEND_TY,
+                    s_dyn_any_send,
+                    ANY_DEF,
+                    vec![SEND_DEF],
+                ),
+                (
+                    DYN_SHAPE_TY,
+                    REF_DYN_SHAPE_TY,
+                    s_dyn_shape,
+                    SHAPE_DEF,
+                    Vec::new(),
+                ),
+            ] {
+                let mut d = TypeDescriptor {
+                    id: dyn_id,
+                    name: Some(name),
+                    kind: TypeKind::Dynamic {
+                        principal: Some(principal),
+                        auto,
+                    },
+                    layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+                    js: JsFacts::plain(dyn_id),
+                };
+                d.js.is_indirect = true;
+                interns.intern_type(d);
+                let mut r = base_desc(
+                    ref_id,
+                    TypeKind::Reference {
+                        pointee: dyn_id,
+                        mutable: false,
+                    },
+                    8,
+                );
+                r.js.shape = JsShape::Pointer(PointerForm::FatDyn);
+                interns.intern_type(r);
+            }
+            for (box_id, ref_id, arg_ty, h) in [
+                (BOX_DYN_SHAPE_TY, REF_DYN_SHAPE_TY, DYN_SHAPE_TY, 40u64),
+                (BOX_DYN_ANY_TY, REF_DYN_ANY_TY, DYN_ANY_TY, 41u64),
+            ] {
+                interns.intern_type(base_desc(
+                    box_id,
+                    TypeKind::Adt {
+                        def: DefinitionId {
+                            crate_id: CORE_CRATE,
+                            local_hash: h,
+                        },
+                        args: vec![arg_ty],
+                        abi: NominalAbi::Rust,
+                        boundary: PinnedBoundary::None,
+                        kind: AdtKind::Struct {
+                            name: s_box,
+                            fields: mires_object::index_vec::IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(s_ptr),
+                                    ty: ref_id,
+                                    offset: 0,
+                                },
+                            ]),
+                            meta: StructMeta::default(),
+                        },
+                    },
+                    8,
+                ));
+            }
+            interns.intern_type(int_desc(SQ_TY, false, 32));
+            interns.intern_type(int_desc(CIRCLE_TY, false, 32));
+            let _ = interns.intern_str("vt_sq_any");
+            let _ = interns.intern_str("vt_circle_any");
+            interns
+        };
+
+        let mk_thin_vt = |name: &str,
+                          concrete: TypeId,
+                          trait_ref: DefinitionId,
+                          methods: Vec<Option<JsName>>,
+                          h: u64| {
+            let summary = crate::jir::summary::ItemSummary::synthetic_available(
+                JsName::from(name),
+                Some(item_id(USER_CRATE, h)),
+            )
+            .with_kind(ItemKind::Vtable)
+            .with_thin(Some(ThinSummary::new(
+                ThinFlags::EMPTY,
+                0,
+                ThinSummaryKind::Vtable(ThinVtableFact {
+                    concrete,
+                    trait_ref: Some(trait_ref),
+                    methods,
+                }),
+            )));
+            let mut it = mk_item(name, "user", name, Interns::default());
+            it.kind = ItemKind::Vtable;
+            it.jir = LinkJir::SummaryOnly {
+                summary: Arc::new(summary),
+                linked_interns: None,
+            };
+            it
+        };
+
+        let mk_decoded_vt =
+            |name: &str, concrete: TypeId, trait_ref: DefinitionId, m0: &str, h: u64| {
+                let mut ins = make_interns();
+                let m_sym = ins.intern_str(m0);
+                let ins_arc = Arc::new(ins);
+                let body = Body::Vtable(VtableBody {
+                    item: item_id(CORE_CRATE, h),
+                    concrete,
+                    trait_ref: Some(trait_ref),
+                    drop_in_place: None,
+                    size: 4,
+                    align: std::num::NonZeroU64::new(4).unwrap(),
+                    methods: vec![VtableMethod::Method(DirectItemRef {
+                        item: item_id(CORE_CRATE, h + 100),
+                        link_name: m_sym,
+                    })],
+                });
+                let mut it = mk_item(name, "core", name, (*ins_arc).clone());
+                it.kind = ItemKind::Vtable;
+                it.jir = LinkJir::from_decoded(
+                    crate::jir::summary::ItemSummary::synthetic_available(
+                        JsName::from(name),
+                        Some(body.item()),
+                    )
+                    .with_kind(ItemKind::Vtable),
+                    body,
+                    crate::jir::origin::OriginTable::empty(mires_object::jir::interns::StrId(0)),
+                    ins_arc,
+                );
+                it
+            };
+
+        let mk_check_fn = |h: u64, const_ty: TypeId| {
+            let mut ins = make_interns();
+            let s_eq = ins.intern_str("type_id_eq");
+            let mut b =
+                FuncBuilder::new(item_id(USER_CRATE, h), sig(vec![REF_DYN_ANY_TY], BOOL_TY));
+            let p_fat = b.param(REF_DYN_ANY_TY, NO_ORIGIN);
+            let v_tid = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Virtual {
+                        slot: 3,
+                        receiver: DYN_ANY_TY,
+                    },
+                    args: vec![p_fat],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                TID_TY,
+                NO_ORIGIN,
+            );
+            let v_c = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(type_id_const(const_ty)),
+                TID_TY,
+                NO_ORIGIN,
+            );
+            let v_eq = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Intrinsic {
+                    name: s_eq,
+                    types: vec![],
+                    fallback: None,
+                    args: vec![v_tid, v_c],
+                    track_caller: CallerLocation::None,
+                },
+                BOOL_TY,
+                NO_ORIGIN,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v_eq)));
+            (ins, b.finish())
+        };
+
+        let mk_upcast_fn = |h: u64, from_ty: TypeId, to_ty: TypeId| {
+            let ins = make_interns();
+            let mut b = FuncBuilder::new(item_id(USER_CRATE, h), sig(vec![from_ty], to_ty));
+            let p = b.param(from_ty, NO_ORIGIN);
+            let up = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Cast {
+                    kind: CastKind::DynUpcast { slot: None },
+                    v: p,
+                    from: from_ty,
+                    to: to_ty,
+                },
+                to_ty,
+                NO_ORIGIN,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(up)));
+            (ins, b.finish())
+        };
+
+        let mut item_index = crate::lower::js::host::ItemIndex::new();
+        item_index.insert(
+            item_id(CORE_CRATE, 500),
+            crate::lower::js::host::ItemEntry {
+                name: "core_tid_eq".to_owned(),
+                params: Some(2),
+                result: Some(BOOL_TY),
+                arguments: vec![TID_TY, TID_TY],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: Some(StandardOperation::TypeIdEq),
+            },
+        );
+
+        let has_vtable_eq = |f: &VerifiedFunc<mires_jir_ssa::repr::PreAbi>| {
+            f.blocks
+                .iter()
+                .flat_map(|b| b.all_ops())
+                .any(|op| matches!(op.kind, OpKind::VtableEq { .. }))
+        };
+
+        // Case 1: ThinLTO cross-partition live subtrait vtable `vt_sq_shape` sharing slot-0
+        // `<Sq as Any>::type_id` (`sq_type_id`), with NO `DynUpcast` in the current partition:
+        // `Sq` MUST fail closed while unrelated `Circle` STILL folds to `VtableEq`.
+        {
+            let mut table = BTreeMap::new();
+            table.insert(
+                JsName::from("vt_sq_any"),
+                mk_thin_vt(
+                    "vt_sq_any",
+                    SQ_TY,
+                    ANY_DEF,
+                    vec![Some(JsName::from("sq_type_id"))],
+                    1,
+                ),
+            );
+            table.insert(
+                JsName::from("vt_sq_shape"),
+                mk_thin_vt(
+                    "vt_sq_shape",
+                    SQ_TY,
+                    SHAPE_DEF,
+                    vec![
+                        Some(JsName::from("sq_type_id")),
+                        Some(JsName::from("sq_area")),
+                    ],
+                    2,
+                ),
+            );
+            table.insert(
+                JsName::from("vt_circle_any"),
+                mk_thin_vt(
+                    "vt_circle_any",
+                    CIRCLE_TY,
+                    ANY_DEF,
+                    vec![Some(JsName::from("circle_type_id"))],
+                    3,
+                ),
+            );
+            let mut funcs = BTreeMap::new();
+            let mut scope = BTreeSet::new();
+            for (name, ty, h) in [("check_sq", SQ_TY, 10), ("check_circle", CIRCLE_TY, 11)] {
+                let (ins, func) = mk_check_fn(h, ty);
+                table.insert(JsName::from(name), mk_item(name, "user", name, ins));
+                let v = func
+                    .into_verified_with_interns::<mires_jir_ssa::repr::PreAbi>(
+                        table[name].jir.interns().unwrap(),
+                    )
+                    .expect("verifies");
+                funcs.insert(JsName::from(name), Ok(v));
+                scope.insert(JsName::from(name));
+            }
+            let live_vts: BTreeSet<JsName> = ["vt_sq_any", "vt_sq_shape", "vt_circle_any"]
+                .into_iter()
+                .map(JsName::from)
+                .collect();
+            let mut part_interns = BTreeMap::new();
+            let touched = fold_const_type_id_branches_with_interns(
+                &table,
+                &scope,
+                &mut part_interns,
+                &mut funcs,
+                AnyVtableFoldConfig {
+                    may_split_fstr_vtables: false,
+                    live_vtables: Some(&live_vts),
+                    items: Some(&item_index),
+                },
+            );
+            assert!(
+                !touched.contains("check_sq") && touched.contains("check_circle"),
+                "only check_circle should be touched, got {touched:?}"
+            );
+            assert!(
+                !has_vtable_eq(funcs["check_sq"].as_ref().unwrap()),
+                "Sq with live primary-supertrait Shape vtable MUST NOT fold to VtableEq"
+            );
+            assert!(
+                has_vtable_eq(funcs["check_circle"].as_ref().unwrap()),
+                "unrelated Circle without subtrait vtable MUST still fold to VtableEq"
+            );
+        }
+
+        // Case 2: Direct `&dyn Shape -> &dyn Any` and `Box<dyn Shape> -> Box<dyn Any>` upcasts
+        // MUST fail closed even if no subtrait vtable is in `table`.
+        for (label, from_ty, to_ty) in [
+            ("ref_shape_upcast", REF_DYN_SHAPE_TY, REF_DYN_ANY_TY),
+            ("box_shape_upcast", BOX_DYN_SHAPE_TY, BOX_DYN_ANY_TY),
+        ] {
+            let mut table = BTreeMap::new();
+            table.insert(
+                JsName::from("vt_sq_any"),
+                mk_decoded_vt("vt_sq_any", SQ_TY, ANY_DEF, "sq_type_id", 20),
+            );
+            let (c_ins, c_func) = mk_check_fn(21, SQ_TY);
+            let (u_ins, u_func) = mk_upcast_fn(22, from_ty, to_ty);
+            table.insert(
+                JsName::from("check_sq"),
+                mk_item("check_sq", "user", "check_sq", c_ins),
+            );
+            table.insert(
+                JsName::from("upcast"),
+                mk_item("upcast", "user", "upcast", u_ins),
+            );
+            let mut funcs = BTreeMap::new();
+            funcs.insert(
+                JsName::from("check_sq"),
+                Ok(c_func
+                    .into_verified_with_interns::<mires_jir_ssa::repr::PreAbi>(
+                        table["check_sq"].jir.interns().unwrap(),
+                    )
+                    .expect("verifies")),
+            );
+            funcs.insert(
+                JsName::from("upcast"),
+                Ok(u_func
+                    .into_verified_with_interns::<mires_jir_ssa::repr::PreAbi>(
+                        table["upcast"].jir.interns().unwrap(),
+                    )
+                    .expect("verifies")),
+            );
+            let live: BTreeSet<JsName> = table.keys().cloned().collect();
+            let mut part_interns = BTreeMap::new();
+            let touched = fold_const_type_id_branches_with_interns(
+                &table,
+                &live,
+                &mut part_interns,
+                &mut funcs,
+                AnyVtableFoldConfig {
+                    may_split_fstr_vtables: false,
+                    live_vtables: None,
+                    items: Some(&item_index),
+                },
+            );
+            assert!(
+                !touched.contains("check_sq")
+                    && !has_vtable_eq(funcs["check_sq"].as_ref().unwrap()),
+                "{label} MUST disqualify VtableEq folding"
+            );
+        }
+
+        // Case 3: Pure auto-trait strip `&(dyn Any + Send) -> &dyn Any` shares the exact same
+        // `Any` vtable principal and MUST still fold to `VtableEq`.
+        {
+            let mut table = BTreeMap::new();
+            table.insert(
+                JsName::from("vt_sq_any"),
+                mk_decoded_vt("vt_sq_any", SQ_TY, ANY_DEF, "sq_type_id", 30),
+            );
+            let (c_ins, c_func) = mk_check_fn(31, SQ_TY);
+            let (u_ins, u_func) = mk_upcast_fn(32, REF_DYN_ANY_SEND_TY, REF_DYN_ANY_TY);
+            table.insert(
+                JsName::from("check_sq"),
+                mk_item("check_sq", "user", "check_sq", c_ins),
+            );
+            table.insert(
+                JsName::from("upcast_send"),
+                mk_item("upcast_send", "user", "upcast_send", u_ins),
+            );
+            let mut funcs = BTreeMap::new();
+            funcs.insert(
+                JsName::from("check_sq"),
+                Ok(c_func
+                    .into_verified_with_interns::<mires_jir_ssa::repr::PreAbi>(
+                        table["check_sq"].jir.interns().unwrap(),
+                    )
+                    .expect("verifies")),
+            );
+            funcs.insert(
+                JsName::from("upcast_send"),
+                Ok(u_func
+                    .into_verified_with_interns::<mires_jir_ssa::repr::PreAbi>(
+                        table["upcast_send"].jir.interns().unwrap(),
+                    )
+                    .expect("verifies")),
+            );
+            let live: BTreeSet<JsName> = table.keys().cloned().collect();
+            let mut part_interns = BTreeMap::new();
+            let touched = fold_const_type_id_branches_with_interns(
+                &table,
+                &live,
+                &mut part_interns,
+                &mut funcs,
+                AnyVtableFoldConfig {
+                    may_split_fstr_vtables: false,
+                    live_vtables: None,
+                    items: Some(&item_index),
+                },
+            );
+            assert!(
+                touched.contains("check_sq") && has_vtable_eq(funcs["check_sq"].as_ref().unwrap()),
+                "auto-trait strip `&(dyn Any + Send) -> &dyn Any` MUST preserve VtableEq folding"
+            );
+        }
     }
 }

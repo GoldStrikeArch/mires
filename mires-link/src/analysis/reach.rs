@@ -208,7 +208,21 @@ impl InterceptedOpPolicy {
             | S::StrToLowercase
             | S::StrToUppercase
             | S::StrFromUtf16
-            | S::StrFromUtf16Lossy => OpInterception::NativeStringCallSite,
+            | S::StrFromUtf16Lossy
+            | S::StrEncodeUtf16
+            | S::EncodeUtf16Next
+            | S::EncodeUtf16SizeHint
+            | S::EncodeUtf16Count
+            | S::VecFromEncodeUtf16
+            | S::VecExtendEncodeUtf16
+            | S::StrReplace
+            | S::StrReplacen
+            | S::StrChars
+            | S::CharsNext
+            | S::CharsNextBack
+            | S::CharsCount
+            | S::CharsAsStr
+            | S::CharsSizeHint => OpInterception::NativeStringCallSite,
 
             S::NativeVecNew
             | S::NativeVecWithCapacity
@@ -275,7 +289,16 @@ impl InterceptedOpPolicy {
             | S::StrIsAscii
             | S::SliceIsAscii
             | S::StrByteAt
-            | S::StrSliceUnchecked => OpInterception::StrCallSite,
+            | S::StrSliceUnchecked
+            | S::StrEqIgnoreAsciiCase
+            | S::StrTrimAscii
+            | S::StrTrimAsciiStart
+            | S::StrTrimAsciiEnd
+            | S::StrSplitOnce
+            | S::StrRsplitOnce
+            | S::SliceContainsU8
+            | S::SliceStartsWithU8
+            | S::SliceEndsWithU8 => OpInterception::StrCallSite,
 
             S::BTreeMapNew
             | S::BTreeMapLen
@@ -369,30 +392,7 @@ impl InterceptedOpPolicy {
             | S::TypeIdEq
             | S::TypeIdPartialEq
             | S::TypeIdPartialNe
-            | S::StrEncodeUtf16
-            | S::EncodeUtf16Next
-            | S::EncodeUtf16SizeHint
-            | S::EncodeUtf16Count
-            | S::VecFromEncodeUtf16
-            | S::VecExtendEncodeUtf16
             | S::VecExtendFromVec
-            | S::StrEqIgnoreAsciiCase
-            | S::StrTrimAscii
-            | S::StrTrimAsciiStart
-            | S::StrTrimAsciiEnd
-            | S::StrReplace
-            | S::StrReplacen
-            | S::StrSplitOnce
-            | S::StrRsplitOnce
-            | S::StrChars
-            | S::CharsNext
-            | S::CharsNextBack
-            | S::CharsCount
-            | S::CharsAsStr
-            | S::CharsSizeHint
-            | S::SliceContainsU8
-            | S::SliceStartsWithU8
-            | S::SliceEndsWithU8
             | S::SliceReverse
             | S::SliceStartsWithU16
             | S::SliceEndsWithU16

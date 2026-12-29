@@ -1763,6 +1763,71 @@ fn empty_slice_buf_expr(elem_ta: Option<TypedArrayKind>) -> Expr {
 }
 
 impl JsCx<'_> {
+    fn empty_zst_array_buf_expr(&self, ty: TypeId) -> Option<Expr> {
+        let TypeKind::Array { element, .. } = value::kind(self.table, self.table.peeled(ty))?
+        else {
+            return None;
+        };
+        let elem_ty = *element;
+        let elem_zst = self.table.is_zst(elem_ty);
+        let elem_utf16_str =
+            self.utf16_str_enabled() && crate::analysis::utf16_str::is_u16_ty(self.table, elem_ty);
+        if elem_utf16_str {
+            return Some(jsast::string(""));
+        }
+        let elem_ta = if elem_zst {
+            None
+        } else {
+            TypedArrayKind::from_native_vec_elem(self.table, self.interns, elem_ty)
+        };
+        Some(empty_slice_buf_expr(elem_ta))
+    }
+
+    fn emit_non_intrusive_indirect_raw_ptr(
+        &mut self,
+        c_id: &Expr,
+        needs_raw_map: bool,
+        stmts: &mut Vec<Stmt>,
+    ) -> Expr {
+        // `*const T` for sized non-ZST indirect `T` has `PointerForm::Slot`: emit a cached
+        // owned-field slot `{ $b: c, $o: "$v", $f: 1 }` on `c.$rp` so derefs read `p.$b[p.$o]`,
+        // `ptr_eq`/`addr` match `__rt.box(c.$v)` (from `&*r as *const T`), `Rc::as_ptr` and
+        // `Weak::as_ptr` share strict object identity even across `Rc::drop`, and `rc_raw_get`
+        // recovers `c` from both the slot itself and an erased `c.$v`.
+        let (b_k, k_id) = self.temp(rc_raw_sentinel_expr(
+            c_id,
+            ptr::owned_field_slot(c_id.clone(), jsast::string(RC_VAL)),
+        ));
+        stmts.push(b_k);
+        if needs_raw_map {
+            let map_id = self.bind_rc_raw_map(stmts);
+            stmts.push(jsast::expr_stmt(jsast::method_call(
+                map_id.clone(),
+                "set",
+                vec![k_id.clone(), c_id.clone()],
+            )));
+            let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
+            stmts.push(b_v);
+            stmts.push(jsast::if_(
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(BinOp::StrictNe, v_id.clone(), jsast::null()),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::unary(UnOp::TypeOf, v_id.clone()),
+                        jsast::string("object"),
+                    ),
+                ),
+                vec![jsast::expr_stmt(jsast::method_call(
+                    map_id,
+                    "set",
+                    vec![v_id, c_id.clone()],
+                ))],
+            ));
+        }
+        k_id
+    }
+
     fn wrap_native_rc_val(&self, ty: TypeId, carrier: Expr) -> Expr {
         if !self.table.is_indirect(ty) {
             carrier
@@ -2181,7 +2246,8 @@ impl JsCx<'_> {
             if !jsast::is_droppable(&val_expr) {
                 prelude.push(jsast::expr_stmt(val_expr));
             }
-            jsast::undefined()
+            self.empty_zst_array_buf_expr(ty)
+                .unwrap_or_else(jsast::undefined)
         } else {
             val_expr
         };
@@ -3011,21 +3077,13 @@ impl JsCx<'_> {
                     .intrusive_field_keys_for_sized(ty, &field_keys)
                     .is_some()
                 {
-                    return Ok(carrier);
-                }
-                if !needs_raw_map {
-                    return Ok(jsast::member(carrier, RC_VAL));
+                    // Intrusive cells store fields directly on `carrier` (no `$v` property and no
+                    // enumerable `$rp` allowed): `__rt.box(carrier)` yields a canonical cached
+                    // `{ $b: [carrier], $o: 0 }` `SlotPtr` identical to `(&*r) as *const T`.
+                    return Ok(shim_call(ShimHelper::Box, vec![carrier]));
                 }
                 let c_id = self.bind_ident_or_temp(carrier, prelude);
-                let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
-                prelude.push(b_v);
-                let map_id = self.bind_rc_raw_map(prelude);
-                prelude.push(jsast::expr_stmt(jsast::method_call(
-                    map_id,
-                    "set",
-                    vec![v_id.clone(), c_id],
-                )));
-                Ok(v_id)
+                Ok(self.emit_non_intrusive_indirect_raw_ptr(&c_id, needs_raw_map, prelude))
             }
             NativeRcPointee::Slice {
                 elem_utf16_str: true,
@@ -3035,18 +3093,19 @@ impl JsCx<'_> {
                 "raw pointer conversion on Utf16Str Rc<[u16]> is unsupported",
             )),
             NativeRcPointee::Slice {
+                elem_ta,
                 elem_utf16_str: false,
                 ..
             } => {
                 let r_id = self.bind_ident_or_temp(carrier, prelude);
                 let (b_c, c_id) = self.temp(jsast::member(r_id.clone(), ptr::PTR));
                 let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
-                // `Rc<[T; 0]>` and `Rc<[ZST; N]>` store `$v: undefined` and keep the same cell
-                // when coerced to `Rc<[T]>`; guard with `$rp` to match `Weak<[T]>`.
+                // `Rc<[T; 0]>` and `Rc<[ZST; N]>` may carry `$v: undefined` in older cells; guard
+                // with a typed empty buffer `$rp` sentinel matching `Weak<[T]>`.
                 let (b_b, b_id) = self.temp(rc_raw_val_or_sentinel_expr(
                     &c_id,
                     v_id,
-                    jsast::array(Vec::new()),
+                    empty_slice_buf_expr(elem_ta),
                 ));
                 prelude.push(b_c);
                 prelude.push(b_v);
@@ -3499,7 +3558,8 @@ impl JsCx<'_> {
             if !jsast::is_droppable(&val_expr) {
                 prelude.push(jsast::expr_stmt(val_expr));
             }
-            jsast::undefined()
+            self.empty_zst_array_buf_expr(ty)
+                .unwrap_or_else(jsast::undefined)
         } else {
             val_expr
         };
@@ -3828,7 +3888,7 @@ impl JsCx<'_> {
                             jsast::num(0),
                         ),
                         jsast::num(DANGLING_PTR_NUM),
-                        c_id,
+                        shim_call(ShimHelper::Box, vec![c_id]),
                     ));
                 }
                 let out_name = self.alloc_temp();
@@ -3838,26 +3898,22 @@ impl JsCx<'_> {
                     let (b_k, k_id) =
                         self.temp(rc_raw_sentinel_expr(&c_id, jsast::object_of(Vec::new())));
                     non_dangling.push(b_k);
+                    if needs_raw_map {
+                        let map_id = self.bind_rc_raw_map(&mut non_dangling);
+                        non_dangling.push(jsast::expr_stmt(jsast::method_call(
+                            map_id,
+                            "set",
+                            vec![k_id.clone(), c_id.clone()],
+                        )));
+                    }
                     k_id
                 } else {
-                    let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
-                    non_dangling.push(b_v);
-                    let (b_k, k_id) = self.temp(rc_raw_val_or_sentinel_expr(
+                    self.emit_non_intrusive_indirect_raw_ptr(
                         &c_id,
-                        v_id,
-                        jsast::object_of(Vec::new()),
-                    ));
-                    non_dangling.push(b_k);
-                    k_id
+                        needs_raw_map,
+                        &mut non_dangling,
+                    )
                 };
-                if needs_raw_map {
-                    let map_id = self.bind_rc_raw_map(&mut non_dangling);
-                    non_dangling.push(jsast::expr_stmt(jsast::method_call(
-                        map_id,
-                        "set",
-                        vec![k_id.clone(), c_id.clone()],
-                    )));
-                }
                 non_dangling.push(jsast::assign_stmt(
                     jsast::AssignTarget::ident(out_name.clone()),
                     k_id,
@@ -3885,6 +3941,13 @@ impl JsCx<'_> {
             }
             | NativeRcPointee::Str => {
                 let is_str = matches!(pointee, NativeRcPointee::Str);
+                let sentinel_init = match pointee {
+                    NativeRcPointee::Str => {
+                        jsast::new(jsast::id("Uint8Array"), vec![jsast::num(0)])
+                    }
+                    NativeRcPointee::Slice { elem_ta, .. } => empty_slice_buf_expr(elem_ta),
+                    _ => unreachable!(),
+                };
                 let r_id = self.bind_ident_or_temp(carrier, prelude);
                 let (b_c, c_id) = self.temp(jsast::member(r_id.clone(), ptr::PTR));
                 prelude.push(b_c);
@@ -3894,11 +3957,6 @@ impl JsCx<'_> {
                 if is_str && !self.is_fat_str() {
                     non_dangling.push(ensure_str_cell_u8_buf_stmts(&c_id, self.is_host_utf16()));
                 }
-                let sentinel_init = if is_str {
-                    jsast::new(jsast::id("Uint8Array"), vec![jsast::num(0)])
-                } else {
-                    jsast::array(Vec::new())
-                };
                 let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
                 non_dangling.push(b_v);
                 let (b_k, k_id) =
@@ -4621,6 +4679,13 @@ mod tests {
             elem_ta: Some(TypedArrayKind::U8),
             elem_utf16_str: false,
         };
+        let zst_slice_pt = NativeRcPointee::Slice {
+            elem_ty: TypeId(3),
+            elem_zst: true,
+            elem_indirect: false,
+            elem_ta: None,
+            elem_utf16_str: false,
+        };
 
         let mut elided_node_fns = String::new();
         let mut tracked_node_fns = String::new();
@@ -4630,12 +4695,14 @@ mod tests {
             ("live_zst_ind", false, zst_ind_pt.clone()),
             ("live_zst_dir", false, zst_dir_pt.clone()),
             ("live_slice", false, slice_pt.clone()),
+            ("live_zst_slice", false, zst_slice_pt.clone()),
             ("live_str", false, NativeRcPointee::Str),
             ("live_dyn", false, NativeRcPointee::Dyn),
             ("weak_ind", true, ind_pt),
             ("weak_zst_ind", true, zst_ind_pt),
             ("weak_zst_dir", true, zst_dir_pt),
             ("weak_slice", true, slice_pt),
+            ("weak_zst_slice", true, zst_slice_pt),
             ("weak_str", true, NativeRcPointee::Str),
             ("weak_dyn", true, NativeRcPointee::Dyn),
         ] {
@@ -4681,7 +4748,12 @@ mod tests {
              {elided_node_fns}\n\
              const payload = {{ x: 42 }};\n\
              const cInd = {{ $rc: 1, $wc: 1, $v: payload }};\n\
-             assert.strictEqual(live_ind_elided(cInd), payload);\n\
+             const pInd = live_ind_elided(cInd);\n\
+             assert.strictEqual(pInd.$b, cInd);\n\
+             assert.strictEqual(pInd.$o, '$v');\n\
+             assert.strictEqual(pInd.$f, 1);\n\
+             assert.strictEqual(pInd.$b[pInd.$o], payload);\n\
+             assert.strictEqual(weak_ind_elided(cInd), pInd, 'Weak::as_ptr must match Rc::as_ptr for indirect payload');\n\
              assert.strictEqual(cInd.$rc, 1, 'into_raw/as_ptr must never decrement $rc');\n\
              const cDir = {{ $rc: 1, $wc: 1, $v: 99 }};\n\
              const sDir = live_dir_elided(cDir);\n\
@@ -4706,9 +4778,14 @@ mod tests {
              assert.strictEqual(sl.$b, buf);\n\
              assert.strictEqual(sl.$o, 0);\n\
              assert.strictEqual(sl.$l, 3);\n\
-             const cZstSl = {{ $p: {{ $rc: 1, $wc: 1, $v: undefined }}, $m: 0 }};\n\
-             const slZst1 = live_slice_elided(cZstSl);\n\
-             const slZst2 = weak_slice_elided(cZstSl);\n\
+             const cEmptyTypedSl = {{ $p: {{ $rc: 1, $wc: 1, $v: undefined }}, $m: 0 }};\n\
+             const slTyped1 = live_slice_elided(cEmptyTypedSl);\n\
+             const slTyped2 = weak_slice_elided(cEmptyTypedSl);\n\
+             assert.ok(slTyped1.$b instanceof Uint8Array && slTyped1.$b.length === 0, 'empty typed-array slice sentinel must use matching TypedArray');\n\
+             assert.strictEqual(slTyped1.$b, slTyped2.$b);\n\
+             const cZstSl = {{ $p: {{ $rc: 1, $wc: 1, $v: undefined }}, $m: 3 }};\n\
+             const slZst1 = live_zst_slice_elided(cZstSl);\n\
+             const slZst2 = weak_zst_slice_elided(cZstSl);\n\
              assert.ok(Array.isArray(slZst1.$b), 'coerced ZST slice with $v: undefined must materialize array sentinel');\n\
              assert.strictEqual(slZst1.$b, slZst2.$b);\n\
              const cStr = {{ $p: {{ $rc: 1, $wc: 1, $v: 'hi' }}, $m: 2 }};\n\
@@ -4763,6 +4840,16 @@ mod tests {
              }};\n\
              {tracked_node_fns}\n\
              const vtInd = {{}};\n\
+             const indObj = {{ id: 7 }};\n\
+             const cIndTr = {{ $rc: 1, $wc: 1, $v: indObj }};\n\
+             const pIndTr = live_ind_tracked(cIndTr);\n\
+             assert.strictEqual(pIndTr.$b[pIndTr.$o], indObj);\n\
+             assert.strictEqual(rawMap.get(pIndTr), cIndTr);\n\
+             assert.strictEqual(rawMap.get(indObj), cIndTr);\n\
+             assert.strictEqual(weak_ind_tracked(cIndTr), pIndTr);\n\
+             const deadIndTr = {{ $rc: 0, $wc: 1, $v: undefined }};\n\
+             const pDeadIndTr = weak_ind_tracked(deadIndTr);\n\
+             assert.strictEqual(rawMap.get(pDeadIndTr), deadIndTr);\n\
              const cZstInd = {{ $rc: 1, $wc: 1, $v: undefined }};\n\
              const kZstInd = live_zst_ind_tracked(cZstInd);\n\
              assert.strictEqual(rawMap.get(kZstInd), cZstInd);\n\
@@ -7892,7 +7979,13 @@ mod tests {
             "'use strict';\n\
              const assert = require('node:assert/strict');\n\
              let _dead = null;\n\
+             const _boxMap = new WeakMap();\n\
              const __rt = {{\n\
+               box(v) {{\n\
+                 let s = _boxMap.get(v);\n\
+                 if (s === undefined) {{ s = {{ $b: [v], $o: 0 }}; _boxMap.set(v, s); }}\n\
+                 return s;\n\
+               }},\n\
                rc_dead_cell() {{ return _dead || (_dead = {{ $rc: 0, $wc: 0, $v: undefined }}); }},\n\
                rc_raw_get(p, mode) {{\n\
                  if (p !== null && typeof p === 'object') {{\n\
@@ -7961,7 +8054,8 @@ mod tests {
              const wDrop = rc_downgrade(slot(rDrop));\n\
              assert.strictEqual(rDrop.$wc, 2);\n\
              const pBefore = rc_as_ptr(slot(rDrop));\n\
-             assert.strictEqual(pBefore, rDrop);\n\
+             assert.strictEqual(pBefore.$b[pBefore.$o], rDrop);\n\
+             assert.strictEqual(pBefore.$b[pBefore.$o].kind, 111);\n\
              assert.strictEqual(wk_as_ptr(slot(wDrop)), pBefore);\n\
              rc_drop(slot(rDrop));\n\
              assert.strictEqual(dropEvents.length, 1);\n\
@@ -10060,6 +10154,222 @@ mod tests {
             extract_intrusive_struct_gc_field_keys(&interns.types, &interns, vnode_ty),
             vec!["dom", "dom_collapsed", "raw_hh"],
             "Cell<Option<Dom>>, collapsed Dom, and HostHandle MUST be cleared; Cell<u32> and Cell<Option<u32>> must be skipped"
+        );
+    }
+
+    #[test]
+    fn empty_zst_array_rc_new_uses_typed_array_and_non_array_zst_stays_undefined() {
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::analysis::heap::HeapPlan;
+        use crate::lower::js::host::{DropGlueIndex, ItemIndex};
+        use crate::lower::js::unsize::VtableIndex;
+        use crate::lower::LowerInput;
+        use mires_jir_ssa::repr::{FuncBuilder, RCallee};
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{Body, BodySemantic, FnBody};
+        use mires_object::jir::types::{
+            DropKind, HeapAllocator, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+            StructCandidate, StructMeta, TypeDescriptor,
+        };
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::new();
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let i32_ty = TypeId(10);
+        let unit_ty = TypeId(11);
+        let arr_i32_0 = TypeId(12);
+        let arr_unit_3 = TypeId(13);
+        let rc_arr_i32_0 = TypeId(14);
+        let rc_arr_unit_3 = TypeId(15);
+        let rc_unit = TypeId(16);
+        let s_rc = interns.intern_str("Rc");
+        let s_hook = interns.intern_str("native_rc_hook");
+
+        interns.types.insert(TypeDescriptor {
+            id: i32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: true,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(i32_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(unit_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: arr_i32_0,
+            name: None,
+            kind: TypeKind::Array {
+                element: i32_ty,
+                length: 0,
+            },
+            layout: LayoutFacts::zst(),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(arr_i32_0)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: arr_unit_3,
+            name: None,
+            kind: TypeKind::Array {
+                element: unit_ty,
+                length: 3,
+            },
+            layout: LayoutFacts::zst(),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(arr_unit_3)
+            },
+        });
+        for (rc_id, inner_id, hash) in [
+            (rc_arr_i32_0, arr_i32_0, 1u64),
+            (rc_arr_unit_3, arr_unit_3, 2u64),
+            (rc_unit, unit_ty, 3u64),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: rc_id,
+                name: Some(s_rc),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: hash,
+                    },
+                    args: vec![inner_id],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_rc,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Rc(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4).with_drop(DropKind::Own),
+                js: JsFacts::plain(rc_id),
+            });
+        }
+
+        let heap = HeapPlan::test_unregistered().with_intrusive_native_rc(
+            BTreeSet::from([rc_arr_i32_0, rc_arr_unit_3, rc_unit]),
+            BTreeSet::new(),
+        );
+        let empty_items = ItemIndex::new();
+        let drop_glue = DropGlueIndex::new();
+        let empty_vtables = VtableIndex::new();
+        let opts = crate::opts::Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
+        let plans = WholeProgramPlans {
+            items: &empty_items,
+            drop_glue: &drop_glue,
+            vtables: &empty_vtables,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: &heap,
+            track_panic_unwind: false,
+            ..WholeProgramPlans::default()
+        };
+
+        let lower_rc_new = |name: &str, hash: u64, arg_ty: TypeId, ret_ty: TypeId| -> String {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 7,
+                        local_hash: hash,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![arg_ty],
+                    result: ret_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(arg_ty, OriginId(0));
+            let res = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 7,
+                                local_hash: hash + 100,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_hook,
+                    },
+                    args: vec![p],
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcNew),
+                    track_caller: CallerLocation::None,
+                },
+                ret_ty,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(res)));
+            let func = b.finish();
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+            let js_name = JsName::from(name);
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid func");
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lower");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        let js_i32_0 = lower_rc_new("rc_new_i32_0", 950, arr_i32_0, rc_arr_i32_0);
+        assert!(
+            js_i32_0.contains("new Int32Array(0)"),
+            "Rc::new([i32; 0]) must initialize $v to new Int32Array(0):\n{js_i32_0}"
+        );
+        let js_unit_3 = lower_rc_new("rc_new_unit_3", 951, arr_unit_3, rc_arr_unit_3);
+        assert!(
+            js_unit_3.contains("$v: []"),
+            "Rc::new([(); 3]) must initialize $v to []:\n{js_unit_3}"
+        );
+        let js_unit = lower_rc_new("rc_new_unit", 952, unit_ty, rc_unit);
+        assert!(
+            js_unit.contains("$v: undefined"),
+            "Rc::new(()) must keep $v: undefined:\n{js_unit}"
         );
     }
 }

@@ -126,6 +126,7 @@ struct BoxFuncScanner<'a> {
     zst_erasure: DirectRefZstErasure,
     ref_uses: Option<FnRefUses<'a>>,
     val_defs: Vec<Option<&'a OpKind>>,
+    cell_store_counts: Vec<u8>,
     field_ref_mode: FieldRefSafetyMode<'a>,
     acc: &'a mut BoxScanAcc,
 }
@@ -140,11 +141,17 @@ impl<'a> BoxFuncScanner<'a> {
             direct_ref_copy_one_casts_with_pod_flat(env.func, env.table, env.interns, env.pod_flat);
         let zst_erasure = direct_ref_zst_erasure_casts(env.func, env.table);
         let mut val_defs: Vec<Option<&'a OpKind>> = vec![None; env.func.values.len()];
+        let mut cell_store_counts: Vec<u8> = vec![0; env.func.cells.len()];
         for block in &env.func.blocks {
             for op in block.all_ops() {
                 if let Some(res) = op.result {
                     if let Some(slot) = val_defs.get_mut(res.0 as usize) {
                         *slot = Some(&op.kind);
+                    }
+                }
+                if let OpKind::CellStore { cell, .. } = op.kind {
+                    if let Some(cnt) = cell_store_counts.get_mut(cell.0 as usize) {
+                        *cnt = cnt.saturating_add(1);
                     }
                 }
             }
@@ -155,6 +162,7 @@ impl<'a> BoxFuncScanner<'a> {
             zst_erasure,
             ref_uses: None,
             val_defs,
+            cell_store_counts,
             field_ref_mode,
             acc,
         }
@@ -228,7 +236,49 @@ impl<'a> BoxFuncScanner<'a> {
 
     fn scan_op(&mut self, block: &RBlock, op_idx: usize, op: &Op) {
         match &op.kind {
-            OpKind::StoreThrough { ptr, .. } => self.scan_store_through(*ptr),
+            OpKind::StoreThrough { ptr, v } => self.scan_store_through(*ptr, *v),
+            OpKind::SetField { v, .. } => {
+                if let Some(v_ty) = self.env.func.ty(*v) {
+                    self.record_slot_mutated_inline(v_ty);
+                }
+            }
+            OpKind::CellStore { cell, v } => {
+                if self
+                    .cell_store_counts
+                    .get(cell.0 as usize)
+                    .is_some_and(|&n| n > 1)
+                {
+                    if let Some(c_def) = self.env.func.cells.get(*cell) {
+                        self.record_slot_mutated_inline(c_def.ty);
+                    }
+                    if let Some(v_ty) = self.env.func.ty(*v) {
+                        self.record_slot_mutated_inline(v_ty);
+                    }
+                }
+            }
+            OpKind::Host { args, .. } => {
+                for &arg in args {
+                    if let Some(arg_ty) = self.env.func.ty(arg) {
+                        if let Some(
+                            TypeKind::Reference {
+                                pointee,
+                                mutable: true,
+                            }
+                            | TypeKind::RawPointer {
+                                pointee,
+                                mutable: true,
+                            },
+                        ) = self
+                            .env
+                            .table
+                            .get(self.env.table.peeled(arg_ty))
+                            .map(|d| &d.kind)
+                        {
+                            self.record_slot_mutated_inline(*pointee);
+                        }
+                    }
+                }
+            }
             OpKind::Cast { kind, v, from, to } => self.scan_cast(op, kind, *v, *from, *to),
             OpKind::Const(tree) => self.scan_const(op, tree),
             OpKind::BorrowView { root, path, .. } => self.scan_borrow_view(op, root, path),
@@ -244,23 +294,20 @@ impl<'a> BoxFuncScanner<'a> {
                 args,
                 ..
             } => self.scan_call(callee, semantic, args),
-            // Pure value, cell, aggregate, deref, unary, drop, assert, host, spill, native-map,
-            // and vtable-eq ops do not emit `__rt.box(...)`, `__rt.unref(...)`, or raw pointer
-            // address/identity observation.
+            // Pure value, cell alloc/load, aggregate, deref, unary, drop, assert, spill,
+            // native-map, and vtable-eq ops do not emit `__rt.box(...)`, `__rt.unref(...)`,
+            // raw pointer address/identity observation, or in-place slot overwrites.
             OpKind::Copy(_)
             | OpKind::Move(_)
             | OpKind::Aggregate { .. }
             | OpKind::Repeat { .. }
             | OpKind::Field { .. }
-            | OpKind::SetField { .. }
             | OpKind::Discriminant(_)
             | OpKind::SetDiscriminant { .. }
             | OpKind::CellAlloc(_)
             | OpKind::CellLoad(_)
-            | OpKind::CellStore { .. }
             | OpKind::Deref(_)
             | OpKind::Unary { .. }
-            | OpKind::Host { .. }
             | OpKind::Drop { .. }
             | OpKind::Assert { .. }
             | OpKind::SpillRead(_)
@@ -270,14 +317,141 @@ impl<'a> BoxFuncScanner<'a> {
         }
     }
 
-    fn scan_store_through(&mut self, ptr: ValueId) {
+    /// Records every ADT whose inline slot can be overwritten when a value of type `root_ty` is
+    /// written in place, stopping at independent heap allocations (`Box`/`Rc`/`Arc`/`Weak`) and
+    /// references/raw pointers (mirroring `native_types::audit::ty_contains_pointee_inline`).
+    fn record_slot_mutated_inline(&mut self, root_ty: TypeId) {
+        let table = self.env.table;
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![root_ty];
+        while let Some(ty) = stack.pop() {
+            if !visited.insert(ty) {
+                continue;
+            }
+            let peeled = table.peeled(ty);
+            if peeled != ty && visited.insert(peeled) {
+                stack.push(peeled);
+            }
+            let Some(desc) = table.get(ty) else {
+                self.acc.slot_mutated.all_adts_boxed = true;
+                return;
+            };
+            if matches!(
+                desc.candidate(),
+                RepresentationCandidate::Box
+                    | RepresentationCandidate::Rc
+                    | RepresentationCandidate::Arc
+            ) || crate::analysis::heap::is_global_weak_ty(table, ty)
+            {
+                continue;
+            }
+            if desc.candidate() == RepresentationCandidate::Vec {
+                if let TypeKind::Adt { args, .. } = &desc.kind {
+                    if let Some(&elem) = args.first() {
+                        stack.push(elem);
+                    }
+                }
+                continue;
+            }
+            match &desc.kind {
+                TypeKind::Bool
+                | TypeKind::Char
+                | TypeKind::Integer { .. }
+                | TypeKind::Float(_)
+                | TypeKind::Never
+                | TypeKind::Str
+                | TypeKind::Reference { .. }
+                | TypeKind::RawPointer { .. }
+                | TypeKind::FnDef { .. }
+                | TypeKind::FnPtr { .. }
+                | TypeKind::Dynamic { .. }
+                | TypeKind::Foreign(_) => {}
+                TypeKind::Array { element, .. }
+                | TypeKind::Slice(element)
+                | TypeKind::Pattern(element) => stack.push(*element),
+                TypeKind::Tuple(elems) => stack.extend(elems.iter().copied()),
+                TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                    stack.extend(upvars.iter().copied());
+                }
+                TypeKind::Adt {
+                    def,
+                    kind:
+                        mires_object::jir::types::AdtKind::Struct { fields, .. }
+                        | mires_object::jir::types::AdtKind::Union { fields, .. },
+                    ..
+                } => {
+                    if table.is_indirect(peeled) && value::is_slot_pointee(table, peeled) {
+                        self.acc.slot_mutated.boxed_defs.insert(*def);
+                        self.acc.adt_inline_embeds.record(table, *def, peeled);
+                    }
+                    for f in fields {
+                        stack.push(f.ty);
+                    }
+                }
+                TypeKind::Adt {
+                    def,
+                    kind: mires_object::jir::types::AdtKind::Enum { variants, .. },
+                    ..
+                } => {
+                    if table.is_indirect(peeled) && value::is_slot_pointee(table, peeled) {
+                        self.acc.slot_mutated.boxed_defs.insert(*def);
+                        self.acc.adt_inline_embeds.record(table, *def, peeled);
+                    }
+                    for v in variants {
+                        for f in &v.fields {
+                            stack.push(f.ty);
+                        }
+                    }
+                }
+                TypeKind::Adt {
+                    kind: mires_object::jir::types::AdtKind::Opaque,
+                    ..
+                }
+                | TypeKind::Coroutine(_)
+                | TypeKind::Opaque => {
+                    self.acc.slot_mutated.all_adts_boxed = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn record_deref_slot_mutated_inline(&mut self, ty: TypeId) {
+        self.record_slot_mutated_inline(ty);
+        if let Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) =
+            self.env
+                .table
+                .get(self.env.table.peeled(ty))
+                .map(|d| &d.kind)
+        {
+            self.record_slot_mutated_inline(*pointee);
+        }
+    }
+
+    fn record_strict_eq_identity_ptr(&mut self, pt: TypeId) {
+        let table = self.env.table;
+        let peeled = table.peeled(pt);
+        self.acc.has_identity_only_raw_ptrs = true;
+        if table.is_indirect(peeled) && value::is_slot_pointee(table, peeled) {
+            if let Some(TypeKind::Adt { def, .. }) = table.get(peeled).map(|d| &d.kind) {
+                self.acc.identity_eq_ptrs.insert(*def);
+                self.acc.adt_inline_embeds.record(table, *def, peeled);
+            }
+        }
+    }
+
+    fn scan_store_through(&mut self, ptr: ValueId, val: ValueId) {
         let table = self.env.table;
         if let Some(ptr_ty) = self.env.func.ty(ptr) {
-            if value::is_raw(table, ptr_ty) {
-                if let Some(pt) = value::pointee_of(table, ptr_ty) {
+            if let Some(pt) = value::pointee_of(table, ptr_ty) {
+                self.record_slot_mutated_inline(pt);
+                if value::is_raw(table, ptr_ty) {
                     mark_weakmap_adt(table, pt, &mut self.acc.needs_weakmap_box);
                 }
             }
+        }
+        if let Some(val_ty) = self.env.func.ty(val) {
+            self.record_slot_mutated_inline(val_ty);
         }
     }
 
@@ -1249,7 +1423,7 @@ impl<'a> BoxFuncScanner<'a> {
                     if let Some(r) = op.result {
                         match self.classify_identity_only_from_ref(r, from_pt) {
                             IdentityFromRefKind::StrictEqOnly => {
-                                self.acc.has_identity_only_raw_ptrs = true;
+                                self.record_strict_eq_identity_ptr(from_pt);
                                 return;
                             }
                             IdentityFromRefKind::MapKeyOnly => {
@@ -2257,7 +2431,7 @@ impl<'a> BoxFuncScanner<'a> {
                     {
                         match self.classify_identity_only_from_ref(res, pt) {
                             IdentityFromRefKind::StrictEqOnly => {
-                                self.acc.has_identity_only_raw_ptrs = true;
+                                self.record_strict_eq_identity_ptr(pt);
                             }
                             IdentityFromRefKind::MapKeyOnly => {
                                 self.acc.has_identity_only_raw_ptrs = true;
@@ -2416,6 +2590,30 @@ impl<'a> BoxFuncScanner<'a> {
         let table = self.env.table;
         let func = self.env.func;
         let id = IntrinsicId::from_interns(self.env.interns, name);
+        if matches!(
+            id,
+            IntrinsicId::WriteViaMove
+                | IntrinsicId::Copy
+                | IntrinsicId::CopyNonOverlapping
+                | IntrinsicId::TypedSwapNonOverlapping
+                | IntrinsicId::VolatileStore
+                | IntrinsicId::NontemporalStore
+                | IntrinsicId::AtomicStore
+                | IntrinsicId::AtomicRmw(_)
+                | IntrinsicId::AtomicCmpXchg { .. }
+                | IntrinsicId::AtomicOther
+                | IntrinsicId::WriteBytes
+                | IntrinsicId::VolatileMemOp
+                | IntrinsicId::Transmute
+                | IntrinsicId::TransmuteUnchecked
+                | IntrinsicId::Unknown
+        ) {
+            for &arg in args {
+                if let Some(arg_ty) = func.ty(arg) {
+                    self.record_deref_slot_mutated_inline(arg_ty);
+                }
+            }
+        }
         if id.is_transmute() || id == IntrinsicId::PtrGuaranteedCmp || id.is_ptr_offset_from() {
             for &arg in args {
                 if let Some(dt) = func.ty(arg) {
@@ -2527,6 +2725,54 @@ impl<'a> BoxFuncScanner<'a> {
     fn scan_call(&mut self, callee: &RCallee, semantic: &CallSemantic, args: &[ValueId]) {
         let table = self.env.table;
         let func = self.env.func;
+        if matches!(
+            semantic,
+            CallSemantic::Standard(
+                StandardOperation::CellSwap
+                    | StandardOperation::RefCellReplace
+                    | StandardOperation::SliceSwap
+                    | StandardOperation::SliceReverse
+                    | StandardOperation::SliceRevSwap
+                    | StandardOperation::SliceCopyFromSlice
+                    | StandardOperation::PtrSwapNonOverlapping
+                    | StandardOperation::VecReplace
+                    | StandardOperation::VecMemSwap
+            )
+        ) {
+            for &arg in args {
+                if let Some(arg_ty) = func.ty(arg) {
+                    self.record_deref_slot_mutated_inline(arg_ty);
+                    let inner_ty = value::pointee_of(table, table.peeled(arg_ty)).unwrap_or(arg_ty);
+                    if let Some(TypeKind::Adt {
+                        args: type_args, ..
+                    }) = table.get(table.peeled(inner_ty)).map(|d| &d.kind)
+                    {
+                        for &ta in type_args {
+                            self.record_slot_mutated_inline(ta);
+                        }
+                    }
+                }
+            }
+        }
+        if !matches!(callee, RCallee::Direct { .. } | RCallee::Nop) {
+            for &arg in args {
+                if let Some(arg_ty) = func.ty(arg) {
+                    if let Some(
+                        TypeKind::Reference {
+                            pointee,
+                            mutable: true,
+                        }
+                        | TypeKind::RawPointer {
+                            pointee,
+                            mutable: true,
+                        },
+                    ) = table.get(table.peeled(arg_ty)).map(|d| &d.kind)
+                    {
+                        self.record_slot_mutated_inline(*pointee);
+                    }
+                }
+            }
+        }
         match callee {
             RCallee::Virtual { .. } => {
                 // `call/mod.rs` emits `__rt.unref` only for owned by-value `dyn` receivers.

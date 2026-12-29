@@ -2508,38 +2508,563 @@ fn css_has_at_import(src: &str) -> bool {
     false
 }
 
-/// Returns `true` when CommonJS source invokes `require(...)` with any non-bare or dynamic
-/// specifier (e.g. `require("./dep")` or `require(expr)`), requiring bundler graph resolution.
-fn cjs_has_local_or_dynamic_require(src: &str) -> bool {
+/// Extracted static dependency surface of a CommonJS (`.cjs`) module.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct CjsScanSummary {
+    /// Static string-literal `require("...")` specifiers.
+    pub(crate) require_specifiers: Vec<String>,
+    /// Static string-literal or no-substitution-template dynamic `import("...")` specifiers.
+    pub(crate) dynamic_imports: Vec<EsmSpecifierSpan>,
+    /// `true` when any `require(...)` call passes a non-static expression.
+    pub(crate) has_dynamic_require: bool,
+    /// `true` when any dynamic `import(...)` call passes a non-static expression.
+    pub(crate) has_non_literal_dynamic_import: bool,
+}
+
+/// Scan CommonJS source for static/dynamic `require(...)` and dynamic `import(...)` specifiers
+/// while ignoring comments, string literals, regexes, and property accesses (`obj.require`,
+/// `obj.import`).
+#[must_use]
+pub(crate) fn scan_cjs_dependencies(src: &str) -> CjsScanSummary {
+    let mut summary = CjsScanSummary::default();
     let mut cursor = JsTokenCursor::new(src);
     let mut prev_is_dot = false;
     while let Some(tok) = cursor.next_token() {
         if matches!(tok, JsToken::Ident("require")) && !prev_is_dot {
             let mut look = cursor.clone();
             if matches!(look.next_token(), Some(JsToken::Punct(b'('))) {
-                let Some(arg_tok) = look.next_token() else {
-                    return true;
-                };
-                let Some((spec, _, _)) = decode_js_static_string_token(src, arg_tok) else {
-                    return true;
-                };
-                if !matches!(look.next_token(), Some(JsToken::Punct(b')'))) {
-                    return true;
+                let decoded = look
+                    .next_token()
+                    .and_then(|arg_tok| decode_js_static_string_token(src, arg_tok))
+                    .filter(|_| matches!(look.next_token(), Some(JsToken::Punct(b')'))));
+                if let Some((spec, _, _)) = decoded {
+                    summary.require_specifiers.push(spec);
+                } else {
+                    summary.has_dynamic_require = true;
                 }
-                if spec == "."
-                    || spec == ".."
-                    || spec.starts_with("./")
-                    || spec.starts_with("../")
-                    || spec.starts_with('/')
-                    || spec.starts_with('\\')
-                {
-                    return true;
+            }
+        } else if matches!(tok, JsToken::Ident("import")) && !prev_is_dot {
+            let mut look = cursor.clone();
+            if matches!(look.next_token(), Some(JsToken::Punct(b'('))) {
+                let decoded = look
+                    .next_token()
+                    .and_then(|arg_tok| decode_js_static_string_token(src, arg_tok))
+                    .filter(|_| matches!(look.next_token(), Some(JsToken::Punct(b')' | b','))));
+                if let Some((specifier, literal_start, literal_end)) = decoded {
+                    summary.dynamic_imports.push(EsmSpecifierSpan {
+                        specifier,
+                        literal_start,
+                        literal_end,
+                        kind: EsmSpecifierKind::DynamicImport,
+                    });
+                } else {
+                    summary.has_non_literal_dynamic_import = true;
                 }
             }
         }
         prev_is_dot = matches!(tok, JsToken::Punct(b'.'));
     }
+    summary
+}
+
+const JS_RESERVED_WORDS: &[&str] = &[
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "instanceof",
+    "interface",
+    "let",
+    "new",
+    "null",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "static",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+];
+
+fn is_js_ident_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_' || first == b'$')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
+fn is_valid_js_binding_ident(name: &str) -> bool {
+    is_js_ident_name(name) && !JS_RESERVED_WORDS.contains(&name)
+}
+
+/// Extract statically visible export names from CommonJS assignments (`exports.foo = ...`,
+/// `module.exports.foo = ...`, `module.exports = { foo, bar: ... }`) so namespace imports
+/// (`import * as ns from "./helper.cjs"`) can build a pure-Rust ESM facade without a bundler.
+fn extract_static_cjs_export_names(src: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut cursor = JsTokenCursor::new(src);
+    let mut prev_is_dot = false;
+
+    while let Some(tok) = cursor.next_token() {
+        match tok {
+            JsToken::Ident("exports") if !prev_is_dot => {
+                let mut look = cursor.clone();
+                if matches!(look.next_token(), Some(JsToken::Punct(b'.'))) {
+                    if let Some(JsToken::Ident(prop)) = look.next_token() {
+                        if matches!(look.next_token(), Some(JsToken::Punct(b'=')))
+                            && prop != "default"
+                            && is_js_ident_name(prop)
+                        {
+                            names.insert(prop.to_owned());
+                        }
+                    }
+                }
+            }
+            JsToken::Ident("module") if !prev_is_dot => {
+                let mut look = cursor.clone();
+                if matches!(look.next_token(), Some(JsToken::Punct(b'.')))
+                    && matches!(look.next_token(), Some(JsToken::Ident("exports")))
+                {
+                    match look.next_token() {
+                        Some(JsToken::Punct(b'.')) => {
+                            if let Some(JsToken::Ident(prop)) = look.next_token() {
+                                if matches!(look.next_token(), Some(JsToken::Punct(b'=')))
+                                    && prop != "default"
+                                    && is_js_ident_name(prop)
+                                {
+                                    names.insert(prop.to_owned());
+                                }
+                            }
+                        }
+                        Some(JsToken::Punct(b'=')) => {
+                            if matches!(look.next_token(), Some(JsToken::Punct(b'{'))) {
+                                collect_cjs_object_literal_keys(src, &mut look, &mut names);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        prev_is_dot = matches!(tok, JsToken::Punct(b'.'));
+    }
+    names
+}
+
+fn collect_cjs_object_literal_keys(
+    src: &str,
+    cursor: &mut JsTokenCursor<'_>,
+    names: &mut BTreeSet<String>,
+) {
+    let mut depth = 0usize;
+    let mut expect_key = true;
+    while let Some(tok) = cursor.next_token() {
+        match tok {
+            JsToken::Punct(b'}') if depth == 0 => return,
+            JsToken::Punct(b'{' | b'(' | b'[') => {
+                depth += 1;
+                expect_key = false;
+            }
+            JsToken::Punct(b'}' | b')' | b']') => {
+                depth = depth.saturating_sub(1);
+            }
+            JsToken::Punct(b',') if depth == 0 => {
+                expect_key = true;
+            }
+            _ if depth == 0 && expect_key => {
+                // Skip optional method modifiers (`async`, `get`, `set`, `*`).
+                let mut candidate = tok;
+                if matches!(candidate, JsToken::Ident("async" | "get" | "set")) {
+                    let mut peek = cursor.clone();
+                    if let Some(next) = peek.next_token() {
+                        if !matches!(next, JsToken::Punct(b':' | b',' | b'}' | b'(')) {
+                            *cursor = peek;
+                            candidate = next;
+                        }
+                    }
+                }
+                if matches!(candidate, JsToken::Punct(b'*')) {
+                    if let Some(next) = cursor.next_token() {
+                        candidate = next;
+                    }
+                }
+                let maybe_key = match candidate {
+                    JsToken::Ident(id) => Some(id.to_owned()),
+                    JsToken::String { start, end } => decode_js_string_literal(&src[start..end]),
+                    _ => None,
+                };
+                if let Some(key) = maybe_key {
+                    let mut peek = cursor.clone();
+                    if matches!(
+                        peek.next_token(),
+                        Some(JsToken::Punct(b':' | b',' | b'}' | b'('))
+                    ) && key != "default"
+                        && is_js_ident_name(&key)
+                    {
+                        names.insert(key);
+                    }
+                }
+                expect_key = false;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Emit a pure-Rust ESM facade re-exporting a CommonJS module's default export and requested
+/// named bindings without requiring `esbuild` or `rolldown`.
+fn build_cjs_esm_facade(cjs_import_spec: &str, export_names: &BTreeSet<String>) -> String {
+    let mut out = format!(
+        "import __mires_cjs from {};\nexport default __mires_cjs;\n",
+        format_single_line_js_string(cjs_import_spec, b'"')
+    );
+    let mut ident_names: Vec<&str> = Vec::new();
+    let mut special_names: Vec<&str> = Vec::new();
+    for name in export_names {
+        if name == "default" {
+            continue;
+        }
+        if is_valid_js_binding_ident(name) {
+            ident_names.push(name.as_str());
+        } else {
+            special_names.push(name.as_str());
+        }
+    }
+    if !ident_names.is_empty() {
+        out.push_str(&format!(
+            "export const {{ {} }} = __mires_cjs;\n",
+            ident_names.join(", ")
+        ));
+    }
+    for (idx, special) in special_names.into_iter().enumerate() {
+        let lit = format_single_line_js_string(special, b'"');
+        let local = format!("__mires_cjs_exp_{idx}");
+        out.push_str(&format!("const {local} = __mires_cjs[{lit}];\n"));
+        if is_js_ident_name(special) {
+            out.push_str(&format!("export {{ {local} as {special} }};\n"));
+        } else {
+            out.push_str(&format!("export {{ {local} as {lit} }};\n"));
+        }
+    }
+    out
+}
+
+/// Parse an attribute map `{ ... }` (starting just after `{`) and return `true` when it
+/// declares `type: "json"`.
+fn cursor_object_has_json_type(src: &str, cursor: &mut JsTokenCursor<'_>) -> bool {
+    let mut depth = 0usize;
+    let mut expect_key = true;
+    while let Some(tok) = cursor.next_token() {
+        match tok {
+            JsToken::Punct(b'}') if depth == 0 => return false,
+            JsToken::Punct(b'{' | b'(' | b'[') => {
+                depth += 1;
+                expect_key = false;
+            }
+            JsToken::Punct(b'}' | b')' | b']') => {
+                depth = depth.saturating_sub(1);
+            }
+            JsToken::Punct(b',') if depth == 0 => {
+                expect_key = true;
+            }
+            _ if depth == 0 && expect_key => {
+                let key = match tok {
+                    JsToken::Ident(id) => Some(id.to_owned()),
+                    JsToken::String { start, end } => decode_js_string_literal(&src[start..end]),
+                    _ => None,
+                };
+                if key.as_deref() == Some("type")
+                    && matches!(cursor.next_token(), Some(JsToken::Punct(b':')))
+                {
+                    if let Some(JsToken::String { start, end }) = cursor.next_token() {
+                        if decode_js_string_literal(&src[start..end]).as_deref() == Some("json") {
+                            return true;
+                        }
+                    }
+                }
+                expect_key = false;
+            }
+            _ => {}
+        }
+    }
     false
+}
+
+/// Returns `true` when the ES module import or dynamic `import(...)` whose specifier literal
+/// ends at `literal_end` carries a JSON import attribute (`with { type: "json" }`,
+/// `assert { type: "json" }`, or dynamic `import(spec, { with: { type: "json" } })`).
+#[must_use]
+pub(crate) fn esm_import_has_json_attribute(src: &str, literal_end: usize) -> bool {
+    let Some(tail) = src.get(literal_end..) else {
+        return false;
+    };
+    let mut cursor = JsTokenCursor::new(tail);
+    match cursor.next_token() {
+        // Static import: `import data from "./data.json" with { type: "json" }`
+        Some(JsToken::Ident("with" | "assert")) => {
+            matches!(cursor.next_token(), Some(JsToken::Punct(b'{')))
+                && cursor_object_has_json_type(tail, &mut cursor)
+        }
+        // Dynamic import: `import("./data.json", { with: { type: "json" } })`
+        Some(JsToken::Punct(b',')) => {
+            if !matches!(cursor.next_token(), Some(JsToken::Punct(b'{'))) {
+                return false;
+            }
+            let mut depth = 0usize;
+            let mut expect_key = true;
+            while let Some(tok) = cursor.next_token() {
+                match tok {
+                    JsToken::Punct(b'}') if depth == 0 => return false,
+                    JsToken::Punct(b'{' | b'(' | b'[') => {
+                        depth += 1;
+                        expect_key = false;
+                    }
+                    JsToken::Punct(b'}' | b')' | b']') => {
+                        depth = depth.saturating_sub(1);
+                    }
+                    JsToken::Punct(b',') if depth == 0 => {
+                        expect_key = true;
+                    }
+                    _ if depth == 0 && expect_key => {
+                        let key = match tok {
+                            JsToken::Ident(id) => Some(id.to_owned()),
+                            JsToken::String { start, end } => {
+                                decode_js_string_literal(&tail[start..end])
+                            }
+                            _ => None,
+                        };
+                        if matches!(key.as_deref(), Some("with" | "assert"))
+                            && matches!(cursor.next_token(), Some(JsToken::Punct(b':')))
+                            && matches!(cursor.next_token(), Some(JsToken::Punct(b'{')))
+                            && cursor_object_has_json_type(tail, &mut cursor)
+                        {
+                            return true;
+                        }
+                        expect_key = false;
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn validate_json_asset(path: &Path) -> Result<String> {
+    let raw = fs::read_to_string(path).map_err(|err| {
+        io_err(
+            format!("failed to read local JSON asset `{}`", path.display()),
+            err,
+        )
+    })?;
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw).trim();
+    serde_json::from_str::<serde_json::Value>(trimmed).map_err(|err| {
+        MiresError::Build(format!(
+            "invalid JSON in local asset `{}`: {err}",
+            path.display()
+        ))
+    })?;
+    Ok(trimmed.to_owned())
+}
+
+/// Validate a JSON file and wrap it as a portable ES module (`export default <json>;`) that works
+/// across all Node.js versions and bundlers without requiring `with { type: "json" }` attributes.
+fn build_json_esm_facade(path: &Path) -> Result<Vec<u8>> {
+    let trimmed = validate_json_asset(path)?;
+    let escaped = trimmed
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    Ok(format!("export default {escaped};\n").into_bytes())
+}
+
+fn has_uri_scheme(url: &str) -> bool {
+    let mut bytes = url.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    for b in bytes {
+        if b == b':' {
+            return true;
+        }
+        if matches!(b, b'/' | b'?' | b'#') {
+            return false;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+            return false;
+        }
+    }
+    false
+}
+
+fn normalize_css_relative_asset_url(raw: &str) -> Result<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with('/')
+        || has_uri_scheme(trimmed)
+    {
+        return Ok(None);
+    }
+    let path_only = trimmed
+        .split_once(['?', '#'])
+        .map_or(trimmed, |(path, _)| path)
+        .trim();
+    if path_only.is_empty() {
+        return Ok(None);
+    }
+    if path_only.contains('\\') || path_only.contains('\0') {
+        return Err(MiresError::Build(format!(
+            "invalid relative asset URL `{raw}` in local CSS stylesheet"
+        )));
+    }
+    Ok(Some(path_only.to_owned()))
+}
+
+fn skip_css_ws_and_comments(b: &[u8], mut i: usize) -> usize {
+    let len = b.len();
+    while i < len {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < len && b[i + 1] == b'*' {
+            i = skip_block_comment(b, i);
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+/// Extract relative local filesystem asset paths referenced via CSS `url(...)` outside comments
+/// and string literals (ignoring `data:`, `http:`, `https:`, fragment `#...`, and root-absolute
+/// `/...` URLs).
+pub(crate) fn extract_css_relative_urls(src: &str) -> Result<Vec<String>> {
+    let b = src.as_bytes();
+    let len = b.len();
+    let mut i = 0usize;
+    let mut urls = Vec::new();
+
+    while i < len {
+        let c = b[i];
+        if c == b'/' && i + 1 < len && b[i + 1] == b'*' {
+            i = skip_block_comment(b, i);
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            i = scan_quoted(b, i, c);
+            continue;
+        }
+        if i + 4 <= len
+            && b[i..i + 4].eq_ignore_ascii_case(b"url(")
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'-' | b'_')))
+        {
+            let mut j = skip_css_ws_and_comments(b, i + 4);
+            let mut raw = String::new();
+            if j < len && matches!(b[j], b'"' | b'\'') {
+                let quote = b[j];
+                j += 1;
+                while j < len {
+                    if b[j] == b'\\' && j + 1 < len {
+                        if b[j + 1] == b'\n' {
+                            j += 2;
+                            continue;
+                        }
+                        if b[j + 1] == b'\r' {
+                            j += if j + 2 < len && b[j + 2] == b'\n' {
+                                3
+                            } else {
+                                2
+                            };
+                            continue;
+                        }
+                        let ch = src[j + 1..].chars().next().unwrap_or('\0');
+                        raw.push(ch);
+                        j += 1 + ch.len_utf8();
+                        continue;
+                    }
+                    if b[j] == quote {
+                        j += 1;
+                        break;
+                    }
+                    let ch = src[j..].chars().next().unwrap_or('\0');
+                    raw.push(ch);
+                    j += ch.len_utf8();
+                }
+                j = skip_css_ws_and_comments(b, j);
+                if j < len && b[j] == b')' {
+                    j += 1;
+                }
+            } else {
+                while j < len {
+                    if b[j] == b')' || b[j].is_ascii_whitespace() {
+                        break;
+                    }
+                    if b[j] == b'/' && j + 1 < len && b[j + 1] == b'*' {
+                        break;
+                    }
+                    if b[j] == b'\\' && j + 1 < len {
+                        let ch = src[j + 1..].chars().next().unwrap_or('\0');
+                        raw.push(ch);
+                        j += 1 + ch.len_utf8();
+                        continue;
+                    }
+                    let ch = src[j..].chars().next().unwrap_or('\0');
+                    raw.push(ch);
+                    j += ch.len_utf8();
+                }
+                j = skip_css_ws_and_comments(b, j);
+                if j < len && b[j] == b')' {
+                    j += 1;
+                }
+            }
+            if let Some(rel) = normalize_css_relative_asset_url(&raw)? {
+                urls.push(rel);
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+
+    Ok(urls)
 }
 
 /// Returns `true` when `src` contains a dynamic `import(...)` call whose argument is not a static
@@ -2664,32 +3189,874 @@ fn compute_allowed_roots_and_bases(
 }
 
 // ============================================================================
-// Pure-Rust Iterative Static ESM Graph Walker
+// Pure-Rust Iterative Static Local Graph Walker (ESM, CJS, CSS, JSON, Symlinks)
 // ============================================================================
 
-/// Result of walking a candidate plain `.js`/`.mjs` entrypoint's transitive relative graph.
+/// Single emitted output produced by the pure-Rust plain graph walker.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PlainOutput {
+    /// Verbatim copy of a validated canonical source file on disk.
+    CopyFile(PathBuf),
+    /// Generated ESM facade (JSON or CJS named/namespace re-export) or specifier-rewritten copy,
+    /// retaining its canonical source path for watcher/dependency tracking.
+    Generated {
+        content: Vec<u8>,
+        source_dep: PathBuf,
+    },
+}
+
+impl PlainOutput {
+    fn source_dep(&self) -> &Path {
+        match self {
+            Self::CopyFile(path) => path,
+            Self::Generated { source_dep, .. } => source_dep,
+        }
+    }
+}
+
+/// Result of walking a candidate plain `.js`/`.mjs`/`.cjs`/`.css`/`.json` entrypoint's
+/// transitive relative graph without invoking an external JS bundler.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PlainGraphWalk {
-    /// Entire transitive relative graph is pure `.js`/`.mjs` (plus optional standalone static
-    /// `.css`/`.json` leaves) with no aliases or transpilation needed.
+    /// Entire transitive relative graph can be published purely in Rust (copying plain modules,
+    /// CSS stylesheets + `url(...)` assets, and CJS targets, plus generating minimal ESM facades
+    /// for bare `.json` imports and named/namespace `.cjs` imports).
     Plain {
-        /// Map from `out_dir`-relative POSIX path -> canonical source path on disk.
-        files: BTreeMap<String, PathBuf>,
+        /// Map from `out_dir`-relative POSIX path -> verbatim copy or generated ESM facade/rewrite.
+        files: BTreeMap<String, PlainOutput>,
         /// Standalone static `.css` leaf outputs discovered during the plain walk.
         css_files: BTreeSet<String>,
         /// Transitive bare/non-local external specifiers discovered across walked files.
         external_imports: BTreeSet<String>,
+        /// Optional `out_dir`-relative path that published Rust artifacts must rewrite
+        /// `entry.raw_specifier` to (used for sibling `../`, JSON facades, and CJS facades).
+        entry_rewrite_out_rel: Option<String>,
     },
     /// At least one transitive edge requires transpilation or bundling (`.ts`/`.tsx`/`.jsx`,
-    /// extensionless import, TS path alias, CSS `@import`, or parent traversal outside the entry's base dir).
+    /// extensionless import, TS path alias, CSS `@import`, dynamic `require`/`import`, or parent
+    /// traversal outside the entry's base dir).
     NeedsBundler,
 }
 
-/// Walk a plain `.js`/`.mjs` entrypoint using an iterative worklist, validating every transitive
-/// relative edge stays within `allowed_roots` and exists on disk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PlainNodeKind {
+    Esm,
+    Cjs,
+    Css,
+    Json,
+}
+
+fn classify_plain_node_kind(path: &Path) -> Option<PlainNodeKind> {
+    if is_plain_esm_extension(path) {
+        Some(PlainNodeKind::Esm)
+    } else if is_plain_cjs_extension(path) {
+        Some(PlainNodeKind::Cjs)
+    } else if is_plain_css_extension(path) {
+        Some(PlainNodeKind::Css)
+    } else if is_plain_json_extension(path) {
+        Some(PlainNodeKind::Json)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct RequestedSpecBindings {
+    named: BTreeSet<String>,
+    has_namespace: bool,
+    has_import_without_json_attr: bool,
+}
+
+fn facade_out_rel_for(target_out_rel: &str) -> String {
+    let prefix = format!("{LOCAL_BUNDLE_SUBDIR}/");
+    if target_out_rel.starts_with(&prefix) {
+        format!("{target_out_rel}.mjs")
+    } else {
+        format!("{prefix}{target_out_rel}.mjs")
+    }
+}
+
+/// Canonicalize the parent directory of `path` while preserving the final filename component
+/// (so symlinked files like `src/child.mjs -> actual.mjs` keep their logical filename while still
+/// aligning OS prefixes like `/var` -> `/private/var` with canonicalized roots).
+fn canonicalize_parent_preserve_leaf(path: &Path) -> PathBuf {
+    let norm = normalize_lexical_path(path);
+    if let (Some(parent), Some(name)) = (norm.parent(), norm.file_name()) {
+        if parent.is_dir() {
+            return canonicalize_clean(parent).join(name);
+        }
+    }
+    norm
+}
+
+struct PlainWalkCtx<'a> {
+    canon_base: PathBuf,
+    out_prefix: &'a str,
+    entry_base_dir: &'a Path,
+    allowed_roots: &'a [PathBuf],
+    own_pkg_dirs: &'a [PathBuf],
+    declared_packages: &'a BTreeSet<String>,
+    tsconfig: Option<&'a TsConfigData>,
+    known_emitted: &'a BTreeSet<String>,
+}
+
+impl PlainWalkCtx<'_> {
+    fn compute_out_rel(&self, logical_path: &Path, canon_path: &Path) -> Option<String> {
+        let rel = relative_posix_between(&self.canon_base, logical_path)
+            .filter(|r| !r.starts_with("../") && r != "..")
+            .or_else(|| {
+                relative_posix_between(&self.canon_base, canon_path)
+                    .filter(|r| !r.starts_with("../") && r != "..")
+            })?;
+        let out_rel = if self.out_prefix.is_empty() {
+            rel
+        } else {
+            format!("{}{rel}", self.out_prefix)
+        };
+        if SafeRelPath::parse(&out_rel).is_err() || self.known_emitted.contains(&out_rel) {
+            return None;
+        }
+        Some(out_rel)
+    }
+
+    fn validate_facade_out_rel(&self, target_out_rel: &str) -> Option<String> {
+        let facade_rel = facade_out_rel_for(target_out_rel);
+        if SafeRelPath::parse(&facade_rel).is_err() || self.known_emitted.contains(&facade_rel) {
+            return None;
+        }
+        Some(facade_rel)
+    }
+
+    fn classify_non_relative_spec(
+        &self,
+        spec: &str,
+        chain_display: &str,
+    ) -> Result<Option<String>> {
+        if self
+            .tsconfig
+            .and_then(|ts| {
+                ts.resolve_alias(
+                    spec,
+                    self.allowed_roots,
+                    self.own_pkg_dirs,
+                    self.declared_packages,
+                )
+            })
+            .is_some()
+        {
+            return Ok(None);
+        }
+        if spec.starts_with("@/")
+            || spec.starts_with("@@/")
+            || spec == "~"
+            || spec.starts_with("~/")
+            || spec.starts_with("~~/")
+            || spec.starts_with('#')
+            || spec.starts_with('/')
+            || spec.starts_with('\\')
+        {
+            return Ok(None);
+        }
+        if let Some(reason) =
+            classify_non_portable_npm_import(spec, "", "", self.known_emitted, self.entry_base_dir)
+        {
+            return Err(MiresError::Build(format!(
+                "non-portable import `{spec}` in local JS asset (import chain: {chain_display}): {}",
+                reason.explanation()
+            )));
+        }
+        Ok(Some(spec.to_owned()))
+    }
+}
+
+struct PlainWorkItem {
+    kind: PlainNodeKind,
+    out_rel: String,
+    logical_path: PathBuf,
+    canon_path: PathBuf,
+    chain: Vec<String>,
+    chain_canon: BTreeSet<PathBuf>,
+}
+
+#[derive(Default)]
+struct PlainWalkState {
+    files: BTreeMap<String, PlainOutput>,
+    css_files: BTreeSet<String>,
+    external_imports: BTreeSet<String>,
+    queued_out_rels: BTreeSet<String>,
+    queue: VecDeque<PlainWorkItem>,
+}
+
+struct PlainEdgeTarget {
+    kind: PlainNodeKind,
+    out_rel: String,
+    logical_path: PathBuf,
+    canon_path: PathBuf,
+}
+
+impl PlainWalkState {
+    fn insert_output(&mut self, out_rel: String, output: PlainOutput) -> bool {
+        if let Some(existing) = self.files.get(&out_rel) {
+            return existing == &output;
+        }
+        self.files.insert(out_rel, output);
+        true
+    }
+
+    fn enqueue_node(
+        &mut self,
+        parent: &PlainWorkItem,
+        target: PlainEdgeTarget,
+        edge_spec: &str,
+    ) -> bool {
+        if !self.queued_out_rels.insert(target.out_rel.clone()) {
+            return true;
+        }
+        if parent.chain_canon.contains(&target.canon_path) {
+            // Directory symlink cycle pointing back to an ancestor under a distinct path.
+            return false;
+        }
+        let mut next_chain = parent.chain.clone();
+        next_chain.push(edge_spec.to_owned());
+        let mut next_chain_canon = parent.chain_canon.clone();
+        next_chain_canon.insert(target.canon_path.clone());
+        self.queue.push_back(PlainWorkItem {
+            kind: target.kind,
+            out_rel: target.out_rel,
+            logical_path: target.logical_path,
+            canon_path: target.canon_path,
+            chain: next_chain,
+            chain_canon: next_chain_canon,
+        });
+        true
+    }
+}
+
+fn is_relative_specifier(spec: &str) -> bool {
+    spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../")
+}
+
+fn walk_plain_esm_node(
+    ctx: &PlainWalkCtx<'_>,
+    state: &mut PlainWalkState,
+    item: &PlainWorkItem,
+) -> Result<bool> {
+    let content = fs::read_to_string(&item.canon_path).map_err(|err| {
+        io_err(
+            format!(
+                "failed to read local JS asset `{}`",
+                item.canon_path.display()
+            ),
+            err,
+        )
+    })?;
+    if has_non_literal_dynamic_import(&content) {
+        return Ok(false);
+    }
+
+    let logical_dir = item.logical_path.parent().unwrap_or(ctx.entry_base_dir);
+    let canon_dir = item.canon_path.parent().unwrap_or(ctx.entry_base_dir);
+    let cross_dir_symlink = canonicalize_clean(logical_dir) != canon_dir;
+    let resolve_dir = if cross_dir_symlink {
+        canon_dir
+    } else {
+        logical_dir
+    };
+
+    let mut bindings_by_spec: BTreeMap<String, (BTreeSet<String>, bool)> = BTreeMap::new();
+    for binding in extract_esm_import_bindings(&content) {
+        let slot = bindings_by_spec.entry(binding.specifier).or_default();
+        slot.0.extend(binding.named);
+        slot.1 |= binding.has_namespace;
+    }
+
+    let mut per_file_rewrites: BTreeMap<String, String> = BTreeMap::new();
+    let specs = extract_esm_specifiers(&content);
+
+    for span in specs {
+        let spec = span.specifier.as_str();
+        let chain_display = || {
+            let mut parts = item.chain.clone();
+            parts.push(spec.to_owned());
+            parts.join(" -> ")
+        };
+
+        if is_relative_specifier(spec) {
+            if spec.contains('\\') || spec.contains('\0') {
+                return Err(MiresError::Build(format!(
+                    "invalid relative import `{spec}` in local JS asset (import chain: {})",
+                    chain_display()
+                )));
+            }
+            let exact = join_posix_relative(resolve_dir, spec);
+            if exact.is_file() {
+                let target_canon = validate_within_roots(
+                    &exact,
+                    ctx.allowed_roots,
+                    &format!("local import `{spec}` (chain: {})", chain_display()),
+                )?;
+                let Some(target_kind) = classify_plain_node_kind(&target_canon) else {
+                    return Ok(false);
+                };
+                let Some(target_out_rel) = ctx.compute_out_rel(&exact, &target_canon) else {
+                    return Ok(false);
+                };
+
+                match target_kind {
+                    PlainNodeKind::Json => {
+                        if esm_import_has_json_attribute(&content, span.literal_end) {
+                            if !state.insert_output(
+                                target_out_rel.clone(),
+                                PlainOutput::CopyFile(target_canon),
+                            ) {
+                                return Ok(false);
+                            }
+                            if cross_dir_symlink {
+                                let new_spec =
+                                    relative_import_specifier(&item.out_rel, &target_out_rel);
+                                if new_spec != spec {
+                                    per_file_rewrites.insert(spec.to_owned(), new_spec);
+                                }
+                            }
+                        } else {
+                            let facade_content = build_json_esm_facade(&target_canon)?;
+                            let Some(facade_out_rel) = ctx.validate_facade_out_rel(&target_out_rel)
+                            else {
+                                return Ok(false);
+                            };
+                            if !state.insert_output(
+                                facade_out_rel.clone(),
+                                PlainOutput::Generated {
+                                    content: facade_content,
+                                    source_dep: target_canon,
+                                },
+                            ) {
+                                return Ok(false);
+                            }
+                            per_file_rewrites.insert(
+                                spec.to_owned(),
+                                relative_import_specifier(&item.out_rel, &facade_out_rel),
+                            );
+                        }
+                    }
+                    PlainNodeKind::Cjs => {
+                        if !state.enqueue_node(
+                            item,
+                            PlainEdgeTarget {
+                                kind: PlainNodeKind::Cjs,
+                                out_rel: target_out_rel.clone(),
+                                logical_path: exact,
+                                canon_path: target_canon.clone(),
+                            },
+                            spec,
+                        ) {
+                            return Ok(false);
+                        }
+                        if let Some((named, has_ns)) = bindings_by_spec.get(spec) {
+                            if !named.is_empty() || *has_ns {
+                                let Some(facade_out_rel) =
+                                    ctx.validate_facade_out_rel(&target_out_rel)
+                                else {
+                                    return Ok(false);
+                                };
+                                let mut export_names = named.clone();
+                                if *has_ns {
+                                    let cjs_src =
+                                        fs::read_to_string(&target_canon).map_err(|err| {
+                                            io_err(
+                                                format!(
+                                                    "failed to read local CommonJS asset `{}`",
+                                                    target_canon.display()
+                                                ),
+                                                err,
+                                            )
+                                        })?;
+                                    export_names.extend(extract_static_cjs_export_names(&cjs_src));
+                                }
+                                let cjs_spec =
+                                    relative_import_specifier(&facade_out_rel, &target_out_rel);
+                                let facade_src = build_cjs_esm_facade(&cjs_spec, &export_names);
+                                if !state.insert_output(
+                                    facade_out_rel.clone(),
+                                    PlainOutput::Generated {
+                                        content: facade_src.into_bytes(),
+                                        source_dep: target_canon,
+                                    },
+                                ) {
+                                    return Ok(false);
+                                }
+                                per_file_rewrites.insert(
+                                    spec.to_owned(),
+                                    relative_import_specifier(&item.out_rel, &facade_out_rel),
+                                );
+                                continue;
+                            }
+                        }
+                        if cross_dir_symlink {
+                            let new_spec =
+                                relative_import_specifier(&item.out_rel, &target_out_rel);
+                            if new_spec != spec {
+                                per_file_rewrites.insert(spec.to_owned(), new_spec);
+                            }
+                        }
+                    }
+                    PlainNodeKind::Esm | PlainNodeKind::Css => {
+                        if !state.enqueue_node(
+                            item,
+                            PlainEdgeTarget {
+                                kind: target_kind,
+                                out_rel: target_out_rel.clone(),
+                                logical_path: exact,
+                                canon_path: target_canon,
+                            },
+                            spec,
+                        ) {
+                            return Ok(false);
+                        }
+                        if cross_dir_symlink {
+                            let new_spec =
+                                relative_import_specifier(&item.out_rel, &target_out_rel);
+                            if new_spec != spec {
+                                per_file_rewrites.insert(spec.to_owned(), new_spec);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(resolved_alt) = resolve_file_with_extensions(&exact) {
+                validate_within_roots(
+                    &resolved_alt,
+                    ctx.allowed_roots,
+                    &format!("local import `{spec}` (chain: {})", chain_display()),
+                )?;
+                return Ok(false);
+            } else {
+                let norm_exact = normalize_lexical_path(&exact);
+                if !ctx
+                    .allowed_roots
+                    .iter()
+                    .any(|root| norm_exact.starts_with(root))
+                {
+                    return Err(MiresError::Build(format!(
+                        "relative import `{spec}` escapes enclosing project/workspace boundary (import chain: {})",
+                        chain_display()
+                    )));
+                }
+                return Err(MiresError::Build(format!(
+                    "missing local module `{spec}` imported from `{}` (import chain: {})",
+                    item.canon_path.display(),
+                    chain_display()
+                )));
+            }
+            continue;
+        }
+
+        let Some(ext_spec) = ctx.classify_non_relative_spec(spec, &chain_display())? else {
+            return Ok(false);
+        };
+        state.external_imports.insert(ext_spec);
+    }
+
+    let output = if per_file_rewrites.is_empty() {
+        PlainOutput::CopyFile(item.canon_path.clone())
+    } else {
+        let (rewritten, _) = rewrite_esm_specifiers(&content, &per_file_rewrites);
+        PlainOutput::Generated {
+            content: rewritten.into_bytes(),
+            source_dep: item.canon_path.clone(),
+        }
+    };
+    Ok(state.insert_output(item.out_rel.clone(), output))
+}
+
+fn walk_plain_cjs_node(
+    ctx: &PlainWalkCtx<'_>,
+    state: &mut PlainWalkState,
+    item: &PlainWorkItem,
+) -> Result<bool> {
+    let content = fs::read_to_string(&item.canon_path).map_err(|err| {
+        io_err(
+            format!(
+                "failed to read local CommonJS asset `{}`",
+                item.canon_path.display()
+            ),
+            err,
+        )
+    })?;
+    let cjs_scan = scan_cjs_dependencies(&content);
+    if cjs_scan.has_dynamic_require || cjs_scan.has_non_literal_dynamic_import {
+        return Ok(false);
+    }
+
+    let logical_dir = item.logical_path.parent().unwrap_or(ctx.entry_base_dir);
+    let canon_dir = item.canon_path.parent().unwrap_or(ctx.entry_base_dir);
+    let cross_dir_symlink = canonicalize_clean(logical_dir) != canon_dir;
+
+    for span in &cjs_scan.dynamic_imports {
+        let spec = span.specifier.as_str();
+        let chain_display = || {
+            let mut parts = item.chain.clone();
+            parts.push(spec.to_owned());
+            parts.join(" -> ")
+        };
+        if is_relative_specifier(spec) {
+            if cross_dir_symlink {
+                return Ok(false);
+            }
+            if spec.contains('\\') || spec.contains('\0') {
+                return Err(MiresError::Build(format!(
+                    "invalid relative dynamic import `{spec}` in local CommonJS asset (import chain: {})",
+                    chain_display()
+                )));
+            }
+            let exact = join_posix_relative(logical_dir, spec);
+            if exact.is_file() {
+                let target_canon = validate_within_roots(
+                    &exact,
+                    ctx.allowed_roots,
+                    &format!("local import `{spec}` (chain: {})", chain_display()),
+                )?;
+                let Some(target_kind) = classify_plain_node_kind(&target_canon) else {
+                    return Ok(false);
+                };
+                if target_kind == PlainNodeKind::Json
+                    && !esm_import_has_json_attribute(&content, span.literal_end)
+                {
+                    return Ok(false);
+                }
+                let Some(target_out_rel) = ctx.compute_out_rel(&exact, &target_canon) else {
+                    return Ok(false);
+                };
+                if target_kind == PlainNodeKind::Json {
+                    if !state.insert_output(target_out_rel, PlainOutput::CopyFile(target_canon)) {
+                        return Ok(false);
+                    }
+                } else if !state.enqueue_node(
+                    item,
+                    PlainEdgeTarget {
+                        kind: target_kind,
+                        out_rel: target_out_rel,
+                        logical_path: exact,
+                        canon_path: target_canon,
+                    },
+                    spec,
+                ) {
+                    return Ok(false);
+                }
+            } else if let Some(resolved_alt) = resolve_file_with_extensions(&exact) {
+                validate_within_roots(
+                    &resolved_alt,
+                    ctx.allowed_roots,
+                    &format!("local import `{spec}` (chain: {})", chain_display()),
+                )?;
+                return Ok(false);
+            } else {
+                let norm_exact = normalize_lexical_path(&exact);
+                if !ctx
+                    .allowed_roots
+                    .iter()
+                    .any(|root| norm_exact.starts_with(root))
+                {
+                    return Err(MiresError::Build(format!(
+                        "relative import `{spec}` escapes enclosing project/workspace boundary (import chain: {})",
+                        chain_display()
+                    )));
+                }
+                return Err(MiresError::Build(format!(
+                    "missing local module `{spec}` imported from `{}` (import chain: {})",
+                    item.canon_path.display(),
+                    chain_display()
+                )));
+            }
+            continue;
+        }
+        let Some(ext_spec) = ctx.classify_non_relative_spec(spec, &chain_display())? else {
+            return Ok(false);
+        };
+        state.external_imports.insert(ext_spec);
+    }
+
+    for spec in &cjs_scan.require_specifiers {
+        let chain_display = || {
+            let mut parts = item.chain.clone();
+            parts.push(spec.clone());
+            parts.join(" -> ")
+        };
+        if is_relative_specifier(spec) {
+            if cross_dir_symlink {
+                return Ok(false);
+            }
+            if spec.contains('\\') || spec.contains('\0') {
+                return Err(MiresError::Build(format!(
+                    "invalid relative require `{spec}` in local CommonJS asset (import chain: {})",
+                    chain_display()
+                )));
+            }
+            let exact = join_posix_relative(logical_dir, spec);
+            if exact.is_file() {
+                let target_canon = validate_within_roots(
+                    &exact,
+                    ctx.allowed_roots,
+                    &format!("local require `{spec}` (chain: {})", chain_display()),
+                )?;
+                let Some(target_out_rel) = ctx.compute_out_rel(&exact, &target_canon) else {
+                    return Ok(false);
+                };
+                if is_plain_cjs_extension(&target_canon) {
+                    if !state.enqueue_node(
+                        item,
+                        PlainEdgeTarget {
+                            kind: PlainNodeKind::Cjs,
+                            out_rel: target_out_rel,
+                            logical_path: exact,
+                            canon_path: target_canon,
+                        },
+                        spec,
+                    ) {
+                        return Ok(false);
+                    }
+                } else if is_plain_json_extension(&target_canon) {
+                    if !state.insert_output(target_out_rel, PlainOutput::CopyFile(target_canon)) {
+                        return Ok(false);
+                    }
+                } else {
+                    // Under `"type": "module"`, requiring `.js` or `.ts`/`.cts` needs the bundler.
+                    return Ok(false);
+                }
+            } else if let Some(resolved_alt) = resolve_file_with_extensions(&exact) {
+                validate_within_roots(
+                    &resolved_alt,
+                    ctx.allowed_roots,
+                    &format!("local require `{spec}` (chain: {})", chain_display()),
+                )?;
+                return Ok(false);
+            } else {
+                let norm_exact = normalize_lexical_path(&exact);
+                if !ctx
+                    .allowed_roots
+                    .iter()
+                    .any(|root| norm_exact.starts_with(root))
+                {
+                    return Err(MiresError::Build(format!(
+                        "relative require `{spec}` escapes enclosing project/workspace boundary (import chain: {})",
+                        chain_display()
+                    )));
+                }
+                return Err(MiresError::Build(format!(
+                    "missing local module `{spec}` required from `{}` (import chain: {})",
+                    item.canon_path.display(),
+                    chain_display()
+                )));
+            }
+            continue;
+        }
+        let Some(ext_spec) = ctx.classify_non_relative_spec(spec, &chain_display())? else {
+            return Ok(false);
+        };
+        state.external_imports.insert(ext_spec);
+    }
+
+    Ok(state.insert_output(
+        item.out_rel.clone(),
+        PlainOutput::CopyFile(item.canon_path.clone()),
+    ))
+}
+
+fn walk_plain_css_node(
+    ctx: &PlainWalkCtx<'_>,
+    state: &mut PlainWalkState,
+    item: &PlainWorkItem,
+) -> Result<bool> {
+    let css = fs::read_to_string(&item.canon_path).map_err(|err| {
+        io_err(
+            format!(
+                "failed to read local CSS asset `{}`",
+                item.canon_path.display()
+            ),
+            err,
+        )
+    })?;
+    if css_has_at_import(&css) {
+        return Ok(false);
+    }
+    let rel_urls = extract_css_relative_urls(&css)?;
+    let logical_dir = item.logical_path.parent().unwrap_or(ctx.entry_base_dir);
+    let canon_dir = item.canon_path.parent().unwrap_or(ctx.entry_base_dir);
+    if !rel_urls.is_empty() && canonicalize_clean(logical_dir) != canon_dir {
+        return Ok(false);
+    }
+
+    for rel_url in rel_urls {
+        let chain_display = || {
+            let mut parts = item.chain.clone();
+            parts.push(rel_url.clone());
+            parts.join(" -> ")
+        };
+        let asset_logical = join_posix_relative(logical_dir, &rel_url);
+        if !asset_logical.is_file() {
+            let norm_exact = normalize_lexical_path(&asset_logical);
+            if !ctx
+                .allowed_roots
+                .iter()
+                .any(|root| norm_exact.starts_with(root))
+            {
+                return Err(MiresError::Build(format!(
+                    "CSS asset URL `{rel_url}` escapes enclosing project/workspace boundary (import chain: {})",
+                    chain_display()
+                )));
+            }
+            return Err(MiresError::Build(format!(
+                "missing local CSS asset `{rel_url}` referenced from `{}` (import chain: {})",
+                item.canon_path.display(),
+                chain_display()
+            )));
+        }
+        let asset_canon = validate_within_roots(
+            &asset_logical,
+            ctx.allowed_roots,
+            &format!("local CSS asset `{rel_url}` (chain: {})", chain_display()),
+        )?;
+        let Some(asset_out_rel) = ctx.compute_out_rel(&asset_logical, &asset_canon) else {
+            return Ok(false);
+        };
+        if !state.insert_output(asset_out_rel, PlainOutput::CopyFile(asset_canon)) {
+            return Ok(false);
+        }
+    }
+
+    state.css_files.insert(item.out_rel.clone());
+    Ok(state.insert_output(
+        item.out_rel.clone(),
+        PlainOutput::CopyFile(item.canon_path.clone()),
+    ))
+}
+
+/// Walk a plain `.js`/`.mjs`/`.cjs`/`.css`/`.json` entrypoint using an iterative worklist,
+/// validating every transitive relative edge stays within `allowed_roots` and exists on disk,
+/// preserving symlinked logical filenames, walking CSS `url(...)` assets and CJS `import`/`require`
+/// graphs, and emitting pure-Rust ESM facades for bare `.json` and named/namespace `.cjs` imports.
+fn walk_plain_graph(
+    ctx: &PlainWalkCtx<'_>,
+    entry_src: &Path,
+    entry_logical: &Path,
+    entry_label: &str,
+    requested: Option<&RequestedSpecBindings>,
+) -> Result<PlainGraphWalk> {
+    let canon_entry = validate_within_roots(entry_src, ctx.allowed_roots, entry_label)?;
+    let Some(entry_kind) = classify_plain_node_kind(&canon_entry) else {
+        return Ok(PlainGraphWalk::NeedsBundler);
+    };
+    let logical_entry = canonicalize_parent_preserve_leaf(entry_logical);
+    let Some(entry_out_rel) = ctx.compute_out_rel(&logical_entry, &canon_entry) else {
+        return Ok(PlainGraphWalk::NeedsBundler);
+    };
+
+    if entry_kind == PlainNodeKind::Json {
+        let needs_facade = requested.is_none_or(|r| r.has_import_without_json_attr);
+        let mut files = BTreeMap::new();
+        if needs_facade {
+            let facade_content = build_json_esm_facade(&canon_entry)?;
+            let Some(facade_out_rel) = ctx.validate_facade_out_rel(&entry_out_rel) else {
+                return Ok(PlainGraphWalk::NeedsBundler);
+            };
+            files.insert(
+                facade_out_rel.clone(),
+                PlainOutput::Generated {
+                    content: facade_content,
+                    source_dep: canon_entry,
+                },
+            );
+            return Ok(PlainGraphWalk::Plain {
+                files,
+                css_files: BTreeSet::new(),
+                external_imports: BTreeSet::new(),
+                entry_rewrite_out_rel: Some(facade_out_rel),
+            });
+        }
+        // Validate JSON syntax even when imported with `with { type: "json" }`.
+        validate_json_asset(&canon_entry)?;
+        files.insert(entry_out_rel.clone(), PlainOutput::CopyFile(canon_entry));
+        return Ok(PlainGraphWalk::Plain {
+            files,
+            css_files: BTreeSet::new(),
+            external_imports: BTreeSet::new(),
+            entry_rewrite_out_rel: (!ctx.out_prefix.is_empty()).then_some(entry_out_rel),
+        });
+    }
+
+    let mut state = PlainWalkState::default();
+    state.queued_out_rels.insert(entry_out_rel.clone());
+    state.queue.push_back(PlainWorkItem {
+        kind: entry_kind,
+        out_rel: entry_out_rel.clone(),
+        logical_path: logical_entry,
+        canon_path: canon_entry.clone(),
+        chain: vec![entry_label.to_owned()],
+        chain_canon: BTreeSet::from([canon_entry.clone()]),
+    });
+
+    while let Some(item) = state.queue.pop_front() {
+        let ok = match item.kind {
+            PlainNodeKind::Esm => walk_plain_esm_node(ctx, &mut state, &item)?,
+            PlainNodeKind::Cjs => walk_plain_cjs_node(ctx, &mut state, &item)?,
+            PlainNodeKind::Css => walk_plain_css_node(ctx, &mut state, &item)?,
+            PlainNodeKind::Json => {
+                state.insert_output(item.out_rel, PlainOutput::CopyFile(item.canon_path))
+            }
+        };
+        if !ok {
+            return Ok(PlainGraphWalk::NeedsBundler);
+        }
+    }
+
+    let mut entry_rewrite_out_rel = (!ctx.out_prefix.is_empty()).then_some(entry_out_rel.clone());
+
+    if entry_kind == PlainNodeKind::Cjs {
+        if let Some(req) = requested {
+            if !req.named.is_empty() || req.has_namespace {
+                let Some(facade_out_rel) = ctx.validate_facade_out_rel(&entry_out_rel) else {
+                    return Ok(PlainGraphWalk::NeedsBundler);
+                };
+                let mut export_names = req.named.clone();
+                if req.has_namespace {
+                    let cjs_src = fs::read_to_string(&canon_entry).map_err(|err| {
+                        io_err(
+                            format!(
+                                "failed to read local CommonJS asset `{}`",
+                                canon_entry.display()
+                            ),
+                            err,
+                        )
+                    })?;
+                    export_names.extend(extract_static_cjs_export_names(&cjs_src));
+                }
+                let cjs_rel_spec = relative_import_specifier(&facade_out_rel, &entry_out_rel);
+                let facade_src = build_cjs_esm_facade(&cjs_rel_spec, &export_names);
+                if !state.insert_output(
+                    facade_out_rel.clone(),
+                    PlainOutput::Generated {
+                        content: facade_src.into_bytes(),
+                        source_dep: canon_entry,
+                    },
+                ) {
+                    return Ok(PlainGraphWalk::NeedsBundler);
+                }
+                entry_rewrite_out_rel = Some(facade_out_rel);
+            }
+        }
+    }
+
+    Ok(PlainGraphWalk::Plain {
+        files: state.files,
+        css_files: state.css_files,
+        external_imports: state.external_imports,
+        entry_rewrite_out_rel,
+    })
+}
+
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "plain ESM walker needs entry coordinates, boundary roots, own package dirs, declared packages, tsconfig, and emitted file set"
+    reason = "test convenience wrapper preserving plain ESM walker call signature"
 )]
 fn walk_plain_esm_graph(
     entry_src: &Path,
@@ -2701,159 +4068,17 @@ fn walk_plain_esm_graph(
     tsconfig: Option<&TsConfigData>,
     known_emitted: &BTreeSet<String>,
 ) -> Result<PlainGraphWalk> {
-    let canon_entry = validate_within_roots(entry_src, allowed_roots, entry_label)?;
-    let canon_base = canonicalize_clean(entry_base_dir);
-    let Some(entry_out_rel) = relative_posix_between(&canon_base, &canon_entry) else {
-        return Ok(PlainGraphWalk::NeedsBundler);
+    let ctx = PlainWalkCtx {
+        canon_base: canonicalize_clean(entry_base_dir),
+        out_prefix: "",
+        entry_base_dir,
+        allowed_roots,
+        own_pkg_dirs,
+        declared_packages,
+        tsconfig,
+        known_emitted,
     };
-    if SafeRelPath::parse(&entry_out_rel).is_err() || known_emitted.contains(&entry_out_rel) {
-        return Ok(PlainGraphWalk::NeedsBundler);
-    }
-
-    let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut css_files: BTreeSet<String> = BTreeSet::new();
-    let mut external_imports: BTreeSet<String> = BTreeSet::new();
-    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut queue: VecDeque<(PathBuf, Vec<String>)> = VecDeque::new();
-
-    visited.insert(canon_entry.clone());
-    files.insert(entry_out_rel, canon_entry.clone());
-    queue.push_back((canon_entry, vec![entry_label.to_owned()]));
-
-    while let Some((cur_abs, chain)) = queue.pop_front() {
-        let content = fs::read_to_string(&cur_abs).map_err(|err| {
-            io_err(
-                format!("failed to read local JS asset `{}`", cur_abs.display()),
-                err,
-            )
-        })?;
-        if has_non_literal_dynamic_import(&content) {
-            return Ok(PlainGraphWalk::NeedsBundler);
-        }
-        let cur_dir = cur_abs.parent().unwrap_or(entry_base_dir);
-        let specs = extract_esm_specifiers(&content);
-
-        for span in specs {
-            let spec = span.specifier.as_str();
-            let chain_display = || {
-                let mut parts = chain.clone();
-                parts.push(spec.to_owned());
-                parts.join(" -> ")
-            };
-
-            if spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../") {
-                if spec.contains('\\') || spec.contains('\0') {
-                    return Err(MiresError::Build(format!(
-                        "invalid relative import `{spec}` in local JS asset (import chain: {})",
-                        chain_display()
-                    )));
-                }
-                let exact = join_posix_relative(cur_dir, spec);
-                if exact.is_file() {
-                    let target_canon = validate_within_roots(
-                        &exact,
-                        allowed_roots,
-                        &format!("local import `{spec}` (chain: {})", chain_display()),
-                    )?;
-                    let is_esm = is_plain_esm_extension(&target_canon);
-                    let is_json = !is_esm && is_plain_json_extension(&target_canon);
-                    let is_standalone_css = !is_esm
-                        && !is_json
-                        && is_plain_css_extension(&target_canon)
-                        && fs::read_to_string(&target_canon)
-                            .ok()
-                            .is_some_and(|css| !css_has_at_import(&css));
-                    if !is_esm && !is_json && !is_standalone_css {
-                        return Ok(PlainGraphWalk::NeedsBundler);
-                    }
-                    let Some(target_out_rel) = relative_posix_between(&canon_base, &target_canon)
-                    else {
-                        return Ok(PlainGraphWalk::NeedsBundler);
-                    };
-                    if SafeRelPath::parse(&target_out_rel).is_err()
-                        || known_emitted.contains(&target_out_rel)
-                    {
-                        return Ok(PlainGraphWalk::NeedsBundler);
-                    }
-                    if is_standalone_css {
-                        css_files.insert(target_out_rel.clone());
-                    }
-                    if visited.insert(target_canon.clone()) {
-                        files.insert(target_out_rel, target_canon.clone());
-                        if is_esm {
-                            let mut next_chain = chain.clone();
-                            next_chain.push(spec.to_owned());
-                            queue.push_back((target_canon, next_chain));
-                        }
-                    }
-                } else if let Some(resolved_alt) = resolve_file_with_extensions(&exact) {
-                    // Extensionless or `.js` -> `.ts`/`.tsx` import: verify inside boundary and
-                    // promote to the bundler.
-                    validate_within_roots(
-                        &resolved_alt,
-                        allowed_roots,
-                        &format!("local import `{spec}` (chain: {})", chain_display()),
-                    )?;
-                    return Ok(PlainGraphWalk::NeedsBundler);
-                } else {
-                    // Fail closed: distinguish escaping path traversal vs missing file.
-                    let norm_exact = normalize_lexical_path(&exact);
-                    if !allowed_roots
-                        .iter()
-                        .any(|root| norm_exact.starts_with(root))
-                    {
-                        return Err(MiresError::Build(format!(
-                            "relative import `{spec}` escapes enclosing project/workspace boundary (import chain: {})",
-                            chain_display()
-                        )));
-                    }
-                    return Err(MiresError::Build(format!(
-                        "missing local module `{spec}` imported from `{}` (import chain: {})",
-                        cur_abs.display(),
-                        chain_display()
-                    )));
-                }
-                continue;
-            }
-
-            if tsconfig
-                .and_then(|ts| {
-                    ts.resolve_alias(spec, allowed_roots, own_pkg_dirs, declared_packages)
-                })
-                .is_some()
-            {
-                return Ok(PlainGraphWalk::NeedsBundler);
-            }
-
-            if spec.starts_with("@/")
-                || spec.starts_with("@@/")
-                || spec == "~"
-                || spec.starts_with("~/")
-                || spec.starts_with("~~/")
-                || spec.starts_with('#')
-            {
-                return Ok(PlainGraphWalk::NeedsBundler);
-            }
-
-            if let Some(reason) =
-                classify_non_portable_npm_import(spec, "", "", known_emitted, entry_base_dir)
-            {
-                return Err(MiresError::Build(format!(
-                    "non-portable import `{spec}` in local JS asset (import chain: {}): {}",
-                    chain_display(),
-                    reason.explanation()
-                )));
-            }
-
-            external_imports.insert(spec.to_owned());
-        }
-    }
-
-    Ok(PlainGraphWalk::Plain {
-        files,
-        css_files,
-        external_imports,
-    })
+    walk_plain_graph(&ctx, entry_src, entry_src, entry_label, None)
 }
 
 // ============================================================================
@@ -2890,6 +4115,7 @@ pub(super) struct LocalAssetsOutcome {
 struct DiscoveredLocalEntry {
     raw_specifier: String,
     source_path: PathBuf,
+    logical_path: PathBuf,
     base_dir: PathBuf,
     force_bundle: bool,
     importers: Vec<String>,
@@ -3172,33 +4398,50 @@ fn discover_npm_local_entries(
     Ok((entries_by_spec, published_js_artifacts))
 }
 
-fn copy_plain_esm_files(
+fn emit_plain_outputs(
     out_dir: &Path,
-    plain_files: &BTreeMap<String, PathBuf>,
+    plain_files: &BTreeMap<String, PlainOutput>,
     outcome: &mut LocalAssetsOutcome,
     dep_files: &mut BTreeSet<PathBuf>,
 ) -> Result<()> {
-    for (out_rel, src_abs) in plain_files {
+    for (out_rel, output) in plain_files {
         let dst = join_posix_relative(out_dir, out_rel);
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)
                 .map_err(|err| io_err(format!("failed to create `{}`", parent.display()), err))?;
         }
-        if !same_existing_file(src_abs, &dst) {
-            fs::copy(src_abs, &dst).map_err(|err| {
-                io_err(
-                    format!(
-                        "failed to copy local JS asset `{}` to `{}`",
-                        src_abs.display(),
-                        dst.display()
-                    ),
-                    err,
-                )
-            })?;
+        match output {
+            PlainOutput::CopyFile(src_abs) => {
+                if !same_existing_file(src_abs, &dst) {
+                    fs::copy(src_abs, &dst).map_err(|err| {
+                        io_err(
+                            format!(
+                                "failed to copy local JS asset `{}` to `{}`",
+                                src_abs.display(),
+                                dst.display()
+                            ),
+                            err,
+                        )
+                    })?;
+                }
+            }
+            PlainOutput::Generated { content, .. } => {
+                let needs_write = fs::read(&dst)
+                    .map(|existing| existing != *content)
+                    .unwrap_or(true);
+                if needs_write {
+                    fs::write(&dst, content).map_err(|err| {
+                        io_err(
+                            format!("failed to write generated local asset `{}`", dst.display()),
+                            err,
+                        )
+                    })?;
+                }
+            }
         }
         let bytes = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
         outcome.copied_outputs.push((dst, out_rel.clone(), bytes));
-        dep_files.insert(src_abs.clone());
+        dep_files.insert(output.source_dep().to_path_buf());
     }
     Ok(())
 }
@@ -3206,8 +4449,8 @@ fn copy_plain_esm_files(
 fn collect_requested_bindings_by_spec(
     out_dir: &Path,
     published_js_artifacts: &[String],
-) -> BTreeMap<String, (BTreeSet<String>, bool)> {
-    let mut map: BTreeMap<String, (BTreeSet<String>, bool)> = BTreeMap::new();
+) -> BTreeMap<String, RequestedSpecBindings> {
+    let mut map: BTreeMap<String, RequestedSpecBindings> = BTreeMap::new();
     for rel in published_js_artifacts {
         let full = join_posix_relative(out_dir, rel);
         let Ok(text) = fs::read_to_string(&full) else {
@@ -3215,11 +4458,17 @@ fn collect_requested_bindings_by_spec(
         };
         for binding in extract_esm_import_bindings(&text) {
             let slot = map.entry(binding.specifier).or_default();
-            slot.0.extend(binding.named);
+            slot.named.extend(binding.named);
             if binding.has_namespace {
-                slot.1 = true;
+                slot.has_namespace = true;
             }
         }
+        for_each_esm_specifier(&text, |span| {
+            let slot = map.entry(span.specifier).or_default();
+            if !esm_import_has_json_attribute(&text, span.literal_end) {
+                slot.has_import_without_json_attr = true;
+            }
+        });
     }
     map
 }
@@ -3227,80 +4476,12 @@ fn collect_requested_bindings_by_spec(
 struct PlainCandidate {
     entry: DiscoveredLocalEntry,
     label: String,
-    is_sibling_rel: bool,
-    mapped_files: Vec<(String, PathBuf)>,
+    entry_rewrite_out_rel: Option<String>,
+    mapped_files: Vec<(String, PlainOutput)>,
     css_files: BTreeSet<String>,
     external_imports: BTreeSet<String>,
 }
 
-fn try_plain_static_asset_entry(
-    entry: &DiscoveredLocalEntry,
-    walk_base: &Path,
-    is_sibling_rel: bool,
-    known_emitted: &BTreeSet<String>,
-    requested_bindings: &BTreeMap<String, (BTreeSet<String>, bool)>,
-) -> Result<Option<(String, bool)>> {
-    let is_json = is_plain_json_extension(&entry.source_path);
-    let is_css = !is_json && is_plain_css_extension(&entry.source_path);
-    let is_cjs = !is_json && !is_css && is_plain_cjs_extension(&entry.source_path);
-    if !is_json && !is_css && !is_cjs {
-        return Ok(None);
-    }
-    if is_css {
-        let css = fs::read_to_string(&entry.source_path).map_err(|err| {
-            io_err(
-                format!(
-                    "failed to read local CSS asset `{}`",
-                    entry.source_path.display()
-                ),
-                err,
-            )
-        })?;
-        if css_has_at_import(&css) {
-            return Ok(None);
-        }
-    }
-    if is_cjs {
-        // CommonJS modules imported with named bindings or `* as ns` need an ESM facade from the
-        // bundler, and modules with relative/dynamic `require(...)` need bundler graph resolution.
-        if requested_bindings
-            .get(&entry.raw_specifier)
-            .is_some_and(|(named, has_ns)| !named.is_empty() || *has_ns)
-        {
-            return Ok(None);
-        }
-        let cjs = fs::read_to_string(&entry.source_path).map_err(|err| {
-            io_err(
-                format!(
-                    "failed to read local CommonJS asset `{}`",
-                    entry.source_path.display()
-                ),
-                err,
-            )
-        })?;
-        if cjs_has_local_or_dynamic_require(&cjs) {
-            return Ok(None);
-        }
-    }
-    let canon_base = canonicalize_clean(walk_base);
-    let Some(out_rel) = relative_posix_between(&canon_base, &entry.source_path) else {
-        return Ok(None);
-    };
-    if SafeRelPath::parse(&out_rel).is_err() || known_emitted.contains(&out_rel) {
-        return Ok(None);
-    }
-    let effective_out_rel = if is_sibling_rel {
-        format!("{LOCAL_BUNDLE_SUBDIR}/sibling/{out_rel}")
-    } else {
-        out_rel
-    };
-    Ok(Some((effective_out_rel, is_css)))
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "npm local asset publishing coordinates plain-copy, static-asset, bundler, rewrite, and verification stages"
-)]
 fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOutcome> {
     let npm_config = plan
         .npm_config
@@ -3310,13 +4491,14 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
     let requested_bindings =
         collect_requested_bindings_by_spec(plan.out_dir, &published_js_artifacts);
 
-    // Partition discovered local entries into pure plain ESM / standalone static assets vs
+    // Partition discovered local entries into pure plain ESM / CJS / CSS / JSON subgraphs vs
     // transpilable/bundlable subgraphs. Use two passes so duplicate plain helper output
-    // paths pointing to different source files are detected and promoted cleanly instead of
+    // paths with conflicting content or sources are detected and promoted cleanly instead of
     // silently overwriting one another.
     let mut plain_candidates: Vec<PlainCandidate> = Vec::new();
-    let mut out_rel_sources: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
+    let mut out_rel_outputs: BTreeMap<String, Vec<PlainOutput>> = BTreeMap::new();
     let mut transpilable: Vec<DiscoveredLocalEntry> = Vec::new();
+    let sibling_prefix = format!("{LOCAL_BUNDLE_SUBDIR}/sibling/");
 
     for (_, entry) in entries_by_spec {
         if entry.force_bundle {
@@ -3341,74 +4523,48 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
         } else {
             entry.base_dir.clone()
         };
-        if !is_plain_esm_extension(&entry.source_path) {
-            if let Some((effective_out_rel, is_css)) = try_plain_static_asset_entry(
-                &entry,
-                &walk_base,
-                is_sibling_rel,
-                plan.known_emitted,
-                &requested_bindings,
-            )? {
-                out_rel_sources
-                    .entry(effective_out_rel.clone())
-                    .or_default()
-                    .insert(entry.source_path.clone());
-                let mut css_set = BTreeSet::new();
-                if is_css {
-                    css_set.insert(effective_out_rel.clone());
-                }
-                let src_abs = entry.source_path.clone();
-                plain_candidates.push(PlainCandidate {
-                    entry,
-                    label,
-                    is_sibling_rel,
-                    mapped_files: vec![(effective_out_rel, src_abs)],
-                    css_files: css_set,
-                    external_imports: BTreeSet::new(),
-                });
+        let walk_ctx = PlainWalkCtx {
+            canon_base: canonicalize_clean(&walk_base),
+            out_prefix: if is_sibling_rel {
+                sibling_prefix.as_str()
             } else {
-                transpilable.push(entry);
-            }
-            continue;
-        }
-        match walk_plain_esm_graph(
+                ""
+            },
+            entry_base_dir: &walk_base,
+            allowed_roots: &env.allowed_roots,
+            own_pkg_dirs: &env.own_pkg_dirs,
+            declared_packages: &env.declared_packages,
+            tsconfig: env.tsconfig.as_ref(),
+            known_emitted: plan.known_emitted,
+        };
+        let requested = requested_bindings.get(&entry.raw_specifier);
+        match walk_plain_graph(
+            &walk_ctx,
             &entry.source_path,
-            &walk_base,
+            &entry.logical_path,
             &label,
-            &env.allowed_roots,
-            &env.own_pkg_dirs,
-            &env.declared_packages,
-            env.tsconfig.as_ref(),
-            plan.known_emitted,
+            requested,
         )? {
             PlainGraphWalk::Plain {
                 files,
                 css_files,
                 external_imports,
+                entry_rewrite_out_rel,
             } => {
                 let mut mapped_files = Vec::with_capacity(files.len());
-                let mut mapped_css = BTreeSet::new();
-                for (out_rel, src_abs) in files {
-                    let effective_out_rel = if is_sibling_rel {
-                        format!("{LOCAL_BUNDLE_SUBDIR}/sibling/{out_rel}")
-                    } else {
-                        out_rel.clone()
-                    };
-                    if css_files.contains(&out_rel) {
-                        mapped_css.insert(effective_out_rel.clone());
+                for (out_rel, out_val) in files {
+                    let slot = out_rel_outputs.entry(out_rel.clone()).or_default();
+                    if !slot.contains(&out_val) {
+                        slot.push(out_val.clone());
                     }
-                    out_rel_sources
-                        .entry(effective_out_rel.clone())
-                        .or_default()
-                        .insert(src_abs.clone());
-                    mapped_files.push((effective_out_rel, src_abs));
+                    mapped_files.push((out_rel, out_val));
                 }
                 plain_candidates.push(PlainCandidate {
                     entry,
                     label,
-                    is_sibling_rel,
+                    entry_rewrite_out_rel,
                     mapped_files,
-                    css_files: mapped_css,
+                    css_files,
                     external_imports,
                 });
             }
@@ -3418,39 +4574,36 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
         }
     }
 
-    let mut plain_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut plain_files: BTreeMap<String, PlainOutput> = BTreeMap::new();
     let mut plain_css_files: BTreeSet<String> = BTreeSet::new();
     let mut spec_to_out_rel: BTreeMap<String, String> = BTreeMap::new();
     let mut extra_externals: BTreeSet<String> = BTreeSet::new();
 
     for candidate in plain_candidates {
         let has_collision = candidate.mapped_files.iter().any(|(out_rel, _)| {
-            out_rel_sources
+            out_rel_outputs
                 .get(out_rel)
-                .is_some_and(|srcs| srcs.len() > 1)
+                .is_some_and(|outs| outs.len() > 1)
         });
         if has_collision {
             transpilable.push(candidate.entry);
             continue;
         }
         plain_css_files.extend(candidate.css_files);
-        for (effective_out_rel, src_abs) in candidate.mapped_files {
-            if candidate.is_sibling_rel && src_abs == candidate.entry.source_path {
-                spec_to_out_rel.insert(
-                    candidate.entry.raw_specifier.clone(),
-                    effective_out_rel.clone(),
-                );
-            }
-            if let Some(prev) = plain_files.get(&effective_out_rel) {
-                if prev != &src_abs {
+        if let Some(rewrite_rel) = candidate.entry_rewrite_out_rel {
+            spec_to_out_rel.insert(candidate.entry.raw_specifier, rewrite_rel);
+        }
+        for (out_rel, out_val) in candidate.mapped_files {
+            if let Some(prev) = plain_files.get(&out_rel) {
+                if prev != &out_val {
                     return Err(MiresError::Build(format!(
-                        "conflicting local plain JS output `{effective_out_rel}` mapped to both `{}` and `{}`",
-                        prev.display(),
-                        src_abs.display()
+                        "conflicting local plain JS output `{out_rel}` mapped to both `{}` and `{}`",
+                        prev.source_dep().display(),
+                        out_val.source_dep().display()
                     )));
                 }
             } else {
-                plain_files.insert(effective_out_rel, src_abs);
+                plain_files.insert(out_rel, out_val);
             }
         }
         for ext_spec in candidate.external_imports {
@@ -3476,7 +4629,7 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
     let local_bundle_dir = plan.out_dir.join(LOCAL_BUNDLE_SUBDIR);
     clean_stale_local_bundle_dir(&local_bundle_dir)?;
 
-    copy_plain_esm_files(plan.out_dir, &plain_files, &mut outcome, &mut dep_files)?;
+    emit_plain_outputs(plan.out_dir, &plain_files, &mut outcome, &mut dep_files)?;
 
     if !transpilable.is_empty() {
         let abs_local_bundle_dir = if local_bundle_dir.is_absolute() {
@@ -3661,6 +4814,7 @@ fn classify_and_discover_entry(
         match resolve_relative_entry(spec, ctx.search_bases, ctx.allowed_roots) {
             RelativeResolution::Found {
                 source_path,
+                logical_path,
                 base_dir,
                 exact_match,
             } => {
@@ -3677,6 +4831,7 @@ fn classify_and_discover_entry(
                     DiscoveredLocalEntry {
                         raw_specifier: spec.to_owned(),
                         source_path,
+                        logical_path,
                         base_dir,
                         force_bundle: !is_plain_candidate,
                         importers: vec![ctx.display_name.to_owned()],
@@ -3715,6 +4870,7 @@ fn classify_and_discover_entry(
                         spec.to_owned(),
                         DiscoveredLocalEntry {
                             raw_specifier: spec.to_owned(),
+                            logical_path: source_path.clone(),
                             source_path,
                             base_dir: ts.paths_base.clone(),
                             force_bundle: true,
@@ -3797,6 +4953,7 @@ fn validate_bare_external_spec(
 enum RelativeResolution {
     Found {
         source_path: PathBuf,
+        logical_path: PathBuf,
         base_dir: PathBuf,
         exact_match: bool,
     },
@@ -3818,6 +4975,7 @@ fn resolve_relative_entry(
             if allowed_roots.iter().any(|root| canon.starts_with(root)) {
                 return RelativeResolution::Found {
                     source_path: canon,
+                    logical_path: candidate,
                     base_dir: base.clone(),
                     exact_match: true,
                 };
@@ -3830,6 +4988,7 @@ fn resolve_relative_entry(
             if allowed_roots.iter().any(|root| canon.starts_with(root)) {
                 return RelativeResolution::Found {
                     source_path: canon,
+                    logical_path: resolved,
                     base_dir: base.clone(),
                     exact_match: false,
                 };
@@ -4001,7 +5160,7 @@ fn run_local_bundler(
     own_pkg_dirs: &[PathBuf],
     declared_packages: &BTreeSet<String>,
     tsconfig_path: Option<&Path>,
-    requested_bindings: &BTreeMap<String, (BTreeSet<String>, bool)>,
+    requested_bindings: &BTreeMap<String, RequestedSpecBindings>,
 ) -> Result<BundleResponse> {
     static LOCAL_BUNDLE_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = LOCAL_BUNDLE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -4021,9 +5180,9 @@ fn run_local_bundler(
         if !slot.1.contains(&entry.raw_specifier) {
             slot.1.push(entry.raw_specifier.clone());
         }
-        if let Some((named, has_ns)) = requested_bindings.get(&entry.raw_specifier) {
-            slot.2.extend(named.iter().cloned());
-            slot.3 |= *has_ns;
+        if let Some(req) = requested_bindings.get(&entry.raw_specifier) {
+            slot.2.extend(req.named.iter().cloned());
+            slot.3 |= req.has_namespace;
         }
     }
 
@@ -4749,6 +5908,7 @@ export function fnAfterDefault() {}
                 DiscoveredLocalEntry {
                     raw_specifier: "./a/util.ts".to_owned(),
                     source_path: root.join("src").join("a").join("util.ts"),
+                    logical_path: root.join("src").join("a").join("util.ts"),
                     base_dir: root.to_path_buf(),
                     force_bundle: true,
                     importers: vec!["demo.mjs".to_owned()],
@@ -4756,6 +5916,7 @@ export function fnAfterDefault() {}
                 DiscoveredLocalEntry {
                     raw_specifier: "./b/util.ts".to_owned(),
                     source_path: root.join("src").join("b").join("util.ts"),
+                    logical_path: root.join("src").join("b").join("util.ts"),
                     base_dir: root.to_path_buf(),
                     force_bundle: true,
                     importers: vec!["demo.mjs".to_owned()],
@@ -5196,8 +6357,336 @@ export function fnAfterDefault() {}
         .expect("standalone css/json/default-cjs must publish without esbuild or rolldown");
 
         assert!(out_dir.join("src").join("styles.css").is_file());
-        assert!(out_dir.join("src").join("data.json").is_file());
         assert!(out_dir.join("src").join("helper.cjs").is_file());
+        let json_facade = out_dir
+            .join(LOCAL_BUNDLE_SUBDIR)
+            .join("src")
+            .join("data.json.mjs");
+        assert!(
+            json_facade.is_file(),
+            "bare JSON import without `with {{ type: \"json\" }}` must emit a portable `.mjs` facade"
+        );
+        let facade_src = fs::read_to_string(&json_facade).unwrap();
+        assert_eq!(facade_src, "export default {\"ok\": true};\n");
+        let rewritten_app = fs::read_to_string(out_dir.join("app.mjs")).unwrap();
+        assert!(
+            rewritten_app.contains("./_mires_local/src/data.json.mjs"),
+            "app.mjs must be rewritten to import the JSON facade: {rewritten_app}"
+        );
         assert_eq!(outcome.css_files, vec!["src/styles.css".to_owned()]);
+    }
+
+    #[test]
+    fn named_cjs_export_and_cjs_dynamic_import_publish_without_bundler() {
+        let dir = TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-cjs-no-bundler")
+            .unwrap();
+        let root = dir.path();
+        let src = root.join("src");
+        let out_dir = root.join("dist");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        fs::write(
+            src.join("named.cjs"),
+            "exports.formatWidget = (name) => name + 41;\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("dyn.cjs"),
+            "module.exports = async (name) => { const { data } = await import(\"./child.mjs\"); return name + data; };\n",
+        )
+        .unwrap();
+        fs::write(src.join("child.mjs"), "export const data = 41;\n").unwrap();
+        fs::write(
+            out_dir.join("app.mjs"),
+            concat!(
+                "import { formatWidget } from \"./named.cjs\";\n",
+                "import runDyn from \"./dyn.cjs\";\n",
+                "export { formatWidget, runDyn };\n",
+            ),
+        )
+        .unwrap();
+
+        let art = mires_config::Artifact {
+            kind: mires_config::ArtifactKind::Program,
+            bytes: fs::metadata(out_dir.join("app.mjs")).unwrap().len(),
+            sha256: mires_config::Sha256Hex::parse(&"0".repeat(64)).unwrap(),
+            imports: BTreeMap::from([
+                ("./named.cjs".to_owned(), None),
+                ("./dyn.cjs".to_owned(), None),
+            ]),
+            source_map: None,
+            declarations: None,
+            items: BTreeSet::new(),
+            exports: BTreeSet::from(["formatWidget".to_owned(), "runDyn".to_owned()]),
+            runtime: None,
+        };
+        let doc = mires_config::ArtifactManifest {
+            schema: mires_config::ARTIFACT_SCHEMA,
+            object_format: 1,
+            jir_schema: 1,
+            semantic_policy: "default".to_owned(),
+            syntax_ceiling: "latest".to_owned(),
+            entries: BTreeMap::new(),
+            artifacts: BTreeMap::from([("app.mjs".to_owned(), art)]),
+            react: None,
+        };
+        let npm_cfg = ResolvedNpmConfig::default();
+        let known = BTreeSet::from(["app.mjs".to_owned()]);
+        let outcome = publish_local_assets(&LocalAssetsPlan {
+            out_dir: &out_dir,
+            manifest_dir: root,
+            js_dir: None,
+            workspace_root: root,
+            npm_config: Some(&npm_cfg),
+            doc: &doc,
+            primary_raw_name: Some("app.mjs"),
+            primary_out_name: "app.mjs",
+            rewrite_parts_from: None,
+            out_parts_name: "parts",
+            known_emitted: &known,
+        })
+        .expect("named .cjs export and CJS dynamic import must publish without esbuild/rolldown");
+
+        // Named CJS export emits a pure-Rust ESM facade and rewrites app.mjs.
+        let named_facade = out_dir.join(LOCAL_BUNDLE_SUBDIR).join("named.cjs.mjs");
+        assert!(out_dir.join("named.cjs").is_file());
+        assert!(named_facade.is_file());
+        let facade_src = fs::read_to_string(&named_facade).unwrap();
+        assert!(facade_src.contains("import __mires_cjs from \"../named.cjs\";"));
+        assert!(facade_src.contains("export const { formatWidget } = __mires_cjs;"));
+        let app_src = fs::read_to_string(out_dir.join("app.mjs")).unwrap();
+        assert!(
+            app_src.contains("./_mires_local/named.cjs.mjs"),
+            "{app_src}"
+        );
+
+        // CJS dynamic `import("./child.mjs")` walks and copies `child.mjs`.
+        assert!(out_dir.join("dyn.cjs").is_file());
+        assert!(out_dir.join("child.mjs").is_file());
+
+        // Emitted package executes cleanly in Node.js without any bundler!
+        let copied_rels: Vec<String> = outcome
+            .copied_outputs
+            .iter()
+            .map(|(_, rel, _)| rel.clone())
+            .collect();
+        let mut files = vec!["app.mjs".to_owned()];
+        files.extend(copied_rels);
+        fs::write(
+            out_dir.join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "cjs-probe",
+                "version": "0.1.0",
+                "type": "module",
+                "main": "./app.mjs",
+                "files": files,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        super::super::verify::verify_npm_package_full(&out_dir, true)
+            .expect("published CJS named + dynamic import package must pass full verification");
+    }
+
+    #[test]
+    fn css_relative_url_assets_are_walked_and_copied_while_ignoring_data_and_external_urls() {
+        let dir =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-css-urls").unwrap();
+        let root = dir.path();
+        let src = root.join("src");
+        let img = src.join("img");
+        let out_dir = root.join("dist");
+        fs::create_dir_all(&img).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        fs::write(
+            src.join("helper.mjs"),
+            "import \"./style.css\";\nexport const ok = true;\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("style.css"),
+            concat!(
+                "/* background: url(\"./ignored-comment.svg\"); */\n",
+                ".a { content: \"url('./ignored-string.svg')\"; background-image: url(\"./icon.svg\"); }\n",
+                ".b { background: url('./img/bg.png?v=1#top'); }\n",
+                ".c { background: url(data:image/svg+xml;base64,AAAA); }\n",
+                ".d { background: url(https://cdn.example.com/a.png); }\n",
+                ".e { clip-path: url(#clip); background: url(/root-abs.png); }\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            src.join("icon.svg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n",
+        )
+        .unwrap();
+        fs::write(img.join("bg.png"), b"PNGDATA").unwrap();
+        fs::write(
+            out_dir.join("app.mjs"),
+            "import { ok } from \"./helper.mjs\";\nexport { ok };\n",
+        )
+        .unwrap();
+
+        let art = mires_config::Artifact {
+            kind: mires_config::ArtifactKind::Program,
+            bytes: fs::metadata(out_dir.join("app.mjs")).unwrap().len(),
+            sha256: mires_config::Sha256Hex::parse(&"0".repeat(64)).unwrap(),
+            imports: BTreeMap::from([("./helper.mjs".to_owned(), None)]),
+            source_map: None,
+            declarations: None,
+            items: BTreeSet::new(),
+            exports: BTreeSet::from(["ok".to_owned()]),
+            runtime: None,
+        };
+        let doc = mires_config::ArtifactManifest {
+            schema: mires_config::ARTIFACT_SCHEMA,
+            object_format: 1,
+            jir_schema: 1,
+            semantic_policy: "default".to_owned(),
+            syntax_ceiling: "latest".to_owned(),
+            entries: BTreeMap::new(),
+            artifacts: BTreeMap::from([("app.mjs".to_owned(), art)]),
+            react: None,
+        };
+        let npm_cfg = ResolvedNpmConfig::default();
+        let known = BTreeSet::from(["app.mjs".to_owned()]);
+        let outcome = publish_local_assets(&LocalAssetsPlan {
+            out_dir: &out_dir,
+            manifest_dir: root,
+            js_dir: None,
+            workspace_root: root,
+            npm_config: Some(&npm_cfg),
+            doc: &doc,
+            primary_raw_name: Some("app.mjs"),
+            primary_out_name: "app.mjs",
+            rewrite_parts_from: None,
+            out_parts_name: "parts",
+            known_emitted: &known,
+        })
+        .expect("CSS relative url(...) assets must publish cleanly");
+
+        assert!(out_dir.join("style.css").is_file());
+        assert!(out_dir.join("icon.svg").is_file());
+        assert!(out_dir.join("img").join("bg.png").is_file());
+        assert_eq!(outcome.css_files, vec!["style.css".to_owned()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_local_modules_preserve_logical_filename_and_validate_boundary() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-symlink-local")
+            .unwrap();
+        let root = dir.path().join("pkg");
+        let src = root.join("src");
+        let out_dir = root.join("dist");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        fs::write(
+            src.join("helper.mjs"),
+            "const { data } = await import(`./child.mjs`);\nexport function formatWidget(n) { return n + data; }\n",
+        )
+        .unwrap();
+        fs::write(src.join("actual.mjs"), "export const data = 41;\n").unwrap();
+        symlink("actual.mjs", src.join("child.mjs")).unwrap();
+
+        fs::write(
+            out_dir.join("app.mjs"),
+            "import { formatWidget } from \"./helper.mjs\";\nexport { formatWidget };\n",
+        )
+        .unwrap();
+
+        let art = mires_config::Artifact {
+            kind: mires_config::ArtifactKind::Program,
+            bytes: fs::metadata(out_dir.join("app.mjs")).unwrap().len(),
+            sha256: mires_config::Sha256Hex::parse(&"0".repeat(64)).unwrap(),
+            imports: BTreeMap::from([("./helper.mjs".to_owned(), None)]),
+            source_map: None,
+            declarations: None,
+            items: BTreeSet::new(),
+            exports: BTreeSet::from(["formatWidget".to_owned()]),
+            runtime: None,
+        };
+        let doc = mires_config::ArtifactManifest {
+            schema: mires_config::ARTIFACT_SCHEMA,
+            object_format: 1,
+            jir_schema: 1,
+            semantic_policy: "default".to_owned(),
+            syntax_ceiling: "latest".to_owned(),
+            entries: BTreeMap::new(),
+            artifacts: BTreeMap::from([("app.mjs".to_owned(), art)]),
+            react: None,
+        };
+        let npm_cfg = ResolvedNpmConfig::default();
+        let known = BTreeSet::from(["app.mjs".to_owned()]);
+        let outcome = publish_local_assets(&LocalAssetsPlan {
+            out_dir: &out_dir,
+            manifest_dir: &root,
+            js_dir: None,
+            workspace_root: &root,
+            npm_config: Some(&npm_cfg),
+            doc: &doc,
+            primary_raw_name: Some("app.mjs"),
+            primary_out_name: "app.mjs",
+            rewrite_parts_from: None,
+            out_parts_name: "parts",
+            known_emitted: &known,
+        })
+        .expect("in-root symlinked child.mjs -> actual.mjs must publish under logical filename");
+
+        assert!(out_dir.join("helper.mjs").is_file());
+        assert!(
+            out_dir.join("child.mjs").is_file(),
+            "published package must preserve logical filename `child.mjs`"
+        );
+        assert!(
+            !out_dir.join("actual.mjs").exists(),
+            "must not silently rename `child.mjs` to `actual.mjs`"
+        );
+
+        let mut files = vec!["app.mjs".to_owned()];
+        files.extend(outcome.copied_outputs.iter().map(|(_, rel, _)| rel.clone()));
+        fs::write(
+            out_dir.join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "symlink-probe",
+                "version": "0.1.0",
+                "type": "module",
+                "main": "./app.mjs",
+                "files": files,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        super::super::verify::verify_npm_package_full(&out_dir, true)
+            .expect("symlinked local module package must pass full verification");
+
+        // Symlink escaping outside `allowed_roots` MUST still fail closed!
+        let outside = dir.path().join("outside_secret.mjs");
+        fs::write(&outside, "export const secret = 99;\n").unwrap();
+        symlink(&outside, src.join("escape_link.mjs")).unwrap();
+        fs::write(
+            src.join("bad.mjs"),
+            "import { secret } from \"./escape_link.mjs\";\nexport { secret };\n",
+        )
+        .unwrap();
+        let allowed = vec![canonicalize_clean(&root)];
+        let err = walk_plain_esm_graph(
+            &src.join("bad.mjs"),
+            &src,
+            "./bad.mjs",
+            &allowed,
+            &allowed,
+            &BTreeSet::new(),
+            None,
+            &BTreeSet::new(),
+        )
+        .expect_err("symlink pointing outside allowed_roots must fail closed")
+        .to_string();
+        assert!(err.contains("escapes"), "{err}");
     }
 }

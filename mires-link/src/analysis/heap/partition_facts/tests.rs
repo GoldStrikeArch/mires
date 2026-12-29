@@ -445,6 +445,11 @@ fn wire_round_trip_and_fail_closed_corruption() {
             boxed_defs: BTreeSet::from([def_c]),
             ..BoxedSet::default()
         },
+        identity_eq_ptrs: BTreeSet::from([def_a]),
+        slot_mutated: BoxedSet {
+            boxed_defs: BTreeSet::from([def_b]),
+            ..BoxedSet::default()
+        },
         zst_erased_refs: BTreeMap::from([(ZstKey::Adt(def_b), boxed_set.clone())]),
         zst_ptr_edges: BTreeSet::from([(ZstKey::Unit, ZstKey::Adt(def_a))]),
         observed_zst_ptrs: BTreeSet::from([ZstKey::Array0]),

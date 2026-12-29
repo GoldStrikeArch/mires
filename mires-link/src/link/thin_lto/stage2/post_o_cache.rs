@@ -734,6 +734,13 @@ pub(crate) struct CachedNativeTypesOutcome {
     /// transitive type closure referenced by the cached `ssa_func`), verified fail-closed on
     /// snapshot hit without false-invalidating on unrelated CGU string churn.
     pub(crate) ssa_body_binding_hashes: BTreeMap<JsName, Hash128>,
+    /// Exact (non-constant-erasing) per-function digests for every function whose exact body or
+    /// constants directly shaped `outcome` (`outcome.bodies`, `outcome.map_inline_ops`,
+    /// `outcome.rc_cell_ops`, and `outcome.exact_body_deps`, such as `HashSet::retain` /
+    /// `HashMap::retain` predicate closures and proven pure trait helpers). `None` records that
+    /// the item was absent from `fn_exact` (hence covered verbatim by `non_fn_digest` inside
+    /// `env_digest`) and must remain absent on snapshot hit.
+    pub(crate) exact_body_dep_hashes: BTreeMap<JsName, Option<Hash128>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1775,6 +1782,10 @@ impl PostOB1MemCache {
                             };
                             binding_for_ssa(name, ssa_func) == Some(expected)
                         })
+                        && entry
+                            .exact_body_dep_hashes
+                            .iter()
+                            .all(|(name, expected)| cur_exact.get(name).copied() == *expected)
                 })?;
         Some(entry.outcome)
     }
@@ -1795,9 +1806,22 @@ impl PostOB1MemCache {
         let Some(ssa_body_binding_hashes) = ssa_body_binding_hashes else {
             return;
         };
+        let mut exact_body_dep_hashes: BTreeMap<JsName, Option<Hash128>> = BTreeMap::new();
+        for name in value
+            .bodies
+            .keys()
+            .chain(value.map_inline_ops.keys())
+            .chain(value.rc_cell_ops.keys())
+            .chain(value.exact_body_deps.iter())
+        {
+            exact_body_dep_hashes
+                .entry(name.clone())
+                .or_insert_with(|| fn_exact.get(name).copied());
+        }
         let weight = 32 * 1024
             + value.bodies.len().saturating_mul(1024)
-            + value.ssa_bodies.len().saturating_mul(2048);
+            + value.ssa_bodies.len().saturating_mul(2048)
+            + exact_body_dep_hashes.len().saturating_mul(64);
         self.native_types.insert(
             env_digest,
             fn_exact,
@@ -1805,6 +1829,7 @@ impl PostOB1MemCache {
             CachedNativeTypesOutcome {
                 outcome: value,
                 ssa_body_binding_hashes,
+                exact_body_dep_hashes,
             },
             weight,
         );
@@ -8255,6 +8280,7 @@ fn hash_non_fn_entry_partial<'a>(
                     h.write(&[3]);
                     hash_item_id(&mut h, f.item);
                     hash_signature(&mut h, &f.signature);
+                    h.write(&mires_object::jir::summary::semantic_hash(body, interns).to_bytes());
                     roots.extend(f.signature.arguments.iter().copied());
                     roots.push(f.signature.result);
                     for local in f.locals.iter() {
@@ -23490,5 +23516,207 @@ mod tests {
         let freed = cache.trim_to_bytes(0);
         assert_eq!(freed, before);
         assert_eq!(cache.estimated_bytes(), 0);
+    }
+
+    #[test]
+    fn probe_native_types_invalidates_on_constant_edit_in_retain_closure_or_body_dep() {
+        let (mut interns, t_u32, _t_f64, _t_str, _t_ref_str) = mk_basic_interns();
+        let t_bool = TypeId(5);
+        interns.types.insert(TypeDescriptor {
+            id: t_bool,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).expect("non-zero")),
+            js: JsFacts::plain(t_bool),
+        });
+        let interns = Arc::new(interns);
+
+        let build_ne_pred = |local_hash: u64, lit: u128| -> Func {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_u32],
+                    result: t_bool,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let p = b.param(t_u32, OriginId(0));
+            let c = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: lit,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let cmp = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Binary {
+                    op: BinaryOp::Ne,
+                    l: p,
+                    r: c,
+                    ty: t_u32,
+                },
+                t_bool,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(cmp)));
+            b.finish()
+        };
+
+        let retain_fn = JsName::new("hashset_retain".to_owned());
+        let closure_fn = JsName::new("retain_pred_closure".to_owned());
+        let unrelated_fn = JsName::new("unrelated_user_fn".to_owned());
+        let table = BTreeMap::from([
+            (
+                retain_fn.clone(),
+                mk_item(retain_fn.as_str(), Arc::clone(&interns)),
+            ),
+            (
+                closure_fn.clone(),
+                mk_item(closure_fn.as_str(), Arc::clone(&interns)),
+            ),
+            (
+                unrelated_fn.clone(),
+                mk_item(unrelated_fn.as_str(), Arc::clone(&interns)),
+            ),
+        ]);
+        let live = BTreeSet::from([retain_fn.clone(), closure_fn.clone(), unrelated_fn.clone()]);
+
+        let funcs_v1: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::from([
+            (retain_fn.clone(), Ok(build_ne_pred(1, 19))),
+            (closure_fn.clone(), Ok(build_ne_pred(2, 19))),
+            (unrelated_fn.clone(), Ok(build_ne_pred(3, 19))),
+        ]);
+
+        let cache = PostOB1MemCache::new();
+        let mut d1 =
+            StageFnDigests::compute_pre_o_cached(&table, &funcs_v1, &cache, &[], |_, _| None);
+        let env1 = d1.universes_digest(&live);
+        let eq1 = d1.get_or_compute_all_equiv_cached(&table, &funcs_v1, Some(&cache));
+        let eq_closure_1 = d1.equiv_for_fn(&closure_fn, &table, &funcs_v1);
+        let eq_retain_1 = d1.equiv_for_fn(&retain_fn, &table, &funcs_v1);
+        let eq_unrelated_1 = d1.equiv_for_fn(&unrelated_fn, &table, &funcs_v1);
+
+        let mut outcome = ReprOutcome::default();
+        outcome.bodies.insert(
+            retain_fn.clone(),
+            NativeBody {
+                parameters: vec!["$native0".to_owned(), "$native1".to_owned()],
+                statements: Vec::new(),
+            },
+        );
+        outcome.exact_body_deps.insert(closure_fn.clone());
+        cache.insert_native_types(
+            env1,
+            Arc::clone(&d1.exact),
+            eq1,
+            |_, _| None,
+            Arc::new(outcome),
+        );
+
+        // 1. Editing `19 -> 29` in a retain predicate closure keeps its constant-erasing `equiv`
+        //    identical, yet `probe_native_types` MUST miss because `closure_fn` is in
+        //    `outcome.exact_body_deps`.
+        let funcs_edit_closure: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::from([
+            (retain_fn.clone(), Ok(build_ne_pred(1, 19))),
+            (closure_fn.clone(), Ok(build_ne_pred(2, 29))),
+            (unrelated_fn.clone(), Ok(build_ne_pred(3, 19))),
+        ]);
+        let d_closure = StageFnDigests::compute_pre_o_cached(
+            &table,
+            &funcs_edit_closure,
+            &cache,
+            &[],
+            |_, _| None,
+        );
+        assert_ne!(d_closure.exact[&closure_fn], d1.exact[&closure_fn]);
+        assert_eq!(
+            d_closure.equiv_for_fn(&closure_fn, &table, &funcs_edit_closure),
+            eq_closure_1,
+            "editing 19 -> 29 in `|&x| x != 19` leaves constant-erasing equiv identical"
+        );
+        assert!(
+            cache
+                .probe_native_types(
+                    d_closure.universes_digest(&live),
+                    &d_closure.exact,
+                    |_, _| None,
+                    |n| d_closure.equiv_for_fn(n, &table, &funcs_edit_closure),
+                )
+                .is_none(),
+            "probe_native_types MUST invalidate when a retain closure constant changes (19 -> 29)"
+        );
+
+        // 2. Editing `19 -> 29` in a MIR-inlined `retain` item (`outcome.bodies`) MUST also miss
+        //    even when its constant-erasing `equiv` matches.
+        let funcs_edit_retain: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::from([
+            (retain_fn.clone(), Ok(build_ne_pred(1, 29))),
+            (closure_fn.clone(), Ok(build_ne_pred(2, 19))),
+            (unrelated_fn.clone(), Ok(build_ne_pred(3, 19))),
+        ]);
+        let d_retain = StageFnDigests::compute_pre_o_cached(
+            &table,
+            &funcs_edit_retain,
+            &cache,
+            &[],
+            |_, _| None,
+        );
+        assert_ne!(d_retain.exact[&retain_fn], d1.exact[&retain_fn]);
+        assert_eq!(
+            d_retain.equiv_for_fn(&retain_fn, &table, &funcs_edit_retain),
+            eq_retain_1
+        );
+        assert!(
+            cache
+                .probe_native_types(
+                    d_retain.universes_digest(&live),
+                    &d_retain.exact,
+                    |_, _| None,
+                    |n| d_retain.equiv_for_fn(n, &table, &funcs_edit_retain),
+                )
+                .is_none(),
+            "probe_native_types MUST invalidate when an outcome.bodies item constant changes"
+        );
+
+        // 3. Control: editing `19 -> 29` in an unrelated user function MUST still hit cleanly.
+        let funcs_edit_unrelated: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::from([
+            (retain_fn, Ok(build_ne_pred(1, 19))),
+            (closure_fn, Ok(build_ne_pred(2, 19))),
+            (unrelated_fn.clone(), Ok(build_ne_pred(3, 29))),
+        ]);
+        let d_unrelated = StageFnDigests::compute_pre_o_cached(
+            &table,
+            &funcs_edit_unrelated,
+            &cache,
+            &[],
+            |_, _| None,
+        );
+        assert_ne!(d_unrelated.exact[&unrelated_fn], d1.exact[&unrelated_fn]);
+        assert_eq!(
+            d_unrelated.equiv_for_fn(&unrelated_fn, &table, &funcs_edit_unrelated),
+            eq_unrelated_1
+        );
+        assert!(
+            cache
+                .probe_native_types(
+                    d_unrelated.universes_digest(&live),
+                    &d_unrelated.exact,
+                    |_, _| None,
+                    |n| d_unrelated.equiv_for_fn(n, &table, &funcs_edit_unrelated),
+                )
+                .is_some(),
+            "probe_native_types must still hit when only an unrelated user function edits a constant"
+        );
     }
 }

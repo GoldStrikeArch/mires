@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use mires_object::index_vec::IndexVec;
 
+use crate::analysis::host_str_region::HostStrTypeMemo;
+use crate::fast_hash::LookupMap;
 use crate::item::JsName;
 use crate::jir::interns::Interns;
 use crate::jir::origin::CallerLocation;
@@ -13,6 +15,7 @@ use crate::jir::repr::{
 };
 use crate::jir::semantic::{CallSemantic, StandardOperation};
 use crate::jir::types::{TypeId, TypeTable};
+use crate::ptr_key::InternsKey;
 
 use super::cost::CostPolicy;
 use super::driver::{CallSiteAbi, InternsResolver, SiteLookup};
@@ -28,8 +31,139 @@ use super::eligibility::{
     is_protected_core_slice_standard_op, is_ta_vec_resize_receiver, is_u16_utf16_str_op_site,
     location_param_fields, unused_caller_location,
 };
-use super::remap::{InternsView, MetaRef};
+use super::remap::{InternsView, MetaRef, TypeTableLen};
 use super::{is_pre_repr_protected_map_callee, InlineConfig, InlineDecline, InlineStats, Site};
+
+/// Cached local `host_str_region` booleans for one unchanged function IR.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct HostStrFnFacts {
+    pub(super) locally_requires_bytes: Option<bool>,
+    pub(super) has_host_win_or_non_bridgeable: Option<bool>,
+}
+
+/// Reusable cache for `host_str_region` type-predicate memos and per-function booleans across
+/// site collection and dependency-edge scanning.
+///
+/// `type_memos` is keyed by lifetime-branded `(InternsKey<'m>, TypeTableLen)` so freed `Interns`
+/// addresses can never alias and grown tables never reuse stale entries. `fn_cache` stores facts
+/// for non-overlaid functions and is invalidated per mutated caller in `commit_caller_result`.
+pub(super) struct HostStrSiteCache<'a, 'm> {
+    pub(super) type_memos: &'a mut LookupMap<(InternsKey<'m>, TypeTableLen), HostStrTypeMemo>,
+    pub(super) seed_fn_cache: Option<&'a LookupMap<JsName, HostStrFnFacts>>,
+    pub(super) fn_cache: &'a mut LookupMap<JsName, HostStrFnFacts>,
+}
+
+impl<'m> HostStrSiteCache<'_, 'm> {
+    fn get_fn_facts(&self, name: &JsName) -> HostStrFnFacts {
+        if let Some(&facts) = self.fn_cache.get(name) {
+            return facts;
+        }
+        self.seed_fn_cache
+            .and_then(|seed| seed.get(name).copied())
+            .unwrap_or_default()
+    }
+
+    fn set_requires_bytes(&mut self, name: &JsName, val: bool) {
+        let mut facts = self.get_fn_facts(name);
+        facts.locally_requires_bytes = Some(val);
+        self.fn_cache.insert(name.clone(), facts);
+    }
+
+    fn set_has_host_win(&mut self, name: &JsName, val: bool) {
+        let mut facts = self.get_fn_facts(name);
+        facts.has_host_win_or_non_bridgeable = Some(val);
+        self.fn_cache.insert(name.clone(), facts);
+    }
+
+    fn with_type_memo<R>(
+        &mut self,
+        universe_key: Option<InternsKey<'m>>,
+        interns: &Interns,
+        f: impl FnOnce(&mut HostStrTypeMemo) -> R,
+    ) -> R {
+        if let Some(uk) = universe_key {
+            let key = (uk, TypeTableLen::of(interns));
+            let memo = self.type_memos.entry(key).or_default();
+            f(memo)
+        } else {
+            let mut local = HostStrTypeMemo::default();
+            f(&mut local)
+        }
+    }
+
+    pub(super) fn func_locally_requires_bytes(
+        &mut self,
+        name: &JsName,
+        func: &Func,
+        interns: &Interns,
+        universe_key: Option<InternsKey<'m>>,
+        use_fn_cache: bool,
+    ) -> bool {
+        if use_fn_cache {
+            if let Some(cached) = self.get_fn_facts(name).locally_requires_bytes {
+                return cached;
+            }
+        }
+        let ans = self.with_type_memo(universe_key, interns, |memo| {
+            crate::analysis::host_str_region::func_locally_requires_bytes_with_memo(
+                func, interns, memo,
+            )
+        });
+        if use_fn_cache {
+            self.set_requires_bytes(name, ans);
+        }
+        ans
+    }
+
+    pub(super) fn func_has_host_win_or_non_bridgeable(
+        &mut self,
+        name: &JsName,
+        func: &Func,
+        interns: &Interns,
+        universe_key: Option<InternsKey<'m>>,
+        use_fn_cache: bool,
+    ) -> bool {
+        if use_fn_cache {
+            if let Some(cached) = self.get_fn_facts(name).has_host_win_or_non_bridgeable {
+                return cached;
+            }
+        }
+        let ans = self.with_type_memo(universe_key, interns, |memo| {
+            crate::analysis::host_str_region::func_has_host_win_or_non_bridgeable_str_sig_with_memo(
+                func, interns, memo,
+            )
+        });
+        if use_fn_cache {
+            self.set_has_host_win(name, ans);
+        }
+        ans
+    }
+
+    pub(super) fn is_sig_h2b_bridgeable(
+        &mut self,
+        sig: &mires_object::jir::semantic::Signature,
+        interns: &Interns,
+        universe_key: Option<InternsKey<'m>>,
+    ) -> bool {
+        self.with_type_memo(universe_key, interns, |memo| {
+            crate::analysis::host_str_region::is_sig_h2b_bridgeable_with_memo(
+                sig,
+                &interns.types,
+                memo,
+            )
+        })
+    }
+}
+
+fn cacheable_universe_key<'m>(
+    lookup: SiteLookup<'_, 'm>,
+    name: &JsName,
+    meta: MetaRef<'_>,
+) -> Option<InternsKey<'m>> {
+    meta.interns_is_borrowed
+        .then(|| lookup.universe_key(name))
+        .flatten()
+}
 
 /// Read-only site-collection context shared by [`InlineCx`] (serial pre-step) and
 /// [`CallerWorker`] (silent re-collection for multi-site sole-caller batching).
@@ -52,13 +186,33 @@ impl SiteCollector<'_> {
     }
 
     /// The candidate call sites of one caller, in block-and-op order.
-    pub(super) fn collect_sites(
+    pub(super) fn collect_sites<'m>(
         &self,
         caller: &JsName,
         func: &Func,
         caller_metadata: MetaRef<'_>,
-        lookup: SiteLookup<'_, '_>,
+        lookup: SiteLookup<'_, 'm>,
+        stats: Option<&mut InlineStats>,
+    ) -> Vec<Site> {
+        let mut local_type_memos = LookupMap::new();
+        let mut local_fn_cache = LookupMap::new();
+        let mut cache = HostStrSiteCache {
+            type_memos: &mut local_type_memos,
+            seed_fn_cache: None,
+            fn_cache: &mut local_fn_cache,
+        };
+        self.collect_sites_cached(caller, func, caller_metadata, lookup, stats, &mut cache)
+    }
+
+    /// The candidate call sites of one caller, reusing `host_str_cache` across callers and sites.
+    pub(super) fn collect_sites_cached<'m>(
+        &self,
+        caller: &JsName,
+        func: &Func,
+        caller_metadata: MetaRef<'_>,
+        lookup: SiteLookup<'_, 'm>,
         mut stats: Option<&mut InlineStats>,
+        host_str_cache: &mut HostStrSiteCache<'_, 'm>,
     ) -> Vec<Site> {
         let caller_interns = self.resolver.caller_interns(caller_metadata);
         let caller_has_c0_anchor = func.blocks.iter().any(|blk| {
@@ -76,17 +230,13 @@ impl SiteCollector<'_> {
                 })
             })
         });
-        let caller_locally_requires_bytes = !self.config.fat_str
-            && crate::analysis::host_str_region::func_locally_requires_bytes(func, caller_interns);
-        let caller_requires_bytes =
-            self.config.allow_std_post_repr && caller_locally_requires_bytes;
-        let caller_preserve_host_str = !self.config.fat_str
-            && crate::analysis::host_str_region::env_enabled()
-            && !caller_locally_requires_bytes
-            && crate::analysis::host_str_region::func_has_host_win_or_non_bridgeable_str_sig(
-                func,
-                caller_interns,
-            );
+        let caller_can_cache = !lookup.is_overlaid(caller)
+            && lookup
+                .funcs
+                .get(caller)
+                .and_then(|res| res.as_ref().ok())
+                .is_some_and(|base| std::ptr::eq(base.as_func(), func));
+        let caller_universe_key = cacheable_universe_key(lookup, caller, caller_metadata);
         let caller_has_native_vec_slice_call = self.config.allow_std_post_repr
             && self.is_speed()
             && func.blocks.iter().any(|blk| {
@@ -125,15 +275,17 @@ impl SiteCollector<'_> {
                 BTreeMap::new()
             },
             caller_has_c0_anchor,
-            caller_requires_bytes,
-            caller_preserve_host_str,
+            caller_can_cache,
+            caller_universe_key,
+            lazy_caller_locally_requires_bytes: OnceCell::new(),
+            lazy_caller_preserve_host_str: OnceCell::new(),
             non_native_vec,
             lazy_looping: OnceCell::new(),
         };
         let mut sites = Vec::new();
         for (block_id, block) in func.blocks.iter_enumerated() {
             for op_index in 0..block.op_count() {
-                match self.evaluate_call_site(&cx, block_id, op_index) {
+                match self.evaluate_call_site(&cx, block_id, op_index, host_str_cache) {
                     Some(Ok(site)) => sites.push(site),
                     Some(Err(reason)) => {
                         if let Some(stats) = stats.as_deref_mut() {
@@ -152,11 +304,12 @@ impl SiteCollector<'_> {
     /// Returns `None` for non-direct-call ops (or unresolved link names) that do not record an
     /// inline decline, `Some(Err(reason))` for declined direct call sites, and `Some(Ok(site))`
     /// for accepted candidates.
-    pub(super) fn evaluate_call_site(
+    pub(super) fn evaluate_call_site<'m>(
         &self,
-        cx: &CollectSiteCx<'_, '_>,
+        cx: &CollectSiteCx<'_, 'm>,
         block_id: RBlockId,
         op_index: usize,
+        host_str_cache: &mut HostStrSiteCache<'_, 'm>,
     ) -> Option<Result<Site, InlineDecline>> {
         let speed = self.is_speed();
         let block = &cx.func.blocks[block_id];
@@ -202,7 +355,7 @@ impl SiteCollector<'_> {
                 semantic,
                 args,
                 op.result,
-                cx.caller_requires_bytes,
+                || cx.caller_requires_bytes(self.config, host_str_cache),
             ) || semantic.is_host())
         {
             return Some(Err(InlineDecline::SemanticBoundary));
@@ -259,15 +412,19 @@ impl SiteCollector<'_> {
         if callee_func.sig.abi.inline.is_never() && !allow_non_native_vec_as_slice {
             return Some(Err(InlineDecline::Never));
         }
-        if cx.caller_preserve_host_str {
+        if cx.caller_preserve_host_str(self.config.fat_str, host_str_cache) {
             let callee_base = callee_interns.base_interns();
-            if crate::analysis::host_str_region::is_sig_h2b_bridgeable(
-                &callee_func.sig,
-                &callee_base.types,
-            ) && crate::analysis::host_str_region::func_locally_requires_bytes(
-                callee_func,
-                callee_base,
-            ) {
+            let callee_uk = cacheable_universe_key(cx.lookup, &callee, callee_metadata);
+            let callee_can_cache = !cx.lookup.is_overlaid(&callee);
+            if host_str_cache.is_sig_h2b_bridgeable(&callee_func.sig, callee_base, callee_uk)
+                && host_str_cache.func_locally_requires_bytes(
+                    &callee,
+                    callee_func,
+                    callee_base,
+                    callee_uk,
+                    callee_can_cache,
+                )
+            {
                 return Some(Err(InlineDecline::SemanticBoundary));
             }
         }
@@ -278,7 +435,7 @@ impl SiteCollector<'_> {
                 callee_func,
                 callee_interns,
                 callee_metadata.origins.is_none(),
-                cx.caller_requires_bytes,
+                || cx.caller_requires_bytes(self.config, host_str_cache),
                 semantic,
                 is_sole_caller,
             ))
@@ -337,7 +494,7 @@ impl SiteCollector<'_> {
         caller_interns: &Interns,
         semantic: &CallSemantic,
         args: &[ValueId],
-        caller_requires_bytes: bool,
+        caller_requires_bytes: impl FnOnce() -> bool,
     ) -> bool {
         self.call_semantic_allowed_with_result(
             func,
@@ -356,7 +513,7 @@ impl SiteCollector<'_> {
         semantic: &CallSemantic,
         args: &[ValueId],
         result: Option<ValueId>,
-        caller_requires_bytes: bool,
+        caller_requires_bytes: impl FnOnce() -> bool,
     ) -> bool {
         let speed = self.is_speed();
         match semantic {
@@ -432,7 +589,6 @@ impl SiteCollector<'_> {
                                 .is_some_and(|el| crate::lower::js::value::is_u8(types, el))
                         }))
                     && !(!self.config.fat_str
-                        && !caller_requires_bytes
                         && matches!(
                             std_op,
                             crate::jir::semantic::StandardOperation::StrReplace
@@ -443,7 +599,8 @@ impl SiteCollector<'_> {
                                 | crate::jir::semantic::StandardOperation::CharsCount
                                 | crate::jir::semantic::StandardOperation::CharsAsStr
                                 | crate::jir::semantic::StandardOperation::CharsSizeHint
-                        ))
+                        )
+                        && !caller_requires_bytes())
                     && !(speed
                         && *std_op == crate::jir::semantic::StandardOperation::VecResize
                         && args.first().is_some_and(|&recv| {
@@ -604,7 +761,7 @@ impl SiteCollector<'_> {
         callee_func: &Func,
         callee_interns: InternsView<'_>,
         origins_omitted: bool,
-        caller_requires_bytes: bool,
+        caller_requires_bytes: impl FnOnce() -> bool,
         call_semantic: &CallSemantic,
         is_sole_referrer: bool,
     ) -> bool {
@@ -711,7 +868,7 @@ impl SiteCollector<'_> {
         &self,
         callee_func: &Func,
         callee_interns: InternsView<'_>,
-        caller_requires_bytes: bool,
+        caller_requires_bytes: impl FnOnce() -> bool,
     ) -> bool {
         let speed = self.is_speed();
         self.config
@@ -772,7 +929,6 @@ impl SiteCollector<'_> {
                                     .is_some_and(|el| crate::lower::js::value::is_u8(types, el))
                             }))
                     || (!self.config.fat_str
-                        && !caller_requires_bytes
                         && matches!(
                             op,
                             crate::jir::semantic::StandardOperation::StrReplace
@@ -783,7 +939,8 @@ impl SiteCollector<'_> {
                                 | crate::jir::semantic::StandardOperation::CharsCount
                                 | crate::jir::semantic::StandardOperation::CharsAsStr
                                 | crate::jir::semantic::StandardOperation::CharsSizeHint
-                        ))
+                        )
+                        && !caller_requires_bytes())
                     || (speed
                         && op == crate::jir::semantic::StandardOperation::VecResize
                         && callee_func.sig.arguments.first().is_some_and(|&arg_ty| {
@@ -1231,18 +1388,69 @@ pub(super) struct CollectSiteCx<'a, 'm> {
     pub(super) caller_retargets: Option<&'a crate::lower::CallRetargets>,
     pub(super) direct_site_counts: BTreeMap<&'a str, usize>,
     pub(super) caller_has_c0_anchor: bool,
-    pub(super) caller_requires_bytes: bool,
-    pub(super) caller_preserve_host_str: bool,
+    pub(super) caller_can_cache: bool,
+    pub(super) caller_universe_key: Option<InternsKey<'m>>,
+    pub(super) lazy_caller_locally_requires_bytes: OnceCell<bool>,
+    pub(super) lazy_caller_preserve_host_str: OnceCell<bool>,
     pub(super) non_native_vec: Option<NonNativeVecFacts>,
     pub(super) lazy_looping: OnceCell<IndexVec<RBlockId, bool>>,
 }
 
-impl CollectSiteCx<'_, '_> {
+impl<'m> CollectSiteCx<'_, 'm> {
     pub(super) fn is_looping(&self, block: RBlockId) -> bool {
         let looping = self
             .lazy_looping
             .get_or_init(|| IndexVec::from(crate::opt::cfg::Cfg::of(self.func).looping_blocks()));
         looping.get(block).copied().unwrap_or(false)
+    }
+
+    fn caller_locally_requires_bytes(
+        &self,
+        fat_str: bool,
+        cache: &mut HostStrSiteCache<'_, 'm>,
+    ) -> bool {
+        if fat_str {
+            return false;
+        }
+        *self.lazy_caller_locally_requires_bytes.get_or_init(|| {
+            cache.func_locally_requires_bytes(
+                self.caller,
+                self.func,
+                self.caller_interns,
+                self.caller_universe_key,
+                self.caller_can_cache,
+            )
+        })
+    }
+
+    pub(super) fn caller_requires_bytes(
+        &self,
+        config: &InlineConfig<'_>,
+        cache: &mut HostStrSiteCache<'_, 'm>,
+    ) -> bool {
+        config.allow_std_post_repr && self.caller_locally_requires_bytes(config.fat_str, cache)
+    }
+
+    pub(super) fn caller_preserve_host_str(
+        &self,
+        fat_str: bool,
+        cache: &mut HostStrSiteCache<'_, 'm>,
+    ) -> bool {
+        *self.lazy_caller_preserve_host_str.get_or_init(|| {
+            if fat_str || !crate::analysis::host_str_region::env_enabled() {
+                return false;
+            }
+            // Check `has_host_win_or_non_bridgeable` first so functions without a host win or
+            // non-bridgeable string signature skip `func_locally_requires_bytes` completely.
+            let has_win = cache.func_has_host_win_or_non_bridgeable(
+                self.caller,
+                self.func,
+                self.caller_interns,
+                self.caller_universe_key,
+                self.caller_can_cache,
+            );
+            has_win && !self.caller_locally_requires_bytes(fat_str, cache)
+        })
     }
 }
 

@@ -7,6 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::hash::{Hash128, Hasher128};
 
+use crate::analysis::host_str_region::HostStrTypeMemo;
 use crate::fast_hash::LookupMap;
 use crate::item::JsName;
 use crate::jir::decline::Decline;
@@ -30,7 +31,7 @@ use super::remap::{
     WorkMeta,
 };
 use super::scratch::{CheckedOutUniverse, UniverseScratchPool};
-use super::sites::{in_same_scc, SiteCollector};
+use super::sites::{in_same_scc, HostStrFnFacts, HostStrSiteCache, SiteCollector};
 use super::worker::CallerWorker;
 use super::{
     caller_probe_budget, BudgetReplayFail, InlineBudgetTrace, InlineConfig, InlineDecline,
@@ -113,6 +114,11 @@ impl<'a, 'm> SiteLookup<'a, 'm> {
     pub(super) fn delta(&self, name: &JsName) -> Option<&'a InternsDelta> {
         self.overlay
             .and_then(|overlay| overlay.deltas.get(name).map(Arc::as_ref))
+    }
+
+    pub(super) fn is_overlaid(&self, name: &JsName) -> bool {
+        self.overlay
+            .is_some_and(|overlay| overlay.funcs.contains_key(name))
     }
 
     pub(super) fn size(&self, base_sizes: &BTreeMap<JsName, u64>, name: &JsName) -> Option<u64> {
@@ -648,6 +654,8 @@ struct WorkerCaches<'m> {
     last_caller_graph: Option<(InternsKey<'m>, TypeTableLen, usize, Arc<SameUnivGraph>)>,
     last_source_graph: Option<SourceGraphSlot<'m>>,
     dce_workspace: crate::opt::dce::DceWorkspace,
+    host_str_type_memos: LookupMap<(InternsKey<'m>, TypeTableLen), HostStrTypeMemo>,
+    host_str_fn_cache: LookupMap<JsName, HostStrFnFacts>,
 }
 
 impl<'m> WorkerCaches<'m> {
@@ -724,6 +732,7 @@ struct DagSharedCx<'a, 'w, 'm> {
     dag: &'a InlineDag<'m>,
     scratch_pool: &'a UniverseScratchPool<'m>,
     graph_cache: &'a SameUnivGraphCache<'m>,
+    host_str_fn_cache: &'a LookupMap<JsName, HostStrFnFacts>,
 }
 
 /// Shared execution context across callers for one inliner pass.
@@ -797,6 +806,12 @@ pub(super) struct InlineCx<'a, 'm> {
     pub(super) cur_level_items: Option<Vec<WaveItemEntry>>,
     pub(super) cur_item_max_accepted: Option<i64>,
     pub(super) cur_item_min_rejected: Option<i64>,
+    /// Cross-wave per-function cache of `host_str_region` local predicates, invalidated per
+    /// mutated caller in `commit_caller_result`.
+    pub(super) host_str_fn_cache: LookupMap<JsName, HostStrFnFacts>,
+    /// Per-universe cycle-safe type-predicate memo for sequential site collection and DAG
+    /// dependency scanning, keyed by lifetime-branded `(InternsKey<'m>, TypeTableLen)`.
+    pub(super) host_str_type_memos: LookupMap<(InternsKey<'m>, TypeTableLen), HostStrTypeMemo>,
 }
 
 impl<'a, 'm> InlineCx<'a, 'm> {
@@ -888,6 +903,8 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             cur_level_items: None,
             cur_item_max_accepted: None,
             cur_item_min_rejected: None,
+            host_str_fn_cache: LookupMap::new(),
+            host_str_type_memos: LookupMap::new(),
         }
     }
 
@@ -919,9 +936,14 @@ impl<'a, 'm> InlineCx<'a, 'm> {
         &mut self,
         caller: &JsName,
         func: &Func,
-        caller_metadata: &Metadata<'_>,
-        lookup: SiteLookup<'_, '_>,
+        caller_metadata: &Metadata<'m>,
+        lookup: SiteLookup<'_, 'm>,
     ) -> Vec<Site> {
+        let mut host_str_cache = HostStrSiteCache {
+            type_memos: &mut self.host_str_type_memos,
+            seed_fn_cache: None,
+            fn_cache: &mut self.host_str_fn_cache,
+        };
         let collector = SiteCollector {
             config: &self.config,
             policy: self.cost.policy,
@@ -930,22 +952,28 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             base_mutual_callees: &self.inlined_mutual_callees,
             local_mutual_callees: &[],
         };
-        collector.collect_sites(
+        collector.collect_sites_cached(
             caller,
             func,
             MetaRef::from_metadata(caller_metadata),
             lookup,
             Some(&mut self.stats),
+            &mut host_str_cache,
         )
     }
 
     pub(super) fn collect_sites_silent(
-        &self,
+        &mut self,
         caller: &JsName,
         func: &Func,
-        caller_metadata: &Metadata<'_>,
-        lookup: SiteLookup<'_, '_>,
+        caller_metadata: &Metadata<'m>,
+        lookup: SiteLookup<'_, 'm>,
     ) -> Vec<Site> {
+        let mut host_str_cache = HostStrSiteCache {
+            type_memos: &mut self.host_str_type_memos,
+            seed_fn_cache: None,
+            fn_cache: &mut self.host_str_fn_cache,
+        };
         let collector = SiteCollector {
             config: &self.config,
             policy: self.cost.policy,
@@ -954,12 +982,13 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             base_mutual_callees: &self.inlined_mutual_callees,
             local_mutual_callees: &[],
         };
-        collector.collect_sites(
+        collector.collect_sites_cached(
             caller,
             func,
             MetaRef::from_metadata(caller_metadata),
             lookup,
             None,
+            &mut host_str_cache,
         )
     }
 
@@ -972,7 +1001,7 @@ impl<'a, 'm> InlineCx<'a, 'm> {
         nodes: &[JsName],
         node_idx: &HashMap<&str, usize>,
         funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-        metadata: &BTreeMap<JsName, Metadata<'_>>,
+        metadata: &BTreeMap<JsName, Metadata<'m>>,
     ) -> Vec<usize> {
         let (Some(Ok(func)), Some(caller_meta)) = (funcs.get(caller), metadata.get(caller)) else {
             return Vec::new();
@@ -996,9 +1025,30 @@ impl<'a, 'm> InlineCx<'a, 'm> {
         let mut seen_hard: HashSet<usize> = HashSet::new();
         let mut seen_deferred: HashSet<usize> = HashSet::new();
         let mut hard = Vec::new();
-        let caller_requires_bytes = self.config.allow_std_post_repr
-            && !self.config.fat_str
-            && crate::analysis::host_str_region::func_locally_requires_bytes(func, caller_interns);
+        let caller_uk = MetaRef::from_metadata(caller_meta)
+            .interns_is_borrowed
+            .then(|| InternsKey::of(caller_meta.universe));
+        let allow_std_post_repr = self.config.allow_std_post_repr;
+        let fat_str = self.config.fat_str;
+        let mut host_str_cache = HostStrSiteCache {
+            type_memos: &mut self.host_str_type_memos,
+            seed_fn_cache: None,
+            fn_cache: &mut self.host_str_fn_cache,
+        };
+        let mut lazy_caller_requires_bytes: Option<bool> = None;
+        let mut get_caller_requires_bytes = || -> bool {
+            *lazy_caller_requires_bytes.get_or_insert_with(|| {
+                allow_std_post_repr
+                    && !fat_str
+                    && host_str_cache.func_locally_requires_bytes(
+                        caller,
+                        func,
+                        caller_interns,
+                        caller_uk,
+                        true,
+                    )
+            })
+        };
         let collector = SiteCollector {
             config: &self.config,
             policy: self.cost.policy,
@@ -1042,7 +1092,7 @@ impl<'a, 'm> InlineCx<'a, 'm> {
                     caller_interns,
                     semantic,
                     args,
-                    caller_requires_bytes,
+                    &mut get_caller_requires_bytes,
                 ) {
                     continue;
                 }
@@ -1115,7 +1165,7 @@ impl<'a, 'm> InlineCx<'a, 'm> {
                     callee_func,
                     callee_interns,
                     callee_meta.origins.is_none(),
-                    caller_requires_bytes,
+                    &mut get_caller_requires_bytes,
                     semantic,
                     is_sole,
                 ) || collector.is_protected_const_encode_utf8_site(
@@ -3374,6 +3424,7 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             dag,
             scratch_pool: caches.scratch_pool,
             graph_cache: caches.graph_cache,
+            host_str_fn_cache: &self.host_str_fn_cache,
         };
         let mut exec_order: Vec<usize> = (0..chunk.len()).collect();
         exec_order.sort_by(|&a, &b| {
@@ -3556,6 +3607,7 @@ impl<'a, 'm> InlineCx<'a, 'm> {
                 dag,
                 scratch_pool: &scratch_pool,
                 graph_cache: &graph_cache,
+                host_str_fn_cache: &self.host_str_fn_cache,
             };
             if worker_count <= 1 {
                 dag_worker_loop(&state_lock, &cvar, &shared);
@@ -4001,6 +4053,7 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             } else {
                 self.sizes.insert(caller.clone(), bytes);
             }
+            self.host_str_fn_cache.remove(caller);
             let next_func = Ok(Arc::unwrap_or_clone(accepted.func));
             if let Some(slot) = funcs.get_mut(caller) {
                 if let Some(pre_map) = self.pre_mutation_funcs.as_mut() {
@@ -4419,6 +4472,11 @@ fn execute_dag_scc<'a, 'w: 'a, 'm: 'w>(
 
         let mut collect_stats = InlineStats::default();
         let sites = {
+            let mut host_str_cache = HostStrSiteCache {
+                type_memos: &mut worker_caches.host_str_type_memos,
+                seed_fn_cache: Some(shared.host_str_fn_cache),
+                fn_cache: &mut worker_caches.host_str_fn_cache,
+            };
             let collector = SiteCollector {
                 config: shared.config,
                 policy: shared.policy,
@@ -4430,7 +4488,14 @@ fn execute_dag_scc<'a, 'w: 'a, 'm: 'w>(
                 base_mutual_callees: &local_mutual,
                 local_mutual_callees: &[],
             };
-            collector.collect_sites(caller, func, orig_ref, lookup, Some(&mut collect_stats))
+            collector.collect_sites_cached(
+                caller,
+                func,
+                orig_ref,
+                lookup,
+                Some(&mut collect_stats),
+                &mut host_str_cache,
+            )
         };
 
         let (mut work_res, worker_delta, mut min_rejected_budget_delta, mut max_speed_ok_delta) =

@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use mires_marker_abi::host::HostIntrinsic;
 use mires_object::jir::StrId;
 
-use crate::item::{BodyRef, ItemKind, JsName, LinkItem};
+use crate::item::{BodyRef, ItemKind, JsName, LinkItem, Linkage};
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
 use crate::jir::origin::{CallerLocation, OriginId};
@@ -32,7 +32,8 @@ use crate::jir::repr::{
     Root, ValueId, VerifiedFunc,
 };
 use crate::jir::semantic::{
-    BodySemantic, CallSemantic, DropGlue, HostPayload, ItemId, StandardOperation, TypeId,
+    BodySemantic, CallSemantic, ConstTree, DropGlue, GlobalReference, HostPayload, ItemId,
+    StandardOperation, TypeId,
 };
 use crate::jir::types::{
     AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, FloatWidth, IntWidth, NominalAbi,
@@ -261,11 +262,371 @@ fn rc_payload_is_deeply_freeze(interns: &Interns, rc_ty: TypeId) -> bool {
         .is_some_and(|&payload_ty| super::common::is_freeze_box_payload(interns, payload_ty, 24))
 }
 
+struct DeadHostMarkerStubs {
+    /// Internal functions only ever targeted by unconditionally intercepted host calls
+    /// (`Extern`, `Block`, `Map`, or `HostPayload::Marker` other than `BoxVal`/`VecArr`). Their
+    /// Rust fallback bodies (e.g. `host_box_ref`'s dead `host_box_alive` probe or `host_box_new`'s
+    /// dead `drop(value)`) never execute at runtime in JS.
+    dead_intercepted: BTreeSet<JsName>,
+    /// Internal `host_box_val::<T>` fallback stubs whose only callers are `HostIntrinsic::BoxVal`
+    /// markers and whose bodies only perform `HostIntrinsic::BoxRef` on their `HostBox<T>`
+    /// parameter. Leaving these bodies untouched avoids both false disqualification and rewriting
+    /// a `Tagged` boxed fallback body into unboxed `RawFromJs`.
+    pure_boxval: BTreeSet<JsName>,
+}
+
+fn mark_const_tree_fn_refs(
+    tree: &ConstTree,
+    interns: &Interns,
+    non_intercepted: &mut BTreeSet<JsName>,
+) -> bool {
+    let mut stack: Vec<&ConstTree> = vec![tree];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            ConstTree::Unit
+            | ConstTree::Scalar { .. }
+            | ConstTree::Str(_)
+            | ConstTree::Address(_)
+            | ConstTree::SliceAddress { .. }
+            | ConstTree::StaticField { .. }
+            | ConstTree::StaticSlice { .. } => {}
+            ConstTree::Aggregate(items)
+            | ConstTree::Variant { fields: items, .. }
+            | ConstTree::Slice(items)
+            | ConstTree::ConstSlot {
+                elements: items, ..
+            } => {
+                stack.extend(items.iter());
+            }
+            ConstTree::Reference(inner) => stack.push(inner),
+            ConstTree::Dyn { data, vtable, .. } => {
+                let Some(s) = interns.str(*vtable) else {
+                    return false;
+                };
+                non_intercepted.insert(JsName::new(s.to_owned()));
+                stack.push(data);
+            }
+            ConstTree::Global { target, .. } => {
+                if let GlobalReference::Function(d) = target {
+                    let Some(s) = interns.str(d.link_name) else {
+                        return false;
+                    };
+                    non_intercepted.insert(JsName::new(s.to_owned()));
+                }
+            }
+        }
+    }
+    true
+}
+
+fn mark_type_fn_refs(
+    func: &Func,
+    interns: &Interns,
+    items: &ItemIndex,
+    non_intercepted: &mut BTreeSet<JsName>,
+) -> bool {
+    let mut visited: BTreeSet<TypeId> = BTreeSet::new();
+    let mut stack: Vec<TypeId> = Vec::with_capacity(func.values.len() + func.cells.len());
+    for v in func.values.iter() {
+        stack.push(v.ty);
+    }
+    for c in func.cells.iter() {
+        stack.push(c.ty);
+    }
+    let mark_item = |item: ItemId, out: &mut BTreeSet<JsName>| {
+        if let Some(entry) = items.get(&item) {
+            out.insert(JsName::new(entry.name.clone()));
+        }
+    };
+    while let Some(ty) = stack.pop() {
+        if !visited.insert(ty) {
+            continue;
+        }
+        let Some(desc) = interns.types.get(ty) else {
+            continue;
+        };
+        if desc.js.peeled != ty {
+            stack.push(desc.js.peeled);
+        }
+        if let Some(tf) = desc.js.transparent {
+            stack.push(tf.ty);
+        }
+        match &desc.kind {
+            TypeKind::Closure {
+                def,
+                upvars,
+                fn_pointer_shim,
+            } => {
+                mark_item(
+                    ItemId {
+                        definition: *def,
+                        instantiation: ty.0,
+                    },
+                    non_intercepted,
+                );
+                if let Some(shim) = fn_pointer_shim {
+                    let Some(s) = interns.str(shim.link_name) else {
+                        return false;
+                    };
+                    non_intercepted.insert(JsName::new(s.to_owned()));
+                    mark_item(shim.item, non_intercepted);
+                }
+                stack.extend_from_slice(upvars);
+            }
+            TypeKind::CoroutineClosure { def, upvars } => {
+                mark_item(
+                    ItemId {
+                        definition: *def,
+                        instantiation: ty.0,
+                    },
+                    non_intercepted,
+                );
+                stack.extend_from_slice(upvars);
+            }
+            TypeKind::FnDef { def, instance, .. } => {
+                mark_item(
+                    ItemId {
+                        definition: *def,
+                        instantiation: ty.0,
+                    },
+                    non_intercepted,
+                );
+                if let Some(d) = instance {
+                    let Some(s) = interns.str(d.link_name) else {
+                        return false;
+                    };
+                    non_intercepted.insert(JsName::new(s.to_owned()));
+                    mark_item(d.item, non_intercepted);
+                }
+            }
+            TypeKind::Tuple(elems) => stack.extend_from_slice(elems),
+            TypeKind::Array { element, .. }
+            | TypeKind::Slice(element)
+            | TypeKind::Reference {
+                pointee: element, ..
+            }
+            | TypeKind::RawPointer {
+                pointee: element, ..
+            }
+            | TypeKind::Pattern(element) => stack.push(*element),
+            TypeKind::Adt { args, kind, .. } => {
+                stack.extend_from_slice(args);
+                match kind {
+                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                        for f in fields {
+                            stack.push(f.ty);
+                        }
+                    }
+                    AdtKind::Enum { variants, .. } => {
+                        for v in variants {
+                            for f in &v.fields {
+                                stack.push(f.ty);
+                            }
+                        }
+                    }
+                    AdtKind::Opaque => {}
+                }
+            }
+            TypeKind::Coroutine(coro) => {
+                stack.extend_from_slice(&coro.upvars);
+                for s in &coro.saved_locals {
+                    stack.push(s.ty);
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn is_pure_boxval_fallback_stub(func: &Func, interns: &Interns) -> bool {
+    if func.sig.arguments.len() != 1 {
+        return false;
+    }
+    let Some(param_inner) = host_box_adt_inner_ty(&interns.types, func.sig.arguments[0]) else {
+        return false;
+    };
+    let doms = Dominators::of(func);
+    for (bi, blk) in func.blocks.iter_enumerated() {
+        if !doms.is_reachable(bi) {
+            continue;
+        }
+        for op in blk.all_ops() {
+            let Some(intr) = call_host_intrinsic(op, interns) else {
+                continue;
+            };
+            match intr {
+                HostIntrinsic::BoxRef => {
+                    let OpKind::Call { args, .. } = &op.kind else {
+                        return false;
+                    };
+                    if args.len() != 2
+                        || host_box_adt_inner_ty(&interns.types, func.values[args[0]].ty)
+                            != Some(param_inner)
+                    {
+                        return false;
+                    }
+                }
+                HostIntrinsic::BoxNew
+                | HostIntrinsic::BoxVal
+                | HostIntrinsic::BoxMut
+                | HostIntrinsic::BoxTake
+                | HostIntrinsic::BoxDrop
+                | HostIntrinsic::BoxAlive => return false,
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+fn collect_dead_host_marker_stubs(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+) -> Option<DeadHostMarkerStubs> {
+    let mut intercepted_targets: BTreeSet<JsName> = BTreeSet::new();
+    let mut boxval_targets: BTreeSet<JsName> = BTreeSet::new();
+    let mut non_intercepted: BTreeSet<JsName> = BTreeSet::new();
+
+    for fname in live {
+        let Some(item) = table.get(fname) else {
+            continue;
+        };
+        if item.kind != ItemKind::Fn {
+            non_intercepted.extend(item.refs.iter().cloned());
+            continue;
+        }
+        let Some(func_res) = funcs.get(fname) else {
+            non_intercepted.extend(item.refs.iter().cloned());
+            continue;
+        };
+        let Ok(func) = func_res else {
+            return None;
+        };
+        let interns = item.jir.interns()?;
+        if !mark_type_fn_refs(func, interns, items, &mut non_intercepted) {
+            return None;
+        }
+        for blk in &func.blocks {
+            for op in blk.all_ops() {
+                match &op.kind {
+                    OpKind::Call {
+                        callee, semantic, ..
+                    } => {
+                        if let Some(payload) = semantic.host_payload() {
+                            for (_, helper) in payload.helpers() {
+                                let s = interns.str(helper.link_name)?;
+                                non_intercepted.insert(JsName::new(s.to_owned()));
+                            }
+                        }
+                        if let RCallee::Direct { link_name, .. } = callee {
+                            let name_str = interns.str(*link_name)?;
+                            let target = JsName::new(name_str.to_owned());
+                            match semantic.host_payload() {
+                                Some(HostPayload::Extern(bytes) | HostPayload::Block(bytes))
+                                    if interns.bytes(*bytes).is_some() =>
+                                {
+                                    intercepted_targets.insert(target);
+                                }
+                                Some(HostPayload::Map { marker })
+                                    if interns.str(*marker).is_some() =>
+                                {
+                                    intercepted_targets.insert(target);
+                                }
+                                Some(HostPayload::Marker { .. }) => {
+                                    match call_host_intrinsic(op, interns) {
+                                        Some(HostIntrinsic::BoxVal) => {
+                                            boxval_targets.insert(target);
+                                        }
+                                        Some(intr) if intr != HostIntrinsic::VecArr => {
+                                            intercepted_targets.insert(target);
+                                        }
+                                        _ => {
+                                            non_intercepted.insert(target);
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    non_intercepted.insert(target);
+                                }
+                            }
+                        }
+                    }
+                    OpKind::Host { payload, .. } => {
+                        for (_, helper) in payload.helpers() {
+                            let s = interns.str(helper.link_name)?;
+                            non_intercepted.insert(JsName::new(s.to_owned()));
+                        }
+                    }
+                    OpKind::Drop {
+                        glue: DropGlue::Direct(target),
+                        ..
+                    } => {
+                        let s = interns.str(target.link_name)?;
+                        non_intercepted.insert(JsName::new(s.to_owned()));
+                    }
+                    OpKind::Const(tree) => {
+                        if !mark_const_tree_fn_refs(tree, interns, &mut non_intercepted) {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let is_internal_fn = |fname: &JsName| {
+        live.contains(fname)
+            && table
+                .get(fname)
+                .is_some_and(|it| it.kind == ItemKind::Fn && it.linkage == Linkage::Internal)
+    };
+
+    let dead_intercepted = intercepted_targets
+        .iter()
+        .filter(|fname| {
+            !non_intercepted.contains(*fname)
+                && !boxval_targets.contains(*fname)
+                && is_internal_fn(fname)
+        })
+        .cloned()
+        .collect();
+
+    let pure_boxval = boxval_targets
+        .iter()
+        .filter(|fname| {
+            if non_intercepted.contains(*fname)
+                || intercepted_targets.contains(*fname)
+                || !is_internal_fn(fname)
+            {
+                return false;
+            }
+            let (Some(Ok(func)), Some(interns)) = (
+                funcs.get(*fname),
+                table.get(*fname).and_then(|it| it.jir.interns()),
+            ) else {
+                return false;
+            };
+            is_pure_boxval_fallback_stub(func, interns)
+        })
+        .cloned()
+        .collect();
+
+    Some(DeadHostMarkerStubs {
+        dead_intercepted,
+        pure_boxval,
+    })
+}
+
 fn compute_eligibility_facts(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     live: &BTreeSet<JsName>,
     items: &ItemIndex,
+    dead_intercepted: &BTreeSet<JsName>,
 ) -> UnboxEligibilityFacts {
     let mut has_active_string_drop = false;
     let mut active_drop_tys: BTreeSet<TypeId> = BTreeSet::new();
@@ -274,6 +635,9 @@ fn compute_eligibility_facts(
 
     // 1. Collect all types retaining an active `OpKind::Drop` after `PostReprPruneDrops`.
     for fname in live {
+        if dead_intercepted.contains(fname) {
+            continue;
+        }
         let (Some(Ok(func)), Some(interns)) = (
             funcs.get(fname),
             table.get(fname).and_then(|it| it.jir.interns()),
@@ -1835,6 +2199,7 @@ fn hash_eligibility_env(
             h.write(&[0]);
             continue;
         };
+        h.write(&[u8::from(item.linkage == Linkage::Internal)]);
         if item.kind != ItemKind::Fn {
             h.write(&[1]);
             continue;
@@ -2161,7 +2526,10 @@ fn compute_phase1_plan(
     live: &BTreeSet<JsName>,
     items: &ItemIndex,
 ) -> UnboxScalarPhase1Plan {
-    let facts = compute_eligibility_facts(table, funcs, live, items);
+    let Some(stubs) = collect_dead_host_marker_stubs(table, funcs, live, items) else {
+        return UnboxScalarPhase1Plan::default();
+    };
+    let facts = compute_eligibility_facts(table, funcs, live, items, &stubs.dead_intercepted);
     let prog = UnboxProgramCtx {
         table,
         funcs,
@@ -2169,7 +2537,12 @@ fn compute_phase1_plan(
         items,
         facts: &facts,
     };
-    let live_vec: Vec<&JsName> = live.iter().collect();
+    let live_vec: Vec<&JsName> = live
+        .iter()
+        .filter(|fname| {
+            !stubs.dead_intercepted.contains(*fname) && !stubs.pure_boxval.contains(*fname)
+        })
+        .collect();
     let results: Vec<(&JsName, Phase1FnAudit)> =
         if live_vec.len() >= 16 && crate::par::num_threads() > 1 {
             crate::par::map(&live_vec, |&fname| {
@@ -2485,7 +2858,7 @@ pub(super) fn run_with_count_cached(
     // Phase 1: Whole-program fail-closed audit across ALL `live` functions (parallel + cached).
     let plan: Arc<UnboxScalarPhase1Plan> = if let Some(ctx) = cache_ctx {
         let mut kh = Hasher128::new();
-        kh.write(b"mires.react.unbox_plan.v2\0");
+        kh.write(b"mires.react.unbox_plan.v3\0");
         kh.write(&ctx.program_react_equiv.to_bytes());
         kh.write(&ctx.items_digest.to_bytes());
         kh.write(&ctx.live_digest.to_bytes());
@@ -2708,4 +3081,685 @@ pub(super) fn run_with_count_cached(
     }
 
     (touched, unboxed_count, extra_refs_added)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use mires_marker_abi::host::HostIntrinsic;
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::StrId;
+
+    use crate::item::{
+        AllocatorProvider, ItemKind, ItemMap, JsName, LinkItem, LinkJir, Linkage, OptimizationInfo,
+    };
+    use crate::jir::decline::Decline;
+    use crate::jir::interns::Interns;
+    use crate::jir::origin::{CallerLocation, OriginId, OriginTable};
+    use crate::jir::repr::{
+        BlockTarget, Func, FuncBuilder, OpKind, PreAbi, RCallee, RTerm, SwitchCase, VerifiedFunc,
+    };
+    use crate::jir::semantic::{
+        AbiSignature, BasicBlock, Body, BodySemantic, CallSemantic, ConstTree, DefinitionId,
+        FnBody, HostPayload, ItemId, Signature, Terminator, TypeId,
+    };
+    use crate::jir::summary::{ItemClass, ItemSummary, PhysicalSummary};
+    use crate::jir::types::{
+        AdtKind, FieldDescriptor, FieldIdx, FieldKey, IntFacts, IntWidth, JsFacts, JsShape,
+        LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructMeta, TransparentField,
+        TypeDescriptor, TypeKind,
+    };
+    use crate::lower::js::host::{ItemEntry, ItemIndex};
+    use crate::opt::memo_slots::call_host_intrinsic;
+
+    use super::run;
+
+    const O: OriginId = OriginId(0);
+    const UNIT: TypeId = TypeId(1);
+    const BOOL: TypeId = TypeId(2);
+    const U32: TypeId = TypeId(3);
+    const I32: TypeId = TypeId(4);
+    const REF_I32: TypeId = TypeId(5);
+    const BOX_I32: TypeId = TypeId(6);
+    const CLONE_CLOS: TypeId = TypeId(7);
+
+    fn mk_id(h: u64) -> ItemId {
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 7,
+                local_hash: h,
+            },
+            instantiation: 0,
+        }
+    }
+
+    fn mk_sig(arguments: Vec<TypeId>, result: TypeId) -> Signature {
+        let parameters = u16::try_from(arguments.len()).unwrap();
+        Signature {
+            abi: AbiSignature {
+                parameters,
+                ..AbiSignature::default()
+            },
+            arguments,
+            result,
+        }
+    }
+
+    fn mk_marker(section: StrId, hash: u64) -> CallSemantic {
+        CallSemantic::Host(HostPayload::Marker {
+            section,
+            def: DefinitionId {
+                crate_id: 7,
+                local_hash: hash,
+            },
+            helpers: Vec::new(),
+        })
+    }
+
+    fn mk_link_item(
+        name: &str,
+        id: ItemId,
+        interns: &Interns,
+        refs: &[&str],
+        linkage: Linkage,
+    ) -> LinkItem {
+        let mut it_interns = interns.clone();
+        let path_id = it_interns.intern_str("test.rs");
+        let shared = Arc::new(it_interns);
+        let body = Body::Function(FnBody {
+            item: id,
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                abi: AbiSignature::default(),
+                arguments: Vec::new(),
+                result: UNIT,
+            },
+            locals: IndexVec::new(),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+        });
+        let hash = crate::jir::summary::semantic_hash(&body, &shared);
+        let physical = PhysicalSummary::of(&body, &shared.types, hash);
+        let summary = ItemSummary::synthetic_available(JsName::from(name), Some(id))
+            .with_hashes(hash, hash)
+            .with_deps(refs.iter().map(|r| JsName::from(*r)).collect())
+            .with_physical(physical)
+            .with_linkage(linkage.clone())
+            .with_class(ItemClass::AGGREGATE);
+        LinkItem {
+            name: JsName::from(name),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: refs.iter().map(|r| JsName::from(*r)).collect(),
+            linkage,
+            zombies: Vec::new(),
+            debug_path: name.to_owned(),
+            crate_name: "app".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            jir: LinkJir::from_decoded(summary, body, OriginTable::empty(path_id), shared),
+            optimization: OptimizationInfo::default(),
+            allocator_provider: AllocatorProvider::Unknown,
+        }
+    }
+
+    struct StubFixture {
+        interns: Interns,
+        table: BTreeMap<JsName, LinkItem>,
+        funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        live: BTreeSet<JsName>,
+        items: ItemIndex,
+        s_boxalive: StrId,
+        s_boxref_stub: StrId,
+        s_boxalive_stub: StrId,
+    }
+
+    struct StubInterns {
+        interns: Interns,
+        clos_def: DefinitionId,
+        s_boxnew: StrId,
+        s_boxval: StrId,
+        s_boxref: StrId,
+        s_boxalive: StrId,
+        s_boxnew_stub: StrId,
+        s_boxval_stub: StrId,
+        s_boxref_stub: StrId,
+        s_boxalive_stub: StrId,
+    }
+
+    fn build_stub_fixture_interns() -> StubInterns {
+        let mut interns = Interns::new();
+        let align4 = std::num::NonZeroU64::new(4).unwrap();
+        let align1 = std::num::NonZeroU64::MIN;
+        let plain_js = |id: TypeId, int: Option<IntFacts>| JsFacts {
+            shape: int.map_or(JsShape::Plain, JsShape::Int),
+            ..JsFacts::plain(id)
+        };
+
+        let s_host_box = interns.intern_str("HostBox");
+        let s_boxnew = interns.intern_str(HostIntrinsic::BoxNew.section_name());
+        let s_boxval = interns.intern_str(HostIntrinsic::BoxVal.section_name());
+        let s_boxref = interns.intern_str(HostIntrinsic::BoxRef.section_name());
+        let s_boxalive = interns.intern_str(HostIntrinsic::BoxAlive.section_name());
+        let s_boxnew_stub = interns.intern_str("host_box_new_i32");
+        let s_boxval_stub = interns.intern_str("host_box_val_i32");
+        let s_boxref_stub = interns.intern_str("host_box_ref_i32");
+        let s_boxalive_stub = interns.intern_str("host_box_alive_i32");
+
+        interns.intern_type(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: plain_js(UNIT, None),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, align1),
+            js: plain_js(BOOL, None),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: plain_js(
+                U32,
+                Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+            ),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: I32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: plain_js(
+                I32,
+                Some(IntFacts {
+                    signed: true,
+                    width: IntWidth::W32,
+                }),
+            ),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: REF_I32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: I32,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..plain_js(REF_I32, None)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: BOX_I32,
+            name: Some(s_host_box),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 600,
+                },
+                args: vec![I32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_host_box,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: U32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: U32,
+                }),
+                peeled: U32,
+                ..plain_js(U32, None)
+            },
+        });
+        let clos_def = DefinitionId {
+            crate_id: 7,
+            local_hash: 607,
+        };
+        interns.intern_type(TypeDescriptor {
+            id: CLONE_CLOS,
+            name: None,
+            kind: TypeKind::Closure {
+                def: clos_def,
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts::zst(),
+            js: plain_js(CLONE_CLOS, None),
+        });
+
+        StubInterns {
+            interns,
+            clos_def,
+            s_boxnew,
+            s_boxval,
+            s_boxref,
+            s_boxalive,
+            s_boxnew_stub,
+            s_boxval_stub,
+            s_boxref_stub,
+            s_boxalive_stub,
+        }
+    }
+
+    /// Builds a realistic `Counter` -> `host_box_val::<i32>` -> `host_box_ref::<i32, Clone>` ->
+    /// `host_box_alive::<i32>` program where `host_box_ref`'s dead stub calls `host_box_alive`.
+    fn build_host_box_stub_fixture() -> StubFixture {
+        let StubInterns {
+            interns,
+            clos_def,
+            s_boxnew,
+            s_boxval,
+            s_boxref,
+            s_boxalive,
+            s_boxnew_stub,
+            s_boxval_stub,
+            s_boxref_stub,
+            s_boxalive_stub,
+        } = build_stub_fixture_interns();
+
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        let mut live = BTreeSet::new();
+        let mut items = ItemIndex::new();
+
+        let mut add_fn = |name: &str,
+                          id: ItemId,
+                          args: Vec<TypeId>,
+                          res: TypeId,
+                          func: Func,
+                          refs: &[&str],
+                          linkage: Linkage| {
+            let jn = JsName::from(name);
+            table.insert(jn.clone(), mk_link_item(name, id, &interns, refs, linkage));
+            let verified = func
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("valid fixture IR");
+            funcs.insert(jn.clone(), Ok(verified));
+            live.insert(jn);
+            items.insert(
+                id,
+                ItemEntry {
+                    name: name.to_owned(),
+                    params: Some(args.len()),
+                    result: Some(res),
+                    arguments: args,
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: false,
+                    is_zst_closure_receiver: false,
+                    standard: None,
+                },
+            );
+        };
+
+        // Closure body invoked by `host_box_val_i32`'s fallback `BoxRef`: `|_env, r: &i32| *r`.
+        let clos_id = ItemId {
+            definition: clos_def,
+            instantiation: CLONE_CLOS.0,
+        };
+        {
+            let mut b = FuncBuilder::new(clos_id, mk_sig(vec![CLONE_CLOS, REF_I32], I32));
+            let _env = b.param(CLONE_CLOS, O);
+            let r = b.param(REF_I32, O);
+            let v = b.op(FuncBuilder::ENTRY, OpKind::Deref(r), I32, O);
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v)));
+            add_fn(
+                "clone_i32_clos",
+                clos_id,
+                vec![CLONE_CLOS, REF_I32],
+                I32,
+                b.finish(),
+                &[],
+                Linkage::internal(),
+            );
+        }
+
+        // Dead `host_box_new::<i32>` stub.
+        {
+            let id = mk_id(701);
+            let mut b = FuncBuilder::new(id, mk_sig(vec![I32], BOX_I32));
+            let _v = b.param(I32, O);
+            b.terminate(FuncBuilder::ENTRY, RTerm::Unreachable);
+            add_fn(
+                "host_box_new_i32",
+                id,
+                vec![I32],
+                BOX_I32,
+                b.finish(),
+                &[],
+                Linkage::internal(),
+            );
+        }
+
+        // Dead `host_box_alive::<i32>` stub.
+        {
+            let id = mk_id(704);
+            let mut b = FuncBuilder::new(id, mk_sig(vec![BOX_I32], BOOL));
+            let _cell = b.param(BOX_I32, O);
+            b.terminate(FuncBuilder::ENTRY, RTerm::Unreachable);
+            add_fn(
+                "host_box_alive_i32",
+                id,
+                vec![BOX_I32],
+                BOOL,
+                b.finish(),
+                &[],
+                Linkage::internal(),
+            );
+        }
+
+        // Dead `host_box_ref::<i32, Clone>` stub whose body calls `host_box_alive(cell)`
+        // (matching `mires/src/host_box.rs`).
+        {
+            let id = mk_id(703);
+            let mut b = FuncBuilder::new(id, mk_sig(vec![BOX_I32, CLONE_CLOS], I32));
+            let cell = b.param(BOX_I32, O);
+            let _clos = b.param(CLONE_CLOS, O);
+            let bb_then = b.block();
+            let bb_else = b.block();
+            let alive = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(704),
+                        link_name: s_boxalive_stub,
+                    },
+                    args: vec![cell],
+                    track_caller: CallerLocation::None,
+                    semantic: mk_marker(s_boxalive, 704),
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: alive,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, bb_then)],
+                    default: BlockTarget::bare(bb_else),
+                },
+            );
+            let zero = b.op(
+                bb_then,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                I32,
+                O,
+            );
+            b.terminate(bb_then, RTerm::Return(Some(zero)));
+            b.terminate(bb_else, RTerm::Unreachable);
+            add_fn(
+                "host_box_ref_i32",
+                id,
+                vec![BOX_I32, CLONE_CLOS],
+                I32,
+                b.finish(),
+                &["host_box_alive_i32"],
+                Linkage::internal(),
+            );
+        }
+
+        // Pure `host_box_val::<i32>` fallback stub calling `host_box_ref_i32(cell, clone_clos)`.
+        {
+            let id = mk_id(702);
+            let mut b = FuncBuilder::new(id, mk_sig(vec![BOX_I32], I32));
+            let cell = b.param(BOX_I32, O);
+            let clos = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Unit),
+                CLONE_CLOS,
+                O,
+            );
+            let out = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(703),
+                        link_name: s_boxref_stub,
+                    },
+                    args: vec![cell, clos],
+                    track_caller: CallerLocation::None,
+                    semantic: mk_marker(s_boxref, 703),
+                },
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+            add_fn(
+                "host_box_val_i32",
+                id,
+                vec![BOX_I32],
+                I32,
+                b.finish(),
+                &["host_box_ref_i32", "clone_i32_clos"],
+                Linkage::internal(),
+            );
+        }
+
+        // Exported component `counter(x: i32) -> i32`: `HostBox::new(x)` + `get_cloned()`.
+        {
+            let id = mk_id(700);
+            let mut b = FuncBuilder::new(id, mk_sig(vec![I32], I32));
+            let x = b.param(I32, O);
+            let hbox = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(701),
+                        link_name: s_boxnew_stub,
+                    },
+                    args: vec![x],
+                    track_caller: CallerLocation::None,
+                    semantic: mk_marker(s_boxnew, 701),
+                },
+                BOX_I32,
+                O,
+            );
+            let val = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(702),
+                        link_name: s_boxval_stub,
+                    },
+                    args: vec![hbox],
+                    track_caller: CallerLocation::None,
+                    semantic: mk_marker(s_boxval, 702),
+                },
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(val)));
+            add_fn(
+                "counter",
+                id,
+                vec![I32],
+                I32,
+                b.finish(),
+                &["host_box_new_i32", "host_box_val_i32"],
+                Linkage::Exported {
+                    name: JsName::from("counter"),
+                    chunk: None,
+                },
+            );
+        }
+
+        StubFixture {
+            interns,
+            table,
+            funcs,
+            live,
+            items,
+            s_boxalive,
+            s_boxref_stub,
+            s_boxalive_stub,
+        }
+    }
+
+    #[test]
+    fn dead_host_box_marker_stubs_with_box_alive_do_not_disqualify_scalar_unboxing() {
+        let mut fx = build_host_box_stub_fixture();
+        let touched = run(&mut fx.table, &mut fx.funcs, &fx.live, &fx.items);
+
+        assert_eq!(
+            touched,
+            BTreeSet::from([JsName::from("counter")]),
+            "only real caller `counter` should be rewritten; dead marker stubs must not disqualify i32"
+        );
+        let counter_fn = fx.funcs[&JsName::from("counter")].as_ref().unwrap();
+        let counter_ins = fx.table[&JsName::from("counter")].jir.interns().unwrap();
+        counter_fn
+            .verify(&counter_ins.types)
+            .expect("rewritten counter verifies");
+        assert!(counter_fn
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .any(|op| call_host_intrinsic(op, counter_ins) == Some(HostIntrinsic::RawToJs)));
+        assert!(counter_fn
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .any(|op| call_host_intrinsic(op, counter_ins) == Some(HostIntrinsic::RawFromJs)));
+    }
+
+    #[test]
+    fn real_caller_of_box_alive_still_disqualifies_scalar_unboxing() {
+        let mut fx = build_host_box_stub_fixture();
+        let id = mk_id(710);
+        let mut b = FuncBuilder::new(id, mk_sig(vec![BOX_I32], BOOL));
+        let cell = b.param(BOX_I32, O);
+        let alive = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(704),
+                    link_name: fx.s_boxalive_stub,
+                },
+                args: vec![cell],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(fx.s_boxalive, 704),
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(alive)));
+        let jn = JsName::from("probe_alive");
+        fx.table.insert(
+            jn.clone(),
+            mk_link_item(
+                "probe_alive",
+                id,
+                &fx.interns,
+                &["host_box_alive_i32"],
+                Linkage::Exported {
+                    name: jn.clone(),
+                    chunk: None,
+                },
+            ),
+        );
+        fx.funcs.insert(
+            jn.clone(),
+            Ok(b.finish()
+                .into_verified::<PreAbi>(&fx.interns.types)
+                .expect("valid IR")),
+        );
+        fx.live.insert(jn);
+
+        let touched = run(&mut fx.table, &mut fx.funcs, &fx.live, &fx.items);
+        assert!(
+            touched.is_empty(),
+            "real BoxAlive call on HostBox<i32> must fail closed and disqualify i32 unboxing"
+        );
+    }
+
+    #[test]
+    fn ordinary_call_to_host_box_ref_stub_disqualifies_scalar_unboxing() {
+        let mut fx = build_host_box_stub_fixture();
+        let id = mk_id(711);
+        let mut b = FuncBuilder::new(id, mk_sig(vec![BOX_I32], I32));
+        let cell = b.param(BOX_I32, O);
+        let clos = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Unit),
+            CLONE_CLOS,
+            O,
+        );
+        let out = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(703),
+                    link_name: fx.s_boxref_stub,
+                },
+                args: vec![cell, clos],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            I32,
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+        let jn = JsName::from("direct_call_boxref_stub");
+        fx.table.insert(
+            jn.clone(),
+            mk_link_item(
+                "direct_call_boxref_stub",
+                id,
+                &fx.interns,
+                &["host_box_ref_i32"],
+                Linkage::Exported {
+                    name: jn.clone(),
+                    chunk: None,
+                },
+            ),
+        );
+        fx.funcs.insert(
+            jn.clone(),
+            Ok(b.finish()
+                .into_verified::<PreAbi>(&fx.interns.types)
+                .expect("valid IR")),
+        );
+        fx.live.insert(jn);
+
+        let touched = run(&mut fx.table, &mut fx.funcs, &fx.live, &fx.items);
+        assert!(
+            touched.is_empty(),
+            "an ordinary call into host_box_ref_i32 makes its body live, so its BoxAlive must disqualify i32"
+        );
+    }
 }

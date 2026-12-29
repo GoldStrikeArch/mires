@@ -1,20 +1,24 @@
-mires: keep ptr::swap_nonoverlapping element-wise for non-byte types on the JavaScript heap.
+mires: keep ptr::swap_nonoverlapping element-wise for non-raw types on the JavaScript heap.
 
 Upstream core::ptr::swap_nonoverlapping casts `*mut T` to `*mut u8` and swaps
 raw `MaybeUninit<[u8; CHUNK_SIZE]>` byte chunks at runtime. On the JavaScript
 object heap, non-scalar aggregates (`String`, `Box`, `Rc`, structs) do not
 occupy raw byte storage, so byte-chunk swapping silently fails to swap or
-corrupts elements. Conversely, byte-level callers (`hashbrown::RawTable::rehash_in_place`
-calling `swap_nonoverlapping::<u8>` over split-region allocations) rely on
+corrupts elements. Conversely, raw-memory callers (such as
+`hashbrown::RawTable::rehash_in_place` or aligned `MaybeUninit<u16>` /
+`MaybeUninit<u32>` / byte-array swaps over split-region allocations) rely on
 `swap_nonoverlapping_bytes`'s chunked `MaybeUninit<[u8; N]>` swaps so the
-split-allocation runtime exchanges whole typed entries. Dispatch via
-`min_specialization` so `u8` / `MaybeUninit<u8>` keep `swap_nonoverlapping_bytes`
-while all other `T` (including `String`, structs, and 1-byte structs) swap
-element-wise via `MaybeUninit<T>` and `copy_nonoverlapping`.
+split-allocation runtime exchanges whole typed entries independent of the
+chosen raw word width. Dispatch via `min_specialization` and a
+`#[rustc_specialization_trait]` marker (`RawWordSwap`) so primitive integer
+words, `MaybeUninit<RawWordSwap>`, and `[RawWordSwap; N]` keep
+`swap_nonoverlapping_bytes`, while all other `T` (including `String`, structs,
+`MaybeUninit<String>`, and 1-byte structs) swap element-wise via
+`MaybeUninit<T>` and `copy_nonoverlapping`.
 
 --- a/library/core/src/ptr/mod.rs
 +++ b/library/core/src/ptr/mod.rs
-@@ -1431,16 +1431,10 @@
+@@ -1431,16 +1431,11 @@
              // SAFETY: Same preconditions as this function
              unsafe { swap_nonoverlapping_const(x, y, count) }
          } else {
@@ -28,14 +32,15 @@ element-wise via `MaybeUninit<T>` and `copy_nonoverlapping`.
 -                // type, so they're still non-overlapping.
 -                unsafe { swap_nonoverlapping_bytes(x.cast(), y.cast(), bytes) };
 -            }
-+            // mires: keep raw byte swaps (`u8` / `MaybeUninit<u8>`, e.g. hashbrown
-+            // split-region `rehash_in_place`) on `swap_nonoverlapping_bytes`, and swap
-+            // all other `T` element-wise on the JavaScript object heap.
++            // mires: keep raw byte/word swaps (`RawWordSwap`, e.g. hashbrown
++            // split-region `rehash_in_place` and wider `MaybeUninit<u16>`/`u32`
++            // swaps) on `swap_nonoverlapping_bytes`, and swap all other `T`
++            // element-wise on the JavaScript object heap.
 +            unsafe { swap_nonoverlapping_runtime(x, y, count) }
          }
      )
  }
-@@ -1448,6 +1442,9 @@
+@@ -1448,6 +1443,9 @@
  /// Same behavior and safety conditions as [`swap_nonoverlapping`]
  #[inline]
  const unsafe fn swap_nonoverlapping_const<T>(x: *mut T, y: *mut T, count: usize) {
@@ -45,10 +50,24 @@ element-wise via `MaybeUninit<T>` and `copy_nonoverlapping`.
      let mut i = 0;
      while i < count {
          // SAFETY: By precondition, `i` is in-bounds because it's below `n`
-@@ -1471,6 +1468,44 @@
+@@ -1471,6 +1469,54 @@
      }
  }
  
++#[rustc_specialization_trait]
++trait RawWordSwap: Sized {}
++
++macro_rules! impl_raw_word_swap {
++    ($($t:ty),+ $(,)?) => {$(
++        impl RawWordSwap for $t {}
++    )+};
++}
++
++impl_raw_word_swap!(u8, i8, u16, i16, u32, i32, u64, i64, u128, i128, usize, isize);
++
++impl<T: RawWordSwap> RawWordSwap for MaybeUninit<T> {}
++impl<T: RawWordSwap, const N: usize> RawWordSwap for [T; N] {}
++
 +trait SpecSwapNonOverlapping: Sized {
 +    unsafe fn swap_nonoverlapping_rt(x: *mut Self, y: *mut Self, count: usize);
 +}
@@ -61,21 +80,17 @@ element-wise via `MaybeUninit<T>` and `copy_nonoverlapping`.
 +    }
 +}
 +
-+impl SpecSwapNonOverlapping for u8 {
++impl<T: RawWordSwap> SpecSwapNonOverlapping for T {
 +    #[inline]
 +    unsafe fn swap_nonoverlapping_rt(x: *mut Self, y: *mut Self, count: usize) {
-+        if let Some(bytes) = NonZero::new(count) {
-+            // SAFETY: `Self` is `u8`, so `count` is the exact byte length.
-+            unsafe { swap_nonoverlapping_bytes(x, y, bytes) };
-+        }
-+    }
-+}
-+
-+impl SpecSwapNonOverlapping for MaybeUninit<u8> {
-+    #[inline]
-+    unsafe fn swap_nonoverlapping_rt(x: *mut Self, y: *mut Self, count: usize) {
-+        if let Some(bytes) = NonZero::new(count) {
-+            // SAFETY: `Self` is `MaybeUninit<u8>`, so `count` is the exact byte length.
++        // Going through a slice here helps codegen know the size fits in `isize`.
++        let slice = slice_from_raw_parts_mut(x, count);
++        // SAFETY: This is all readable from the pointer, meaning it's one
++        // allocation, and thus cannot be more than isize::MAX bytes.
++        let bytes = unsafe { mem::size_of_val_raw::<[Self]>(slice) };
++        if let Some(bytes) = NonZero::new(bytes) {
++            // SAFETY: These are the same ranges, just expressed in a different
++            // type, so they're still non-overlapping.
 +            unsafe { swap_nonoverlapping_bytes(x.cast(), y.cast(), bytes) };
 +        }
 +    }

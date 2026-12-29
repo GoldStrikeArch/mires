@@ -21127,6 +21127,17 @@ fn plan_and_commit_lowers_hashmap_and_hashset_retain_on_tier1_and_jsmap() {
         hs_ret_js.contains("pred_set_call_mut") && hs_ret_js.contains("$nm.tomb += 1"),
         "Tier-1 HashSet::retain must scan slots, call predicate, and tombstone removed entries:\n{hs_ret_js}"
     );
+    for dep in [
+        "hm_retain",
+        "pred_map_call_mut",
+        "hs_retain",
+        "pred_set_call_mut",
+    ] {
+        assert!(
+            out.exact_body_deps.contains(dep),
+            "ReprOutcome::exact_body_deps must track retain item and inspected predicate closure `{dep}`"
+        );
+    }
 }
 
 #[test]
@@ -38256,5 +38267,583 @@ fn committed_btree_lowers_live_drop_glue_even_when_unreferenced_pre_rc_cell() {
     assert!(
         drp_js.contains("__rt.bt_clear(") && drp_js.contains("dv_dg("),
         "unreferenced live DropGlue(BTreeMap) must lower via __rt.bt_clear + dv_dg:\n{drp_js}"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers CleanEvictedFn, MutatingReplaceEvictedFn, SummaryOnly, Encoded, and UnsafeEvictedCaller cases for pointee_slots_are_immutable and prove_obj_id_raw_ptr_mode"
+)]
+fn pointee_slots_are_immutable_and_raw_ptr_provenance_handle_evicted_and_summary_only_fail_closed()
+{
+    use crate::item::{FnBodyHeader, LinkJir};
+    use crate::lower::semantic_ops::map::ObjIdRawPtrMode;
+    use mires_object::jir::codec::Codec;
+    use mires_object::jir::hash::HashAlgorithm;
+    use mires_object::jir::JIR_SCHEMA;
+    use mires_object::object::{Header, Writer};
+    use std::sync::Arc;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Case {
+        CleanEvictedFn,
+        MutatingReplaceEvictedFn,
+        UnbuiltReplaceSummaryOnly,
+        UnbuiltReplaceEncoded,
+        UnsafeEvictedCallerFailsClosed,
+    }
+
+    let run = |case: Case| -> (
+        bool,
+        Option<ObjIdRawPtrMode>,
+        Option<(MapStorage, MapLowerConfig)>,
+    ) {
+        let mut interns = Interns::new();
+        let std_crate = 10u64;
+        let s_hm = interns.intern_str("HashMap");
+        let s_rs = interns.intern_str("RandomState");
+        let s_item = interns.intern_str("SlotItem");
+        let s_fa = interns.intern_str("a");
+        let s_hm_new = interns.intern_str("std::collections::hash_map::HashMap::new");
+        let s_hm_ins = interns.intern_str("std::collections::hash_map::HashMap::insert");
+        let l_hm_new = interns.intern_str("hm_new");
+        let l_hm_ins = interns.intern_str("hm_ins");
+
+        let unit = TypeId(1);
+        let u32_ty = TypeId(2);
+        let item_ty = TypeId(3);
+        let ptr_item = TypeId(4);
+        let ref_item = TypeId(5);
+        let mut_item = TypeId(6);
+        let rs_ty = TypeId(7);
+        let hm_ty = TypeId(8);
+        let mut_hm = TypeId(9);
+        let opt_u32 = mk_option(&mut interns, 10, u32_ty);
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            3,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 3,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_item,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_fa),
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            4,
+            true,
+        ));
+        let mut ptr_item_d = mk_desc(
+            4,
+            TypeKind::RawPointer {
+                pointee: item_ty,
+                mutable: false,
+            },
+            4,
+            false,
+        );
+        ptr_item_d.js.shape = JsShape::Pointer(PointerForm::Slot);
+        interns.types.insert(ptr_item_d);
+        interns.types.insert(mk_desc(
+            5,
+            TypeKind::Reference {
+                pointee: item_ty,
+                mutable: false,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            6,
+            TypeKind::Reference {
+                pointee: item_ty,
+                mutable: true,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            7,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 7,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rs,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            16,
+            true,
+        ));
+        interns.types.insert(mk_desc(
+            8,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 8,
+                },
+                args: vec![ptr_item, u32_ty, rs_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_hm,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::StdHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            24,
+            true,
+        ));
+        interns.types.insert(mk_desc(
+            9,
+            TypeKind::Reference {
+                pointee: hm_ty,
+                mutable: true,
+            },
+            4,
+            false,
+        ));
+
+        let writer = Writer::new(
+            Header {
+                jir_schema: JIR_SCHEMA,
+                rustc_version_hash: 1,
+                data_layout: String::new(),
+                crate_name: "test".to_owned(),
+                codec: Codec::None,
+                hash: HashAlgorithm::SipHash13x128,
+            },
+            interns.clone(),
+        );
+        let obj_bytes = writer.finish(&BTreeMap::new());
+        let (obj_raw, _) = mires_object::object::read(&obj_bytes)
+            .expect("read test obj")
+            .expect("valid test obj magic")
+            .into_parts();
+        let obj = Arc::new(obj_raw);
+        let interns_arc = Arc::new(interns.clone());
+
+        let mk_id = |crate_id: u64, local_hash: u64| ItemId {
+            definition: DefinitionId {
+                crate_id,
+                local_hash,
+            },
+            instantiation: u128::from(local_hash),
+        };
+        let id_hm_new = mk_id(std_crate, 701);
+        let id_hm_ins = mk_id(std_crate, 702);
+
+        let mark_sig = mk_sig(vec![ref_item], unit);
+        let mut mark_b = FuncBuilder::new(mk_id(2, 700), mark_sig.clone());
+        let p_ref = mark_b.param(ref_item, O);
+        let m = mark_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_hm_new,
+                    link_name: l_hm_new,
+                },
+                args: vec![],
+                semantic: CallSemantic::Ordinary,
+                track_caller: CallerLocation::NotTracked,
+            },
+            hm_ty,
+            O,
+        );
+        let key_ptr = mark_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::RawView {
+                root: Root::Value(p_ref),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            ptr_item,
+            O,
+        );
+        let rm = mark_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(m),
+                path: vec![],
+                mutable: true,
+            },
+            mut_hm,
+            O,
+        );
+        let v0 = mark_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            u32_ty,
+            O,
+        );
+        let _ = mark_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_hm_ins,
+                    link_name: l_hm_ins,
+                },
+                args: vec![rm, key_ptr, v0],
+                semantic: CallSemantic::Ordinary,
+                track_caller: CallerLocation::NotTracked,
+            },
+            opt_u32,
+            O,
+        );
+        mark_b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+
+        let replace_sig = mk_sig(vec![mut_item, item_ty], unit);
+        let mut replace_b = FuncBuilder::new(mk_id(2, 703), replace_sig.clone());
+        let rep_ptr = replace_b.param(mut_item, O);
+        let rep_val = replace_b.param(item_ty, O);
+        replace_b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::StoreThrough {
+                ptr: rep_ptr,
+                v: rep_val,
+            },
+            O,
+        );
+        replace_b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+
+        let bad_sig = mk_sig(vec![], unit);
+        let mut bad_b = FuncBuilder::new(mk_id(2, 704), bad_sig.clone());
+        let bad_m = bad_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_hm_new,
+                    link_name: l_hm_new,
+                },
+                args: vec![],
+                semantic: CallSemantic::Ordinary,
+                track_caller: CallerLocation::NotTracked,
+            },
+            hm_ty,
+            O,
+        );
+        let bad_mc = bad_b.cell(hm_ty, false, O);
+        bad_b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(bad_mc), O);
+        bad_b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::CellStore {
+                cell: bad_mc,
+                v: bad_m,
+            },
+            O,
+        );
+        let bad_hm = bad_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Cell(bad_mc),
+                path: vec![],
+                mutable: true,
+            },
+            mut_hm,
+            O,
+        );
+        let bad_ptr = bad_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Address(0x1234)),
+            ptr_item,
+            O,
+        );
+        let bad_v = bad_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 2,
+                width: IntWidth::W32,
+            }),
+            u32_ty,
+            O,
+        );
+        let _ = bad_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_hm_ins,
+                    link_name: l_hm_ins,
+                },
+                args: vec![bad_hm, bad_ptr, bad_v],
+                semantic: CallSemantic::Ordinary,
+                track_caller: CallerLocation::NotTracked,
+            },
+            opt_u32,
+            O,
+        );
+        bad_b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+
+        let evict_item = |it: &mut LinkItem| {
+            let summary = Arc::new(
+                it.jir
+                    .summary()
+                    .cloned()
+                    .expect("decoded item carries summary"),
+            );
+            let fn_body = it
+                .jir
+                .body()
+                .and_then(Body::as_fn)
+                .expect("decoded fn body");
+            let header = FnBodyHeader {
+                item: fn_body.item,
+                semantic: fn_body.semantic,
+                signature: fn_body.signature.clone(),
+                caller_location_tys: Vec::new(),
+                has_host_block_or_extern: false,
+                boundary_call_tys: Vec::new(),
+                boundary_host_helpers: Vec::new(),
+                std_call_crates: Vec::new(),
+            };
+            it.jir = LinkJir::EvictedFn {
+                summary,
+                object: Arc::clone(&obj),
+                linked_interns: Some(Arc::clone(&interns_arc)),
+                header: Box::new(header),
+                origins: None,
+            };
+            assert!(it.jir.body().is_none());
+        };
+
+        let mut mark_item = mk_item(
+            "mark",
+            700,
+            &interns,
+            BodySemantic::Ordinary,
+            mark_sig,
+            vec!["hm_new", "hm_ins"],
+            true,
+        );
+        if matches!(case, Case::CleanEvictedFn | Case::MutatingReplaceEvictedFn) {
+            evict_item(&mut mark_item);
+        }
+
+        let mut table = BTreeMap::new();
+        let mut live = BTreeSet::new();
+        let mut direct_live = BTreeSet::new();
+        let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+        funcs.insert(JsName::from("mark"), Ok(mark_b.finish()));
+        direct_live.insert(JsName::from("mark"));
+
+        for it in [
+            mark_item,
+            mk_item_with_path(
+                &interns,
+                ItemPathSpec {
+                    name: "hm_new",
+                    crate_id: std_crate,
+                    id_hash: 701,
+                    debug_path: "std::collections::hash_map::HashMap::new",
+                    path_id: s_hm_new,
+                    semantic: BodySemantic::Ordinary,
+                    sig: mk_sig(vec![], hm_ty),
+                    refs: vec![],
+                    root: false,
+                },
+            ),
+            mk_item_with_path(
+                &interns,
+                ItemPathSpec {
+                    name: "hm_ins",
+                    crate_id: std_crate,
+                    id_hash: 702,
+                    debug_path: "std::collections::hash_map::HashMap::insert",
+                    path_id: s_hm_ins,
+                    semantic: BodySemantic::Ordinary,
+                    sig: mk_sig(vec![mut_hm, ptr_item, u32_ty], opt_u32),
+                    refs: vec![],
+                    root: false,
+                },
+            ),
+        ] {
+            live.insert(it.name.clone());
+            table.insert(it.name.clone(), it);
+        }
+
+        match case {
+            Case::CleanEvictedFn => {}
+            Case::MutatingReplaceEvictedFn => {
+                let mut rep = mk_item(
+                    "replace",
+                    703,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    replace_sig,
+                    vec![],
+                    true,
+                );
+                evict_item(&mut rep);
+                live.insert(rep.name.clone());
+                direct_live.insert(rep.name.clone());
+                table.insert(rep.name.clone(), rep);
+                funcs.insert(JsName::from("replace"), Ok(replace_b.finish()));
+            }
+            Case::UnbuiltReplaceSummaryOnly => {
+                let mut rep = mk_item(
+                    "replace",
+                    703,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    replace_sig,
+                    vec![],
+                    true,
+                );
+                let summary = rep.jir.summary().cloned().expect("summary");
+                rep.jir = LinkJir::from_summary_with_interns(summary, Arc::clone(&interns_arc));
+                assert!(rep.jir.body().is_none());
+                live.insert(rep.name.clone());
+                direct_live.insert(rep.name.clone());
+                table.insert(rep.name.clone(), rep);
+            }
+            Case::UnbuiltReplaceEncoded => {
+                let mut rep = mk_item(
+                    "replace",
+                    703,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    replace_sig,
+                    vec![],
+                    true,
+                );
+                let summary = Arc::new(rep.jir.summary().cloned().expect("summary"));
+                rep.jir = LinkJir::Encoded {
+                    summary,
+                    object: Arc::clone(&obj),
+                    linked_interns: Some(Arc::clone(&interns_arc)),
+                };
+                assert!(rep.jir.body().is_none());
+                live.insert(rep.name.clone());
+                direct_live.insert(rep.name.clone());
+                table.insert(rep.name.clone(), rep);
+            }
+            Case::UnsafeEvictedCallerFailsClosed => {
+                let mut bad = mk_item(
+                    "bad_evicted",
+                    704,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    bad_sig,
+                    vec!["hm_new", "hm_ins"],
+                    true,
+                );
+                evict_item(&mut bad);
+                live.insert(bad.name.clone());
+                direct_live.insert(bad.name.clone());
+                table.insert(bad.name.clone(), bad);
+                funcs.insert(JsName::from("bad_evicted"), Ok(bad_b.finish()));
+            }
+        }
+
+        let drop_glue = DropGlueIndex::default();
+        let opts = Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let heap = HeapPlan::default();
+        let immut = pointee_slots_are_immutable(
+            &table,
+            &funcs,
+            &direct_live,
+            &heap,
+            item_ty,
+            &BTreeMap::new(),
+            hm_ty,
+        );
+        let cx = ReprCx {
+            opts: &opts,
+            heap: &heap,
+            drop_glue: &drop_glue,
+        };
+        let out = plan_and_commit(&table, &funcs, &live, &cx);
+        (
+            immut,
+            out.committed_map_proofs
+                .get(&hm_ty)
+                .and_then(|p| p.obj_id_raw_ptr),
+            out.committed_map_configs.get(&hm_ty).copied(),
+        )
+    };
+
+    let (clean_immut, clean_mode, clean_cfg) = run(Case::CleanEvictedFn);
+    assert!(
+        clean_immut,
+        "slot-immutable EvictedFn with Ok(Func) must pass pointee_slots_are_immutable"
+    );
+    assert_eq!(
+        clean_mode,
+        Some(ObjIdRawPtrMode::UnwrapSlotToObj),
+        "clean EvictedFn callers must still prove ObjIdRawPtrMode::UnwrapSlotToObj"
+    );
+    assert!(
+        matches!(clean_cfg.map(|(s, _)| s), Some(MapStorage::JsMap { .. })),
+        "clean EvictedFn must stay on Tier-2 JsMap: {clean_cfg:?}"
+    );
+
+    let (mut_immut, mut_mode, mut_cfg) = run(Case::MutatingReplaceEvictedFn);
+    assert!(
+        !mut_immut,
+        "EvictedFn mutating pointee slot (replace) MUST fail pointee_slots_are_immutable"
+    );
+    assert_eq!(
+        mut_mode, None,
+        "EvictedFn mutating pointee slot MUST fail closed (obj_id_raw_ptr == None)"
+    );
+    assert!(
+        matches!(mut_cfg.map(|(s, _)| s), Some(MapStorage::Tier1(_))),
+        "EvictedFn mutating pointee slot must fall back to Tier-1 IntMap + __rt.addr: {mut_cfg:?}"
+    );
+
+    for unbuilt in [Case::UnbuiltReplaceSummaryOnly, Case::UnbuiltReplaceEncoded] {
+        let (unbuilt_immut, unbuilt_mode, _) = run(unbuilt);
+        assert!(
+            !unbuilt_immut,
+            "unbuilt {unbuilt:?} live function MUST fail closed in pointee_slots_are_immutable"
+        );
+        assert_eq!(
+            unbuilt_mode, None,
+            "unbuilt {unbuilt:?} live function MUST never prove ObjIdRawPtrMode::UnwrapSlotToObj"
+        );
+    }
+
+    let (_, unsafe_mode, unsafe_cfg) = run(Case::UnsafeEvictedCallerFailsClosed);
+    assert_eq!(
+        unsafe_mode, None,
+        "EvictedFn caller inserting arbitrary address MUST fail closed in prove_obj_id_raw_ptr_mode"
+    );
+    assert!(
+        matches!(unsafe_cfg.map(|(s, _)| s), Some(MapStorage::Tier1(_))),
+        "EvictedFn caller with raw address must fall back to Tier-1: {unsafe_cfg:?}"
     );
 }

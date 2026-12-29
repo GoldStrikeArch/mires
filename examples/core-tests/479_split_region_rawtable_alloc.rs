@@ -16,7 +16,7 @@ use prelude::*;
 
 use alloc::alloc::{alloc, dealloc, Layout};
 use alloc::string::String;
-use core::mem::size_of;
+use core::mem::{size_of, MaybeUninit};
 use core::ptr;
 
 struct Entry {
@@ -98,6 +98,26 @@ pub extern "C" fn rust_entry() {
 
         // `rehash_in_place` byte-level `swap_nonoverlapping::<u8>` between bucket 0 and bucket 2.
         ptr::swap_nonoverlapping(t1.bucket_ptr(0), t1.bucket_ptr(2), size_of::<Entry>());
+        print_str(&(*t1.bucket(0)).key);
+        print_str(&(*t1.bucket(2)).key);
+        print_u32((*t1.bucket(0)).val + (*t1.bucket(2)).val);
+
+        // Wider aligned raw swaps (`MaybeUninit<u16>` and `MaybeUninit<u32>`) spanning whole
+        // entries must preserve whole-entry movement just like `u8`.
+        ptr::swap_nonoverlapping(
+            t1.bucket_ptr(0).cast::<MaybeUninit<u16>>(),
+            t1.bucket_ptr(2).cast::<MaybeUninit<u16>>(),
+            size_of::<Entry>() / size_of::<u16>(),
+        );
+        print_str(&(*t1.bucket(0)).key);
+        print_str(&(*t1.bucket(2)).key);
+        print_u32((*t1.bucket(0)).val + (*t1.bucket(2)).val);
+
+        ptr::swap_nonoverlapping(
+            t1.bucket_ptr(0).cast::<MaybeUninit<u32>>(),
+            t1.bucket_ptr(2).cast::<MaybeUninit<u32>>(),
+            size_of::<Entry>() / size_of::<u32>(),
+        );
         print_str(&(*t1.bucket(0)).key);
         print_str(&(*t1.bucket(2)).key);
         print_u32((*t1.bucket(0)).val + (*t1.bucket(2)).val);

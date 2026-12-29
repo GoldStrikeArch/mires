@@ -141,6 +141,12 @@ pub(crate) struct ReprOutcome {
     /// Reachable authenticated `RandomState::{new, default}` constructors eligible for dead/
     /// discarded-only elimination after native `HashMap`/`HashSet` commitment.
     pub authenticated_random_state_ctors: BTreeSet<JsName>,
+    /// Functions whose exact MIR/SSA body (including scalar constants) was inspected to synthesize
+    /// `bodies` / `map_inline_ops` or prove map/clone extensions (e.g. `HashMap::retain` /
+    /// `HashSet::retain` predicate closures and proven pure trait helpers). `PostOB1MemCache`
+    /// verifies exact (non-constant-erasing) digests for every function in this set so editing a
+    /// baked scalar constant (`19 -> 29`) always invalidates cached `ReprOutcome`s fail-closed.
+    pub(crate) exact_body_deps: BTreeSet<JsName>,
 }
 
 impl ReprOutcome {
@@ -231,6 +237,7 @@ impl ReprOutcome {
             map_inline_ops: BTreeMap::new(),
             discarding_hasher_callees: BTreeMap::new(),
             authenticated_random_state_ctors: BTreeSet::new(),
+            exact_body_deps: BTreeSet::new(),
         }
     }
 }
@@ -1407,7 +1414,7 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
     // 1a. Prove pure custom `BuildHasher`s, derived-`Eq`/`Hash`/`Borrow` newtype keys,
     //     non-trivial `V: Clone` plans, and canonical object-identity raw-pointer keys,
     //     preserving already-proven post-Phase-O maps whose dead trait methods were pruned.
-    let mut map_proofs = prove_map_extensions(
+    let (mut map_proofs, proof_exact_deps) = prove_map_extensions(
         table,
         funcs,
         live,
@@ -1416,6 +1423,7 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
         &index.supported_map_items,
         &index.maps,
     );
+    outcome.exact_body_deps.extend(proof_exact_deps);
     if let Some(locked) = locked_state {
         for (&map_ty, prev) in locked.proofs {
             if locked.configs.contains_key(&map_ty) {
@@ -1946,11 +1954,12 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
     //    `Vec<T>::clone` fast-path peeling in Phase C.
     if cx.opts.is_optimized() {
         outcome.authenticated_random_state_ctors = authenticate_random_state_ctors(table, live);
-        collect_pure_transparent_clones(
+        collect_pure_transparent_clones_with_deps(
             table,
             live,
             locked_state.map(|s| s.prev_inline_ops),
             &mut outcome.map_inline_ops,
+            &mut outcome.exact_body_deps,
         );
     }
 
@@ -2895,6 +2904,7 @@ fn box_pointee_is_coinductively_drop_free(
                     if desc.abi() != NominalAbi::Rust
                         || desc.allocator() != AllocatorIdentity::Global
                         || desc.boundary() != PinnedBoundary::None
+                        || audit.all_boxes_disqualified
                         || audit.disqualified_boxes.contains(&ty)
                         || audit.disqualified_boxes.contains(&peeled)
                     {
@@ -3044,9 +3054,10 @@ fn plan_box_drops(
             );
             continue;
         }
-        if audit
-            .disqualified_boxes
-            .contains(&interns.types.peeled(dropped))
+        if audit.all_boxes_disqualified
+            || audit
+                .disqualified_boxes
+                .contains(&interns.types.peeled(dropped))
         {
             outcome.block.decisions.push(
                 ReprChoice::Baseline(
@@ -3541,6 +3552,7 @@ struct ValidatedMapRewrites {
     cfg: MapLowerConfig,
     hybrid_btree: bool,
     discarding_hasher_callees: Vec<(JsName, usize)>,
+    exact_body_deps: BTreeSet<JsName>,
 }
 
 fn op_yields_collection_value_ref(kind: NativeCollectionKind, op: CollectionItemOp) -> bool {
@@ -4286,10 +4298,6 @@ fn resolve_native_rc_value_clone_plan(
 /// Always fails closed (`None`) when no unique live non-dead-hook `<V as Clone>::clone` callee
 /// (or eligible `NativeRc` / MIR-witnessed `Copy` shallow-copy carrier) can be proven from the
 /// collection's own `Clone` body.
-#[expect(
-    clippy::too_many_lines,
-    reason = "BFS over collection Clone MIR collects value Clone callees and bitwise Copy witnesses"
-)]
 pub(super) fn resolve_value_clone_plan(
     item: &LinkItem,
     table: &BTreeMap<JsName, LinkItem>,
@@ -4297,6 +4305,23 @@ pub(super) fn resolve_value_clone_plan(
     kind: NativeCollectionKind,
     map_ty: TypeId,
     cx: &ReprCx<'_>,
+) -> Option<ValueClonePlan> {
+    let mut ignored_deps = BTreeSet::new();
+    resolve_value_clone_plan_with_deps(item, table, live, kind, map_ty, cx, &mut ignored_deps)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "BFS over collection Clone MIR collects value Clone callees, bitwise Copy witnesses, and exact body deps"
+)]
+pub(super) fn resolve_value_clone_plan_with_deps(
+    item: &LinkItem,
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    kind: NativeCollectionKind,
+    map_ty: TypeId,
+    cx: &ReprCx<'_>,
+    exact_body_deps: &mut BTreeSet<JsName>,
 ) -> Option<ValueClonePlan> {
     let interns = item.jir.interns()?;
     let types = &interns.types;
@@ -4417,7 +4442,7 @@ pub(super) fn resolve_value_clone_plan(
                 .and_then(mires_object::jir::semantic::Body::as_fn),
             cur_item.jir.interns(),
         ) else {
-            continue;
+            return None;
         };
         let cur_types = &cur_interns.types;
         let (cur_crate_name, cur_path) = semantic_ops::item_origin_info(cur_item, cur_interns);
@@ -4592,6 +4617,9 @@ pub(super) fn resolve_value_clone_plan(
     }
     if found_clones.len() == 1 {
         let fn_name = found_clones.into_iter().next()?;
+        exact_body_deps.insert(item.name.clone());
+        exact_body_deps.extend(visited);
+        exact_body_deps.insert(fn_name.clone());
         // If `<V as Clone>::clone` is a trivial 1-block pure `Copy(*_1)` body (e.g. derived
         // `Copy` struct whose `Clone::clone` was not inlined), emit direct inline shallow copy
         // rather than an indirect call per map entry.
@@ -4615,6 +4643,8 @@ pub(super) fn resolve_value_clone_plan(
         if let Some(plan) =
             map::classify_shallow_copy_plan(types, interns, v_peeled, cx.heap.fat_str())
         {
+            exact_body_deps.insert(item.name.clone());
+            exact_body_deps.extend(visited);
             return Some(ValueClonePlan::ShallowCopy(plan));
         }
     }
@@ -4686,6 +4716,8 @@ enum RetainPredicate {
 
 pub(super) struct RetainPlan {
     pred: RetainPredicate,
+    /// Non-inlined `FnMut::call_mut` closure item inspected to synthesize or call `pred`, if any.
+    inspected_callee: Option<JsName>,
     f_ty: TypeId,
     pub(super) f_drop_glue: Option<JsName>,
 }
@@ -6328,17 +6360,23 @@ pub(super) fn resolve_retain_plan(
             }
         }
     }
-    let pred = if let Some((call_mut, call_abi, callee_item)) = matched {
+    let (pred, inspected_callee) = if let Some((call_mut, call_abi, callee_item)) = matched {
         if let Some(inline_expr) =
             extract_pure_closure_key_pred(callee_item, f_peeled, k_peeled, call_abi)
         {
-            RetainPredicate::Inline(inline_expr)
+            (RetainPredicate::Inline(inline_expr), Some(call_mut))
         } else {
-            RetainPredicate::Call { call_mut, call_abi }
+            (
+                RetainPredicate::Call {
+                    call_mut: call_mut.clone(),
+                    call_abi,
+                },
+                Some(call_mut),
+            )
         }
     } else {
         let inline_expr = extract_inlined_retain_key_pred(body, interns, table, k_peeled, f_ty)?;
-        RetainPredicate::Inline(inline_expr)
+        (RetainPredicate::Inline(inline_expr), None)
     };
     let f_drop_glue =
         if crate::lower::semantic_ops::drop::element_drop_is_trivially_nonthrowing_with_rcfree(
@@ -6357,6 +6395,7 @@ pub(super) fn resolve_retain_plan(
         };
     Some(RetainPlan {
         pred,
+        inspected_callee,
         f_ty,
         f_drop_glue,
     })
@@ -6635,9 +6674,14 @@ fn emit_retain_native_body(
     proofs: &MapProofs,
     cx: &ReprCx<'_>,
     committed_rcfree: &BTreeSet<TypeId>,
+    exact_body_deps: &mut BTreeSet<JsName>,
 ) -> Result<NativeBody, String> {
     let plan = resolve_retain_plan(item, table, kind, map_ty, cx, committed_rcfree)
         .ok_or_else(|| "legality.unsupported-retain cannot resolve retain predicate".to_owned())?;
+    exact_body_deps.insert(item.name.clone());
+    if let Some(ref callee_name) = plan.inspected_callee {
+        exact_body_deps.insert(callee_name.clone());
+    }
     let types = &interns.types;
     let map_desc = types
         .get(map_ty)
@@ -10909,15 +10953,19 @@ fn callee_is_rc_or_arc_clone(
 
 /// Verifies a standalone `<Outer as Clone>::clone(&self) -> Outer` MIR body strictly clones or
 /// copies `(*self).field_idx` with zero side effects, zero mutations, and zero extra calls.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass MIR abstract interpreter verifying pure transparent Clone bodies and recording exact_body_deps"
+)]
 fn verify_pure_transparent_clone_body(
     body: &FnBody,
     interns: &Interns,
     table: &BTreeMap<JsName, LinkItem>,
-    outer_ty: TypeId,
-    field_idx: u32,
-    inner_ty: TypeId,
+    shape: (TypeId, u32, TypeId),
     depth: u8,
+    exact_body_deps: &mut BTreeSet<JsName>,
 ) -> bool {
+    let (outer_ty, field_idx, inner_ty) = shape;
     if depth == 0 || body.blocks.len() > 16 || body.signature.arguments.len() != 1 {
         return false;
     }
@@ -11131,15 +11179,18 @@ fn verify_pure_transparent_clone_body(
                                 else {
                                     return false;
                                 };
-                                verify_pure_transparent_clone_body(
+                                let ok = verify_pure_transparent_clone_body(
                                     c_body,
                                     c_interns,
                                     table,
-                                    inner_ty,
-                                    inner_f,
-                                    next_inner,
+                                    (inner_ty, inner_f, next_inner),
                                     depth - 1,
-                                )
+                                    exact_body_deps,
+                                );
+                                if ok {
+                                    exact_body_deps.insert(ci.name.clone());
+                                }
+                                ok
                             })
                     } else {
                         false
@@ -11527,11 +11578,23 @@ fn verify_inlined_to_vec_transparent_rc_clone(
 /// Discovers transparent single-non-ZST-field structs (`#[repr(transparent)] struct Node(Rc<T>)`)
 /// whose `Clone::clone` is a proven pure fieldwise clone with zero side effects, registering
 /// [`MapInlineOp::PureTransparentClone`] entries for Phase C `<[T]>::to_vec` / `Vec<T>::clone`.
+#[cfg(test)]
 fn collect_pure_transparent_clones(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
     prev_inline_ops: Option<&BTreeMap<JsName, MapInlineOp>>,
     out: &mut BTreeMap<JsName, MapInlineOp>,
+) {
+    let mut ignored_deps = BTreeSet::new();
+    collect_pure_transparent_clones_with_deps(table, live, prev_inline_ops, out, &mut ignored_deps);
+}
+
+fn collect_pure_transparent_clones_with_deps(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    prev_inline_ops: Option<&BTreeMap<JsName, MapInlineOp>>,
+    out: &mut BTreeMap<JsName, MapInlineOp>,
+    exact_body_deps: &mut BTreeSet<JsName>,
 ) {
     let mut proven_outers: BTreeSet<TypeId> = BTreeSet::new();
 
@@ -11584,9 +11647,17 @@ fn collect_pure_transparent_clones(
         let Some((field_idx, inner_ty)) = transparent_struct_single_field(types, outer_ty) else {
             continue;
         };
+        let mut clone_deps = BTreeSet::new();
         if verify_pure_transparent_clone_body(
-            body, interns, table, outer_ty, field_idx, inner_ty, 8,
+            body,
+            interns,
+            table,
+            (outer_ty, field_idx, inner_ty),
+            8,
+            &mut clone_deps,
         ) {
+            exact_body_deps.insert(name.clone());
+            exact_body_deps.extend(clone_deps);
             out.insert(
                 name.clone(),
                 MapInlineOp::PureTransparentClone { outer_ty, inner_ty },
@@ -11640,6 +11711,7 @@ fn collect_pure_transparent_clones(
             continue;
         };
         if verify_inlined_to_vec_transparent_rc_clone(body, interns, table, outer_ty, inner_ty) {
+            exact_body_deps.insert(name.clone());
             out.insert(
                 name.clone(),
                 MapInlineOp::PureTransparentClone { outer_ty, inner_ty },
@@ -11767,6 +11839,7 @@ fn rewrite_collection_group_item(
                 proofs,
                 params.cx,
                 params.assumed_rcfree,
+                &mut out.exact_body_deps,
             )?
         }
         CollectionItemOp::Basic(map_op)
@@ -12220,6 +12293,7 @@ fn validate_collection_group_items(
         cfg: map_cfg,
         hybrid_btree: is_hybrid_btree,
         discarding_hasher_callees: Vec::new(),
+        exact_body_deps: BTreeSet::new(),
     };
     for name in items_for_group {
         let Some(item) = table.get(name) else {
@@ -12376,6 +12450,7 @@ fn commit_collections(
                                 .discarding_hasher_callees
                                 .insert(name, hasher_arg_idx);
                         }
+                        outcome.exact_body_deps.extend(validated.exact_body_deps);
                     } else if repr_debug() {
                         eprintln!(
                             "[repr-debug] commit {subject} as {native_label} (shared group {:032x})",
@@ -12761,6 +12836,7 @@ fn refine_drops_after_rcfree(
                         proofs,
                         cx,
                         &committed_rcfree,
+                        &mut outcome.exact_body_deps,
                     ) {
                         outcome.bodies.insert(name.clone(), body);
                     }

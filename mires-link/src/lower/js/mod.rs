@@ -387,6 +387,16 @@ trait VirtualCarrierShape: Clone + PartialEq {
     fn variant_valid(&self, table: &TypeTable, variant: u32, field_count: usize) -> bool;
     fn payload_needs_clone(&self, table: &TypeTable) -> bool;
     fn field_read_allowed(&self, variant: u32, field: u32, res_zst: bool) -> bool;
+    fn field_result_uses_allowed(
+        &self,
+        _env: &LowerEnv<'_>,
+        _variant: u32,
+        _field: u32,
+        _result: Option<ValueId>,
+        _cands: &VirtualCandMap<Self>,
+    ) -> bool {
+        true
+    }
     fn build_slot(
         self,
         primary: String,
@@ -561,6 +571,23 @@ impl VirtualCarrierShape for crate::plan::abi_flat::ByValueOptRefResultShape {
     fn field_read_allowed(&self, variant: u32, field: u32, res_zst: bool) -> bool {
         (variant == self.some_variant && (field == self.some_field || res_zst))
             || (variant == self.none_variant && res_zst)
+    }
+
+    fn field_result_uses_allowed(
+        &self,
+        env: &LowerEnv<'_>,
+        variant: u32,
+        field: u32,
+        result: Option<ValueId>,
+        cands: &VirtualCandMap<Self>,
+    ) -> bool {
+        if variant != self.some_variant || field != self.some_field {
+            return true;
+        }
+        let Some(unwrapped) = result else {
+            return true;
+        };
+        env.by_value_opt_ref_unwrap_uses_allowed(*self, unwrapped, cands)
     }
 
     fn build_slot(
@@ -2772,6 +2799,8 @@ impl<'a> LowerEnv<'a> {
                     .and_then(|r| self.func.ty(r))
                     .is_some_and(|t| self.table.is_zst(t));
                 shape.field_read_allowed(vi, *field, res_zst)
+                    && (res_zst
+                        || shape.field_result_uses_allowed(self, vi, *field, op.result, cands))
             }
             OpKind::Move(src) | OpKind::Copy(src) if *src == u => {
                 let ok = op
@@ -2953,6 +2982,145 @@ impl<'a> LowerEnv<'a> {
             out.insert(v, virt);
         }
         out
+    }
+
+    /// Audits every transitive use of an unwrapped `&T` (`Field(opt, Some, 0)`) extracted from a
+    /// `VirtualByValueOptRef` candidate. Because the unwrapped value carries the bare dereferenced
+    /// `pointee` at runtime (never a `{ $b, $o }` `SlotPtr`), every alias must stay within the
+    /// lowered deref/re-wrap operations and must never escape to a terminator/phi, call, store,
+    /// cast, or physical-slot lane.
+    fn by_value_opt_ref_unwrap_uses_allowed(
+        &self,
+        shape: crate::plan::abi_flat::ByValueOptRefResultShape,
+        unwrapped: ValueId,
+        cands: &VirtualCandMap<crate::plan::abi_flat::ByValueOptRefResultShape>,
+    ) -> bool {
+        use mires_jir_ssa::repr::{Carrier, Proj, Root};
+        use mires_object::jir::semantic::DropGlue;
+        use mires_object::jir::types::TypeKind;
+
+        let valid_ref_alias = |v: ValueId| -> bool {
+            if self.byte_view(v).is_some()
+                || self.plan.physical_slots.contains(&v)
+                || self.plan.physical_slices.contains(&v)
+            {
+                return false;
+            }
+            let Some(def) = self.func.values.get(v) else {
+                return false;
+            };
+            if def.carrier != Carrier::Baseline {
+                return false;
+            }
+            def.ty == shape.ref_ty
+                || matches!(
+                    self.table.get(def.ty).map(|d| &d.kind),
+                    Some(TypeKind::Reference {
+                        pointee,
+                        mutable: false,
+                    }) if *pointee == shape.pointee
+                )
+        };
+
+        if !valid_ref_alias(unwrapped) {
+            return false;
+        }
+
+        // Compute the exact alias closure matched by `compute_virtual_by_value_opt_ref_unwraps`.
+        let mut aliases = BTreeSet::from([unwrapped]);
+        loop {
+            let before = aliases.len();
+            for block in &self.func.blocks {
+                for op in block.all_ops() {
+                    let propagates = match &op.kind {
+                        OpKind::Copy(s) | OpKind::Move(s) => aliases.contains(s),
+                        OpKind::BorrowView {
+                            root: Root::Value(s),
+                            path,
+                            mutable: false,
+                        } => aliases.contains(s) && path.as_slice() == [Proj::Deref],
+                        _ => false,
+                    };
+                    if !propagates {
+                        continue;
+                    }
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    if !valid_ref_alias(res) {
+                        return false;
+                    }
+                    aliases.insert(res);
+                }
+            }
+            if aliases.len() == before {
+                break;
+            }
+        }
+
+        for block in &self.func.blocks {
+            let mut term_uses_alias = false;
+            block.term.for_each_use(|u| {
+                if aliases.contains(&u) {
+                    term_uses_alias = true;
+                }
+            });
+            if term_uses_alias {
+                return false;
+            }
+            for op in block.all_ops() {
+                let mut op_uses_alias = false;
+                op.kind.for_each_use(|u| {
+                    if aliases.contains(&u) {
+                        op_uses_alias = true;
+                    }
+                });
+                if !op_uses_alias {
+                    continue;
+                }
+                let ok = match &op.kind {
+                    OpKind::Deref(p) if aliases.contains(p) => op.result.is_none_or(|r| {
+                        self.byte_view(r).is_none()
+                            && self.func.values.get(r).is_some_and(|d| {
+                                d.ty == shape.pointee && d.carrier == Carrier::Baseline
+                            })
+                    }),
+                    OpKind::Copy(s) | OpKind::Move(s) if aliases.contains(s) => {
+                        op.result.is_some_and(|r| aliases.contains(&r))
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(s),
+                        path,
+                        mutable: false,
+                    } if aliases.contains(s) && path.as_slice() == [Proj::Deref] => {
+                        op.result.is_some_and(|r| aliases.contains(&r))
+                    }
+                    OpKind::Drop {
+                        root: Root::Value(r),
+                        path,
+                        glue: DropGlue::None,
+                    } if aliases.contains(r) && path.is_empty() => true,
+                    OpKind::Aggregate {
+                        ty,
+                        variant,
+                        active_field: None,
+                        fields,
+                    } if *ty == shape.ty && *variant == shape.some_variant => {
+                        op.result.is_some_and(|agg_res| {
+                            cands.get(&agg_res).is_some_and(|(s, _)| *s == shape)
+                        }) && fields
+                            .iter()
+                            .enumerate()
+                            .all(|(i, f)| !aliases.contains(f) || i == shape.some_field as usize)
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn compute_virtual_by_value_opt_ref_unwraps(
@@ -5897,5 +6065,542 @@ mod phase_tests {
         assert_eq!(loc.file.as_ref(), "probe.rs");
         assert_eq!(loc.line, 7);
         assert_eq!(loc.col, 2);
+    }
+
+    fn by_value_opt_ref_u32_interns() -> (Interns, TypeId, TypeId, TypeId, TypeId, TypeId) {
+        use mires_object::jir::types::{
+            AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, JsShape, NominalAbi,
+            PinnedBoundary, PointerForm, SpecializedEnumRepr, VariantDescriptor, VariantIdx,
+            WireEnumRepr,
+        };
+
+        const U32: TypeId = TypeId(1);
+        const REF_U32: TypeId = TypeId(2);
+        const OPT_REF_U32: TypeId = TypeId(3);
+        const U8: TypeId = TypeId(4);
+        const BOOL: TypeId = TypeId(5);
+
+        let mut interns = Interns::new();
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("0");
+        let align4 = std::num::NonZeroU64::new(4).unwrap();
+        let align1 = std::num::NonZeroU64::MIN;
+
+        interns.intern_type(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(U32)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: REF_U32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: U32,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(REF_U32)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: OPT_REF_U32,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 99,
+                },
+                args: vec![REF_U32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: REF_U32,
+                                offset: 0,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(OPT_REF_U32)
+            },
+        });
+        interns.types.set_specialized_enum_repr(
+            OPT_REF_U32,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+        interns.intern_type(TypeDescriptor {
+            id: U8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, align1),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W8,
+                }),
+                ..JsFacts::plain(U8)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, align1),
+            js: JsFacts::plain(BOOL),
+        });
+        (interns, U32, REF_U32, OPT_REF_U32, U8, BOOL)
+    }
+
+    #[test]
+    fn by_value_opt_ref_disqualifies_carrier_when_unwrapped_ref_escapes_to_phi() {
+        use crate::lower::{ActiveAbi, FinalPhase};
+        use crate::plan::abi_flat::{AbiPlan, ByValueOptRefResultShape, FlatResult, FlatSig};
+        use mires_jir_ssa::repr::{BlockTarget, SwitchCase};
+        use mires_object::jir::semantic::{BinaryOp, ConstTree};
+        use mires_object::jir::types::VariantIdx;
+
+        const O: OriginId = OriginId(0);
+        let (interns, u32_ty, ref_u32_ty, opt_ref_u32_ty, u8_ty, bool_ty) =
+            by_value_opt_ref_u32_interns();
+        let func_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 101,
+            },
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(
+            func_id,
+            Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![bool_ty, ref_u32_ty, ref_u32_ty],
+                result: opt_ref_u32_ty,
+            },
+        );
+        let cond = b.param(bool_ty, O);
+        let e_ref = b.param(ref_u32_ty, O);
+        let init_ref = b.param(ref_u32_ty, O);
+        let bb_check = b.block();
+        let b_phi = b.block_param(bb_check, opt_ref_u32_ty, O);
+        let bb_some = b.block();
+        let bb_merge = b.block();
+        let d_ref = b.block_param(bb_merge, ref_u32_ty, O);
+
+        let opt_none = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Variant {
+                variant: VariantIdx(0),
+                fields: Vec::new(),
+            }),
+            opt_ref_u32_ty,
+            O,
+        );
+        let opt_some = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: opt_ref_u32_ty,
+                variant: 1,
+                active_field: None,
+                fields: vec![init_ref],
+            },
+            opt_ref_u32_ty,
+            O,
+        );
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: bool_ty,
+                cases: vec![SwitchCase::new(
+                    1,
+                    BlockTarget::new(bb_check, vec![opt_some]),
+                )],
+                default: BlockTarget::new(bb_check, vec![opt_none]),
+            },
+        );
+
+        let discr = b.op(bb_check, OpKind::Discriminant(b_phi), u8_ty, O);
+        b.terminate(
+            bb_check,
+            RTerm::Switch {
+                scrut: discr,
+                scrut_ty: u8_ty,
+                cases: vec![SwitchCase::bare(1, bb_some)],
+                default: BlockTarget::new(bb_merge, vec![e_ref]),
+            },
+        );
+
+        // Models `Iterator::max()`: `b_ref` (unwrapped from `b_phi`) merges into `d_ref`
+        // alongside canonical `SlotPtr` `e_ref`, then `bb_merge` wraps `Some(d_ref)`.
+        let b_ref = b.op(
+            bb_some,
+            OpKind::Field {
+                base: b_phi,
+                variant: Some(1),
+                field: 0,
+            },
+            ref_u32_ty,
+            O,
+        );
+        let e_val = b.op(bb_some, OpKind::Deref(e_ref), u32_ty, O);
+        let b_val = b.op(bb_some, OpKind::Deref(b_ref), u32_ty, O);
+        let lt = b.op(
+            bb_some,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: e_val,
+                r: b_val,
+                ty: u32_ty,
+            },
+            bool_ty,
+            O,
+        );
+        b.terminate(
+            bb_some,
+            RTerm::Switch {
+                scrut: lt,
+                scrut_ty: bool_ty,
+                cases: vec![SwitchCase::new(1, BlockTarget::new(bb_merge, vec![b_ref]))],
+                default: BlockTarget::new(bb_merge, vec![e_ref]),
+            },
+        );
+
+        let res_opt = b.op(
+            bb_merge,
+            OpKind::Aggregate {
+                ty: opt_ref_u32_ty,
+                variant: 1,
+                active_field: None,
+                fields: vec![d_ref],
+            },
+            opt_ref_u32_ty,
+            O,
+        );
+        b.terminate(bb_merge, RTerm::Return(Some(res_opt)));
+        let func = b.finish();
+
+        let opts = crate::opts::Opts::default();
+        let verified_pre = func
+            .into_verified::<crate::jir::repr::PreAbi>(&interns.types)
+            .expect("verify pre-ABI");
+        let plan = crate::lower::fuse::plan(&verified_pre, None, &interns.types, &interns, &opts);
+        let verified_final = verified_pre.into_abi_rewritten_unchanged();
+
+        let shape = ByValueOptRefResultShape {
+            ty: opt_ref_u32_ty,
+            none_variant: 0,
+            some_variant: 1,
+            some_field: 0,
+            ref_ty: ref_u32_ty,
+            pointee: u32_ty,
+        };
+        let target_sig = FlatSig {
+            params: vec![None, None, None],
+            result: Some(FlatResult::by_value_opt_ref(opt_ref_u32_ty, shape)),
+            spill: 0,
+            returns_out_field: false,
+        };
+        let name = JsName::from("iter_max_merge");
+        let abi = AbiPlan::for_target_test(func_id, name.clone(), target_sig);
+        let phase = FinalPhase {
+            abi: Some(ActiveAbi::new(&abi).for_target(&name, func_id)),
+            bigints: None,
+        };
+        let summary = ItemSummary::synthetic_available(name.clone(), None);
+        let body = crate::jir::Body::Static(mires_object::jir::semantic::StaticBody {
+            item: verified_final.item,
+            ty: u32_ty,
+            init: ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            },
+            mutable: false,
+        });
+        let input = crate::lower::LowerInput {
+            name: &name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            origin_object: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            plans: &crate::lower::DEFAULT_WHOLE_PROGRAM_PLANS,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            ascii: None,
+        };
+
+        let mut cx = JsCx::for_final(&verified_final, &plan, &input, phase);
+        assert!(
+            cx.virtual_by_value_opt_ref(b_phi).is_none(),
+            "b_phi must not stay VirtualByValueOptRef when unwrapped b_ref escapes to a phi"
+        );
+        assert!(
+            !cx.is_by_value_opt_ref_unwrap(b_ref),
+            "b_ref must remain a canonical SlotPtr when merged into d_ref"
+        );
+
+        let structured = crate::lower::structure::structure(&verified_final, &plan, &interns.types)
+            .expect("structure");
+        let lowered = function::lower_structured_final(
+            &input,
+            &verified_final,
+            &plan,
+            structured.region,
+            phase,
+        )
+        .expect("canonical fallback must lower cleanly");
+        let js = jsast::stmt_to_string(&lowered.item.decl);
+        assert!(
+            js.contains(".$b["),
+            "lowered function must keep canonical SlotPtr dereference, got:\n{js}"
+        );
+    }
+
+    #[test]
+    fn by_value_opt_ref_keeps_virtual_carrier_for_deref_and_virtual_rewrap() {
+        use crate::lower::{ActiveAbi, FinalPhase};
+        use crate::plan::abi_flat::{AbiPlan, ByValueOptRefResultShape, FlatResult, FlatSig};
+        use mires_jir_ssa::repr::{BlockTarget, SwitchCase};
+        use mires_object::jir::semantic::{BinaryOp, ConstTree};
+        use mires_object::jir::types::VariantIdx;
+
+        const O: OriginId = OriginId(0);
+        let (interns, u32_ty, ref_u32_ty, opt_ref_u32_ty, u8_ty, bool_ty) =
+            by_value_opt_ref_u32_interns();
+        let func_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 102,
+            },
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(
+            func_id,
+            Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![bool_ty, ref_u32_ty, ref_u32_ty],
+                result: opt_ref_u32_ty,
+            },
+        );
+        let cond = b.param(bool_ty, O);
+        let e_ref = b.param(ref_u32_ty, O);
+        let init_ref = b.param(ref_u32_ty, O);
+        let bb_check = b.block();
+        let b_phi = b.block_param(bb_check, opt_ref_u32_ty, O);
+        let bb_some = b.block();
+        let bb_keep_b = b.block();
+        let bb_pick_e = b.block();
+
+        let opt_none = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Variant {
+                variant: VariantIdx(0),
+                fields: Vec::new(),
+            }),
+            opt_ref_u32_ty,
+            O,
+        );
+        let opt_some = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: opt_ref_u32_ty,
+                variant: 1,
+                active_field: None,
+                fields: vec![init_ref],
+            },
+            opt_ref_u32_ty,
+            O,
+        );
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: bool_ty,
+                cases: vec![SwitchCase::new(
+                    1,
+                    BlockTarget::new(bb_check, vec![opt_some]),
+                )],
+                default: BlockTarget::new(bb_check, vec![opt_none]),
+            },
+        );
+
+        let discr = b.op(bb_check, OpKind::Discriminant(b_phi), u8_ty, O);
+        b.terminate(
+            bb_check,
+            RTerm::Switch {
+                scrut: discr,
+                scrut_ty: u8_ty,
+                cases: vec![SwitchCase::bare(1, bb_some)],
+                default: BlockTarget::bare(bb_pick_e),
+            },
+        );
+
+        let b_ref = b.op(
+            bb_some,
+            OpKind::Field {
+                base: b_phi,
+                variant: Some(1),
+                field: 0,
+            },
+            ref_u32_ty,
+            O,
+        );
+        let e_val = b.op(bb_some, OpKind::Deref(e_ref), u32_ty, O);
+        let b_val = b.op(bb_some, OpKind::Deref(b_ref), u32_ty, O);
+        let lt = b.op(
+            bb_some,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: e_val,
+                r: b_val,
+                ty: u32_ty,
+            },
+            bool_ty,
+            O,
+        );
+        b.terminate(
+            bb_some,
+            RTerm::Switch {
+                scrut: lt,
+                scrut_ty: bool_ty,
+                cases: vec![SwitchCase::bare(1, bb_keep_b)],
+                default: BlockTarget::bare(bb_pick_e),
+            },
+        );
+
+        let rewrap_b = b.op(
+            bb_keep_b,
+            OpKind::Aggregate {
+                ty: opt_ref_u32_ty,
+                variant: 1,
+                active_field: None,
+                fields: vec![b_ref],
+            },
+            opt_ref_u32_ty,
+            O,
+        );
+        b.terminate(bb_keep_b, RTerm::Return(Some(rewrap_b)));
+
+        let wrap_e = b.op(
+            bb_pick_e,
+            OpKind::Aggregate {
+                ty: opt_ref_u32_ty,
+                variant: 1,
+                active_field: None,
+                fields: vec![e_ref],
+            },
+            opt_ref_u32_ty,
+            O,
+        );
+        b.terminate(bb_pick_e, RTerm::Return(Some(wrap_e)));
+        let func = b.finish();
+
+        let opts = crate::opts::Opts::default();
+        let verified_pre = func
+            .into_verified::<crate::jir::repr::PreAbi>(&interns.types)
+            .expect("verify pre-ABI");
+        let plan = crate::lower::fuse::plan(&verified_pre, None, &interns.types, &interns, &opts);
+        let verified_final = verified_pre.into_abi_rewritten_unchanged();
+
+        let shape = ByValueOptRefResultShape {
+            ty: opt_ref_u32_ty,
+            none_variant: 0,
+            some_variant: 1,
+            some_field: 0,
+            ref_ty: ref_u32_ty,
+            pointee: u32_ty,
+        };
+        let target_sig = FlatSig {
+            params: vec![None, None, None],
+            result: Some(FlatResult::by_value_opt_ref(opt_ref_u32_ty, shape)),
+            spill: 0,
+            returns_out_field: false,
+        };
+        let name = JsName::from("iter_max_rewrap");
+        let abi = AbiPlan::for_target_test(func_id, name.clone(), target_sig);
+        let phase = FinalPhase {
+            abi: Some(ActiveAbi::new(&abi).for_target(&name, func_id)),
+            bigints: None,
+        };
+        let summary = ItemSummary::synthetic_available(name.clone(), None);
+        let body = crate::jir::Body::Static(mires_object::jir::semantic::StaticBody {
+            item: verified_final.item,
+            ty: u32_ty,
+            init: ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            },
+            mutable: false,
+        });
+        let input = crate::lower::LowerInput {
+            name: &name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            origin_object: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            plans: &crate::lower::DEFAULT_WHOLE_PROGRAM_PLANS,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            ascii: None,
+        };
+
+        let mut cx = JsCx::for_final(&verified_final, &plan, &input, phase);
+        assert!(
+            cx.virtual_by_value_opt_ref(b_phi).is_some(),
+            "b_phi should remain VirtualByValueOptRef when b_ref only derefs and re-wraps virtually"
+        );
+        assert!(
+            cx.is_by_value_opt_ref_unwrap(b_ref),
+            "b_ref should remain VirtualByValueOptRefUnwrap when all uses are deref / virtual re-wrap"
+        );
     }
 }

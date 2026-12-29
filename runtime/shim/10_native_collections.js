@@ -1474,7 +1474,7 @@ globalThis.__rt.bt_range = (m, lo, loKind, hi, hiKind, cmp) => {
   if (globalThis.__rt._bt_cmp(fn[fn.length - 1].k[fi[fi.length - 1]], bn[bn.length - 1].k[bi[bi.length - 1]], cmp) > 0) {
     return { fn: [], fi: [], bn: [], bi: [], rem: 0 };
   }
-  return { fn: fn, fi: fi, bn: bn, bi: bi, rem: fn.length === 1 && bn.length === 1 && fn[0] === bn[0] ? bi[0] - fi[0] + 1 : -1 };
+  return { fn: fn, fi: fi, bn: bn, bi: bi, rem: fn.length === 1 && bn.length === 1 && fn[0] === bn[0] && (fn[0].c === null || fi[0] === bi[0]) ? bi[0] - fi[0] + 1 : -1 };
 };
 
 globalThis.__rt.bt_next = (it) => {

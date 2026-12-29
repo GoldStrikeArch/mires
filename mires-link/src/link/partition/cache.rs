@@ -130,7 +130,7 @@ define_cache_key!(
     StrProvWitnessKey
 );
 
-pub(crate) const PARTITION_CACHE_SCHEMA: u32 = 25;
+pub(crate) const PARTITION_CACHE_SCHEMA: u32 = 26;
 
 pub(crate) const MAX_STRPROV_WITNESSES: usize = 16;
 

@@ -176,10 +176,325 @@ fn sha256_file_bytes(path: &Path) -> Option<[u8; 32]> {
     Some(out)
 }
 
+fn parse_toml_quoted_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let quote = trimmed.bytes().next()?;
+    if !matches!(quote, b'"' | b'\'') {
+        return None;
+    }
+    let rest = &trimmed[1..];
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in rest.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if quote == b'"' && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote as char {
+            return Some(out);
+        }
+        out.push(ch);
+    }
+    None
+}
+
+/// Inspect a `Cargo.toml` manifest and its directory to extract `[package].name` and whether
+/// Cargo can execute a build script for that crate (`build = "<script>"` or `build.rs` when
+/// `build = false` is not set).
+fn parse_package_toml_name_and_build(manifest_path: &Path) -> (Option<String>, bool) {
+    let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let default_build_rs = manifest_dir.join("build.rs").is_file();
+    let Ok(raw) = fs::read_to_string(manifest_path) else {
+        return (None, default_build_rs);
+    };
+    let mut in_package = false;
+    let mut pkg_name: Option<String> = None;
+    let mut explicit_build: Option<bool> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_package = trimmed == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "name" => {
+                if let Some(parsed) = parse_toml_quoted_value(val) {
+                    pkg_name = Some(parsed);
+                }
+            }
+            "build" => {
+                let val_no_comment = val.split('#').next().unwrap_or(val).trim();
+                if val_no_comment == "false" {
+                    explicit_build = Some(false);
+                } else if let Some(script) = parse_toml_quoted_value(val_no_comment) {
+                    explicit_build = Some(!script.trim().is_empty());
+                }
+            }
+            _ => {}
+        }
+    }
+    let has_build_script = explicit_build.unwrap_or(default_build_rs);
+    (pkg_name, has_build_script)
+}
+
+/// Collect package names of all watched local crates (root package, workspace members, and local
+/// path dependencies) that declare or contain a Cargo build script.
+fn discover_build_script_packages(ctx: &metadata::PackageContext) -> BTreeSet<String> {
+    let mut packages = BTreeSet::new();
+    let (root_name, root_has_bs) = parse_package_toml_name_and_build(&ctx.package.manifest_path);
+    if ctx.package.has_build_script || root_has_bs {
+        packages.insert(root_name.unwrap_or_else(|| ctx.package.name.clone()));
+    }
+    for dir in &ctx.workspace_package_dirs {
+        let (name, has_bs) = parse_package_toml_name_and_build(&dir.join("Cargo.toml"));
+        if has_bs {
+            if let Some(pkg) =
+                name.or_else(|| dir.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+            {
+                packages.insert(pkg);
+            }
+        }
+    }
+    for dep in &ctx.dep_files {
+        if dep.file_name().and_then(|n| n.to_str()) != Some("Cargo.toml") {
+            continue;
+        }
+        let (name, has_bs) = parse_package_toml_name_and_build(dep);
+        if has_bs {
+            if let Some(pkg) = name.or_else(|| {
+                dep.parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .map(str::to_owned)
+            }) {
+                packages.insert(pkg);
+            }
+        }
+    }
+    packages
+}
+
+type BuildScriptMarkerSnapshot = BTreeMap<PathBuf, FileStamp>;
+
+fn record_marker_file(path: PathBuf, out: &mut BuildScriptMarkerSnapshot) {
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.is_file() {
+            let stamp = watched_file_stamp(&path, &meta);
+            out.insert(path, stamp);
+        }
+    }
+}
+
+fn dir_matches_package(dir_name: &str, packages: &BTreeSet<String>) -> (bool, bool) {
+    for pkg in packages {
+        let underscored = pkg.replace('-', "_");
+        if dir_name == pkg || dir_name == underscored {
+            return (true, false);
+        }
+        if dir_name
+            .strip_prefix(pkg.as_str())
+            .is_some_and(|rest| rest.starts_with('-'))
+            || dir_name
+                .strip_prefix(underscored.as_str())
+                .is_some_and(|rest| rest.starts_with('-'))
+        {
+            return (false, true);
+        }
+    }
+    (false, false)
+}
+
+fn scan_build_dir_markers(
+    build_dir: &Path,
+    packages: &BTreeSet<String>,
+    out: &mut BuildScriptMarkerSnapshot,
+) {
+    let Ok(entries) = fs::read_dir(build_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        let (is_nested_pkg, is_classic_pkg) = dir_matches_package(name, packages);
+        let entry_path = entry.path();
+        if is_classic_pkg {
+            for marker in ["output", "root-output", "invoked.timestamp"] {
+                record_marker_file(entry_path.join(marker), out);
+            }
+        } else if is_nested_pkg {
+            let Ok(hashes) = fs::read_dir(&entry_path) else {
+                continue;
+            };
+            for hash_entry in hashes.flatten() {
+                if !hash_entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let hash_dir = hash_entry.path();
+                let run_dir = hash_dir.join("run");
+                if run_dir.is_dir() {
+                    for marker in ["root-output", "stdout", "stderr"] {
+                        record_marker_file(run_dir.join(marker), out);
+                    }
+                }
+                let fp_dir = hash_dir.join("fingerprint");
+                if let Ok(fp_entries) = fs::read_dir(&fp_dir) {
+                    for fp_entry in fp_entries.flatten() {
+                        if fp_entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|n| n.starts_with("run-build-script-"))
+                        {
+                            record_marker_file(fp_entry.path(), out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Snapshot Cargo build-script execution markers under `target_dir` for the given local package
+/// names, supporting both classic (`build/<pkg>-<hash>/output`) and Cargo nightly
+/// (`build/<pkg>/<hash>/run/root-output` + `fingerprint/run-build-script-*`) layouts.
+fn snapshot_build_script_markers(
+    target_dir: &Path,
+    packages: &BTreeSet<String>,
+) -> BuildScriptMarkerSnapshot {
+    let mut out = BTreeMap::new();
+    if packages.is_empty() || !target_dir.is_dir() {
+        return out;
+    }
+    let Ok(level1) = fs::read_dir(target_dir) else {
+        return out;
+    };
+    for entry in level1.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let p1 = entry.path();
+        let build_d1 = p1.join("build");
+        if build_d1.is_dir() {
+            scan_build_dir_markers(&build_d1, packages, &mut out);
+        }
+        let Ok(level2) = fs::read_dir(&p1) else {
+            continue;
+        };
+        for sub in level2.flatten() {
+            if !sub.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let build_d2 = sub.path().join("build");
+            if build_d2.is_dir() {
+                scan_build_dir_markers(&build_d2, packages, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Evidence of whether a local Cargo build script (`build.rs`) actually ran during a build and
+/// when it completed, used to distinguish genuine `build.rs` write loops from consecutive
+/// mid-build user edits.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct BuildScriptEvidence {
+    latest_run_mtime: Option<SystemTime>,
+}
+
+impl BuildScriptEvidence {
+    #[cfg(test)]
+    fn none() -> Self {
+        Self {
+            latest_run_mtime: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn ran_at(mtime: SystemTime) -> Self {
+        Self {
+            latest_run_mtime: Some(mtime),
+        }
+    }
+
+    fn from_marker_diff(
+        before: &BuildScriptMarkerSnapshot,
+        after: &BuildScriptMarkerSnapshot,
+    ) -> Self {
+        let mut latest: Option<SystemTime> = None;
+        for (path, after_stamp) in after {
+            if before.get(path) != Some(after_stamp) {
+                if let Some(mtime) = after_stamp.modified {
+                    latest = Some(match latest {
+                        Some(prev) => prev.max(mtime),
+                        None => mtime,
+                    });
+                }
+            }
+        }
+        Self {
+            latest_run_mtime: latest,
+        }
+    }
+
+    fn could_have_written(&self, file_mtime: Option<SystemTime>) -> bool {
+        let Some(bs_mtime) = self.latest_run_mtime else {
+            return false;
+        };
+        match file_mtime {
+            // A file saved strictly after the build script finished (e.g. a late user edit
+            // during `rustc` or `mires-link`) cannot have been written by `build.rs`.
+            Some(mtime) => mtime <= bs_mtime,
+            None => true,
+        }
+    }
+}
+
+/// Returns `true` for user-authored manifests, build scripts, and crate root entrypoints that
+/// must never be silently baselined as `build.rs`-generated outputs.
+fn is_protected_user_input(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if matches!(
+        file_name,
+        "Cargo.toml" | "Cargo.lock" | "build.rs" | "tsconfig.json" | "tsconfig.app.json"
+    ) {
+        return true;
+    }
+    matches!(file_name, "lib.rs" | "main.rs")
+        && path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            == Some("src")
+}
+
 /// Content-hash & self-trigger guard that suppresses infinite watch rebuild loops caused by
 /// `build.rs` scripts writing into watched source directories (whether rewriting identical bytes
 /// with a newer mtime or writing changing content such as timestamps on every build), while
-/// preserving genuine mid-build user edits (including repeated edits to the triggering file).
+/// preserving genuine mid-build user edits (including consecutive late saves during startup or
+/// warm rebuilds).
 #[derive(Clone, Debug, Default)]
 struct WatchContentGuard {
     hashes: BTreeMap<PathBuf, (FileStamp, [u8; 32])>,
@@ -252,13 +567,12 @@ impl WatchContentGuard {
 
     /// Reconciles `last_snapshot` right after a build finishes:
     /// - Same-content mtime touches made during the build are baselined immediately.
-    /// - Genuine content mutations during a build increment a per-path consecutive-build streak
-    ///   (reset to `0` as soon as a build completes without mutating that path, so mid-build user
-    ///   edits — even to the same file that triggered the build — are never dropped or permanently
-    ///   suppressed).
-    /// - Only paths mutating with new content across back-to-back builds (`streak >= 3`, or
-    ///   `streak >= 2` when the streak began during an unprompted cold build with zero user edits)
-    ///   are baselined to `post_build` so non-idempotent `build.rs` writes cannot loop forever.
+    /// - Genuine content mutations are NEVER baselined unless there is concrete evidence a local
+    ///   build script executed during this build and could have written `path` (not a protected
+    ///   user entrypoint, and `path`'s mtime is not later than the build script's completion).
+    /// - Only paths meeting that build-script evidence across back-to-back builds (`streak >= 3`,
+    ///   or `streak >= 2` when the streak began during an unprompted cold build) are baselined to
+    ///   `post_build` so non-idempotent `build.rs` writes cannot loop forever.
     ///
     /// Returns any newly detected self-modifying build-output paths (for one-time diagnostics).
     fn reconcile_after_build(
@@ -266,10 +580,11 @@ impl WatchContentGuard {
         triggered_by: Option<&[PathBuf]>,
         pre_build: &Snapshot,
         post_build: &Snapshot,
+        build_script: &BuildScriptEvidence,
         last_snapshot: &mut Snapshot,
     ) -> Vec<PathBuf> {
         let mut newly_detected = Vec::new();
-        let mut mutated_with_new_content: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut mutated_by_build: BTreeSet<PathBuf> = BTreeSet::new();
         let mutated_during_build = diff_snapshots(pre_build, post_build);
         for path in mutated_during_build {
             let prev_stamp = pre_build.get(&path).copied();
@@ -289,7 +604,12 @@ impl WatchContentGuard {
                         last_snapshot.insert(path, curr_s);
                         continue;
                     }
-                    mutated_with_new_content.insert(path.clone());
+                    if is_protected_user_input(&path)
+                        || !build_script.could_have_written(curr_s.modified)
+                    {
+                        continue;
+                    }
+                    mutated_by_build.insert(path.clone());
                     let streak = self
                         .consecutive_build_mutations
                         .entry(path.clone())
@@ -314,7 +634,12 @@ impl WatchContentGuard {
                     }
                 }
                 (None, Some(curr_s)) => {
-                    mutated_with_new_content.insert(path.clone());
+                    if is_protected_user_input(&path)
+                        || !build_script.could_have_written(curr_s.modified)
+                    {
+                        continue;
+                    }
+                    mutated_by_build.insert(path.clone());
                     let streak = self
                         .consecutive_build_mutations
                         .entry(path.clone())
@@ -342,9 +667,9 @@ impl WatchContentGuard {
             }
         }
         self.consecutive_build_mutations
-            .retain(|path, _| mutated_with_new_content.contains(path));
+            .retain(|path, _| mutated_by_build.contains(path));
         self.cold_build_mutated
-            .retain(|path| mutated_with_new_content.contains(path));
+            .retain(|path| mutated_by_build.contains(path));
         newly_detected
     }
 }
@@ -362,6 +687,7 @@ struct WatchState {
     canonical_bindgen_inputs: BTreeSet<PathBuf>,
     tsconfig_files: BTreeSet<PathBuf>,
     local_assets: BTreeSet<PathBuf>,
+    build_script_packages: BTreeSet<String>,
 }
 
 impl WatchState {
@@ -417,6 +743,7 @@ impl WatchState {
             cwd.as_deref(),
         );
         state.package_opt = package_opt.map(str::to_owned);
+        state.build_script_packages = discover_build_script_packages(ctx);
         state
     }
 
@@ -500,6 +827,7 @@ impl WatchState {
             canonical_bindgen_inputs,
             tsconfig_files,
             local_assets: BTreeSet::new(),
+            build_script_packages: BTreeSet::new(),
         }
     }
 
@@ -723,18 +1051,37 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
     let mut daemon = start_watch_daemon(opts, &session.ctx.target_directory);
 
     let initial_pre_build = session.last_snapshot.clone();
+    let initial_bs_before = snapshot_build_script_markers(
+        &session.ctx.target_directory,
+        &session.watch_state.build_script_packages,
+    );
     if let Some(local_assets) = run_once_warm(opts, &session.ctx, &mut session.retained_toolchain) {
         session
             .watch_state
             .update_local_assets_and_merge_snapshot(local_assets, &mut session.last_snapshot);
     }
     let initial_post_build = session.watch_state.snapshot();
-    session.content_guard.reconcile_after_build(
+    let initial_bs_after = snapshot_build_script_markers(
+        &session.ctx.target_directory,
+        &session.watch_state.build_script_packages,
+    );
+    let initial_bs_evidence =
+        BuildScriptEvidence::from_marker_diff(&initial_bs_before, &initial_bs_after);
+    for path in session.content_guard.reconcile_after_build(
         None,
         &initial_pre_build,
         &initial_post_build,
+        &initial_bs_evidence,
         &mut session.last_snapshot,
-    );
+    ) {
+        let display = path
+            .strip_prefix(&session.watch_state.workspace_root)
+            .unwrap_or(&path)
+            .display();
+        eprintln!(
+            "warning: `{display}` is modified during builds (e.g. by `build.rs`); baselining post-build snapshot to avoid an infinite watch loop"
+        );
+    }
     if session.watch_state.bindgen_inputs.is_empty() {
         eprintln!(
             "watching for changes in Rust sources, crate assets, and Cargo manifests (Ctrl-C to stop)..."
@@ -809,6 +1156,10 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
             guard.restart_if_exited(opts.compile.verbose);
         }
         let pre_build = session.last_snapshot.clone();
+        let bs_before = snapshot_build_script_markers(
+            &session.ctx.target_directory,
+            &session.watch_state.build_script_packages,
+        );
         if let Some(local_assets) =
             run_once_warm(opts, &session.ctx, &mut session.retained_toolchain)
         {
@@ -817,10 +1168,16 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
                 .update_local_assets_and_merge_snapshot(local_assets, &mut session.last_snapshot);
         }
         let post_build = session.watch_state.snapshot();
+        let bs_after = snapshot_build_script_markers(
+            &session.ctx.target_directory,
+            &session.watch_state.build_script_packages,
+        );
+        let bs_evidence = BuildScriptEvidence::from_marker_diff(&bs_before, &bs_after);
         let loop_files = session.content_guard.reconcile_after_build(
             Some(&changed),
             &pre_build,
             &post_build,
+            &bs_evidence,
             &mut session.last_snapshot,
         );
         for path in loop_files {
@@ -1917,7 +2274,7 @@ package = "dep-lib"
                     .unwrap(),
             );
         }
-        guard.reconcile_after_build(None, &pre, &post, &mut last);
+        guard.reconcile_after_build(None, &pre, &post, &BuildScriptEvidence::none(), &mut last);
         assert!(
             guard.filter_real_changes(&mut last, &post).is_empty(),
             "idempotent same-content build.rs rewrite must not trigger rebuild"
@@ -1935,7 +2292,13 @@ package = "dep-lib"
         fs::write(&gen_rs, "pub const BUILD_TS: u64 = 1001;\n").unwrap();
         set_mtime(&gen_rs, 1_700_000_010);
         let post_b1 = state.snapshot();
-        guard.reconcile_after_build(None, &pre_b1, &post_b1, &mut last);
+        guard.reconcile_after_build(
+            None,
+            &pre_b1,
+            &post_b1,
+            &BuildScriptEvidence::ran_at(UNIX_EPOCH + Duration::from_secs(1_700_000_010)),
+            &mut last,
+        );
         // After build #1, `gen_rs` differs once (could have been a user edit during initial build).
         let changed_after_b1 = guard.filter_real_changes(&mut last, &post_b1);
         assert_eq!(changed_after_b1, vec![gen_rs.clone()]);
@@ -1949,8 +2312,13 @@ package = "dep-lib"
         fs::write(&lib_rs, "pub fn hi() -> i32 { 99 }\n").unwrap();
         set_mtime(&lib_rs, 1_700_000_020);
         let post_b2 = state.snapshot();
-        let detected =
-            guard.reconcile_after_build(Some(&changed_after_b1), &pre_b2, &post_b2, &mut last);
+        let detected = guard.reconcile_after_build(
+            Some(&changed_after_b1),
+            &pre_b2,
+            &post_b2,
+            &BuildScriptEvidence::ran_at(UNIX_EPOCH + Duration::from_secs(1_700_000_020)),
+            &mut last,
+        );
         assert_eq!(
             detected,
             vec![gen_rs.clone()],
@@ -2005,7 +2373,13 @@ package = "dep-lib"
         fs::write(&lib_rs, "pub fn answer() -> i32 { 43 }\n").unwrap();
         set_mtime(&lib_rs, 1_700_000_020);
         let post_b1 = state.snapshot();
-        let warned_1 = guard.reconcile_after_build(Some(&changed_1), &pre_b1, &post_b1, &mut last);
+        let warned_1 = guard.reconcile_after_build(
+            Some(&changed_1),
+            &pre_b1,
+            &post_b1,
+            &BuildScriptEvidence::none(),
+            &mut last,
+        );
         assert!(
             warned_1.is_empty(),
             "single mid-build edit to triggering file must not warn: {warned_1:?}"
@@ -2022,7 +2396,13 @@ package = "dep-lib"
         let pre_b2 = last.clone();
         // Build 2 finishes with no further edits -> streak resets to 0!
         let post_b2 = state.snapshot();
-        let warned_2 = guard.reconcile_after_build(Some(&changed_2), &pre_b2, &post_b2, &mut last);
+        let warned_2 = guard.reconcile_after_build(
+            Some(&changed_2),
+            &pre_b2,
+            &post_b2,
+            &BuildScriptEvidence::none(),
+            &mut last,
+        );
         assert!(warned_2.is_empty());
         assert!(guard.filter_real_changes(&mut last, &post_b2).is_empty());
 
@@ -2038,7 +2418,13 @@ package = "dep-lib"
         fs::write(&lib_rs, "pub fn answer() -> i32 { 44 }\n").unwrap();
         set_mtime(&lib_rs, 1_700_000_040);
         let post_b3 = state.snapshot();
-        let warned_3 = guard.reconcile_after_build(Some(&changed_3), &pre_b3, &post_b3, &mut last);
+        let warned_3 = guard.reconcile_after_build(
+            Some(&changed_3),
+            &pre_b3,
+            &post_b3,
+            &BuildScriptEvidence::none(),
+            &mut last,
+        );
         assert!(
             warned_3.is_empty(),
             "subsequent mid-build edit to same file must not warn: {warned_3:?}"
@@ -2093,10 +2479,17 @@ package = "dep-lib"
         // baselines `gen.rs`, warns once, and breaks the infinite watch loop.
         for step in 1u64..=3 {
             let pre = last.clone();
+            let step_ts = 1_700_000_020 + step * 10;
             fs::write(&gen_rs, format!("pub const TS: u64 = {};\n", 1000 + step)).unwrap();
-            set_mtime(&gen_rs, 1_700_000_020 + step * 10);
+            set_mtime(&gen_rs, step_ts);
             let post = state.snapshot();
-            let warned = guard.reconcile_after_build(Some(&triggered), &pre, &post, &mut last);
+            let warned = guard.reconcile_after_build(
+                Some(&triggered),
+                &pre,
+                &post,
+                &BuildScriptEvidence::ran_at(UNIX_EPOCH + Duration::from_secs(step_ts)),
+                &mut last,
+            );
             if step < 3 {
                 assert!(warned.is_empty(), "step {step} must not warn prematurely");
                 triggered = guard.filter_real_changes(&mut last, &post);
@@ -2552,6 +2945,272 @@ package = "dep-lib"
         assert!(
             session.retained_toolchain.is_none(),
             "editing mires-std/src must clear retained_toolchain so sysroot is rebuilt"
+        );
+    }
+
+    #[test]
+    fn watch_retains_consecutive_late_saves_during_startup_and_warm_builds_without_build_script() {
+        let dir_guard =
+            crate::util::TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-late-saves")
+                .unwrap();
+        let root = dir_guard.path().to_path_buf();
+        let src_dir = root.join("src");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        let lib_rs = src_dir.join("lib.rs");
+        let helper_rs = src_dir.join("helper.rs");
+        let set_mtime = |path: &Path, secs: u64| {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+        fs::write(&lib_rs, "pub fn version() -> u32 { 1 }\n").unwrap();
+        set_mtime(&lib_rs, 1_700_000_000);
+        fs::write(&helper_rs, "pub fn helper() -> u32 { 1 }\n").unwrap();
+        set_mtime(&helper_rs, 1_700_000_000);
+
+        let state = WatchState::new(
+            root.clone(),
+            root.join("Cargo.toml"),
+            std::slice::from_ref(&root),
+            &[],
+            BTreeSet::new(),
+        );
+        let mut guard = WatchContentGuard::default();
+        let mut last = state.snapshot();
+        guard.seed(&last);
+
+        // 1. Two consecutive late saves during startup (matching `watch.py`: v1 -> v2 during
+        //    initial build, v2 -> v3 during triggered rebuild, zero intervening quiet build).
+        let pre_init = last.clone();
+        fs::write(&lib_rs, "pub fn version() -> u32 { 2 }\n").unwrap();
+        set_mtime(&lib_rs, 1_700_000_010);
+        let post_init = state.snapshot();
+        let warned_init = guard.reconcile_after_build(
+            None,
+            &pre_init,
+            &post_init,
+            &BuildScriptEvidence::none(),
+            &mut last,
+        );
+        assert!(warned_init.is_empty(), "startup save 1 must not warn");
+        let trig_v2 = guard.filter_real_changes(&mut last, &post_init);
+        assert_eq!(trig_v2, vec![lib_rs.clone()]);
+        last = post_init;
+
+        let pre_v2 = last.clone();
+        fs::write(&lib_rs, "pub fn version() -> u32 { 3 }\n").unwrap();
+        set_mtime(&lib_rs, 1_700_000_020);
+        let post_v2 = state.snapshot();
+        let warned_v2 = guard.reconcile_after_build(
+            Some(&trig_v2),
+            &pre_v2,
+            &post_v2,
+            &BuildScriptEvidence::none(),
+            &mut last,
+        );
+        assert!(
+            warned_v2.is_empty(),
+            "second consecutive startup late save must NOT be misclassified as build.rs loop"
+        );
+        let trig_v3 = guard.filter_real_changes(&mut last, &post_v2);
+        assert_eq!(
+            trig_v3,
+            vec![lib_rs],
+            "version 3 edit must remain pending and trigger rebuild"
+        );
+        last = post_v2;
+
+        // 2. Three consecutive late saves on a warm watcher (to a non-root module `src/helper.rs`,
+        //    with NO intervening quiet build) must ALL trigger rebuilds without warning.
+        fs::write(&helper_rs, "pub fn helper() -> u32 { 10 }\n").unwrap();
+        set_mtime(&helper_rs, 1_700_000_030);
+        let snap_10 = state.snapshot();
+        let mut triggered = guard.filter_real_changes(&mut last, &snap_10);
+        assert_eq!(triggered, vec![helper_rs.clone()]);
+        last = snap_10;
+
+        for step in 1u64..=3 {
+            let pre = last.clone();
+            fs::write(
+                &helper_rs,
+                format!("pub fn helper() -> u32 {{ {} }}\n", 10 + step),
+            )
+            .unwrap();
+            set_mtime(&helper_rs, 1_700_000_030 + step * 10);
+            let post = state.snapshot();
+            let warned = guard.reconcile_after_build(
+                Some(&triggered),
+                &pre,
+                &post,
+                &BuildScriptEvidence::none(),
+                &mut last,
+            );
+            assert!(
+                warned.is_empty(),
+                "warm consecutive save #{step} without build script must not warn: {warned:?}"
+            );
+            triggered = guard.filter_real_changes(&mut last, &post);
+            assert_eq!(
+                triggered,
+                vec![helper_rs.clone()],
+                "warm consecutive save #{step} must stay pending and trigger rebuild"
+            );
+            last = post;
+        }
+    }
+
+    #[test]
+    fn watch_retains_late_saves_after_build_script_finishes_and_protects_root_entrypoints() {
+        let dir_guard =
+            crate::util::TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-late-saves-bs")
+                .unwrap();
+        let root = dir_guard.path().to_path_buf();
+        let src_dir = root.join("src");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        let lib_rs = src_dir.join("lib.rs");
+        let helper_rs = src_dir.join("helper.rs");
+        let set_mtime = |path: &Path, secs: u64| {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+        fs::write(&lib_rs, "pub fn v() -> u32 { 1 }\n").unwrap();
+        set_mtime(&lib_rs, 1_700_000_000);
+        fs::write(&helper_rs, "pub fn h() -> u32 { 1 }\n").unwrap();
+        set_mtime(&helper_rs, 1_700_000_000);
+
+        let state = WatchState::new(
+            root.clone(),
+            root.join("Cargo.toml"),
+            std::slice::from_ref(&root),
+            &[],
+            BTreeSet::new(),
+        );
+        let mut guard = WatchContentGuard::default();
+        let mut last = state.snapshot();
+        guard.seed(&last);
+
+        // Even when a build script runs on every build, late saves written AFTER `build.rs`
+        // completes (mtime > bs_mtime) on `src/helper.rs` AND saves to protected `src/lib.rs`
+        // (even at the same timestamp as `build.rs`) must never be baselined across 3 builds.
+        let mut triggered: Option<Vec<PathBuf>> = None;
+        for step in 1u64..=3 {
+            let pre = last.clone();
+            let bs_ts = 1_700_000_000 + step * 20;
+            fs::write(&lib_rs, format!("pub fn v() -> u32 {{ {} }}\n", step + 1)).unwrap();
+            set_mtime(&lib_rs, bs_ts);
+            fs::write(
+                &helper_rs,
+                format!("pub fn h() -> u32 {{ {} }}\n", step + 1),
+            )
+            .unwrap();
+            set_mtime(&helper_rs, bs_ts + 5);
+            let post = state.snapshot();
+            let warned = guard.reconcile_after_build(
+                triggered.as_deref(),
+                &pre,
+                &post,
+                &BuildScriptEvidence::ran_at(UNIX_EPOCH + Duration::from_secs(bs_ts)),
+                &mut last,
+            );
+            assert!(warned.is_empty(), "step {step} must not warn: {warned:?}");
+            let next_changed = guard.filter_real_changes(&mut last, &post);
+            assert!(next_changed.contains(&lib_rs), "step {step} dropped lib.rs");
+            assert!(
+                next_changed.contains(&helper_rs),
+                "step {step} dropped late helper.rs edit"
+            );
+            triggered = Some(next_changed);
+            last = post;
+        }
+    }
+
+    #[test]
+    fn build_script_marker_snapshot_detects_classic_and_nightly_cargo_layouts() {
+        let dir_guard =
+            crate::util::TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-bs-markers")
+                .unwrap();
+        let root = dir_guard.path().to_path_buf();
+        let target_dir = root.join("target");
+        let packages = BTreeSet::from(["my-crate".to_owned()]);
+
+        let set_mtime = |path: &Path, secs: u64| {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+
+        // 1. Classic layout: `<target>/wasm32-unknown-unknown/release/build/my-crate-deadbeef/output`
+        let classic_dir = target_dir
+            .join("wasm32-unknown-unknown")
+            .join("release")
+            .join("build")
+            .join("my-crate-deadbeef");
+        fs::create_dir_all(&classic_dir).unwrap();
+        let classic_out = classic_dir.join("output");
+        fs::write(&classic_out, "cargo:rustc-cfg=v1\n").unwrap();
+        set_mtime(&classic_out, 1_700_000_100);
+
+        // 2. Nightly layout: `<target>/release/build/my-crate/<hash>/run/root-output`
+        let nightly_run = target_dir
+            .join("release")
+            .join("build")
+            .join("my-crate")
+            .join("abcdef123456")
+            .join("run");
+        fs::create_dir_all(&nightly_run).unwrap();
+        let nightly_out = nightly_run.join("root-output");
+        fs::write(&nightly_out, "out_v1\n").unwrap();
+        set_mtime(&nightly_out, 1_700_000_100);
+
+        let before = snapshot_build_script_markers(&target_dir, &packages);
+        assert_eq!(before.len(), 2);
+
+        // No build script ran -> evidence is empty.
+        let same_after = snapshot_build_script_markers(&target_dir, &packages);
+        assert_eq!(
+            BuildScriptEvidence::from_marker_diff(&before, &same_after),
+            BuildScriptEvidence::none()
+        );
+
+        // Classic marker updated -> evidence captures its mtime.
+        fs::write(&classic_out, "cargo:rustc-cfg=v2\n").unwrap();
+        set_mtime(&classic_out, 1_700_000_200);
+        let after_classic = snapshot_build_script_markers(&target_dir, &packages);
+        let ev_classic = BuildScriptEvidence::from_marker_diff(&before, &after_classic);
+        assert_eq!(
+            ev_classic,
+            BuildScriptEvidence::ran_at(UNIX_EPOCH + Duration::from_secs(1_700_000_200))
+        );
+        assert!(
+            ev_classic.could_have_written(Some(UNIX_EPOCH + Duration::from_secs(1_700_000_200)))
+        );
+        assert!(
+            !ev_classic.could_have_written(Some(UNIX_EPOCH + Duration::from_secs(1_700_000_201)))
+        );
+
+        // Nightly marker updated -> evidence captures its mtime.
+        fs::write(&nightly_out, "out_v2\n").unwrap();
+        set_mtime(&nightly_out, 1_700_000_300);
+        let after_nightly = snapshot_build_script_markers(&target_dir, &packages);
+        let ev_nightly = BuildScriptEvidence::from_marker_diff(&after_classic, &after_nightly);
+        assert_eq!(
+            ev_nightly,
+            BuildScriptEvidence::ran_at(UNIX_EPOCH + Duration::from_secs(1_700_000_300))
+        );
+
+        // `build = false` in Cargo.toml disables build script detection even if `build.rs` exists.
+        let disabled_dir = root.join("disabled_pkg");
+        fs::create_dir_all(&disabled_dir).unwrap();
+        fs::write(disabled_dir.join("build.rs"), "fn main() {}\n").unwrap();
+        fs::write(
+            disabled_dir.join("Cargo.toml"),
+            "[package]\nname = \"no-bs\"\nbuild = false\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_package_toml_name_and_build(&disabled_dir.join("Cargo.toml")),
+            (Some("no-bs".to_owned()), false)
         );
     }
 }

@@ -73,6 +73,8 @@ type WireBoxScanAccPart3 = (
     Vec<(u32, u32)>,
     bool,
     WireBoxedSet,
+    Vec<u32>,
+    WireBoxedSet,
     Vec<(u32, Vec<u32>)>,
     Vec<u32>,
 );
@@ -655,6 +657,11 @@ fn encode_box_acc(acc: &CompactBoxScanAcc, pools: &mut WirePoolsBuilder) -> Wire
             .collect(),
         acc.has_identity_only_raw_ptrs,
         encode_boxed_set(&acc.identity_map_key_ptrs, pools),
+        acc.identity_eq_ptrs
+            .iter()
+            .map(|&d| pools.intern_def(d))
+            .collect(),
+        encode_boxed_set(&acc.slot_mutated, pools),
         acc.adt_inline_embeds_known
             .iter()
             .map(|(d, s)| {
@@ -706,6 +713,8 @@ fn decode_box_acc(
             dyn_upcast_raw,
             has_identity_only_raw_ptrs,
             identity_map_key_raw,
+            identity_eq_raw,
+            slot_mutated_raw,
             embeds_known_raw,
             embeds_opaque_raw,
         ),
@@ -729,6 +738,8 @@ fn decode_box_acc(
         any_opaque_dyn_unref,
         has_identity_only_raw_ptrs,
         identity_map_key_ptrs: decode_boxed_set(identity_map_key_raw, resolver)?,
+        identity_eq_ptrs: try_map_vec(identity_eq_raw, |d| resolver.def(d))?,
+        slot_mutated: decode_boxed_set(slot_mutated_raw, resolver)?,
         zst_erased_refs: try_map_vec(zst_erased_raw, |(k, v)| {
             Some((decode_zst_key(k, resolver)?, decode_boxed_set(v, resolver)?))
         })?,

@@ -386,6 +386,24 @@ pub fn use_state_with_thunk<T: 'static>(
     }
 }
 
+#[inline(always)]
+pub(crate) const fn init_needs_drop<F>() -> bool {
+    core::mem::needs_drop::<F>()
+}
+
+#[inline(always)]
+fn call_react_use_state<T: 'static, F: Fn() -> T + 'static>(init: F) -> JsValue {
+    if const { !init_needs_drop::<F>() } {
+        // Non-Drop `'static` initializers carry no drop glue or `FinalizationRegistry` entry, so
+        // passing a direct `JsFn::new` avoids `with_scoped` wrapper overhead and keeps the direct
+        // `react_use_state` call visible to hook-stability analysis.
+        let lazy_init = JsFn::new(move || HostBox::new(init()).as_value());
+        react_use_state(lazy_init)
+    } else {
+        JsFn::<(), JsValue>::with_scoped(|| HostBox::new(init()).as_value(), react_use_state)
+    }
+}
+
 /// Declares a piece of React component state initialized lazily by `init` (`React.useState`).
 #[must_use]
 pub fn use_state<T: 'static>(init: impl Fn() -> T + 'static) -> (State<T>, StateSetter<T>) {
@@ -396,8 +414,7 @@ pub fn use_state<T: 'static>(init: impl Fn() -> T + 'static) -> (State<T>, State
             StateSetter::from_raw_fn(crate::ssr::noop_setter_fn()),
         );
     }
-    let pair =
-        JsFn::<(), JsValue>::with_scoped(|| HostBox::new(init()).as_value(), react_use_state);
+    let pair = call_react_use_state(init);
     let raw_box = mires::js_slot_get(pair, 0);
     let raw_setter = mires::js_slot_get(pair, 1);
     (
@@ -439,6 +456,22 @@ impl<A> Dispatch<A> {
     }
 }
 
+#[inline(always)]
+fn call_react_use_reducer<S: 'static, F: Fn() -> S + 'static>(
+    reducer_js: JsFn<(JsValue, JsValue), JsValue>,
+    init: F,
+) -> JsValue {
+    if const { !init_needs_drop::<F>() } {
+        let init_js = JsFn::new(move |_: JsValue| HostBox::new(init()).as_value());
+        react_use_reducer(reducer_js, JsValue::null(), init_js)
+    } else {
+        JsFn::<(JsValue,), JsValue>::with_scoped(
+            |_: JsValue| HostBox::new(init()).as_value(),
+            |init_js| react_use_reducer(reducer_js, JsValue::null(), init_js),
+        )
+    }
+}
+
 /// Declares state managed by a pure reducer function (`React.useReducer`).
 ///
 /// Both state `&S` and action `&A` are borrowed immutably so the reducer stays safe under React
@@ -461,10 +494,7 @@ pub fn use_reducer<S: 'static, A: 'static>(
         });
         HostBox::new(next).as_value()
     });
-    let pair = JsFn::<(JsValue,), JsValue>::with_scoped(
-        |_: JsValue| HostBox::new(init()).as_value(),
-        |init_js| react_use_reducer(reducer_js, JsValue::null(), init_js),
-    );
+    let pair = call_react_use_reducer(reducer_js, init);
     let raw_state = mires::js_slot_get(pair, 0);
     let raw_dispatch = mires::js_slot_get(pair, 1);
     (
@@ -1401,6 +1431,22 @@ impl<T> Memo<T> {
     }
 }
 
+#[inline(always)]
+fn call_react_use_memo<T: 'static, F: Fn() -> T + 'static>(
+    compute: F,
+    deps_val: JsValue,
+) -> JsValue {
+    if const { !init_needs_drop::<F>() } {
+        let factory = JsFn::new(move || HostBox::new(compute()).as_value());
+        react_use_memo(factory, deps_val)
+    } else {
+        JsFn::<(), JsValue>::with_scoped(
+            || HostBox::new(compute()).as_value(),
+            |factory| react_use_memo(factory, deps_val),
+        )
+    }
+}
+
 /// Caches the result of `compute` between re-renders until `deps` change (`React.useMemo`).
 #[must_use]
 pub fn use_memo<T: 'static>(compute: impl Fn() -> T + 'static, deps: impl IntoDeps) -> Memo<T> {
@@ -1409,10 +1455,7 @@ pub fn use_memo<T: 'static>(compute: impl Fn() -> T + 'static, deps: impl IntoDe
         return Memo::from_box_inner(HostBox::new(compute()));
     }
     let deps_val = deps.into_deps();
-    let raw = JsFn::<(), JsValue>::with_scoped(
-        || HostBox::new(compute()).as_value(),
-        |factory| react_use_memo(factory, deps_val),
-    );
+    let raw = call_react_use_memo(compute, deps_val);
     Memo::from_box_inner(HostBox::<T>::from_value_unchecked(raw))
 }
 
@@ -1914,8 +1957,9 @@ mod tests {
     use mires::HostBox;
 
     use super::{
-        create_context, subscriber_is_stateless, use_context, use_state, use_sync_external_store,
-        Context, Element, State,
+        create_context, init_needs_drop, subscriber_is_stateless, use_context, use_memo,
+        use_reducer, use_state, use_sync_external_store, Context, Dispatch, Element, Memo, State,
+        StateSetter,
     };
     use crate::events::Callback;
 
@@ -2014,5 +2058,58 @@ mod tests {
         ) -> bool {
             subscriber_is_stateless::<F>()
         }
+    }
+
+    #[test]
+    fn lazy_hook_initializers_dispatch_on_needs_drop_and_accept_both_kinds() {
+        fn init_needs_drop_of<T, F: Fn() -> T + 'static>(_: &F) -> bool {
+            init_needs_drop::<F>()
+        }
+
+        let seed = 42_i32;
+        let stateless = || 0_i32;
+        let copy_cap = move || seed + 1;
+        let owned = String::from("owned");
+        let drop_cap = move || owned.len();
+
+        assert!(!init_needs_drop_of(&stateless));
+        assert!(!init_needs_drop_of(&copy_cap));
+        assert!(init_needs_drop_of(&drop_cap));
+
+        #[expect(
+            dead_code,
+            reason = "compile-time check verifying both hook initializer paths"
+        )]
+        struct BothPathsResult {
+            s_copy: (State<i32>, StateSetter<i32>),
+            s_drop: (State<usize>, StateSetter<usize>),
+            r_copy: (State<i32>, Dispatch<i32>),
+            r_drop: (State<usize>, Dispatch<usize>),
+            m_copy: Memo<i32>,
+            m_drop: Memo<usize>,
+        }
+
+        fn check_both_paths(seed: i32, label: String) -> BothPathsResult {
+            let label_for_state = label.clone();
+            let label_for_reducer = label.clone();
+            let s_copy = use_state(move || seed);
+            let s_drop = use_state(move || label_for_state.len());
+            let r_copy = use_reducer(|s: &i32, a: &i32| *s + *a, move || seed);
+            let r_drop = use_reducer(
+                |s: &usize, a: &usize| *s + *a,
+                move || label_for_reducer.len(),
+            );
+            let m_copy = use_memo(move || seed * 2, seed);
+            let m_drop = use_memo(move || label.len(), ());
+            BothPathsResult {
+                s_copy,
+                s_drop,
+                r_copy,
+                r_drop,
+                m_copy,
+                m_drop,
+            }
+        }
+        let _keep: fn(i32, String) -> BothPathsResult = check_both_paths;
     }
 }

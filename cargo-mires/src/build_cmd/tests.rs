@@ -3561,10 +3561,16 @@ fn npm_build_wraps_cjs_named_exports_and_promotes_colliding_plain_helpers() {
     fs::create_dir_all(&web_dir).unwrap();
     fs::create_dir_all(&deps).unwrap();
 
-    // 1. Local `.cjs` helper with named imports (`fmtPrice`, `parsePrice`).
+    // 1. Local `.cjs` helper with named imports (`fmtPrice`, `parsePrice`) that requires an
+    //    extensionless local helper (triggering bundler-backed `.facade.mjs` wrapping).
+    fs::write(
+        src_dir.join("currency.ts"),
+        "export const CURRENCY_SYMBOL: string = '$';\n",
+    )
+    .unwrap();
     fs::write(
         src_dir.join("legacy.cjs"),
-        "exports.fmtPrice = (n) => '$' + n.toFixed(2);\nexports.parsePrice = (s) => Number(s.slice(1));\n",
+        "const { CURRENCY_SYMBOL } = require('./currency');\nexports.fmtPrice = (n) => CURRENCY_SYMBOL + n.toFixed(2);\nexports.parsePrice = (s) => Number(s.slice(1));\n",
     )
     .unwrap();
 

@@ -2023,6 +2023,8 @@ struct FastBoxScanAcc {
     any_opaque_dyn_unref: bool,
     has_identity_only_raw_ptrs: bool,
     identity_map_key_ptrs: FastBoxedSet,
+    identity_eq_ptrs: LookupSet<DefinitionId>,
+    slot_mutated: FastBoxedSet,
     zst_erased_refs: LookupMap<HashZstKey, FastBoxedSet>,
     zst_ptr_edges: LookupSet<(HashZstKey, HashZstKey)>,
     observed_zst_ptrs: LookupSet<HashZstKey>,
@@ -2080,6 +2082,9 @@ impl FastBoxScanAcc {
         self.has_identity_only_raw_ptrs |= other.has_identity_only_raw_ptrs;
         self.identity_map_key_ptrs
             .merge_compact(&other.identity_map_key_ptrs);
+        self.identity_eq_ptrs
+            .extend(other.identity_eq_ptrs.iter().copied());
+        self.slot_mutated.merge_compact(&other.slot_mutated);
         for (k, v) in &other.zst_erased_refs {
             self.zst_erased_refs
                 .entry(HashZstKey(*k))
@@ -2195,6 +2200,9 @@ impl FastBoxScanAcc {
         self.has_identity_only_raw_ptrs |= other.has_identity_only_raw_ptrs;
         self.identity_map_key_ptrs
             .merge_fast(other.identity_map_key_ptrs);
+        self.identity_eq_ptrs
+            .extend_from_set(other.identity_eq_ptrs);
+        self.slot_mutated.merge_fast(other.slot_mutated);
         if self.zst_erased_refs.len() < other.zst_erased_refs.len() {
             std::mem::swap(&mut self.zst_erased_refs, &mut other.zst_erased_refs);
         }
@@ -2305,6 +2313,12 @@ impl FastBoxScanAcc {
             any_opaque_dyn_unref: self.any_opaque_dyn_unref,
             has_identity_only_raw_ptrs: self.has_identity_only_raw_ptrs,
             identity_map_key_ptrs: self.identity_map_key_ptrs.into_boxed_set(),
+            identity_eq_ptrs: self
+                .identity_eq_ptrs
+                .into_sorted_vec()
+                .into_iter()
+                .collect(),
+            slot_mutated: self.slot_mutated.into_boxed_set(),
             zst_erased_refs: self
                 .zst_erased_refs
                 .into_sorted_vec()

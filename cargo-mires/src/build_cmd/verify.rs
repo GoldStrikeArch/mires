@@ -14,8 +14,9 @@ use crate::npm;
 use crate::util::TempDirGuard;
 
 use super::local_assets::{
-    extract_esm_exports, extract_esm_import_bindings, for_each_esm_specifier, join_posix_segments,
-    EsmExportSummary,
+    esm_import_has_json_attribute, extract_css_relative_urls, extract_esm_exports,
+    extract_esm_import_bindings, for_each_esm_specifier, join_posix_segments,
+    scan_cjs_dependencies, EsmExportSummary,
 };
 use super::manifest::classify_non_portable_npm_import;
 
@@ -47,6 +48,18 @@ pub(crate) fn is_raw_ts_or_jsx_path(path: &str) -> bool {
 fn is_js_module_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.ends_with(".mjs") || lower.ends_with(".js")
+}
+
+fn is_cjs_module_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".cjs")
+}
+
+fn is_css_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".css")
+}
+
+fn is_json_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".json")
 }
 
 fn is_dts_path(path: &str) -> bool {
@@ -317,6 +330,220 @@ fn validate_declared_npm_dep_name(
     None
 }
 
+fn resolve_cjs_require_within_pkg(
+    pkg_dir: &Path,
+    from_cjs_rel: &str,
+    spec: &str,
+    covered_files: &BTreeSet<String>,
+) -> Option<(String, bool, bool)> {
+    let resolved = resolve_relative_within_pkg(from_cjs_rel, spec)?;
+    let candidates = [
+        resolved.clone(),
+        format!("{resolved}.cjs"),
+        format!("{resolved}.json"),
+        format!("{resolved}/index.cjs"),
+        format!("{resolved}/index.json"),
+    ];
+    for cand in candidates {
+        let disk = join_posix_segments(pkg_dir, &cand);
+        if disk.is_file() {
+            let covered = covered_files.contains(&cand);
+            return Some((cand, true, covered));
+        }
+    }
+    Some((resolved, false, false))
+}
+
+fn verify_published_cjs_files(
+    pkg_dir: &Path,
+    manifest: &ParsedPackageManifest,
+    covered_files: &BTreeSet<String>,
+    require_declared_deps: bool,
+    actual_imported_pkgs: &mut BTreeSet<String>,
+    violations: &mut Vec<String>,
+) -> Result<usize> {
+    let cjs_files: Vec<String> = covered_files
+        .iter()
+        .filter(|rel| is_cjs_module_path(rel))
+        .cloned()
+        .collect();
+
+    for rel_cjs in &cjs_files {
+        let full_path = join_posix_segments(pkg_dir, rel_cjs);
+        let content = fs::read_to_string(&full_path).map_err(|err| {
+            io_err(
+                format!(
+                    "failed to read published CJS file `{}`",
+                    full_path.display()
+                ),
+                err,
+            )
+        })?;
+        let scan = scan_cjs_dependencies(&content);
+
+        for span in &scan.dynamic_imports {
+            let spec = span.specifier.as_str();
+            if spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../") {
+                if is_raw_ts_or_jsx_path(spec) {
+                    violations.push(format!(
+                        "`{rel_cjs}` dynamically imports raw TypeScript/JSX source `{spec}`"
+                    ));
+                    continue;
+                }
+                let Some(resolved) = resolve_relative_within_pkg(rel_cjs, spec) else {
+                    violations.push(format!(
+                        "`{rel_cjs}` has invalid or escaping relative dynamic import `{spec}`"
+                    ));
+                    continue;
+                };
+                if is_raw_ts_or_jsx_path(&resolved) {
+                    violations.push(format!(
+                        "`{rel_cjs}` dynamically imports raw TypeScript/JSX source `{spec}`"
+                    ));
+                    continue;
+                }
+                let target_disk = join_posix_segments(pkg_dir, &resolved);
+                if !target_disk.is_file() {
+                    violations.push(format!(
+                        "`{rel_cjs}` dynamically imports `{spec}` -> `{resolved}`, which does not exist on disk"
+                    ));
+                } else if !covered_files.contains(&resolved) {
+                    violations.push(format!(
+                        "`{rel_cjs}` dynamically imports `{spec}` -> `{resolved}`, which is not covered by `package.json` `files`"
+                    ));
+                } else if is_json_path(&resolved)
+                    && !esm_import_has_json_attribute(&content, span.literal_end)
+                {
+                    violations.push(format!(
+                        "`{rel_cjs}` dynamically imports local JSON module `{spec}` without `with {{ type: \"json\" }}`"
+                    ));
+                }
+                continue;
+            }
+            if let Some(reason) =
+                classify_non_portable_npm_import(spec, "", "", covered_files, pkg_dir)
+            {
+                violations.push(format!(
+                    "`{rel_cjs}` dynamically imports non-portable specifier `{spec}` ({})",
+                    reason.explanation()
+                ));
+                continue;
+            }
+            if let Some(pkg_name) = npm::npm_package_from_specifier(spec) {
+                actual_imported_pkgs.insert(pkg_name.clone());
+                if require_declared_deps
+                    && pkg_name != manifest.name
+                    && !manifest.declared_deps.contains(&pkg_name)
+                {
+                    violations.push(format!(
+                        "`{rel_cjs}` dynamically imports `{spec}` (package `{pkg_name}`), which is not declared in `package.json` `dependencies`, `peerDependencies`, or `optionalDependencies`"
+                    ));
+                }
+            }
+        }
+
+        for spec in &scan.require_specifiers {
+            if spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../") {
+                if is_raw_ts_or_jsx_path(spec) {
+                    violations.push(format!(
+                        "`{rel_cjs}` requires raw TypeScript/JSX source `{spec}`"
+                    ));
+                    continue;
+                }
+                let Some((resolved, exists, covered)) =
+                    resolve_cjs_require_within_pkg(pkg_dir, rel_cjs, spec, covered_files)
+                else {
+                    violations.push(format!(
+                        "`{rel_cjs}` has invalid or escaping relative require `{spec}`"
+                    ));
+                    continue;
+                };
+                if is_raw_ts_or_jsx_path(&resolved) {
+                    violations.push(format!(
+                        "`{rel_cjs}` requires raw TypeScript/JSX source `{spec}`"
+                    ));
+                } else if !exists {
+                    violations.push(format!(
+                        "`{rel_cjs}` requires `{spec}` -> `{resolved}`, which does not exist on disk"
+                    ));
+                } else if !covered {
+                    violations.push(format!(
+                        "`{rel_cjs}` requires `{spec}` -> `{resolved}`, which is not covered by `package.json` `files`"
+                    ));
+                }
+                continue;
+            }
+            if let Some(reason) =
+                classify_non_portable_npm_import(spec, "", "", covered_files, pkg_dir)
+            {
+                violations.push(format!(
+                    "`{rel_cjs}` requires non-portable specifier `{spec}` ({})",
+                    reason.explanation()
+                ));
+                continue;
+            }
+            if let Some(pkg_name) = npm::npm_package_from_specifier(spec) {
+                actual_imported_pkgs.insert(pkg_name.clone());
+                if require_declared_deps
+                    && pkg_name != manifest.name
+                    && !manifest.declared_deps.contains(&pkg_name)
+                {
+                    violations.push(format!(
+                        "`{rel_cjs}` requires `{spec}` (package `{pkg_name}`), which is not declared in `package.json` `dependencies`, `peerDependencies`, or `optionalDependencies`"
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(cjs_files.len())
+}
+
+fn verify_published_css_files(
+    pkg_dir: &Path,
+    covered_files: &BTreeSet<String>,
+    violations: &mut Vec<String>,
+) -> Result<()> {
+    for rel_css in covered_files.iter().filter(|rel| is_css_path(rel)) {
+        let full_path = join_posix_segments(pkg_dir, rel_css);
+        let content = fs::read_to_string(&full_path).map_err(|err| {
+            io_err(
+                format!(
+                    "failed to read published CSS file `{}`",
+                    full_path.display()
+                ),
+                err,
+            )
+        })?;
+        let urls = match extract_css_relative_urls(&content) {
+            Ok(urls) => urls,
+            Err(err) => {
+                violations.push(format!("`{rel_css}`: {err}"));
+                continue;
+            }
+        };
+        for rel_url in urls {
+            let Some(resolved) = resolve_relative_within_pkg(rel_css, &rel_url) else {
+                violations.push(format!(
+                    "`{rel_css}` has invalid or escaping CSS asset URL `{rel_url}`"
+                ));
+                continue;
+            };
+            let target_disk = join_posix_segments(pkg_dir, &resolved);
+            if !target_disk.is_file() {
+                violations.push(format!(
+                    "`{rel_css}` references CSS asset `{rel_url}` -> `{resolved}`, which does not exist on disk"
+                ));
+            } else if !covered_files.contains(&resolved) {
+                violations.push(format!(
+                    "`{rel_css}` references CSS asset `{rel_url}` -> `{resolved}`, which is not covered by `package.json` `files`"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Static npm package graph verification (runs automatically on `--npm` publish, fail closed).
 ///
 /// Verifies:
@@ -483,6 +710,12 @@ pub(crate) fn verify_npm_package_static_with_bundled(
                     violations.push(format!(
                         "`{rel_js}` imports `{spec}` -> `{resolved}`, which is not covered by `package.json` `files`"
                     ));
+                } else if is_json_path(&resolved)
+                    && !esm_import_has_json_attribute(content, span.literal_end)
+                {
+                    violations.push(format!(
+                        "`{rel_js}` imports local JSON module `{spec}` without `with {{ type: \"json\" }}` (will fail with `ERR_IMPORT_ATTRIBUTE_MISSING` in Node.js)"
+                    ));
                 }
                 return;
             }
@@ -534,6 +767,16 @@ pub(crate) fn verify_npm_package_static_with_bundled(
         }
     }
 
+    let cjs_files_checked = verify_published_cjs_files(
+        pkg_dir,
+        &manifest,
+        &covered_files,
+        require_declared_deps,
+        &mut actual_imported_pkgs,
+        &mut violations,
+    )?;
+    verify_published_css_files(pkg_dir, &covered_files, &mut violations)?;
+
     if !bundled_alias_pkgs.is_empty() {
         for (section, dep) in &manifest.declared_dep_entries {
             if bundled_alias_pkgs.contains(dep)
@@ -563,7 +806,7 @@ pub(crate) fn verify_npm_package_static_with_bundled(
     Ok(NpmVerifyReport {
         package_name: manifest.name,
         covered_files: covered_files.len(),
-        js_files_checked: js_files.len(),
+        js_files_checked: js_files.len() + cjs_files_checked,
         dts_files_checked: dts_count,
         node_syntax_checked: 0,
     })
@@ -596,10 +839,10 @@ pub(crate) fn verify_npm_package_full(
 
     let mut violations = Vec::new();
 
-    // 1. Run `node --check` on every published `.mjs`/`.js` file.
+    // 1. Run `node --check` on every published `.mjs`/`.js`/`.cjs` file.
     let js_files: Vec<String> = covered_files
         .iter()
-        .filter(|rel| is_js_module_path(rel))
+        .filter(|rel| is_js_module_path(rel) || is_cjs_module_path(rel))
         .cloned()
         .collect();
     for rel_js in &js_files {
@@ -1312,5 +1555,124 @@ mod tests {
         let user_declared = BTreeSet::from(["@app/fmt".to_owned()]);
         verify_npm_package_static_with_bundled(dir.path(), true, &bundled_aliases, &user_declared)
             .expect("explicitly user-declared dependency sharing a bundled alias name must pass");
+    }
+
+    #[test]
+    fn verifier_checks_cjs_dynamic_imports_requires_json_attributes_and_css_urls() {
+        // 1. CJS missing dynamic `import("./child.mjs")` and missing `require("./dep.cjs")` fail.
+        let dir_cjs =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-verify-cjs").unwrap();
+        fs::write(
+            dir_cjs.path().join("entry.mjs"),
+            "import helper from \"./helper.cjs\";\nexport { helper };\n",
+        )
+        .unwrap();
+        fs::write(
+            dir_cjs.path().join("helper.cjs"),
+            "const dep = require(\"./missing_dep.cjs\");\nmodule.exports = () => import(\"./missing_child.mjs\");\n",
+        )
+        .unwrap();
+        fs::write(
+            dir_cjs.path().join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "demo",
+                "version": "0.1.0",
+                "type": "module",
+                "main": "./entry.mjs",
+                "files": ["entry.mjs", "helper.cjs"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err_cjs = verify_npm_package_static(dir_cjs.path(), true)
+            .expect_err("missing CJS require/dynamic import targets must fail verification")
+            .to_string();
+        assert!(err_cjs.contains("missing_child.mjs"), "{err_cjs}");
+        assert!(err_cjs.contains("missing_dep.cjs"), "{err_cjs}");
+
+        // 2. Bare `.json` import without `with { type: "json" }` fails verification, while
+        //    `with { type: "json" }` passes.
+        let dir_json =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-verify-json").unwrap();
+        fs::write(
+            dir_json.path().join("entry.mjs"),
+            "import data from \"./data.json\";\nexport const n = data.n;\n",
+        )
+        .unwrap();
+        fs::write(dir_json.path().join("data.json"), "{\"n\": 41}\n").unwrap();
+        fs::write(
+            dir_json.path().join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "demo",
+                "version": "0.1.0",
+                "type": "module",
+                "main": "./entry.mjs",
+                "files": ["entry.mjs", "data.json"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err_json = verify_npm_package_static(dir_json.path(), true)
+            .expect_err("bare .json import without import attribute must fail verification")
+            .to_string();
+        assert!(err_json.contains("with { type: \"json\" }"), "{err_json}");
+
+        fs::write(
+            dir_json.path().join("entry.mjs"),
+            "import data from \"./data.json\" with { type: \"json\" };\nexport const n = data.n;\n",
+        )
+        .unwrap();
+        verify_npm_package_full(dir_json.path(), true)
+            .expect("JSON import with `with { type: \"json\" }` must pass full verification");
+
+        // 3. CSS referencing missing `url("./icon.svg")` fails verification, and passes once present.
+        let dir_css =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-verify-css").unwrap();
+        fs::write(
+            dir_css.path().join("entry.mjs"),
+            "import \"./style.css\";\nexport const ok = true;\n",
+        )
+        .unwrap();
+        fs::write(
+            dir_css.path().join("style.css"),
+            ".widget { background-image: url(\"./icon.svg\"); }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir_css.path().join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "demo",
+                "version": "0.1.0",
+                "type": "module",
+                "main": "./entry.mjs",
+                "files": ["entry.mjs", "style.css"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err_css = verify_npm_package_static(dir_css.path(), true)
+            .expect_err("CSS with missing relative url(...) asset must fail verification")
+            .to_string();
+        assert!(err_css.contains("icon.svg"), "{err_css}");
+
+        fs::write(
+            dir_css.path().join("icon.svg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n",
+        )
+        .unwrap();
+        fs::write(
+            dir_css.path().join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "demo",
+                "version": "0.1.0",
+                "type": "module",
+                "main": "./entry.mjs",
+                "files": ["entry.mjs", "style.css", "icon.svg"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        verify_npm_package_full(dir_css.path(), true)
+            .expect("CSS with covered relative url(...) asset must pass full verification");
     }
 }

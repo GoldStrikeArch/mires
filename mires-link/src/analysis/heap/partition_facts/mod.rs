@@ -403,6 +403,8 @@ struct CompactBoxScanAcc {
     any_opaque_dyn_unref: bool,
     has_identity_only_raw_ptrs: bool,
     identity_map_key_ptrs: CompactBoxedSet,
+    identity_eq_ptrs: Vec<DefinitionId>,
+    slot_mutated: CompactBoxedSet,
     zst_erased_refs: Vec<(ZstKey, CompactBoxedSet)>,
     zst_ptr_edges: Vec<(ZstKey, ZstKey)>,
     observed_zst_ptrs: Vec<ZstKey>,
@@ -456,6 +458,8 @@ impl CompactBoxScanAcc {
             any_opaque_dyn_unref: acc.any_opaque_dyn_unref,
             has_identity_only_raw_ptrs: acc.has_identity_only_raw_ptrs,
             identity_map_key_ptrs: CompactBoxedSet::from_boxed_set(&acc.identity_map_key_ptrs),
+            identity_eq_ptrs: acc.identity_eq_ptrs.iter().copied().collect(),
+            slot_mutated: CompactBoxedSet::from_boxed_set(&acc.slot_mutated),
             zst_erased_refs: acc
                 .zst_erased_refs
                 .iter()
@@ -512,6 +516,8 @@ impl CompactBoxScanAcc {
             any_opaque_dyn_unref: self.any_opaque_dyn_unref,
             has_identity_only_raw_ptrs: self.has_identity_only_raw_ptrs,
             identity_map_key_ptrs: self.identity_map_key_ptrs.to_boxed_set(),
+            identity_eq_ptrs: self.identity_eq_ptrs.iter().copied().collect(),
+            slot_mutated: self.slot_mutated.to_boxed_set(),
             zst_erased_refs: self
                 .zst_erased_refs
                 .iter()
